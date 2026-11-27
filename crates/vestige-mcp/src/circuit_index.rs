@@ -105,17 +105,42 @@ struct CircuitEdge {
 
 #[derive(Default)]
 struct StoreCircuitCache {
+    fast_fp: (usize, u64, u64, u64, u64),
     fingerprint: (usize, usize, usize, usize, u64),
     nodes: Vec<IndexedNode>,
     id_to_idx: HashMap<String, u32>,
     postings: HashMap<String, Vec<u32>>,
     adj: Vec<Vec<CircuitEdge>>,
     zset: ZSet<String>,
+    generation: u64,
 }
 
 fn cache_registry() -> &'static Mutex<HashMap<PathBuf, StoreCircuitCache>> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, StoreCircuitCache>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Fast O(1) structural fingerprint of `storage` without cloning all nodes/edges/receipts.
+pub(crate) fn fast_store_stamp(storage: &Storage) -> (usize, u64, u64) {
+    let node_count = crate::strata_memory::read_store(storage, |s| s.nodes().len()).unwrap_or(0);
+    let path = storage.db_path();
+    let (mut files, mut bytes) = (0u64, 0u64);
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() {
+            files = 1;
+            bytes = meta.len();
+        } else if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if let Ok(m) = entry.metadata()
+                    && m.is_file()
+                {
+                    files = files.saturating_add(1);
+                    bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    (node_count, files, bytes)
 }
 
 /// Notify the incremental `ZSet` cache that a node or edge changed so the next
@@ -126,7 +151,9 @@ pub fn mark_zset_delta(storage: &Storage, key: &str, weight: i64) {
         let entry = reg.entry(dir).or_default();
         entry.zset.apply_delta(key.to_string(), weight);
         // Bump generation salt inside fingerprint to trigger exact sync on next read.
+        entry.generation = entry.generation.wrapping_add(1);
         entry.fingerprint.4 = entry.fingerprint.4.wrapping_add(1);
+        entry.fast_fp.4 = entry.generation;
     }
 }
 
@@ -185,17 +212,29 @@ fn sync_cache<'a>(
     storage: &Storage,
     labile_ids: &HashSet<String>,
 ) -> &'a StoreCircuitCache {
-    let all_nodes = storage.get_all_nodes(i32::MAX, 0).unwrap_or_default();
-    let all_edges = storage.get_all_connections().unwrap_or_default();
-    let receipts = storage.salience_receipts().unwrap_or_default();
-    let retired = storage.superseded_node_ids().unwrap_or_default();
-
     let mut labile_hash: u64 = labile_ids.len() as u64;
     for id in labile_ids {
         for b in id.as_bytes() {
             labile_hash = labile_hash.wrapping_mul(131).wrapping_add(*b as u64);
         }
     }
+    let (fast_nodes, fast_files, fast_bytes) = fast_store_stamp(storage);
+    let fast_fp = (
+        fast_nodes,
+        fast_files,
+        fast_bytes,
+        labile_hash ^ (cache.zset.weights.len() as u64),
+        cache.generation,
+    );
+    if fast_nodes > 0 && cache.fast_fp == fast_fp && !cache.nodes.is_empty() {
+        return cache;
+    }
+
+    let all_nodes = storage.get_all_nodes(i32::MAX, 0).unwrap_or_default();
+    let all_edges = storage.get_all_connections().unwrap_or_default();
+    let receipts = storage.salience_receipts().unwrap_or_default();
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+
     let fp = (
         all_nodes.len(),
         all_edges.len(),
@@ -204,8 +243,10 @@ fn sync_cache<'a>(
         labile_hash ^ (cache.zset.weights.len() as u64),
     );
     if cache.fingerprint == fp && !cache.nodes.is_empty() {
+        cache.fast_fp = fast_fp;
         return cache;
     }
+    cache.fast_fp = fast_fp;
 
     // Recompute incremental ZSet view state and build sorted postings + conductance graph.
     cache.nodes.clear();
