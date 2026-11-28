@@ -627,23 +627,64 @@ function extractContext(out) {
   return (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext) || '';
 }
 
-function buildWorkspaceMemoryPrompt(rawPrompt, cwd, state) {
-  const parts = [];
-  if (typeof cwd === 'string' && cwd.trim()) {
-    const segs = cwd.replace(/\\/g, '/').split('/').filter(Boolean);
-    const repoName = segs[segs.length - 1] || '';
-    if (repoName && repoName.length >= 2) parts.push(`repo:${repoName}`);
+const CONVERSATIONAL_STOPWORDS = new Set([
+  'a', 'about', 'actually', 'again', 'all', 'alright', 'already', 'also', 'am', 'an', 'and', 'any',
+  'anything', 'are', 'as', 'ask', 'asked', 'at', 'awesome', 'back', 'bad', 'be', 'because', 'been',
+  'bet', 'bro', 'broken', 'but', 'by', 'can', 'cant', 'check', 'cool', 'could', 'damn', 'day', 'did',
+  'didnt', 'do', 'does', 'doesnt', 'doing', 'done', 'dont', 'dou', 'dude', 'even', 'evening', 'ever',
+  'every', 'everything', 'feel', 'fine', 'fix', 'fixed', 'for', 'from', 'fuck', 'fucking', 'get',
+  'getting', 'go', 'going', 'good', 'got', 'great', 'haha', 'happen', 'happened', 'has', 'have',
+  'hello', 'help', 'here', 'hey', 'hi', 'him', 'his', 'how', 'hows', 'i', 'if', 'im', 'in', 'into',
+  'is', 'isnt', 'it', 'its', 'just', 'know', 'let', 'like', 'literally', 'lmao', 'lol', 'look',
+  'make', 'many', 'me', 'more', 'morning', 'most', 'much', 'my', 'nah', 'need', 'neon', 'never',
+  'nice', 'night', 'no', 'nope', 'not', 'now', 'of', 'oh', 'ok', 'okay', 'on', 'one', 'only', 'or',
+  'out', 'over', 'part', 'please', 'really', 'right', 'said', 'same', 'say', 'see', 'seriously',
+  'she', 'should', 'slide', 'so', 'some', 'something', 'sounds', 'still', 'stop', 'stuff', 'sup',
+  'supposed', 'sure', 'tell', 'than', 'thank', 'thanks', 'that', 'thats', 'the', 'their', 'them',
+  'then', 'there', 'these', 'they', 'thing', 'things', 'think', 'this', 'those', 'thought', 'thx',
+  'time', 'to', 'today', 'tonight', 'too', 'try', 'trying', 'ugh', 'under', 'up', 'us', 'very',
+  'wait', 'want', 'was', 'wasnt', 'way', 'we', 'well', 'were', 'what', 'whats', 'when', 'where',
+  'which', 'while', 'who', 'why', 'will', 'with', 'wont', 'work', 'working', 'would', 'wrong',
+  'wtf', 'yeah', 'yep', 'yes', 'yet', 'yo', 'you', 'your', 'youre',
+]);
+
+function shouldRecallForPrompt(rawPrompt) {
+  const clean = String(rawPrompt || '').trim();
+  if (!clean) return false;
+  // Explicit technical/handle/recall anchors always trigger Working Memory recall.
+  if (/\bmem-[0-9a-f]{8,}\b/i.test(clean)) return true;
+  if (/\b(?:OP|CC)-\d{3}\b/i.test(clean)) return true;
+  if (/https?:\/\/|[\\/][\w.-]+\.[a-z]{1,6}\b|\b[\w-]+\.(?:rs|js|cjs|mjs|ts|tsx|py|json|toml|md|yml|yaml|sql|sh)\b/i.test(clean)) return true;
+  if (/`[^`]+`|\b[a-z]+_[a-z0-9_]+\b|\b[a-z]+[A-Z][a-zA-Z0-9]+\b/.test(clean)) return true;
+  if (/\b(?:remember|recall|last time|earlier|previous|what did we|why did we|history|decision|invariant|architectur|benchmark|strata|reflex|operator|vestige|plugin|hook|hooks|doctor|backfill|mutex|deadlock|settlement|colab|gguf|seed)\b/i.test(clean)) {
+    return true;
   }
-  const activeFiles = []
-    .concat(Array.isArray(state && state.editedFiles) ? state.editedFiles.slice(-3) : [])
-    .concat(Array.isArray(state && state.readFiles) ? state.readFiles.slice(-3) : []);
-  const uniqFiles = [...new Set(activeFiles)].slice(0, 4);
-  if (uniqFiles.length > 0) parts.push(`files: ${uniqFiles.join(' ')}`);
-  if (state && typeof state.activeFailLock === 'string' && state.activeFailLock.trim()) {
+  const tokens = clean
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  // Pure greetings / short conversational reactions stay 100% silent.
+  const domainTokens = tokens.filter(tok => tok.length >= 3 && !CONVERSATIONAL_STOPWORDS.has(tok));
+  return domainTokens.length > 0;
+}
+
+function buildWorkspaceMemoryPrompt(rawPrompt, _cwd, state) {
+  const cleanRaw = String(rawPrompt || '').trim();
+  if (!cleanRaw) return '';
+  // Never stuff stale editedFiles or repo:<cwd> into the prompt text — memory_packet.rs
+  // already uses payload.cwd for workspace ranking, and stuffing old files hijacks unrelated turns.
+  const parts = [cleanRaw.slice(0, 600)];
+  if (
+    state &&
+    typeof state.activeFailLock === 'string' &&
+    state.activeFailLock.trim() &&
+    /\b(?:error|fail|failed|failure|bug|broken|crash|panic|timeout|denied|blocked)\b/i.test(cleanRaw)
+  ) {
     parts.push(`error: ${state.activeFailLock.trim().slice(0, 140)}`);
   }
-  const cleanRaw = String(rawPrompt || '').trim();
-  if (cleanRaw) parts.push(cleanRaw.slice(0, 600));
   return parts.join(' | ').trim();
 }
 
@@ -825,14 +866,35 @@ async function preToolUse(cfg, input) {
   const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
 
   // Fast-path clean non-sensitive Read/Grep/Glob ONLY when no Anti-Spiral failure lock is active.
-  // Track inspected files right here (<0.2ms, zero extra PostToolUse spawn on read_file).
+  // Also enforce Hard Gate [CAUSAL-FIRST]: block 3+ blind Read/Grep/Glob calls in one turn without causal_walk/recall.
   if ((payload.tool_name === 'Grep' || payload.tool_name === 'Glob') && !hasFailLock) {
+    if (sessionState && !sessionState.s.causalCheckedThisTurn) {
+      const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+      if (blindReads >= 2) {
+        return deny(
+          `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files.`
+        );
+      }
+      sessionState.s.blindReadsThisTurn = blindReads + 1;
+      sessionState.save(sessionState.s);
+    }
     return { decision: 'allow' };
   }
   if (payload.tool_name === 'Read' && !hasFailLock) {
     const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
     if (readPath && !SENSITIVE_READ_RE.test(readPath)) {
-      if (sessionState && !isScratchOrArtifactEdit(readPath, payload.artifact_dir)) {
+      const isScratch = isScratchOrArtifactEdit(readPath, payload.artifact_dir);
+      if (sessionState && !isScratch && !sessionState.s.causalCheckedThisTurn) {
+        const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+        if (blindReads >= 2) {
+          return deny(
+            `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files.`
+          );
+        }
+        sessionState.s.blindReadsThisTurn = blindReads + 1;
+        sessionState.save(sessionState.s);
+      }
+      if (sessionState && !isScratch) {
         const normRead = normalizePathForReflex(readPath, payload.cwd);
         if (normRead) {
           sessionState.s.readFiles = Array.isArray(sessionState.s.readFiles) ? sessionState.s.readFiles : [];
@@ -1040,6 +1102,8 @@ async function postToolUse(cfg, input) {
       }
       t.s.fencedFiles = fenced;
       t.s.lastWalkAt = Date.now();
+      t.s.causalCheckedThisTurn = true;
+      t.s.blindReadsThisTurn = 0;
       // Keep activeFailLock if causal_walk returned 0 causes (Stage 2 auto-escalation).
       const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
       if (!zeroCauses) delete t.s.activeFailLock;
@@ -1089,6 +1153,8 @@ async function postToolUse(cfg, input) {
         t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
       }
       const zeroNodes = Array.isArray(payload.tool_response.nodes) && payload.tool_response.nodes.length === 0;
+      t.s.causalCheckedThisTurn = true;
+      t.s.blindReadsThisTurn = 0;
       if (!zeroNodes && !retired.length) delete t.s.activeFailLock;
       t.save(t.s);
     }
@@ -1234,8 +1300,9 @@ async function preInvocation(cfg, input) {
     nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
     // Serialize reflex ahead of memory context so they never contend on the Strata store lock.
     const rfxOut = await reflexRun(cfg, payload, 'UserPromptSubmit');
-    const enrichedPrompt = buildWorkspaceMemoryPrompt(prompt, payload.cwd, t.s);
-    const mem = await memoryContext(cfg, { ...payload, prompt: enrichedPrompt }, 'prompt', 1400, t.s.shownMemoryIds);
+    const mem = shouldRecallForPrompt(prompt)
+      ? await memoryContext(cfg, { ...payload, prompt: buildWorkspaceMemoryPrompt(prompt, payload.cwd, t.s) }, 'prompt', 1400, t.s.shownMemoryIds)
+      : '';
     const firstIntentions = !t.s.intentionsShown ? await intentionsStartContext(cfg, 450) : '';
     if (firstIntentions) {
       parts.push(firstIntentions);
@@ -1248,6 +1315,8 @@ async function preInvocation(cfg, input) {
     t.s.promptKey = promptKey;
     t.s.rememberedThisTurn = false;
     t.s.unanchoredSourceEdits = false;
+    t.s.causalCheckedThisTurn = false;
+    t.s.blindReadsThisTurn = 0;
     t.s.batchSettledStep = -1;
   } else {
     const stepKey = input.initialNumSteps ?? null;
@@ -1376,6 +1445,7 @@ module.exports = {
   extractMcpResponseFromTranscript,
   compactCapsule,
   compactContext,
+  shouldRecallForPrompt,
   buildWorkspaceMemoryPrompt,
 };
 if (require.main === module) {

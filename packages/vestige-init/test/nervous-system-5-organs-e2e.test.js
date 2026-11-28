@@ -293,7 +293,37 @@ test('ORGAN 2 (Working Memory): tight <=2000-char delta recall, whole records >2
     const t2Msg = t2.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.ok(!t2Msg.includes(saved.nodeId), `Duplicate memory ${saved.nodeId} re-injected on Turn 2: ${t2Msg}`);
 
-    // Compaction occurs: initialNumSteps drops from 9 -> 2, clearing shownMemoryIds and re-injecting the invariant!
+    // Pure greetings and conversational venting MUST stay 100% silent (zero unrelated memory dumps, even after edits!)
+    h.callHook('PostToolUse', {
+      conversationId: sid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 10,
+      toolCall: { id: 'ed-quiet', name: 'edit_file', args: { Path: h.guardedFile, Target: '42', Replacement: '42' } },
+    });
+    const greetingRes = h.callHook('PreInvocation', {
+      conversationId: sid,
+      invocationNum: 1,
+      initialNumSteps: 11,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      transcriptPath: h.txPath,
+      lastUserInput: 'MORNING. HOWS IT GOING',
+    });
+    assert.deepEqual(greetingRes, {}, `Greeting must inject zero memories: ${JSON.stringify(greetingRes)}`);
+
+    const ventingChatRes = h.callHook('PreInvocation', {
+      conversationId: sid,
+      invocationNum: 1,
+      initialNumSteps: 12,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      transcriptPath: h.txPath,
+      lastUserInput: 'you dou DIDNT fix it like i asked you too, damn i really thought you did everything you and you just LET THAT ONE SLIDE',
+    });
+    assert.deepEqual(ventingChatRes, {}, `Conversational venting must inject zero memories: ${JSON.stringify(ventingChatRes)}`);
+
+    // Compaction occurs: initialNumSteps drops from 12 -> 2, clearing shownMemoryIds and re-injecting the invariant!
     const tCompact = h.callHook('PreInvocation', {
       conversationId: sid,
       invocationNum: 1,
@@ -435,6 +465,24 @@ test('ORGAN 3 (Hard Reflexes — ZERO Nudges): BOOT, INTENTION, FENCE/LABILE, CU
     });
     assert.equal(browserOverwrite.decision, 'allow', JSON.stringify(browserOverwrite));
     assert.equal(browserOverwrite.overwrite?.Model, 'flash', JSON.stringify(browserOverwrite));
+
+    // 4b. [CAUSAL-FIRST] 3rd blind file read in one turn without causal_walk/recall MUST be hard-denied, then unlock after causal_walk!
+    const fishSid = `org3-fish-${Date.now()}`;
+    h.callHook('SessionStart', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    h.callHook('PreInvocation', { conversationId: fishSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, lastUserInput: 'Check settlement.rs issue' });
+    assert.equal(h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 1, toolCall: { id: 'f1', name: 'read_file', args: { Path: fileA } } }).decision, 'allow');
+    assert.equal(h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 2, toolCall: { id: 'f2', name: 'read_file', args: { Path: fileB } } }).decision, 'allow');
+    const fishDeny = h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 3, toolCall: { id: 'f3', name: 'read_file', args: { Path: fileC } } });
+    assert.equal(fishDeny.decision, 'deny', `3rd blind read must be hard-denied by [CAUSAL-FIRST]: ${JSON.stringify(fishDeny)}`);
+    assert.match(fishDeny.reason || '', /Hard Gate \[CAUSAL-FIRST\]/);
+    h.callHook('PostToolUse', {
+      conversationId: fishSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 4,
+      toolCall: { id: 'f4', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'causal_walk', Arguments: { from_handle: 'src/settlement.rs' } } },
+    });
+    assert.equal(h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 5, toolCall: { id: 'f5', name: 'read_file', args: { Path: fileC } } }).decision, 'allow');
 
     // 5. [READ BYPASS CLOSED + CC-013 + Stage 1/2 Anti-Spiral]
     // Simulate failing CLI command with invalid flag -> Read MUST be hard-denied (no bypass!), and retrying CLI without --help MUST be hard-denied!
