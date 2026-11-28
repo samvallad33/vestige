@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|run_shell_command|command|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|call_mcp_tool|mcp_vestige.*|search_web|web_search|read_url_content|fetch_url|invoke_subagent|browser_.*",
+        "matcher": "run_command|run_shell_command|send_command_input|command|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|read_resource|list_resources|call_mcp_tool|mcp_vestige.*|search_web|web_search|read_url_content|fetch_url|invoke_subagent|manage_subagents|manage_task|send_message|schedule|swarm|run_workflow|browser_.*",
         "hooks": [
           {
             "type": "command",
@@ -21,7 +21,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|run_shell_command|command|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_vestige.*|search_web|web_search|read_url_content|fetch_url|invoke_subagent",
+        "matcher": "run_command|run_shell_command|send_command_input|command|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_vestige.*|search_web|web_search|read_url_content|fetch_url|invoke_subagent|manage_task|swarm|run_workflow|browser_.*",
         "hooks": [
           {
             "type": "command",

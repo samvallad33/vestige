@@ -24,11 +24,19 @@ function hasUtf8Bom(buf) {
   return buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
 }
 
+const SANDBOX_BASE = path.join(PKG_ROOT, '.e2e-sandbox');
+function makeSandboxDir(prefix) {
+  fs.mkdirSync(SANDBOX_BASE, { recursive: true });
+  return fs.mkdtempSync(path.join(SANDBOX_BASE, prefix));
+}
+
 function findExe(names, envVar) {
   if (process.env[envVar] && fs.existsSync(process.env[envVar])) {
     return process.env[envVar];
   }
   const roots = [
+    path.join('C:\\cargo-target-v72-gates', 'release'),
+    path.join('C:\\cargo-target-v72-gates', 'debug'),
     path.join('C:\\cargo-target-v71', 'release'),
     path.join('C:\\cargo-target-v71', 'debug'),
     path.join(REPO_ROOT, 'target', 'release'),
@@ -65,7 +73,7 @@ const VESTIGE_BIN = findExe(
 );
 
 function createIsolatedBridgeEnv() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-e2e-v7-'));
+  const root = makeSandboxDir('agy-e2e-v7-');
   const dataDir = path.join(root, 'store');
   const opHome = path.join(root, 'operator');
   const gateDir = path.join(opHome, 'gate');
@@ -200,11 +208,49 @@ test('2. Live Antigravity installation (when present) is BOM-free and carries al
       'Installed agy-bridge.cjs must match shipped packages/vestige-init/hooks/agy-bridge.cjs'
     );
   }
+  const agyPluginRoot = path.dirname(AGY_HOOKS_JSON);
+  // Live anti-downgrade & anti-split-brain assertions: catch stale v6.2.2 or duplicate MCP servers immediately!
+  const memCfgPath = path.join(agyPluginRoot, 'bridge', 'memory-config.json');
+  if (fs.existsSync(memCfgPath)) {
+    const mc = JSON.parse(fs.readFileSync(memCfgPath, 'utf8'));
+    assert.ok(mc.binary && fs.existsSync(mc.binary), `Live memory-config.json binary missing: ${mc.binary}`);
+    const vOut = spawnSync(mc.binary, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    assert.match(String(vOut.stdout || ''), /7\.\d+\.\d+/, `Live memory-config.json binary downgraded! Expected >=7.x, got: ${vOut.stdout} (${mc.binary})`);
+    if (mc.triggers && fs.existsSync(mc.triggers)) {
+      const tr = JSON.parse(fs.readFileSync(mc.triggers, 'utf8'));
+      assert.ok(Array.isArray(tr.questions) && tr.questions.length > 0, 'Live triggers.json missing questions category');
+      assert.ok(Array.isArray(tr.engineering) && tr.engineering.length > 0, 'Live triggers.json missing engineering category');
+    }
+  }
+  const bCfgPath = path.join(agyPluginRoot, 'bridge', 'bridge.json');
+  if (fs.existsSync(bCfgPath)) {
+    const bc = JSON.parse(fs.readFileSync(bCfgPath, 'utf8'));
+    assert.equal(bc.gate, 'native', `Live bridge.json must use native Rust gate, got: ${bc.gate}`);
+    if (bc.vestigeBin && fs.existsSync(bc.vestigeBin)) {
+      const vOut = spawnSync(bc.vestigeBin, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+      assert.match(String(vOut.stdout || ''), /7\.\d+\.\d+/, `Live bridge.json vestigeBin downgraded! Got: ${vOut.stdout} (${bc.vestigeBin})`);
+    }
+  }
+  const topMcp = path.join(HOME, '.gemini', 'config', 'mcp_config.json');
+  if (fs.existsSync(topMcp)) {
+    const topRaw = fs.readFileSync(topMcp, 'utf8').trim();
+    if (topRaw) {
+      const parsedTop = JSON.parse(topRaw);
+      assert.equal(parsedTop?.mcpServers?.vestige, undefined, 'Split-brain detected: duplicate mcpServers.vestige in ~/.gemini/config/mcp_config.json alongside plugin mcp_config.json');
+    }
+  }
+  const coachPath = path.join(agyPluginRoot, 'bridge', 'coach-rules.json');
+  if (fs.existsSync(coachPath)) {
+    const cr = JSON.parse(fs.readFileSync(coachPath, 'utf8'));
+    const rules = Array.isArray(cr.rules) ? cr.rules : [];
+    const bad = rules.filter(r => r && ((r.leaf === 'precedent' && r.badKey === 'limit') || (r.leaf === 'causal_walk' && r.badKey === 'scan_limit')));
+    assert.equal(bad.length, 0, `Poisoned live coach-rules.json entries still present: ${JSON.stringify(bad)}`);
+  }
 });
 
 test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Antigravity hooks for any user', async () => {
   const setup = require(SETUP_LIB);
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-setup-test-'));
+  const tmpHome = makeSandboxDir('agy-setup-test-');
   fs.mkdirSync(path.join(tmpHome, '.gemini', 'config'), { recursive: true });
   const fakeBin = path.join(tmpHome, process.platform === 'win32' ? 'vestige-mcp.cmd' : 'vestige-mcp');
   const fakeCli = path.join(tmpHome, process.platform === 'win32' ? 'vestige.cmd' : 'vestige');
@@ -709,7 +755,7 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
 });
 
 test('9. memory.cjs survives abrupt EOF / ECONNRESET without unhandled crash (Node v26 safety)', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-econnreset-'));
+  const tmp = makeSandboxDir('agy-econnreset-');
   try {
     const crashBin = path.join(tmp, 'dropper.cjs');
     fs.writeFileSync(crashBin, 'process.exit(1);\n');

@@ -90,8 +90,14 @@ function object(file) {
 }
 function executable(name, home, platform, env = process.env) {
   const suffixes = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
-  const dirs = (env.PATH || '').split(platform === 'win32' ? ';' : ':').concat([
-    path.join(home, '.local', 'bin'), path.join(home, '.cargo', 'bin'), path.join(home, '.vestige', 'bin')]);
+  // Prefer canonical ~/.vestige/bin FIRST so stale copies in ~/.cargo/bin or ~/.local/bin
+  // never silently downgrade a newer Vestige installation.
+  const dirs = [
+    path.join(home, '.vestige', 'bin'),
+    ...(env.PATH || '').split(platform === 'win32' ? ';' : ':'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.cargo', 'bin'),
+  ];
   for (const dir of dirs.filter(Boolean)) for (const suffix of suffixes) {
     const file = path.resolve(dir, name + suffix);
     try { fs.accessSync(file, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK); if (fs.statSync(file).isFile()) return file; } catch {}
@@ -100,7 +106,32 @@ function executable(name, home, platform, env = process.env) {
 }
 function binary(home, platform, env) {
   if (env.VESTIGE_MCP_PATH) return fs.existsSync(env.VESTIGE_MCP_PATH) ? path.resolve(env.VESTIGE_MCP_PATH) : null;
-  return executable('vestige-mcp', home, platform, env);
+  const suffixes = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
+  const dirs = [
+    path.join(home, '.vestige', 'bin'),
+    ...(env.PATH || '').split(platform === 'win32' ? ';' : ':'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.cargo', 'bin'),
+  ];
+  const seen = new Set();
+  const candidates = [];
+  for (const dir of dirs.filter(Boolean)) for (const suffix of suffixes) {
+    const file = path.resolve(dir, 'vestige-mcp' + suffix);
+    const key = platform === 'win32' ? file.toLowerCase() : file;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      fs.accessSync(file, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
+      if (!fs.statSync(file).isFile()) continue;
+      const verOut = spawnBinarySync(file, ['--version'], { encoding: 'utf8', timeout: 1500 });
+      const m = /(\d+)\.(\d+)\.(\d+)/.exec(String((verOut && verOut.stdout) || ''));
+      const semver = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+      candidates.push({ file, semver });
+    } catch {}
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => (b.semver[0] - a.semver[0]) || (b.semver[1] - a.semver[1]) || (b.semver[2] - a.semver[2]));
+  return candidates[0].file;
 }
 // No shell interpolation of paths. POSIX apostrophes are escaped; Windows gets
 // double-quoted argv atoms and refuses shell expansion metacharacters in paths.
@@ -284,7 +315,10 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
     row.after = json(value);
   };
   for (const client of detected) {
-    if (client.id === 'codex') {
+    if (client.id === 'antigravity') {
+      // Antigravity mounts MCP via ~/.gemini/config/plugins/vestige/mcp_config.json with
+      // explicit --data-dir; never write a duplicate args:[] server to ~/.gemini/config/mcp_config.json.
+    } else if (client.id === 'codex') {
       const row = change(client.file, 'append MCP connection');
       if (!/(?:^|\n)\s*\[mcp_servers\.vestige(?:\]|\.)/.test(row.before || '')) {
         if (/(?:^|\n)\s*mcp_servers\s*=/.test(row.before || '')) throw new Error('Inline Codex MCP config requires manual merge');
@@ -377,11 +411,23 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       const row = change(path.join(base, relative), 'install bounded memory hook'); row.after = fs.readFileSync(srcAbs, 'utf8');
     }
   }
+  const mergeDefaultTriggers = (existingRaw) => {
+    try {
+      const parsed = JSON.parse(existingRaw || '{}');
+      const merged = { ...defaults, ...parsed };
+      for (const [k, v] of Object.entries(defaults)) {
+        if (!Array.isArray(merged[k]) || merged[k].length === 0) merged[k] = v;
+      }
+      return json(merged);
+    } catch {
+      return json(defaults);
+    }
+  };
   const triggers = change(path.join(base, 'triggers.json'), 'user-editable recall trigger phrases');
-  if (triggers.before === null) triggers.after = json(defaults);
+  triggers.after = triggers.before === null ? json(defaults) : mergeDefaultTriggers(triggers.before);
   const config = change(path.join(base, 'config.json'), 'local memory connection');
   const configValue = config.before === null ? {} : JSON.parse(config.before);
-  config.after = json({ ...configValue, version: VERSION, binary: found, triggers: triggers.file, enforce, deadlineMs: configValue.deadlineMs || 12000 });
+  config.after = json({ ...configValue, version: VERSION, binary: found, triggers: triggers.file, enforce, deadlineMs: Math.max(Number(configValue.deadlineMs || 0), 12000) });
   const sharedBridgeCfg = change(path.join(base, 'bridge.json'), 'shared multi-runtime hook bridge configuration');
   const prevBridgeCfg = sharedBridgeCfg.before === null ? {} : JSON.parse(sharedBridgeCfg.before);
   const siblingVestigeBin = path.join(path.dirname(found), platform === 'win32' ? 'vestige.exe' : 'vestige');
@@ -449,6 +495,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       const agyPluginJson = path.join(agyRoot, 'plugin.json');
       setRaw(agyPluginJson, json({
         name: 'vestige',
+        version: VERSION,
         description: 'Deterministic local memory, causal proof, and fail-closed safety nervous system for Antigravity.',
         author: 'Vestige',
         homepage: 'https://github.com/samvallad33/vestige',
@@ -482,7 +529,8 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       ]) {
         setRaw(path.join(agyBridge, rel), fs.readFileSync(path.resolve(__dirname, src), 'utf8'), `install Antigravity runtime ${rel}`);
       }
-      if (!fs.existsSync(agyTriggers)) setRaw(agyTriggers, json(defaults), 'install Antigravity recall triggers');
+      const agyTriggersRow = change(agyTriggers, 'install Antigravity recall triggers');
+      agyTriggersRow.after = agyTriggersRow.before === null ? json(defaults) : mergeDefaultTriggers(agyTriggersRow.before);
       const agyMemCfg = path.join(agyBridge, 'memory-config.json');
       setRaw(agyMemCfg, json({ version: VERSION, binary: found, binaryArgs: ['--data-dir', agyDataDir], triggers: agyTriggers, deadlineMs: 12000 }), 'configure Antigravity memory RPC');
       setRaw(path.join(agyBridge, 'bridge.json'), json({
@@ -507,8 +555,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
 }
 function atomic(file, contents, mode = 0o600) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, contents, { mode }); fs.renameSync(temp, file);
+  fs.writeFileSync(file, contents, { mode });
 }
 function apply(plan_) {
   if (!plan_.changes.length) return { written: 0, backups: [] };

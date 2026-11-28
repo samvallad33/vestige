@@ -34,6 +34,165 @@ const CANONICAL_TOOLS: [&str; 6] = [
     "precedent",
 ];
 static ALIAS_AUDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TOOL_EVENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Server-authoritative receipt of canonical MCP tool execution (`session`, `remember`,
+/// `recall`, `causal_walk`, `curate`, `precedent`). Written synchronously before the MCP
+/// response returns so host PostToolUse hooks never depend on racing transcript flushes.
+fn record_canonical_tool_event(
+    storage: &Storage,
+    tool: &str,
+    args: Option<&serde_json::Value>,
+    result: &Result<serde_json::Value, String>,
+) {
+    if !CANONICAL_TOOLS.contains(&tool) {
+        return;
+    }
+    // Skip internal hook RPC traffic (`session(action="reflex"|"context")` / `memory_hook`).
+    if tool == "session"
+        && let Some(a) = args
+        && (matches!(a.get("action").and_then(|v| v.as_str()), Some("reflex" | "context"))
+            || a.get("memory_hook").is_some())
+    {
+        return;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let action = args
+        .and_then(|a| a.get("action").or_else(|| a.get("query")).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let mut files: Vec<String> = Vec::new();
+    if let Some(a) = args {
+        for key in ["file", "from_handle", "handle"] {
+            if let Some(s) = a.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                files.push(s.trim().to_string());
+            }
+        }
+        for key in ["files", "targets"] {
+            if let Some(arr) = a.get(key).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                        files.push(s.trim().to_string());
+                    }
+                }
+            }
+        }
+        if let Some(arr) = a.get("start_points").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item
+                    .as_str()
+                    .or_else(|| item.get("frame").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    files.push(s.trim().to_string());
+                }
+            }
+        }
+    }
+    let (ok, error_str, node_id, causes_len, nodes_len, contradictions, retired_ids) = match result {
+        Err(e) => (false, Some(e.chars().take(240).collect::<String>()), None, None, None, Vec::new(), Vec::new()),
+        Ok(val) => {
+            let err_field = val
+                .get("error")
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())));
+            let is_err = val.get("isError").and_then(|v| v.as_bool()) == Some(true)
+                || err_field.as_deref().is_some_and(|s| !s.trim().is_empty() && s != "null");
+            let nid = val
+                .get("nodeId")
+                .or_else(|| val.get("echoNodeId"))
+                .or_else(|| val.get("replayOf"))
+                .or_else(|| val.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let c_len = val.get("causes").and_then(|v| v.as_array()).map(Vec::len);
+            let n_arr = val
+                .get("nodes")
+                .and_then(|v| v.as_array())
+                .or_else(|| val.get("candidates").and_then(|v| v.as_array()));
+            let n_len = n_arr.map(Vec::len);
+            let mut contras = Vec::new();
+            if let Some(arr) = val
+                .get("contradictions")
+                .or_else(|| val.get("conflicts"))
+                .and_then(|v| v.as_array())
+            {
+                for item in arr.iter().take(8) {
+                    let cid = item
+                        .get("id")
+                        .or_else(|| item.get("nodeId"))
+                        .or_else(|| item.get("memory_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item.to_string());
+                    contras.push(cid);
+                }
+            }
+            let mut retired = Vec::new();
+            if let Some(arr) = n_arr {
+                for item in arr {
+                    let is_ret = item.get("retired").and_then(|v| v.as_bool()) == Some(true)
+                        || item.get("suppressed").and_then(|v| v.as_bool()) == Some(true)
+                        || item.get("supersededBy").is_some()
+                        || item.get("superseded_by").is_some();
+                    if is_ret
+                        && let Some(rid) = item
+                            .get("id")
+                            .or_else(|| item.get("nodeId"))
+                            .and_then(|v| v.as_str())
+                    {
+                        retired.push(rid.to_string());
+                        if retired.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+            (!is_err, err_field.map(|s| s.chars().take(240).collect()), nid, c_len, n_len, contras, retired)
+        }
+    };
+    let record = serde_json::json!({
+        "ts_ms": now_ms,
+        "tool": tool,
+        "action": action,
+        "ok": ok,
+        "error": error_str,
+        "nodeId": node_id,
+        "causes_len": causes_len,
+        "nodes_len": nodes_len,
+        "contradictions": contradictions,
+        "retired": retired_ids,
+        "files": files,
+    });
+    let _guard = TOOL_EVENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = storage.data_dir().join("reflex");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("tool-events.jsonl");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 131_072
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        let keep_from = bytes.len().saturating_sub(65_536);
+        let nl_offset = bytes[keep_from..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| keep_from + p + 1)
+            .unwrap_or(keep_from);
+        let _ = std::fs::write(&path, &bytes[nl_offset..]);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        use std::io::Write;
+        let _ = writeln!(file, "{record}");
+    }
+}
 
 // Migration audit only: never persist arguments, prompts, or credentials.
 // Separate from Strata evidence receipts; these operational receipts are unsigned.
@@ -1631,6 +1790,12 @@ impl McpServer {
             Ok(result) => result,
             Err(protocol_error) => return Err(protocol_error),
         };
+        record_canonical_tool_event(
+            self.storage.as_ref(),
+            &operation_name,
+            operation_args.as_ref(),
+            &result,
+        );
         if is_session_status && let Ok(content) = &mut result {
             content["runtime"] = migration_runtime_status(self.storage.as_ref());
         }

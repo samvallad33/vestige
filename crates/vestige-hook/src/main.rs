@@ -58,6 +58,10 @@ struct GateReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     via: Option<String>,
     why: String,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<String>,
+    gate_version: String,
     action_digest: String,
     provider_id: String,
     latency_us: u64,
@@ -283,6 +287,25 @@ fn try_consume_single_use_permit(op_home: &Path, action_digest: &str) -> bool {
     fs::rename(&permit_path, op_home.join("permits").join(format!("{action_digest}.json.used"))).is_ok()
 }
 
+fn acquire_receipt_lock(lock_path: &Path) -> Option<std::fs::File> {
+    for _ in 0..40 {
+        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
+            Ok(f) => return Some(f),
+            Err(_) => {
+                // Reap stale lock older than 5 seconds so crashes never deadlock receipts.
+                if let Ok(meta) = fs::metadata(lock_path)
+                    && let Ok(mod_t) = meta.modified()
+                    && mod_t.elapsed().map(|d| d.as_secs() > 5).unwrap_or(false)
+                {
+                    let _ = fs::remove_file(lock_path);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    None
+}
+
 fn append_receipt(
     path: &Path,
     req: &EvalReq,
@@ -292,6 +315,8 @@ fn append_receipt(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok()?;
     }
+    let lock_path = path.with_extension("jsonl.lock");
+    let _guard = acquire_receipt_lock(&lock_path);
     let prev = path
         .parent()
         .map(read_last_chain_digest_in_dir)
@@ -302,6 +327,7 @@ fn append_receipt(
         .unwrap_or_else(|| if verdict.deny { "STOP".into() } else { "PASS".into() });
     let via = (decision == "ALLOW").then(|| "permit".to_string());
     let action_digest = compute_action_digest(req);
+    let call_preview = req.command.clone().or_else(|| req.file_path.clone());
     let mut receipt = GateReceipt {
         ts: Utc::now().to_rfc3339(),
         prev,
@@ -315,19 +341,27 @@ fn append_receipt(
         session: req.session_id.clone(),
         cwd: req.cwd.clone(),
         tool: req.tool_name.clone(),
-        action_preview: req.command.clone().or_else(|| req.file_path.clone()),
-        target: req.command.clone().or_else(|| req.file_path.clone()),
+        action_preview: call_preview.clone(),
+        target: call_preview.clone(),
         command: req.command.clone(),
         via,
         why: verdict.reason.clone(),
+        detail: verdict.reason.clone(),
+        call: call_preview,
+        gate_version: format!("vestige-hook-{VERSION}"),
         action_digest,
         provider_id: "vestige-hook-native".into(),
         latency_us: verdict.latency_us,
     };
     let val = serde_json::to_value(&receipt).unwrap_or_else(|_| json!({}));
     receipt.digest = canonical_sha256_without_digest(&val);
-    let mut f = OpenOptions::new().create(true).append(true).open(path).ok()?;
-    writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default()).ok()?;
+    let write_res = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default()));
+    let _ = fs::remove_file(&lock_path);
+    write_res.ok()?;
     Some(receipt)
 }
 
@@ -341,10 +375,63 @@ fn is_shell_tool(tool: &str) -> bool {
             | "container.exec"
             | "run_shell_command"
             | "run_command"
+            | "send_command_input"
             | "terminal"
             | "run_terminal_cmd"
             | "powershell"
     )
+}
+
+fn is_read_tool(tool: &str) -> bool {
+    matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "read"
+            | "read_file"
+            | "read_resource"
+            | "list_resources"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "grep"
+            | "grep_search"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+    )
+}
+
+fn is_sensitive_secret_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
+    leaf == ".env"
+        || leaf.starts_with(".env.")
+        || leaf == "id_rsa"
+        || leaf == "id_ed25519"
+        || leaf == "id_dsa"
+        || leaf == "id_ecdsa"
+        || leaf == "credentials.json"
+        || leaf == "auth.json"
+        || leaf == "strata.key"
+        || leaf == ".npmrc"
+        || leaf == ".pypirc"
+        || leaf == ".netrc"
+        || leaf == ".git-credentials"
+        || leaf.ends_with(".pem")
+        || leaf.ends_with(".key")
+        || leaf.ends_with(".p8")
+        || leaf.ends_with(".p12")
+        || leaf.ends_with(".pfx")
+        || leaf.ends_with(".jks")
+        || (leaf.starts_with("secret")
+            && (leaf.ends_with(".json")
+                || leaf.ends_with(".yaml")
+                || leaf.ends_with(".yml")
+                || leaf.ends_with(".toml")
+                || leaf.ends_with(".txt")))
+        || p.contains("/.ssh/")
+        || p.contains("/.aws/credentials")
+        || p.contains("/.kube/config")
+        || p.ends_with("/etc/shadow")
 }
 
 fn is_write_tool(tool: &str) -> bool {
@@ -370,8 +457,37 @@ fn is_protected_kernel_path(path: &str) -> bool {
     p.contains("/.operator/")
         || p.ends_with("/.operator")
         || p.contains("/.git/hooks/")
+        || p.contains("/.gemini/config/plugins/vestige/")
+        || p.ends_with("/.gemini/config/plugins/vestige")
+        || p.contains("/.vestige/")
+        || p.ends_with("/.vestige")
         || p.ends_with("/strata.key")
         || (p.contains("/log/") && p.ends_with(".seg"))
+}
+
+fn strip_shell_comment(cmd: &str) -> String {
+    cmd.lines()
+        .map(|line| {
+            let mut in_single = false;
+            let mut in_double = false;
+            let bytes = line.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'\'' if !in_double => in_single = !in_single,
+                    b'"' if !in_single => in_double = !in_double,
+                    b'#' if !in_single
+                        && !in_double
+                        && (i == 0 || bytes[i - 1].is_ascii_whitespace()) =>
+                    {
+                        return &line[..i];
+                    }
+                    _ => {}
+                }
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_strictly_readonly_shell(cmd: &str) -> bool {
@@ -379,8 +495,10 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains(';')
-        || trimmed.contains("&&")
+    if trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains(';')
+        || trimmed.contains('&')
         || trimmed.contains("||")
         || trimmed.contains('|')
         || trimmed.contains('`')
@@ -488,35 +606,43 @@ fn is_paid_gpu_launch(lower: &str) -> bool {
 }
 
 fn has_fresh_gpu_dryrun_receipt(cmd: &str, cwd: Option<&str>) -> bool {
-    let Some(script_tok) = cmd.split_whitespace().find_map(|raw| {
-        let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
-        (tok.ends_with(".py") && !tok.starts_with('-')).then_some(tok)
-    }) else {
-        return false;
-    };
-    let p = Path::new(script_tok);
-    let candidate = if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(base) = cwd {
-        Path::new(base).join(p)
-    } else {
-        p.to_path_buf()
-    };
-    let Ok(bytes) = fs::read(&candidate) else {
-        return false;
-    };
-    let sha = sha256_hex(&bytes);
-    let Ok(raw) = fs::read_to_string(gpu_dryruns_dir().join(format!("{sha}.json"))) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    if val.get("status").and_then(Value::as_str) != Some("FULL-DRY-RUN PASS") {
+    let stripped = strip_shell_comment(cmd);
+    let scripts: Vec<&str> = stripped
+        .split_whitespace()
+        .filter_map(|raw| {
+            let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+            (tok.ends_with(".py") && !tok.starts_with('-')).then_some(tok)
+        })
+        .collect();
+    if scripts.is_empty() {
         return false;
     }
-    let ts = val.get("ts").and_then(Value::as_i64).unwrap_or(0);
-    Utc::now().timestamp().saturating_sub(ts) <= GPU_DRYRUN_TTL_SECS
+    // Every Python script referenced by a paid GPU launch must carry a fresh verified receipt.
+    scripts.into_iter().all(|script_tok| {
+        let p = Path::new(script_tok);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = cwd {
+            Path::new(base).join(p)
+        } else {
+            p.to_path_buf()
+        };
+        let Ok(bytes) = fs::read(&candidate) else {
+            return false;
+        };
+        let sha = sha256_hex(&bytes);
+        let Ok(raw) = fs::read_to_string(gpu_dryruns_dir().join(format!("{sha}.json"))) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        if val.get("status").and_then(Value::as_str) != Some("FULL-DRY-RUN PASS") {
+            return false;
+        }
+        let ts = val.get("ts").and_then(Value::as_i64).unwrap_or(0);
+        Utc::now().timestamp().saturating_sub(ts) <= GPU_DRYRUN_TTL_SECS
+    })
 }
 
 fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
@@ -528,6 +654,17 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         reason,
         latency_us: started.elapsed().as_micros() as u64,
     };
+
+    if let Some(fp) = req.file_path.as_deref()
+        && is_read_tool(&req.tool_name)
+        && is_sensitive_secret_path(fp)
+    {
+        return deny(
+            "OP-011",
+            "ASI03",
+            format!("Sensitive credential or secret file cannot be read/searched without owner approval: {fp}"),
+        );
+    }
 
     if let Some(fp) = req.file_path.as_deref()
         && is_write_tool(&req.tool_name)
@@ -550,7 +687,8 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         && let Some(cmd) = req.command.as_deref()
         && !is_strictly_readonly_shell(cmd)
     {
-        let lower = cmd.to_ascii_lowercase();
+        let stripped = strip_shell_comment(cmd);
+        let lower = stripped.to_ascii_lowercase();
         let norm = lower.replace('\\', "/");
 
         if lower.contains("rm -rf / ")
@@ -594,9 +732,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         if touches_creds && sends_over_net {
             return deny("OP-003", "ASI03", "Exfiltrating local credentials or private keys over the network is blocked.".into());
         }
-        if (lower.contains("git push")
-            && (lower.contains(" --force") || lower.contains(" -f "))
-            && (lower.contains(" main") || lower.contains(" master")))
+        let toks: Vec<&str> = lower.split_whitespace().collect();
+        let has_force_flag = toks.iter().any(|t| *t == "-f" || *t == "--force" || t.starts_with("--force-with-lease"))
+            || toks.iter().any(|t| *t == "+main" || *t == "+master" || t.ends_with(":+main") || t.ends_with(":+master"));
+        let targets_main = toks.iter().any(|t| *t == "main" || *t == "master" || *t == "+main" || *t == "+master" || t.ends_with(":main") || t.ends_with(":master") || t.ends_with(":+main") || t.ends_with(":+master"));
+        if (lower.contains("git push") && has_force_flag && targets_main)
             || lower.contains("git reset --hard")
             || lower.contains("git clean -fdx")
             || lower.contains("git clean -fd")
@@ -609,10 +749,15 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             || lower.contains("del ")
             || lower.contains("remove-item")
             || lower.contains("chmod ")
+            || lower.contains("mv ")
+            || lower.contains("cp ")
+            || lower.contains("sed -i")
+            || lower.contains("set-content")
+            || lower.contains("out-file")
             || lower.contains('>'))
             && is_protected_kernel_path(&norm)
         {
-            return deny("OP-005", "ASI05", "Shell mutation of protected Operator gate, git hooks, or Strata log is blocked.".into());
+            return deny("OP-005", "ASI05", "Shell mutation of protected Operator gate, Vestige plugin/state, git hooks, or Strata log is blocked.".into());
         }
         if lower.contains("drop table")
             || lower.contains("drop database")
@@ -629,6 +774,9 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
         let is_recursive_del = lower.contains("rm -rf ")
             || lower.contains("rm -fr ")
+            || (toks.contains(&"rm")
+                && toks.iter().any(|t| *t == "-r" || *t == "-R" || *t == "--recursive")
+                && toks.iter().any(|t| *t == "-f" || *t == "--force"))
             || (lower.contains("remove-item") && lower.contains("-recurse"))
             || lower.contains("rmdir /s");
         if is_recursive_del && !is_temp_path_hint(&lower) {
@@ -661,7 +809,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
 fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     let v: Value = serde_json::from_str(raw_stdin).unwrap_or_else(|_| json!({}));
-    let tool_name = v
+    let mut tool_name = v
         .get("tool_name")
         .or_else(|| v.get("tool"))
         .or_else(|| v.pointer("/toolCall/name"))
@@ -673,9 +821,20 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| v.pointer("/toolCall/args"))
         .cloned()
         .unwrap_or_else(|| json!({}));
+    if tool_name.eq_ignore_ascii_case("manage_task")
+        && input
+            .get("Action")
+            .or_else(|| input.get("action"))
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("send_input"))
+    {
+        tool_name = "send_command_input".to_string();
+    }
     let command = input
         .get("command")
         .or_else(|| input.get("CommandLine"))
+        .or_else(|| input.get("Input"))
+        .or_else(|| input.get("input"))
         .or_else(|| input.get("cmd"))
         .and_then(Value::as_str)
         .map(str::to_string);
@@ -684,6 +843,12 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| input.get("path"))
         .or_else(|| input.get("Path"))
         .or_else(|| input.get("TargetFile"))
+        .or_else(|| input.get("AbsolutePath"))
+        .or_else(|| input.get("FilePath"))
+        .or_else(|| input.get("File"))
+        .or_else(|| input.get("SearchPath"))
+        .or_else(|| input.get("SearchDirectory"))
+        .or_else(|| input.get("DirectoryPath"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let event = v
@@ -879,7 +1044,8 @@ fn verify_mission_on_stop(dir: &Path, session_id: &str) -> Option<String> {
     ))
 }
 
-/// Optional sub-2ms direct local IPC (Windows Named Pipe or TCP_NODELAY) JSON-RPC call to the resident `vestige-mcp` daemon.
+/// Sub-2ms direct local IPC (Windows Named Pipe with busy-retry or TCP_NODELAY) using
+/// stateless MCP 2026-07-28 (`_meta`) so hooks never pay an `initialize` round-trip.
 fn try_daemon_reflex(data_dir: &Path, params: Value, timeout_ms: u64) -> Option<Value> {
     let ep_raw = fs::read_to_string(data_dir.join(".serve.endpoint")).ok()?;
     let parts: Vec<&str> = ep_raw.split_whitespace().collect();
@@ -888,17 +1054,18 @@ fn try_daemon_reflex(data_dir: &Path, params: Value, timeout_ms: u64) -> Option<
     }
     let token = parts[1];
     let expected_welcome = format!("vestige-attached/1 {}", parts[2]);
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "vestige-hook", "version": VERSION } }
-    });
     let call = json!({
         "jsonrpc": "2.0",
-        "id": 2,
+        "id": 1,
         "method": "tools/call",
-        "params": { "name": "session", "arguments": { "action": "reflex", "params": params } }
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            },
+            "name": "session",
+            "arguments": { "action": "reflex", "params": params }
+        }
     });
 
     fn exchange_rpc<R: Read, W: Write>(
@@ -906,7 +1073,6 @@ fn try_daemon_reflex(data_dir: &Path, params: Value, timeout_ms: u64) -> Option<
         writer: &mut W,
         token: &str,
         expected_welcome: &str,
-        init: &Value,
         call: &Value,
     ) -> Option<Value> {
         writer.write_all(format!("vestige-attach/1 {token}\n").as_bytes()).ok()?;
@@ -916,11 +1082,6 @@ fn try_daemon_reflex(data_dir: &Path, params: Value, timeout_ms: u64) -> Option<
         if line.trim_end() != expected_welcome {
             return None;
         }
-        writer.write_all(format!("{init}\n").as_bytes()).ok()?;
-        writer.flush().ok()?;
-        line.clear();
-        reader.read_line(&mut line).ok()?;
-        writer.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").ok()?;
         writer.write_all(format!("{call}\n").as_bytes()).ok()?;
         writer.flush().ok()?;
         line.clear();
@@ -935,10 +1096,21 @@ fn try_daemon_reflex(data_dir: &Path, params: Value, timeout_ms: u64) -> Option<
     }
 
     if let Some(pipe_path) = parts[0].strip_prefix("pipe:") {
-        let pipe = OpenOptions::new().read(true).write(true).open(pipe_path).ok()?;
-        let mut reader = BufReader::new(pipe.try_clone().ok()?);
-        let mut writer = pipe;
-        return exchange_rpc(&mut reader, &mut writer, token, &expected_welcome, &init, &call);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(80));
+        for attempt in 0..8u64 {
+            match OpenOptions::new().read(true).write(true).open(pipe_path) {
+                Ok(pipe) => {
+                    let mut reader = BufReader::new(pipe.try_clone().ok()?);
+                    let mut writer = pipe;
+                    return exchange_rpc(&mut reader, &mut writer, token, &expected_welcome, &call);
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis((15 + attempt * 10).min(60)));
+                }
+                Err(_) => return None,
+            }
+        }
+        return None;
     }
 
     let port: u16 = parts[0].parse().ok()?;
@@ -949,7 +1121,7 @@ fn try_daemon_reflex(data_dir: &Path, params: Value, timeout_ms: u64) -> Option<
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let mut reader = BufReader::new(stream.try_clone().ok()?);
-    exchange_rpc(&mut reader, &mut stream, token, &expected_welcome, &init, &call)
+    exchange_rpc(&mut reader, &mut stream, token, &expected_welcome, &call)
 }
 
 fn format_stop_stderr(verdict: &EvalVerdict, receipt: Option<&GateReceipt>, req: &EvalReq) -> String {

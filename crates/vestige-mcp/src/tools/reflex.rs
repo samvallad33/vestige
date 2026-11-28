@@ -462,14 +462,20 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
     ctx.seq_now = seq_now;
     let (mut injected, mut skipped, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
     let mut spent = 0usize;
-    // Retroactive Salience Backfill: a memory a receipt just raised came back,
-    // so it is served again even when this session already holds its body.
+    // Retroactive Salience Backfill: only a FRESH raise receipt (last 120s) should
+    // bypass session dedup as "came back", never a days-old historical receipt.
+    let fresh_cutoff_ms = Utc::now().timestamp_millis() - 120_000;
     let came_back: HashSet<String> = result
         .get("backfill_receipts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|r| r.get("direction").and_then(Value::as_str) == Some("raise"))
+        .filter(|r| {
+            r.get("direction").and_then(Value::as_str) == Some("raise")
+                && r.get("timestamp_ms")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|ts| ts >= fresh_cutoff_ms)
+        })
         .filter_map(|r| {
             r.get("memory_id")
                 .and_then(Value::as_str)
@@ -1404,8 +1410,11 @@ impl Global {
                     || !s.ledger.edited.is_empty()
                     || !s.ledger.saved.is_empty()
                     || s.ledger.spiral_stage > 0
+                    || s.ledger.spiral_fail_count > 0
                     || s.ledger.consecutive_same_fail > 0
                     || !s.ledger.last_fail_key.is_empty()
+                    || !s.ledger.fenced_files.is_empty()
+                    || !s.ledger.invalid_flag_locks.is_empty()
                     || s.ledger.spiral_investigated
                     || s.ledger.spiral_escalated
                     || s.ledger.stop_failure.is_some()

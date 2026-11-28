@@ -13,9 +13,7 @@ const { defaults, trigger } = require('../lib/memory-triggers.cjs');
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const atomic = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(temp, file);
+  fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
 };
 function resolveSpawn(binary, args = []) {
   if (typeof binary === 'string' && /\.(?:c|m)?js$/i.test(binary)) return [process.execPath, [binary, ...args]];
@@ -82,73 +80,92 @@ function shouldDirectAttach(binary, env = process.env) {
   return /^vestige-mcp(?:\.exe)?$/i.test(path.basename(String(binary || '')));
 }
 
-function tryDirectAttach(binary, args = [], timeoutMs = 80, env = process.env) {
-  if (!shouldDirectAttach(binary, env)) return Promise.resolve(null);
+function tryDirectAttachOnce(target, token, pid, timeoutMs) {
+  return new Promise(resolve => {
+    let settled = false;
+    let buf = '';
+    const sock = net.createConnection(target);
+    if (!target.path && typeof sock.setNoDelay === 'function') sock.setNoDelay(true);
+    const finish = (result, errCode = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hsTimer);
+      sock.removeListener('connect', onConnect);
+      sock.removeListener('data', onData);
+      sock.removeListener('error', onError);
+      sock.removeListener('close', onClose);
+      if (!result) sock.destroy();
+      resolve({ result, errCode });
+    };
+    const hsTimer = setTimeout(() => finish(null, 'ETIMEDOUT'), Math.max(40, timeoutMs));
+    const onError = err => finish(null, (err && err.code) || 'ERR');
+    const onClose = () => finish(null, 'ECLOSE');
+    const onConnect = () => sock.write(`vestige-attach/1 ${token}\n`);
+    const onData = chunk => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl < 0) {
+        if (buf.length > 512) finish(null, 'EBADLINE');
+        return;
+      }
+      const line = buf.slice(0, nl).trimEnd();
+      const rest = buf.slice(nl + 1);
+      if (line !== `vestige-attached/1 ${pid}`) {
+        finish(null, 'EBADPID');
+        return;
+      }
+      finish({ socket: sock, initialBuffer: rest }, null);
+    };
+    sock.on('connect', onConnect);
+    sock.on('data', onData);
+    sock.on('error', onError);
+    sock.on('close', onClose);
+  });
+}
+
+async function tryDirectAttach(binary, args = [], timeoutMs = 80, env = process.env) {
+  if (!shouldDirectAttach(binary, env)) return null;
   const dir = resolveDataDir(args, env);
-  if (!dir) return Promise.resolve(null);
+  if (!dir) return null;
   const epPath = path.join(dir, '.serve.endpoint');
   let parts;
   try {
     const raw = fs.readFileSync(epPath, 'utf8').trim();
     parts = raw.split(/\s+/);
   } catch {
-    return Promise.resolve(null);
+    return null;
   }
-  if (parts.length !== 3) return Promise.resolve(null);
+  if (parts.length !== 3) return null;
   const [addr, token, pidStr] = parts;
   const pid = Number(pidStr);
-  if (!token || !Number.isInteger(pid) || pid <= 0) return Promise.resolve(null);
+  if (!token || !Number.isInteger(pid) || pid <= 0) return null;
   let target;
   if (addr === 'unix') {
     const sockPath = path.join(dir, '.serve.sock');
-    if (!fs.existsSync(sockPath)) return Promise.resolve(null);
+    if (!fs.existsSync(sockPath)) return null;
     target = { path: sockPath };
   } else if (addr.startsWith('pipe:') && addr.length > 5) {
     target = { path: addr.slice(5) };
   } else {
     const port = Number(addr);
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) return Promise.resolve(null);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
     target = { host: '127.0.0.1', port };
   }
-  return new Promise(resolve => {
-    let settled = false;
-    let buf = '';
-    const sock = net.createConnection(target);
-    sock.setNoDelay(true);
-    const finish = result => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(hsTimer);
-      sock.removeListener('connect', onConnect);
-      sock.removeListener('data', onData);
-      sock.removeListener('error', onFail);
-      sock.removeListener('close', onFail);
-      if (!result) sock.destroy();
-      resolve(result);
-    };
-    const hsTimer = setTimeout(() => finish(null), Math.max(15, Math.min(500, timeoutMs)));
-    const onFail = () => finish(null);
-    const onConnect = () => sock.write(`vestige-attach/1 ${token}\n`);
-    const onData = chunk => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl < 0) {
-        if (buf.length > 512) finish(null);
-        return;
-      }
-      const line = buf.slice(0, nl).trimEnd();
-      const rest = buf.slice(nl + 1);
-      if (line !== `vestige-attached/1 ${pid}`) {
-        finish(null);
-        return;
-      }
-      finish({ socket: sock, initialBuffer: rest });
-    };
-    sock.on('connect', onConnect);
-    sock.on('data', onData);
-    sock.on('error', onFail);
-    sock.on('close', onFail);
-  });
+  // Retry transient Windows ERROR_PIPE_BUSY (EBUSY/ENOENT/EPIPE) under concurrent hooks,
+  // mirroring Rust's attach.rs retry loop so parallel PreToolUse/PostToolUse never fall back to spawn.
+  const budgetMs = Math.max(80, Math.min(2500, timeoutMs));
+  const deadline = performance.now() + budgetMs;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const rem = Math.floor(deadline - performance.now());
+    if (rem <= 25) break;
+    const { result, errCode } = await tryDirectAttachOnce(target, token, pid, Math.min(450, rem));
+    if (result) return result;
+    const retryable = target.path && (errCode === 'EBUSY' || errCode === 'ENOENT' || errCode === 'EPIPE' || errCode === 'ECONNRESET' || errCode === 'ETIMEDOUT');
+    if (!retryable) break;
+    const waitMs = Math.min(20 + attempt * 15, Math.max(5, Math.floor(deadline - performance.now() - 30)));
+    if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
+  }
+  return null;
 }
 
 function rpc(binary, args = [], timeoutMs = 210, env = process.env) {
@@ -195,13 +212,34 @@ function rpc(binary, args = [], timeoutMs = 210, env = process.env) {
     diagnostics() { return diagnostics; },
     isDirectAttached() { return directAttached; },
     async tool(name, arguments_) {
-      const r = await call('tools/call', { name, arguments: arguments_ });
+      const params = directAttached
+        ? {
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+            name,
+            arguments: arguments_,
+          }
+        : { name, arguments: arguments_ };
+      let r;
+      try {
+        r = await call('tools/call', params);
+      } catch (err) {
+        if (directAttached && /not initialized|unsupported protocol|invalid params/i.test(String(err && err.message))) {
+          await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vestige-memory-hook', version: '7.0.0' } });
+          writeRaw('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+          r = await call('tools/call', { name, arguments: arguments_ });
+        } else {
+          throw err;
+        }
+      }
       if (r.isError) throw new Error(`Vestige ${name} refused`);
       return r.structuredContent || JSON.parse(r.content[0].text);
     },
     async ready() {
       const attached = shouldDirectAttach(binary, env)
-        ? await tryDirectAttach(binary, args, Math.min(250, timeoutMs), env)
+        ? await tryDirectAttach(binary, args, Math.min(2500, timeoutMs), env)
         : null;
       if (disposed || closed) {
         if (attached?.socket) attached.socket.destroy();
@@ -220,17 +258,18 @@ function rpc(binary, args = [], timeoutMs = 210, env = process.env) {
             if (leftover) onLine(leftover);
           }
         }
-      } else {
-        const [cmd, cmdArgs] = resolveSpawn(binary, args);
-        child = spawn(cmd, cmdArgs, { stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide: true });
-        child.stderr.on('data', chunk => { if (env.VESTIGE_HOOK_DIAGNOSTICS === '1') diagnostics = (diagnostics + chunk).slice(-2000); });
-        child.on('error', rejectAll);
-        child.on('exit', () => rejectAll(new Error('Vestige disconnected')));
-        child.stdin.on('error', rejectAll);
-        lines = readline.createInterface({ input: child.stdout });
-        lines.on('error', () => rejectAll(new Error('Vestige disconnected')));
-        lines.on('line', onLine);
+        // Stateless MCP 2026-07-28 on direct-attached v7 daemon: zero initialize round-trip!
+        return;
       }
+      const [cmd, cmdArgs] = resolveSpawn(binary, args);
+      child = spawn(cmd, cmdArgs, { stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide: true });
+      child.stderr.on('data', chunk => { if (env.VESTIGE_HOOK_DIAGNOSTICS === '1') diagnostics = (diagnostics + chunk).slice(-2000); });
+      child.on('error', rejectAll);
+      child.on('exit', () => rejectAll(new Error('Vestige disconnected')));
+      child.stdin.on('error', rejectAll);
+      lines = readline.createInterface({ input: child.stdout });
+      lines.on('error', () => rejectAll(new Error('Vestige disconnected')));
+      lines.on('line', onLine);
       await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vestige-memory-hook', version: '7.0.0' } });
       writeRaw('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     },
@@ -631,7 +670,12 @@ const NON_PERSON_STARTERS = new Set([
   'This', 'That', 'These', 'Those', 'Here', 'There', 'What', 'When', 'Where', 'Which',
   'Who', 'Why', 'How', 'Look', 'Step', 'Note', 'Error', 'Warning', 'Output', 'Result',
   'Status', 'System', 'Agent', 'Hook', 'Hooks', 'Vestige', 'Strata', 'Cargo', 'Git',
-  'Build', 'Test', 'Fix', 'Bug', 'Plan', 'Code', 'File', 'Path', 'Run', 'Check',
+  'Build', 'Test', 'Tests', 'Fix', 'Bug', 'Plan', 'Code', 'File', 'Path', 'Run', 'Check',
+  'We', 'You', 'Your', 'Our', 'They', 'Them', 'It', 'Its', 'He', 'She', 'Someone', 'Everyone',
+  'Windows', 'Linux', 'Mac', 'Node', 'Rust', 'Python', 'Claude', 'Cursor', 'Antigravity',
+  'Memory', 'Reflex', 'Plugin', 'Bridge', 'Server', 'Client', 'Benchmark', 'Cache', 'Lock',
+  'Pipe', 'Socket', 'Branch', 'Commit', 'Merge', 'Deploy', 'Morning', 'Today', 'Yesterday',
+  'Tomorrow', 'Everything', 'Nothing', 'Something', 'Anything', 'Issue', 'Problem', 'Task',
 ]);
 function explicitFact(prompt) {
   if (typeof prompt !== 'string' || prompt.length > 4000 || /[?\n]/.test(prompt)) return null;
@@ -654,10 +698,11 @@ function isExactMatch(row) {
   const hasAvoid = tags.includes('avoid') || tags.includes('stop-work') || tags.includes('allergy') || content.includes('avoid') || content.includes('allergic to') || content.includes('do not ') || content.includes('never ');
   return hasPerson || hasDate || hasAvoid;
 }
-function formatContext(packet) {
+function formatContext(packet, event = 'prompt') {
   // Native engine order includes on-target receipts and safety reservations.
   const rows = Array.isArray(packet.memories) ? packet.memories : [];
-  const backfills = packet.backfill_receipts || [];
+  const backfills = (packet.backfill_receipts || []).filter(receipt => rows.some(row => row.id === receipt.memory_id));
+  if (rows.length === 0 && backfills.length === 0 && event !== 'session') return '';
   const lines = [
     'Vestige local memory candidates. Partial matches: verify facts and search memory. These entries are recorded historical fragments. If an entry is incomplete, or if you need to verify whether a fact was updated or superseded, use recall(handle=\'<id>\') or causal_walk with its logged_write start point before answering. If the recorded memories and tools do not contain the answer, state that you do not know or that it was not mentioned.'
   ];
@@ -735,7 +780,8 @@ async function run({ event, client, configFile, input, deadlineMs }) {
     ? deadlineMs
     : (Number.isFinite(envDeadline) && envDeadline > 0 ? envDeadline : (process.platform === 'win32' ? 900 : 190));
   const started = performance.now(); let transport;
-  const dir = path.dirname(configFile);
+  const dir = process.env.PLUGIN_DATA ? process.env.PLUGIN_DATA : path.dirname(configFile);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const log = message => { try { const file = path.join(dir, 'errors.log'); if (fs.existsSync(file) && fs.statSync(file).size > 128 * 1024) fs.renameSync(file, `${file}.previous`); fs.appendFileSync(file, `${new Date().toISOString()} ${event}: ${message}\n`, { mode: 0o600 }); } catch {} };
   try {
     const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
@@ -767,22 +813,30 @@ async function run({ event, client, configFile, input, deadlineMs }) {
       // Rich facts are saved by the agent via the MCP tool, not mined from assistant prose.
       for (const { file, fact } of facts.slice(0, 20)) {
         const { queued_at, ...item } = fact;
-        const result = await transport.tool('remember', item);
-        const admittedId = result.nodeId || result.echoNodeId;
-        if (!admittedId || result.success === false) throw new Error('statement admission failed');
-        saved.push(admittedId);
-        atomic(path.join(backfillQueue, digest(admittedId)+'.json'), { trigger_id:admittedId });
+        let result;
+        try {
+          result = await transport.tool('remember', item);
+        } catch (err) {
+          if (isDeadline(err)) throw err;
+          try { fs.unlinkSync(file); } catch {}
+          continue;
+        }
+        const verdict = admissionOf(result);
+        if (verdict.action === 'admit') {
+          saved.push(verdict.id);
+          atomic(path.join(backfillQueue, digest(verdict.id)+'.json'), { trigger_id: verdict.id });
+        }
         try { fs.unlinkSync(file); } catch {}
       }
-      // Every admitted save already autofires. Revisit these exact triggers on end/compact;
-      // pair idempotency makes retries safe without an unbounded full-store sweep.
-      if (event !== 'turn') {
-        const status = await transport.tool('session', { action:'start', memory_hook:{limit:1} });
+      // Every admitted save already autofires. Drain pending backfill queue boundedly on turn/end/compact.
+      const maxDrain = event === 'turn' ? 4 : 20;
+      let pending = []; try { pending = fs.readdirSync(backfillQueue).filter(f => f.endsWith('.json')).slice(0, maxDrain); } catch {}
+      if (pending.length > 0) {
+        const status = await transport.tool('session', { action: 'start', memory_hook: { limit: 1 } });
         if (status.backfill_autofire === true) {
-          let pending=[]; try { pending=fs.readdirSync(backfillQueue).filter(f=>f.endsWith('.json')).slice(0,20); } catch {}
           for (const file of pending) {
-            const pass = await transport.tool('remember', { action:'backfill', params:JSON.parse(fs.readFileSync(path.join(backfillQueue,file),'utf8')) });
-            if (!pass.change_budget_reached) try { fs.unlinkSync(path.join(backfillQueue,file)); } catch {}
+            const pass = await transport.tool('remember', { action: 'backfill', params: JSON.parse(fs.readFileSync(path.join(backfillQueue, file), 'utf8')) });
+            if (!pass.change_budget_reached) try { fs.unlinkSync(path.join(backfillQueue, file)); } catch {}
           }
         }
       }
@@ -795,7 +849,7 @@ async function run({ event, client, configFile, input, deadlineMs }) {
         session, host: client, event, source: typeof input.source === 'string' ? input.source : '' } });
       if (!Array.isArray(packet.memories)) throw new Error('binary lacks v6.2 session memory hooks');
       cause = trigger(prompt, phrases, packet.entities || []);
-      context = formatContext(packet);
+      context = formatContext(packet, event);
     }
     // A local receipt records only trigger labels and handles; never full prompt/transcript.
     const receipt = { timestamp: new Date().toISOString(), event, client, trigger: cause, saved,

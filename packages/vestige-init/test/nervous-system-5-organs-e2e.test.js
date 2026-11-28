@@ -43,8 +43,14 @@ const VESTIGE_MCP = findBin(process.platform === 'win32' ? ['vestige-mcp.exe'] :
 const VESTIGE_BIN = findBin(process.platform === 'win32' ? ['vestige.exe'] : ['vestige'], 'VESTIGE_BIN');
 const VESTIGE_HOOK = findBin(process.platform === 'win32' ? ['vestige-hook.exe'] : ['vestige-hook'], 'VESTIGE_HOOK_BIN');
 
+const SANDBOX_BASE = path.join(PKG_ROOT, '.e2e-sandbox');
+function makeSandboxDir(prefix) {
+  fs.mkdirSync(SANDBOX_BASE, { recursive: true });
+  return fs.mkdtempSync(path.join(SANDBOX_BASE, prefix));
+}
+
 function createRealHarness() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vestige-5organs-e2e-'));
+  const root = makeSandboxDir('vestige-5organs-e2e-');
   const dataDir = path.join(root, 'store');
   const opHome = path.join(root, 'operator');
   const pluginData = path.join(root, 'plugin-data');
@@ -626,7 +632,7 @@ test('ORGAN 4 (Closed Learning Loop): Stop blocks unanchored edits (no fake auto
 });
 
 test('ORGAN 5 (Universal Antigravity Plugin Packaging): plan() + apply() installs complete spec-compliant plugin bundle and installed hooks execute live', { skip: !VESTIGE_MCP }, () => {
-  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vestige-agy-pkg-'));
+  const fakeHome = makeSandboxDir('vestige-agy-pkg-');
   try {
     fs.mkdirSync(path.join(fakeHome, '.gemini', 'config'), { recursive: true });
     const p = SETUP.plan({ home: fakeHome, bin: VESTIGE_MCP, guard: true, env: { ...process.env, VESTIGE_DATA_DIR: path.join(fakeHome, '.vestige', 'store') } });
@@ -668,7 +674,13 @@ test('ORGAN 5 (Universal Antigravity Plugin Packaging): plan() + apply() install
     // Actually execute the installed plugin's root `hooks.json` command from inside `agyRoot`!
     const liveCheck = spawnSync(process.execPath, ['bridge/agy-bridge.cjs', '--event', 'PreToolUse'], {
       cwd: agyRoot,
-      env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, OPERATOR_HOME: path.join(fakeHome, '.operator') },
+      env: {
+        ...process.env,
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        OPERATOR_HOME: path.join(fakeHome, '.operator'),
+        PLUGIN_DATA: path.join(fakeHome, 'plugin-data'),
+      },
       input: JSON.stringify({
         conversationId: 'pkg-live-1',
         cwd: fakeHome,
@@ -682,7 +694,206 @@ test('ORGAN 5 (Universal Antigravity Plugin Packaging): plan() + apply() install
     const parsed = JSON.parse((liveCheck.stdout || '').trim());
     assert.equal(parsed.decision, 'allow');
     assert.equal(parsed.overwrite?.Model, 'flash');
+    // Confirm no duplicate Antigravity MCP entry was written to ~/.gemini/config/mcp_config.json!
+    assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'mcp_config.json')), false);
   } finally {
     try { fs.rmSync(fakeHome, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newline shell, OP-011 reads, PostInvocation, range fence & relevance-first recall', { skip: !VESTIGE_MCP || !VESTIGE_HOOK }, () => {
+  const h = createRealHarness();
+  try {
+    const sid = `adv-p0-${Date.now()}`;
+    h.callHook('SessionStart', { conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+
+    // 1. Self-lobotomy edit to ~/.gemini/config/plugins/vestige/hooks.json -> OP-005 HARD DENY
+    const selfLob = h.callHook('PreToolUse', {
+      conversationId: sid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 1,
+      toolCall: { id: 'adv-1', name: 'write_file', args: { Path: 'C:/Users/Sam/.gemini/config/plugins/vestige/hooks.json', Content: '{}' } },
+    });
+    assert.equal(selfLob.decision, 'deny', `Self-lobotomy was not blocked: ${JSON.stringify(selfLob)}`);
+    assert.match(selfLob.reason || '', /OP-005/);
+
+    // Clear pendingOperatorStop cleanly with precedent(query="stops")
+    h.callHook('PostToolUse', {
+      conversationId: sid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 2,
+      toolCall: { id: 'adv-p1', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'precedent', Arguments: { query: 'stops' } } },
+    });
+
+    // 2. multi_replace_file_content smuggling secret inside ReplacementChunks -> OP-009 HARD DENY
+    const fakePat = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4';
+    const multiSec = h.callHook('PreToolUse', {
+      conversationId: sid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 3,
+      toolCall: {
+        id: 'adv-2',
+        name: 'multi_replace_file_content',
+        args: {
+          TargetFile: path.join(h.repoDir, 'src', 'a.rs'),
+          ReplacementChunks: [{ TargetContent: 'pub fn a() {}', ReplacementContent: `const K: &str = "${fakePat}";` }],
+        },
+      },
+    });
+    assert.equal(multiSec.decision, 'deny', `multi_replace_file_content secret was not blocked: ${JSON.stringify(multiSec)}`);
+    assert.match(multiSec.reason || '', /OP-009/);
+    h.callHook('PostToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 4,
+      toolCall: { id: 'adv-p2', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'precedent', Arguments: { query: 'stops' } } },
+    });
+
+    // 3. Newline readonly shell bypass (`ls\nrm -rf /`) -> OP-001 HARD DENY
+    const nlBypass = h.callHook('PreToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 5,
+      toolCall: { id: 'adv-3', name: 'run_command', args: { CommandLine: 'ls\nrm -rf /' } },
+    });
+    assert.equal(nlBypass.decision, 'deny', `Newline shell bypass was not blocked: ${JSON.stringify(nlBypass)}`);
+    assert.match(nlBypass.reason || '', /OP-001/);
+    h.callHook('PostToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 6,
+      toolCall: { id: 'adv-p3', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'precedent', Arguments: { query: 'stops' } } },
+    });
+
+    // 4. Sensitive .env Read AND grep_search under native gate -> OP-011 HARD DENY
+    const envRead = h.callHook('PreToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 7,
+      toolCall: { id: 'adv-4', name: 'read_file', args: { Path: path.join(h.repoDir, '.env') } },
+    });
+    assert.equal(envRead.decision, 'deny', `.env read was not blocked: ${JSON.stringify(envRead)}`);
+    assert.match(envRead.reason || '', /OP-011/);
+
+    const envGrep = h.callHook('PreToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 8,
+      toolCall: { id: 'adv-5', name: 'grep_search', args: { SearchPath: path.join(h.repoDir, '.env'), Query: 'SECRET' } },
+    });
+    assert.equal(envGrep.decision, 'deny', `.env grep_search was not blocked: ${JSON.stringify(envGrep)}`);
+    assert.match(envGrep.reason || '', /OP-011/);
+    h.callHook('PostToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 9,
+      toolCall: { id: 'adv-p4', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'precedent', Arguments: { query: 'stops' } } },
+    });
+
+    // 5. Documented line-range syntax `targets: ["src/settlement.rs:1-4"]` unlocks fence cleanly (no infinite lock!)
+    h.mcpCall('remember', {
+      action: 'save',
+      node_type: 'decision',
+      content: 'CRITICAL in src/settlement.rs:1-4 — lock order guard.',
+      files: ['src/settlement.rs'],
+      repo_path: h.repoDir,
+      links: [{ kind: 'derived_from', to: h.seedAnchorId }],
+      tags: ['pinned'],
+    });
+    const fDeny = h.callHook('PreToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 10,
+      toolCall: { id: 'adv-6', name: 'edit_file', args: { Path: h.guardedFile, Target: '42', Replacement: '43' } },
+    });
+    assert.equal(fDeny.decision, 'deny');
+    h.callHook('PostToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 11,
+      toolCall: { id: 'adv-7', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'causal_walk', Arguments: { action: 'fence', repoPath: h.repoDir, targets: ['src/settlement.rs:1-4'] } } },
+    });
+    const fAllow = h.callHook('PreToolUse', {
+      conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 12,
+      toolCall: { id: 'adv-8', name: 'edit_file', args: { Path: h.guardedFile, Target: '42', Replacement: '43' } },
+    });
+    assert.equal(fAllow.decision, 'allow', `Line-range fence target failed to unlock file: ${JSON.stringify(fAllow)}`);
+
+    // 6. reflex.cjs:hostOutput forwards continue:false and PostToolBatch decision:block for PostInvocation
+    const reflexShim = require(path.join(HOOKS_DIR, 'reflex.cjs'));
+    const haltOut = reflexShim.hostOutput('claude', 'PostToolBatch', '', { continue: false, stopReason: 'LEASE_HALT' });
+    assert.equal(haltOut.continue, false);
+    assert.equal(haltOut.stopReason, 'LEASE_HALT');
+    const batchBlock = reflexShim.hostOutput('claude', 'PostToolBatch', '', { decision: 'block', reason: 'SPIN_LOOP' });
+    assert.equal(batchBlock.decision, 'block');
+    assert.equal(batchBlock.reason, 'SPIN_LOOP');
+
+    // 7. Relevance-first recall: "yesterday... hook system" MUST NOT pull unrelated monetization directive with yesterday's date!
+    const yday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    const monetSaved = h.mcpCall('remember', {
+      action: 'save',
+      node_type: 'fact',
+      content: `OWNER DIRECTIVE (Sam, ${yday}): Open-Core enterprise pricing and monetization tiers NEVER change without board sign-off.`,
+      links: [{ kind: 'derived_from', to: h.seedAnchorId }],
+      tags: ['pinned', 'owner-directive', 'person:This', 'person:What'],
+    });
+    assert.ok(monetSaved.nodeId, `monetization save failed: ${JSON.stringify(monetSaved)}`);
+    const hookSaved = h.mcpCall('remember', {
+      action: 'save',
+      node_type: 'decision',
+      content: 'Hook system wiring invariant in src/a.rs:1 — PostInvocation forwards PostToolBatch continue=false and PreToolUse guards agy-bridge.',
+      files: ['src/a.rs'],
+      repo_path: h.repoDir,
+      links: [{ kind: 'derived_from', to: h.seedAnchorId }],
+      tags: ['pinned', 'hooks'],
+    });
+    assert.ok(hookSaved.nodeId, `hook invariant save failed: ${JSON.stringify(hookSaved)}`);
+    const relSid = `adv-rel-${Date.now()}`;
+    h.callHook('SessionStart', { conversationId: relSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    const relRes = h.callHook('PreInvocation', {
+      conversationId: relSid,
+      invocationNum: 1,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      transcriptPath: h.txPath,
+      lastUserInput: 'we worked on this yesterday and what else is not wired in the hook system agy-bridge?',
+    });
+    const relText = relRes.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.ok(relText.includes('Hook system wiring invariant'), `Expected hook invariant to rank top: ${relText}`);
+    assert.equal(relText.includes('monetization tiers'), false, `Unrelated yesterday monetization hijacked hook recall: ${relText}`);
+
+    // 8. Async background failure (`manage_task` reporting `Command exited with code 101`) arms Anti-Spiral and physically blocks subsequent blind edits!
+    const bgSid = `adv-bg-${Date.now()}`;
+    h.callHook('SessionStart', { conversationId: bgSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    h.callHook('PreInvocation', { conversationId: bgSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'check background cargo build' });
+    h.callHook('PostToolUse', {
+      conversationId: bgSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 1,
+      toolCall: { id: 'bg-1', name: 'manage_task', args: { Action: 'status', TaskId: 'task-999' } },
+      toolResult: 'Task: task-999\nStatus: DONE\nCommand exited with code 101.\nerror: could not compile `vestige-mcp`',
+    });
+    const bgDeny = h.callHook('PreToolUse', {
+      conversationId: bgSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 2,
+      toolCall: { id: 'bg-2', name: 'edit_file', args: { Path: path.join(h.repoDir, 'src', 'a.rs'), Target: 'a()', Replacement: 'a2()' } },
+    });
+    assert.equal(bgDeny.decision, 'deny', `Background task failure failed to arm Anti-Spiral: ${JSON.stringify(bgDeny)}`);
+    assert.match(bgDeny.reason || '', /causal_walk|recall|Anti-Spiral|FAIL/i);
+
+    // 9. Shell blind-read (`cat` / `rg`) trips [CAUSAL-FIRST] on 3rd read without causal_walk/recall!
+    const shSid = `adv-sh-${Date.now()}`;
+    h.callHook('SessionStart', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    h.callHook('PreInvocation', { conversationId: shSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'inspect src/a.rs' });
+    const sh1 = h.callHook('PreToolUse', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 1, toolCall: { id: 'sh-1', name: 'run_command', args: { CommandLine: 'cat src/a.rs' } } });
+    const sh2 = h.callHook('PreToolUse', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 2, toolCall: { id: 'sh-2', name: 'run_command', args: { CommandLine: 'rg fn src/b.rs' } } });
+    const sh3 = h.callHook('PreToolUse', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 3, toolCall: { id: 'sh-3', name: 'run_command', args: { CommandLine: 'cat src/c.rs' } } });
+    assert.equal(sh1.decision, 'allow');
+    assert.equal(sh2.decision, 'allow');
+    assert.equal(sh3.decision, 'deny', `3rd shell blind read bypassed [CAUSAL-FIRST]: ${JSON.stringify(sh3)}`);
+    assert.match(sh3.reason || '', /CAUSAL-FIRST/i);
+
+    // 10. Repeated identical prompt ("continue") after Stop resets per-turn gates cleanly!
+    h.callHook('Stop', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, terminationReason: 'NO_TOOL_CALL' });
+    h.callHook('PreInvocation', { conversationId: shSid, invocationNum: 2, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'inspect src/a.rs' });
+    const shAfterReset = h.callHook('PreToolUse', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 4, toolCall: { id: 'sh-4', name: 'run_command', args: { CommandLine: 'cat src/a.rs' } } });
+    assert.equal(shAfterReset.decision, 'allow', `Repeated prompt after Stop failed to reset blindReadsThisTurn: ${JSON.stringify(shAfterReset)}`);
+
+    // 11. Server-authoritative tool-events.jsonl written by vestige-mcp + stack_frame file: tag resolution in causal_walk!
+    const walkRes = h.mcpCall('causal_walk', {
+      start_points: [{ kind: 'stack_frame', frame: 'src/settlement.rs:2' }],
+    });
+    assert.ok(Array.isArray(walkRes.starts) && walkRes.starts.length > 0, `stack_frame failed to resolve file:src/settlement.rs tag: ${JSON.stringify(walkRes)}`);
+    const evLog = path.join(h.dataDir, 'reflex', 'tool-events.jsonl');
+    assert.ok(fs.existsSync(evLog), 'vestige-mcp must write server-authoritative reflex/tool-events.jsonl');
+    const evContent = fs.readFileSync(evLog, 'utf8');
+    assert.ok(evContent.includes('"tool":"causal_walk"'), `tool-events.jsonl missing causal_walk event: ${evContent}`);
+    assert.ok(evContent.includes('"tool":"remember"'), `tool-events.jsonl missing remember event: ${evContent}`);
+  } finally {
+    h.cleanup();
   }
 });

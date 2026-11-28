@@ -74,7 +74,7 @@ function log(cfg, record) {
 
 function logError(cfg, scope, message) {
   try {
-    const errDir = CONFIG_FILE ? path.dirname(CONFIG_FILE) : STATE_DIR;
+    const errDir = process.env.PLUGIN_DATA ? process.env.PLUGIN_DATA : (CONFIG_FILE ? path.dirname(CONFIG_FILE) : STATE_DIR);
     fs.mkdirSync(errDir, { recursive: true });
     const file = path.join(errDir, 'errors.log');
     if (fs.existsSync(file) && fs.statSync(file).size > 256 * 1024) fs.renameSync(file, file + '.1');
@@ -99,7 +99,8 @@ function toClaudeTool(call) {
   const name = String((call && call.name) || '');
   const a = (call && call.args && typeof call.args === 'object') ? call.args : {};
   const lname = name.toLowerCase();
-  const pathArg = a.Path || a.AbsolutePath || a.TargetFile || a.FilePath || a.path || a.file_path;
+  const pathArg = a.Path || a.AbsolutePath || a.TargetFile || a.FilePath || a.File
+    || a.SearchPath || a.SearchDirectory || a.DirectoryPath || a.path || a.file_path;
 
   if (lname === 'call_mcp_tool' && /vestige/i.test(String(a.ServerName || '')) && a.ToolName) {
     const cleanTool = String(a.ToolName).replace(/^"+|"+$/g, '');
@@ -112,11 +113,15 @@ function toClaudeTool(call) {
   if (mcpMatch) {
     return { tool_name: `mcp__vestige__${mcpMatch[1]}`, tool_input: a };
   }
-  if (typeof a.CommandLine === 'string' || /^(run_command|run_shell_command|command)$/.test(lname)) {
-    const tool_input = { command: String(a.CommandLine || a.command || '') };
+  if (
+    typeof a.CommandLine === 'string'
+    || /^(run_command|run_shell_command|send_command_input|command)$/.test(lname)
+    || (lname === 'manage_task' && String(a.Action || '').toLowerCase() === 'send_input')
+  ) {
+    const tool_input = { command: String(a.CommandLine || a.Input || a.command || '') };
     if (a.Cwd) tool_input.cwd = a.Cwd;
     if (a.IsDaemon === true || (a.WaitMsBeforeAsync !== undefined && Number(a.WaitMsBeforeAsync) <= 500)) {
-      tool_input.run_in_background = a.IsDaemon === true;
+      tool_input.run_in_background = true;
     }
     return { tool_name: 'Bash', tool_input };
   }
@@ -125,8 +130,14 @@ function toClaudeTool(call) {
     || Array.isArray(a.ReplacementChunks)
     || /^(edit_file|replace_file_content|multi_replace_file_content)$/.test(lname)
   ) {
-    const oldStr = typeof a.Target === 'string' ? a.Target : String(a.TargetContent || '');
-    const newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || '');
+    let oldStr = typeof a.Target === 'string' ? a.Target : String(a.TargetContent || a.old_string || a.OldText || '');
+    let newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || a.new_string || a.NewText || '');
+    if (Array.isArray(a.ReplacementChunks) && a.ReplacementChunks.length > 0) {
+      const chunkOld = a.ReplacementChunks.map(c => String((c && (c.TargetContent || c.Target || c.old_string)) || '')).filter(Boolean).join('\n');
+      const chunkNew = a.ReplacementChunks.map(c => String((c && (c.ReplacementContent || c.Replacement || c.new_string)) || '')).filter(Boolean).join('\n');
+      if (chunkOld) oldStr = oldStr ? `${oldStr}\n${chunkOld}` : chunkOld;
+      if (chunkNew) newStr = newStr ? `${newStr}\n${chunkNew}` : chunkNew;
+    }
     return { tool_name: 'Edit', tool_input: { file_path: pathArg || '', old_string: oldStr, new_string: newStr } };
   }
   if ((typeof a.Content === 'string' || typeof a.CodeContent === 'string') && pathArg) {
@@ -134,11 +145,11 @@ function toClaudeTool(call) {
     if (a.Append === true) return { tool_name: 'Edit', tool_input: { file_path: pathArg, old_string: '', new_string: content } };
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content } };
   }
-  if (/^write_to_file$/i.test(lname) && pathArg) {
+  if (/^write_(?:to_)?file$/i.test(lname) && pathArg) {
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content: String(a.CodeContent || a.Content || '') } };
   }
-  if (/^(read_file|view_file|view_file_outline|view_code_item)$/.test(lname) && pathArg) {
-    const tool_input = { file_path: pathArg };
+  if (/^(read_file|view_file|view_file_outline|view_code_item|read_resource)$/.test(lname) && (pathArg || a.Uri)) {
+    const tool_input = { file_path: pathArg || String(a.Uri || '') };
     const startLine = Number(a.StartLine ?? a.offset);
     const endLine = Number(a.EndLine);
     if (Number.isFinite(startLine) && startLine > 0) tool_input.offset = startLine;
@@ -153,10 +164,10 @@ function toClaudeTool(call) {
     return { tool_name: 'Read', tool_input };
   }
   if (/^(grep_search|grep)$/i.test(lname)) {
-    return { tool_name: 'Grep', tool_input: a };
+    return { tool_name: 'Grep', tool_input: { ...a, file_path: pathArg || '' } };
   }
-  if (/^(find_by_name|list_dir|glob)$/i.test(lname)) {
-    return { tool_name: 'Glob', tool_input: a };
+  if (/^(find_by_name|list_dir|list_resources|glob)$/i.test(lname)) {
+    return { tool_name: 'Glob', tool_input: { ...a, file_path: pathArg || '' } };
   }
   if (/^(search_web|web_search)$/i.test(lname)) {
     return { tool_name: 'search_web', tool_input: { query: String(a.query || a.Query || ''), ...a } };
@@ -166,6 +177,15 @@ function toClaudeTool(call) {
   }
   if (/^(invoke_subagent|agent|task)$/i.test(lname)) {
     return { tool_name: 'invoke_subagent', tool_input: a };
+  }
+  if (lname === 'manage_task') {
+    return { tool_name: 'manage_task', tool_input: { action: String(a.Action || a.action || ''), task_id: String(a.TaskId || a.task_id || ''), ...a } };
+  }
+  if (/^(swarm|run_workflow|manage_subagents|schedule|send_message)$/i.test(lname)) {
+    return { tool_name: lname, tool_input: a };
+  }
+  if (/^browser_/i.test(lname)) {
+    return { tool_name: lname, tool_input: a };
   }
   return { tool_name: name, tool_input: a };
 }
@@ -243,8 +263,8 @@ function isScratchOrArtifactEdit(filePath, artifactDir) {
     const normArt = artifactDir.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
     if (normArt && (norm === normArt || norm.startsWith(normArt + '/'))) return true;
   }
-  if (norm.includes('/.gemini/antigravity/brain/') || norm.includes('/.gemini/config/plugins/vestige/')) return true;
-  if (norm.includes('/.vestige/')) return true;
+  // Never exempt /.gemini/config/plugins/vestige/ or /.vestige/ — those are protected kernel paths!
+  if (norm.includes('/.gemini/antigravity/brain/')) return true;
   return false;
 }
 
@@ -289,7 +309,12 @@ async function reflexRun(cfg, payload, event) {
     }) || {};
     if (out && out._reflexError) {
       logError(cfg, `reflex-${event}`, out._reflexError);
+      if (!['UserPromptSubmit', 'SessionStart', 'PreToolUse'].includes(event)) {
+        return { _reflexFailed: true, _reflexError: out._reflexError };
+      }
       return {
+        _reflexFailed: true,
+        _reflexError: out._reflexError,
         hookSpecificOutput: {
           hookEventName: event,
           additionalContext: `Vestige Reflex alert (${event}): ${out._reflexError}.`,
@@ -301,9 +326,11 @@ async function reflexRun(cfg, payload, event) {
     const msg = String((e && e.message) || e);
     logError(cfg, `reflex-${event}`, msg);
     if (!['UserPromptSubmit', 'SessionStart', 'PreToolUse'].includes(event)) {
-      return {};
+      return { _reflexFailed: true, _reflexError: msg };
     }
     return {
+      _reflexFailed: true,
+      _reflexError: msg,
       hookSpecificOutput: {
         hookEventName: event,
         additionalContext: `Vestige Reflex alert (${event}): ${msg}.`,
@@ -718,8 +745,8 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
         const obj = JSON.parse(line);
         if (obj.backfill_receipt && obj.memory_id) {
           if (seenBackfill.has(obj.memory_id)) continue;
-          if (Array.isArray(shownIds) && shownIds.includes(obj.memory_id)) continue;
           seenBackfill.add(obj.memory_id);
+          if (Array.isArray(shownIds) && shownIds.includes(obj.memory_id)) continue;
           const whyStr = String(obj.reason || '').trim();
           const whyClean = whyStr.length > 180 ? whyStr.slice(0, 177).trimEnd() + '...' : whyStr;
           const rsbLine = `- [RSB Backfill ${obj.backfill_receipt}] ${obj.memory_id}${whyClean ? ': ' + whyClean : ''}`;
@@ -768,12 +795,12 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
   for (const line of out) {
     const nextLen = (packed.length > 0 ? 1 : 0) + line.length;
     if (packed.length > 0 && currentLen + nextLen > maxChars) {
-      break;
+      continue;
     }
     packed.push(line);
     currentLen += nextLen;
     if (Array.isArray(shownIds)) {
-      const m = /^-\s+(mem-[0-9a-f]{16})\b/i.exec(line);
+      const m = /\b(mem-[0-9a-f]{16})\b/i.exec(line);
       if (m && !shownIds.includes(m[1])) {
         shownIds.push(m[1]);
         if (shownIds.length > 128) shownIds.shift();
@@ -792,20 +819,19 @@ async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds 
     const memory = shim(cfg, 'memory.cjs');
     const out = await memory.run({
       event: hookEvent,
-      client: 'claude',
+      client: 'antigravity',
       configFile: cfg.memoryConfig,
       input: payload,
       deadlineMs: cfg.memoryDeadlineMs,
     });
     const raw = (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext) || '';
     if (!raw && ['session', 'prompt'].includes(hookEvent)) {
-      // Check if memory.cjs appended a fresh error for this event
-      const errPath = path.join(path.dirname(cfg.memoryConfig), 'errors.log');
+      const errPath = path.join(process.env.PLUGIN_DATA || path.dirname(cfg.memoryConfig), 'errors.log');
       if (fs.existsSync(errPath)) {
         const st = fs.statSync(errPath);
         if (Date.now() - st.mtimeMs < 3000) {
           const tail = fs.readFileSync(errPath, 'utf8').trim().split(/\r?\n/).pop() || '';
-          if (tail && tail.includes(`${hookEvent}:`)) {
+          if (tail && tail.includes(` ${hookEvent}:`)) {
             return `Vestige memory hook alert (${hookEvent}): ${tail.slice(-180)}`;
           }
         }
@@ -822,16 +848,92 @@ async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds 
 function turnState(session) {
   const safeSession = session || 'default';
   const file = path.join(STATE_DIR, 'turns', crypto.createHash('sha256').update(safeSession).digest('hex').slice(0, 24) + '.json');
+  const lockFile = `${file}.lock`;
   let s = {}; try { s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
   return {
     s,
     save: (v) => {
+      let locked = false;
       try {
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(v));
-      } catch {}
+        for (let i = 0; i < 20; i++) {
+          try {
+            const fd = fs.openSync(lockFile, 'wx');
+            fs.closeSync(fd);
+            locked = true;
+            break;
+          } catch {
+            try {
+              if (Date.now() - fs.statSync(lockFile).mtimeMs > 3000) fs.unlinkSync(lockFile);
+            } catch {}
+            const until = Date.now() + 5;
+            while (Date.now() < until) {}
+          }
+        }
+        // Merge monotonic same-turn flags from disk so parallel PreToolUse/PostToolUse never lose recall/causal_walk clears.
+        let merged = { ...v };
+        try {
+          const latest = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (latest && latest.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true) {
+            if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn && v.blindReadsThisTurn > 0) {
+              merged.causalCheckedThisTurn = true;
+              merged.blindReadsThisTurn = 0;
+            }
+            if (latest.sessionBooted && !v.sessionBooted) merged.sessionBooted = true;
+            if (latest.hasActiveIntention && !v.hasActiveIntention) merged.hasActiveIntention = true;
+            for (const arrKey of ['fencedFiles', 'editedFiles', 'readFiles', 'shownMemoryIds']) {
+              if (Array.isArray(latest[arrKey]) && latest[arrKey].length > 0) {
+                const cur = Array.isArray(merged[arrKey]) ? merged[arrKey] : [];
+                merged[arrKey] = [...new Set([...latest[arrKey], ...cur])].slice(-64);
+              }
+            }
+          }
+        } catch {}
+        fs.writeFileSync(file, JSON.stringify(merged), { mode: 0o600 });
+      } catch {} finally {
+        if (locked) { try { fs.unlinkSync(lockFile); } catch {} }
+      }
     },
   };
+}
+
+function readServerToolEvent(cfg, toolShort, lastConsumedTs = 0) {
+  try {
+    const dataDir = cfg && cfg.dataDir;
+    if (!dataDir) return null;
+    const evPath = path.join(dataDir, 'reflex', 'tool-events.jsonl');
+    if (!fs.existsSync(evPath)) return null;
+    const stat = fs.statSync(evPath);
+    const start = Math.max(0, stat.size - 16384);
+    const fd = fs.openSync(evPath, 'r');
+    const buf = Buffer.alloc(stat.size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    fs.closeSync(fd);
+    const lines = buf.toString('utf8').split(/\r?\n/).reverse();
+    const minTs = Math.max(Number(lastConsumedTs || 0), Date.now() - 25000);
+    for (const raw of lines) {
+      const s = raw.trim();
+      if (!s) continue;
+      let obj;
+      try { obj = JSON.parse(s); } catch { continue; }
+      if (!obj || String(obj.tool || '').toLowerCase() !== toolShort.toLowerCase()) continue;
+      if (Number(obj.ts_ms || 0) <= minTs) break;
+      return obj;
+    }
+  } catch {}
+  return null;
+}
+
+function isShellSourceMutation(cmd) {
+  const s = String(cmd || '');
+  return /\bsed\s+-i\b|\bset-content\b|\bout-file\b|\badd-content\b|\btee\s+[^|&;\s]+\.(?:rs|ts|js|cjs|mjs|py|svelte|json|toml|md|sh|ps1)\b|python(?:3)?\s+-c\b[^;\n]*(?:open\(|write_text|write_bytes)|>\s*[^\s&|;]+\.(?:rs|ts|js|cjs|mjs|py|svelte|toml)\b/i.test(s);
+}
+
+function isShellBlindRead(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s || isShellSourceMutation(s)) return false;
+  return /^(?:cat|get-content|gc|type|rg|grep|select-string|findstr|head|tail|sed\s+-n)\b/i.test(s)
+    && /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|json|go|java|cpp|c|h)\b/i.test(s);
 }
 
 function queuePending(session, ctx) {
@@ -851,9 +953,9 @@ function queuePending(session, ctx) {
   t.save(t.s);
 }
 
-const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|\.aws[\\/]credentials|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$)/i;
+const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|id_dsa|id_ecdsa|\.aws[\\/]credentials|\.kube[\\/]config|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
 
-const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
+const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\bdocs\.rs\b|\bnpmjs\b|\bgoogle\b|\blocalhost\b|\bbrowse\b|\bonline\b|\bfetch\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
 
 // ---------------------------------------------------------------- handlers
 async function preToolUse(cfg, input) {
@@ -866,19 +968,23 @@ async function preToolUse(cfg, input) {
   const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
 
   // Fast-path clean non-sensitive Read/Grep/Glob ONLY when no Anti-Spiral failure lock is active.
+  // Sensitive paths MUST fall through to the Operator gate (`OP-011`) on Read, Grep, AND Glob.
   // Also enforce Hard Gate [CAUSAL-FIRST]: block 3+ blind Read/Grep/Glob calls in one turn without causal_walk/recall.
   if ((payload.tool_name === 'Grep' || payload.tool_name === 'Glob') && !hasFailLock) {
-    if (sessionState && !sessionState.s.causalCheckedThisTurn) {
-      const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
-      if (blindReads >= 2) {
-        return deny(
-          `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files.`
-        );
+    const targetPath = String((payload.tool_input && payload.tool_input.file_path) || '');
+    if (!targetPath || !SENSITIVE_READ_RE.test(targetPath)) {
+      if (sessionState && !sessionState.s.causalCheckedThisTurn) {
+        const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+        if (blindReads >= 2) {
+          return deny(
+            `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files.`
+          );
+        }
+        sessionState.s.blindReadsThisTurn = blindReads + 1;
+        sessionState.save(sessionState.s);
       }
-      sessionState.s.blindReadsThisTurn = blindReads + 1;
-      sessionState.save(sessionState.s);
+      return { decision: 'allow' };
     }
-    return { decision: 'allow' };
   }
   if (payload.tool_name === 'Read' && !hasFailLock) {
     const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
@@ -964,10 +1070,28 @@ async function preToolUse(cfg, input) {
     }
   }
 
-  const isSourceEdit = (payload.tool_name === 'Edit' || payload.tool_name === 'Write') &&
-    !isScratchOrArtifactEdit(payload.tool_input && payload.tool_input.file_path, payload.artifact_dir);
+  const bashCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '') : '';
+  const isShellMutation = payload.tool_name === 'Bash' && isShellSourceMutation(bashCmd);
+  if (payload.tool_name === 'Bash' && !hasFailLock && isShellBlindRead(bashCmd)) {
+    if (sessionState && !sessionState.s.causalCheckedThisTurn) {
+      const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+      if (blindReads >= 2) {
+        return deny(
+          `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files via shell.`
+        );
+      }
+      sessionState.s.blindReadsThisTurn = blindReads + 1;
+      sessionState.save(sessionState.s);
+    }
+  }
+
+  const isSourceEdit = ((payload.tool_name === 'Edit' || payload.tool_name === 'Write') &&
+    !isScratchOrArtifactEdit(payload.tool_input && payload.tool_input.file_path, payload.artifact_dir))
+    || isShellMutation;
 
   // Hard Gate 2: Deterministic subagent routing (CC-014 deny offline research on web; CC-015 overwrite browser->flash).
+  // Never early-return before Reflex so Execution Lease & SubagentPassport still gate browser subagents.
+  let subagentOverwrite = null;
   if (payload.tool_name === 'invoke_subagent' && payload.tool_input && typeof payload.tool_input === 'object') {
     const kind = String(payload.tool_input.TypeName || payload.tool_input.type_name || '').trim().toLowerCase();
     const promptTxt = String(payload.tool_input.Prompt || payload.tool_input.prompt || '');
@@ -979,8 +1103,7 @@ async function preToolUse(cfg, input) {
     if (kind === 'browser') {
       const model = String(payload.tool_input.Model || payload.tool_input.model || '').trim();
       if (!model || /^inherit$/i.test(model)) {
-        log(cfg, { tool: payload.tool_name, decision: 'allow', overwrite: 'Model=flash' });
-        return { decision: 'allow', overwrite: { Model: 'flash' } };
+        subagentOverwrite = { Model: 'flash' };
       }
     }
   }
@@ -995,6 +1118,13 @@ async function preToolUse(cfg, input) {
     }
   }
 
+  // Snapshot latest timeline ID BEFORE remember/curate executes so postToolUse never forges a stale ID on failure.
+  if (sessionState && /^mcp__vestige__(?:remember|curate)$/i.test(String(payload.tool_name || ''))) {
+    const beforeId = await getLatestTimelineId(cfg);
+    sessionState.s.preWriteId = beforeId || '__EMPTY_TIMELINE__';
+    sessionState.save(sessionState.s);
+  }
+
   const rfxPayload = normalizePayloadForReflex(payload);
   if (rfxPayload === null) {
     return { decision: 'allow' };
@@ -1003,6 +1133,15 @@ async function preToolUse(cfg, input) {
   const hso = (rfxOut && rfxOut.hookSpecificOutput) || {};
   if (hso.permissionDecision === 'deny') {
     return deny(hso.permissionDecisionReason || 'Vestige Reflex denied this call.');
+  }
+  // Fail-closed if Reflex timed out on a mutating call while a failure lock, commit, or unanchored source edit is active.
+  if (rfxOut && rfxOut._reflexFailed && (
+    (hasFailLock && (isSourceEdit || payload.tool_name === 'Bash'))
+    || (payload.tool_name === 'Bash' && isGitCommitCommand(bashCmd))
+  )) {
+    return deny(
+      `Vestige Hard Gate [FAIL-CLOSED]: Reflex timed out (${rfxOut._reflexError}) on a guarded mutation${hasFailLock ? ` while failure lock (${sessionState.s.activeFailLock}) is open` : ''}. Call causal_walk(...) or recall(...) first.`
+    );
   }
 
   // Hard Gate 4: Session must be booted before editing source files (zero boot nudges).
@@ -1020,7 +1159,7 @@ async function preToolUse(cfg, input) {
     const isNewFile = normPath && (!Array.isArray(sessionState.s.editedFiles) || !sessionState.s.editedFiles.includes(normPath));
     if (editedCount >= 3 && isNewFile && !sessionState.s.hasActiveIntention) {
       return deny(
-        `Vestige Hard Gate [INTENTION]: ${editedCount} source files edited with no active intention. Call session(action="intention", params={action:"add", description:"..."}) before editing additional files.`
+        `Vestige Hard Gate [INTENTION]: ${editedCount} source files edited with no active intention. Call session(action="intention", params={action:"set", description:"..."}) before editing additional files.`
       );
     }
   }
@@ -1034,47 +1173,117 @@ async function preToolUse(cfg, input) {
     }
   }
 
-  // Upgrade any legacy Chesterton's Fence / Labile anchor notice into a hard PreToolUse deny (zero passive warnings).
+  // Upgrade any legacy Chesterton's Fence / Labile anchor notice into a hard PreToolUse deny,
+  // and queue any other one-shot Reflex context (owner steers, due intentions) so it is never lost.
   const ctx = extractContext(rfxOut);
-  if (ctx && isSourceEdit && sessionState) {
-    const fencedFiles = Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : [];
-    for (const raw of ctx.split(/\r?\n/)) {
-      const line = raw.trim();
-      const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
-      if (fenceMatch) {
-        const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
-        if (norm && !fencedFiles.includes(norm)) {
-          return deny(
-            `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) or recall(...) on \`${norm}\` before editing.`
-          );
+  if (ctx) {
+    if (isSourceEdit && sessionState) {
+      const fencedFiles = Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : [];
+      for (const raw of ctx.split(/\r?\n/)) {
+        const line = raw.trim();
+        const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
+        if (fenceMatch) {
+          const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
+          if (norm && !fencedFiles.includes(norm)) {
+            return deny(
+              `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) or recall(...) on \`${norm}\` before editing.`
+            );
+          }
         }
       }
+    }
+    if (!rfxOut._reflexFailed && payload.session_id) {
+      // Keep silent Call Coach arg rewrites silent; only queue genuine one-shot Reflex alerts (steers, due intentions, stale).
+      const nonCoachLines = ctx
+        .split(/\r?\n/)
+        .filter(l => l.trim() && !/^(?:Call Coach\b|\[CC-\d{3}\])|\[CC-\d{3}\]/i.test(l.trim()))
+        .join('\n');
+      if (nonCoachLines) queuePending(payload.session_id, nonCoachLines);
     }
   }
 
   log(cfg, { tool: payload.tool_name, decision: 'allow' });
-  if (hso.updatedInput && input.toolCall && input.toolCall.name === 'call_mcp_tool') {
+  const rawCallName = String((input.toolCall && input.toolCall.name) || '');
+  if (hso.updatedInput && rawCallName.toLowerCase() === 'call_mcp_tool') {
     return { decision: 'allow', overwrite: { Arguments: hso.updatedInput } };
   }
-  if (hso.updatedInput && (/^mcp_vestige/i.test(String(input.toolCall && input.toolCall.name)) || payload.tool_name === 'invoke_subagent')) {
-    return { decision: 'allow', overwrite: hso.updatedInput };
+  if (hso.updatedInput && (/^mcp_vestige/i.test(rawCallName) || payload.tool_name === 'invoke_subagent')) {
+    const merged = subagentOverwrite ? { ...hso.updatedInput, ...subagentOverwrite } : hso.updatedInput;
+    return { decision: 'allow', overwrite: merged };
+  }
+  if (subagentOverwrite) {
+    return { decision: 'allow', overwrite: subagentOverwrite };
   }
   return { decision: 'allow' };
 }
 
+function extractCommandResultText(input) {
+  const candidates = [input.toolResult, input.output, input.response, input.result];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c;
+    if (c && typeof c === 'object') {
+      const combined = [c.stdout, c.stderr, c.output, c.text, c.message].filter(x => typeof x === 'string' && x.trim()).join('\n');
+      if (combined) return combined;
+    }
+  }
+  return '';
+}
+
 async function postToolUse(cfg, input) {
   const payload = toClaudePayload(input, 'PostToolUse');
-  const failed = typeof input.error === 'string' && input.error.length > 0;
-  payload.tool_response = failed ? { exit_code: 1, stderr: input.error } : { exit_code: 0 };
-  if (failed) payload.error = input.error;
+  const errStr = typeof input.error === 'string'
+    ? input.error
+    : (input.error && typeof input.error === 'object' ? String(input.error.message || JSON.stringify(input.error)) : '');
+  const resultText = extractCommandResultText(input);
+  const exitMatch = /Command exited with code (\d+)/i.exec(resultText);
+  const parsedExit = exitMatch ? Number(exitMatch[1]) : 0;
+  const bgTaskFailed = payload.tool_name === 'manage_task'
+    && (parsedExit !== 0 || /Status:\s*(?:FAILED|ERROR)\b|exit(?:_code|ed with code)\s*[:=]?\s*[1-9]\d*/i.test(resultText));
+  let failed = Boolean(errStr.trim()) || parsedExit !== 0 || bgTaskFailed;
+  payload.tool_response = failed
+    ? { exit_code: parsedExit || 1, stderr: errStr || resultText.slice(0, 2000), stdout: resultText.slice(0, 2000) }
+    : { exit_code: 0, ...(resultText ? { stdout: resultText.slice(0, 4000) } : {}) };
+  if (failed) payload.error = errStr || (parsedExit ? `Command exited with code ${parsedExit}` : 'Background task failed');
 
   const toolStr = String(payload.tool_name || '');
   if (!failed && /^mcp__vestige__/i.test(toolStr)) {
-    const mcpObj = extractMcpResponseFromTranscript(input.transcriptPath);
-    if (mcpObj) {
-      payload.tool_response = { exit_code: 0, ...mcpObj };
+    const toolShort = toolStr.replace(/^mcp__vestige__/i, '');
+    const tPre = payload.session_id ? turnState(payload.session_id) : null;
+    const srvEv = readServerToolEvent(cfg, toolShort, tPre ? Number(tPre.s.lastServerEventTs || 0) : 0);
+    let mcpObj = null;
+    if (srvEv) {
+      if (tPre) {
+        tPre.s.lastServerEventTs = Number(srvEv.ts_ms || Date.now());
+        tPre.save(tPre.s);
+      }
+      mcpObj = {
+        ...(srvEv.ok ? { exit_code: 0, success: true } : { exit_code: 1, isError: true, error: srvEv.error || 'MCP tool error' }),
+        ...(srvEv.nodeId ? { nodeId: srvEv.nodeId } : {}),
+        ...(typeof srvEv.causes_len === 'number' ? { causes: new Array(srvEv.causes_len).fill({}) } : {}),
+        ...(typeof srvEv.nodes_len === 'number' ? { nodes: new Array(srvEv.nodes_len).fill({}) } : {}),
+        ...(Array.isArray(srvEv.contradictions) && srvEv.contradictions.length ? { contradictions: srvEv.contradictions } : {}),
+        ...(Array.isArray(srvEv.retired) && srvEv.retired.length ? { nodes: srvEv.retired.map(id => ({ id, retired: true })) } : {}),
+      };
+    } else {
+      mcpObj = extractMcpResponseFromTranscript(input.transcriptPath);
     }
-    if (/^mcp__vestige__session$/i.test(toolStr) && payload.session_id) {
+    const mcpFailed = Boolean(
+      mcpObj && (
+        mcpObj.isError === true
+        || (typeof mcpObj.error === 'string' && mcpObj.error.trim())
+        || (mcpObj.error && typeof mcpObj.error === 'object')
+      )
+    );
+    if (mcpObj) {
+      payload.tool_response = mcpFailed
+        ? { ...mcpObj, exit_code: 1 }
+        : { exit_code: 0, ...mcpObj };
+    }
+    if (mcpFailed) {
+      failed = true;
+      payload.error = typeof mcpObj.error === 'string' ? mcpObj.error : JSON.stringify(mcpObj.error || 'MCP tool error');
+    }
+    if (!mcpFailed && /^mcp__vestige__session$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
       t.s.sessionBooted = true;
       const act = String((payload.tool_input && payload.tool_input.action) || '');
@@ -1084,14 +1293,16 @@ async function postToolUse(cfg, input) {
       }
       t.save(t.s);
     }
-    if (/^mcp__vestige__causal_walk$/i.test(toolStr) && payload.session_id) {
+    if (!mcpFailed && /^mcp__vestige__causal_walk$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
       const fenced = Array.isArray(t.s.fencedFiles) ? t.s.fencedFiles : [];
       const inp = payload.tool_input || {};
       const cand = []
         .concat(typeof inp.file === 'string' ? [inp.file] : [])
+        .concat(typeof inp.from_handle === 'string' ? [inp.from_handle] : [])
         .concat(Array.isArray(inp.files) ? inp.files : [])
-        .concat(Array.isArray(inp.targets) ? inp.targets : []);
+        .concat(Array.isArray(inp.targets) ? inp.targets : [])
+        .concat(Array.isArray(inp.start_points) ? inp.start_points.filter(x => typeof x === 'string') : []);
       for (const rawF of cand) {
         if (typeof rawF !== 'string') continue;
         const norm = normalizePathForReflex(rawF, payload.cwd);
@@ -1109,10 +1320,11 @@ async function postToolUse(cfg, input) {
       if (!zeroCauses) delete t.s.activeFailLock;
       t.save(t.s);
     }
-    if (/^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
+    if (!mcpFailed && /^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
       const t = payload.session_id ? turnState(payload.session_id) : null;
       let nodeId = payload.tool_response.nodeId || payload.tool_response.echoNodeId || payload.tool_response.replayOf;
-      if (!nodeId && t) {
+      // Only fall back to timeline diff when preWriteId was explicitly snapshotted before this write.
+      if (!nodeId && t && typeof t.s.preWriteId === 'string' && t.s.preWriteId.length > 0) {
         const latestId = await getLatestTimelineId(cfg);
         if (latestId && latestId !== t.s.preWriteId) nodeId = latestId;
       }
@@ -1120,9 +1332,11 @@ async function postToolUse(cfg, input) {
         payload.tool_response = { ...payload.tool_response, exit_code: 0, nodeId, success: true };
       }
       if (t) {
-        t.s.rememberedThisTurn = true;
-        t.s.unanchoredSourceEdits = false;
-        t.s.preWriteId = nodeId || t.s.preWriteId;
+        if (nodeId || /^mcp__vestige__curate$/i.test(toolStr)) {
+          t.s.rememberedThisTurn = true;
+          t.s.unanchoredSourceEdits = false;
+        }
+        if (nodeId) t.s.preWriteId = nodeId;
         if (/^mcp__vestige__curate$/i.test(toolStr)) {
           t.s.unresolvedContradictions = [];
         }
@@ -1134,25 +1348,29 @@ async function postToolUse(cfg, input) {
         t.save(t.s);
       }
     }
-    if (/^mcp__vestige__precedent$/i.test(toolStr) && payload.session_id) {
+    if (!mcpFailed && /^mcp__vestige__precedent$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
-      if (t.s.pendingOperatorStop) {
+      const q = String((payload.tool_input && (payload.tool_input.query || payload.tool_input.action)) || '').toLowerCase();
+      if (t.s.pendingOperatorStop && (!q || q === 'stops' || q === 'receipt' || q === 'replay')) {
         delete t.s.pendingOperatorStop;
       }
-      if (String((payload.tool_input && payload.tool_input.query) || '') === 'scan_secrets') {
+      if (q === 'scan_secrets') {
         t.s.secretScannedThisTurn = true;
       }
       t.save(t.s);
     }
-    if (/^mcp__vestige__recall$/i.test(toolStr) && payload.session_id) {
+    if (!mcpFailed && /^mcp__vestige__recall$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
-      const nodes = Array.isArray(payload.tool_response.nodes) ? payload.tool_response.nodes : [];
+      const nodes = Array.isArray(payload.tool_response.nodes)
+        ? payload.tool_response.nodes
+        : (Array.isArray(payload.tool_response.candidates) ? payload.tool_response.candidates : []);
       const retired = nodes.filter(n => n && (n.retired === true || n.supersededBy || n.superseded_by || n.suppressed === true));
       if (retired.length > 0) {
         const ids = retired.map(n => n.id || n.nodeId).filter(Boolean).slice(0, 4);
         t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
       }
-      const zeroNodes = Array.isArray(payload.tool_response.nodes) && payload.tool_response.nodes.length === 0;
+      const zeroNodes = (Array.isArray(payload.tool_response.nodes) && payload.tool_response.nodes.length === 0)
+        || (Array.isArray(payload.tool_response.candidates) && payload.tool_response.candidates.length === 0);
       t.s.causalCheckedThisTurn = true;
       t.s.blindReadsThisTurn = 0;
       if (!zeroNodes && !retired.length) delete t.s.activeFailLock;
@@ -1163,17 +1381,26 @@ async function postToolUse(cfg, input) {
   if (payload.session_id) {
     const tFail = turnState(payload.session_id);
     if (failed) {
-      tFail.s.activeFailLock = `${payload.tool_name}: ${String(input.error || 'failed').slice(0, 120)}`;
+      const failCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '').trim().split(/\s+/)[0] || 'bash' : payload.tool_name;
+      tFail.s.activeFailLock = `${payload.tool_name}: ${String(payload.error || 'failed').slice(0, 120)}`;
+      tFail.s.activeFailStem = failCmd.toLowerCase();
       tFail.save(tFail.s);
-    } else if (/^(?:search_web|read_url_content|invoke_subagent)$/i.test(payload.tool_name)) {
+    } else if (/^(?:search_web|read_url_content|invoke_subagent|swarm|run_workflow|browser_.*)$/i.test(payload.tool_name)) {
       const kind = String((payload.tool_input && (payload.tool_input.TypeName || payload.tool_input.type_name)) || '').toLowerCase();
       if (payload.tool_name !== 'invoke_subagent' || kind !== 'research') {
         delete tFail.s.activeFailLock;
+        delete tFail.s.activeFailStem;
         tFail.save(tFail.s);
       }
     } else if (payload.tool_name === 'Bash' && tFail.s.activeFailLock) {
-      delete tFail.s.activeFailLock;
-      tFail.save(tFail.s);
+      const cmdRaw = String((payload.tool_input && payload.tool_input.command) || '').trim().toLowerCase();
+      const isHelpOrProbe = /\s--help\b|\s-h\b|\s--version\b|^echo\b|^git\s+status\b|^pwd\b|^ls\b/.test(cmdRaw);
+      const stem = tFail.s.activeFailStem || '';
+      if (!isHelpOrProbe && (!stem || cmdRaw.includes(stem))) {
+        delete tFail.s.activeFailLock;
+        delete tFail.s.activeFailStem;
+        tFail.save(tFail.s);
+      }
     }
   }
 
@@ -1237,28 +1464,33 @@ async function sessionStart(cfg, input) {
   payload.source = input.source || 'startup';
   const t = payload.session_id ? turnState(payload.session_id) : null;
   const shownIds = (t && Array.isArray(t.s.shownMemoryIds)) ? t.s.shownMemoryIds : [];
+  const seenGhost = (t && Array.isArray(t.s.seenGhost)) ? t.s.seenGhost : [];
 
   // Serialize vestige-mcp RPCs and vestige capsule so short-lived processes never
-  // contend on `.serve.lock` / `.serve.endpoint` on fast Linux or Windows runners.
+  // contend on `.serve.lock` / `.serve.endpoint`. Skip empty-prompt memoryContext('session') RPC.
   const turnoverPromise = turnoverSessionStartAsync(cfg, payload);
   const intentions = await intentionsStartContext(cfg, 550);
   const rfxOut = await reflexRun(cfg, payload, 'SessionStart');
-  const mem = await memoryContext(cfg, payload, 'session', 1200, shownIds);
   const capsule = await capsuleRunAsync(cfg, payload.source, payload.cwd);
   await turnoverPromise;
-  const rfx = compactContext(extractContext(rfxOut), null, 600, shownIds);
+  const rfx = compactContext(extractContext(rfxOut), seenGhost, 600, shownIds);
 
-  const text = compactContext([intentions, capsule, rfx, mem].filter(Boolean).join('\n\n'), null, 2500);
+  // Do NOT pass `shownIds` when compacting the truncated SessionStart capsule so 70-char pinned
+  // previews never suppress full unbroken (>200 char) invariants from recalling on Turn 1.
+  const text = compactContext([intentions, capsule, rfx].filter(Boolean).join('\n\n'), seenGhost, 2500, null);
   if (t) {
     if (intentions) {
       t.s.intentionsShown = true;
       t.s.hasActiveIntention = true;
     }
-    t.s.sessionBooted = true;
+    if (rfxOut && !rfxOut._reflexFailed) {
+      t.s.sessionBooted = true;
+    }
     t.s.shownMemoryIds = shownIds;
+    t.s.seenGhost = seenGhost;
     t.save(t.s);
   }
-  log(cfg, { capsuleChars: capsule.length, intentionsChars: intentions.length, memChars: mem.length, reflexChars: rfx.length });
+  log(cfg, { capsuleChars: capsule.length, intentionsChars: intentions.length, reflexChars: rfx.length });
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 
@@ -1270,7 +1502,8 @@ async function preInvocation(cfg, input) {
   t.s.shownMemoryIds = Array.isArray(t.s.shownMemoryIds) ? t.s.shownMemoryIds : [];
   const prompt = payload.prompt || '';
   const promptKey = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16);
-  const isMidTurn = t.s.promptKey === promptKey && (input.invocationNum === undefined || Number(input.invocationNum) > 1);
+  const isNewTurn = t.s.promptKey !== promptKey || Number(input.invocationNum) === 1 || t.s.turnCompleted === true;
+  const isMidTurn = !isNewTurn;
   const parts = [];
 
   // Trajectory compaction detection: step count drop or transcript size shrink re-hydrates dropped decisions.
@@ -1295,9 +1528,11 @@ async function preInvocation(cfg, input) {
     if (recovered) parts.push(recovered);
   }
 
-  if (t.s.promptKey !== promptKey) {
+  if (isNewTurn) {
     // Capture automatic imperative mission contracts in native Rust (<5ms, zero Python).
-    nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
+    const missionNote = nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
+    const missionCtx = extractContext(missionNote);
+    if (missionCtx) parts.push(missionCtx);
     // Serialize reflex ahead of memory context so they never contend on the Strata store lock.
     const rfxOut = await reflexRun(cfg, payload, 'UserPromptSubmit');
     const mem = shouldRecallForPrompt(prompt)
@@ -1313,14 +1548,19 @@ async function preInvocation(cfg, input) {
     if (rfx) parts.push(rfx);
     if (mem) parts.push(mem);
     t.s.promptKey = promptKey;
+    t.s.turnCompleted = false;
     t.s.rememberedThisTurn = false;
     t.s.unanchoredSourceEdits = false;
     t.s.causalCheckedThisTurn = false;
     t.s.blindReadsThisTurn = 0;
+    t.s.stopBlockCount = 0;
+    t.s.recentInjectHashes = [];
     t.s.batchSettledStep = -1;
+    t.s.lastBatchAt = 0;
   } else {
     const stepKey = input.initialNumSteps ?? null;
-    if (stepKey !== null && t.s.batchSettledStep === stepKey) {
+    const recentlySettled = typeof t.s.lastBatchAt === 'number' && (Date.now() - t.s.lastBatchAt) < 3000;
+    if ((stepKey !== null && t.s.batchSettledStep === stepKey) || recentlySettled) {
       t.s.batchSettledStep = -1;
     } else {
       const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
@@ -1359,6 +1599,7 @@ async function postInvocation(cfg, input) {
   const ctx = extractContext(rfxOut);
   const t = turnState(payload.session_id);
   t.s.batchSettledStep = input.initialNumSteps ?? -1;
+  t.s.lastBatchAt = Date.now();
   t.save(t.s);
   if (rfxOut && rfxOut.continue === false) {
     const reason = String(rfxOut.stopReason || rfxOut.reason || 'Vestige Reflex halted the agentic loop.');
@@ -1380,17 +1621,22 @@ async function postInvocation(cfg, input) {
 
 async function stop(cfg, input) {
   const payload = toClaudePayload(input, 'Stop');
-  await memoryContext(cfg, payload, 'turn');
-  // autoSaveAtStop prose scraping and synthetic remember settlement are permanently removed:
-  // Organ 4 (Closed Learning Loop) requires genuine anchored remember(...) receipts.
+  const t = payload.session_id ? turnState(payload.session_id) : null;
 
+  // Run enforcement FIRST (MissionContract -> Reflex Stop) so Stop gates never starve behind memory turn flush.
   const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
   const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
 
-  const rfxOut = await reflexRun(cfg, payload, 'Stop');
-  const blockReason = missionBlock || (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
+  let rfxBlock = '';
+  if (!missionBlock) {
+    const rfxOut = await reflexRun(cfg, payload, 'Stop');
+    rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
+    if (!rfxBlock && rfxOut && rfxOut._reflexFailed && t && t.s.unanchoredSourceEdits) {
+      rfxBlock = 'Vestige Stop Gate [FAIL-CLOSED]: Source files were edited this turn without a verified remember(...) receipt (and Reflex timed out). Call remember(action="save", ...) before stopping.';
+    }
+  }
+  const blockReason = missionBlock || rfxBlock;
 
-  const t = payload.session_id ? turnState(payload.session_id) : null;
   const maxBlocks = 3;
   let blockCount = 0;
   if (t && t.s.promptKey) {
@@ -1398,11 +1644,8 @@ async function stop(cfg, input) {
       blockCount = Number(t.s.stopBlockCount || 0);
     }
   }
-  if (
-    blockReason &&
-    input.terminationReason === 'NO_TOOL_CALL' &&
-    blockCount < maxBlocks
-  ) {
+  const allowStopBlock = !input.terminationReason || input.terminationReason === 'NO_TOOL_CALL';
+  if (blockReason && allowStopBlock && blockCount < maxBlocks) {
     if (t && t.s.promptKey) {
       t.s.stopBlockedPromptKey = t.s.promptKey;
       t.s.stopBlockCount = blockCount + 1;
@@ -1410,6 +1653,13 @@ async function stop(cfg, input) {
     }
     return { decision: 'continue', reason: blockReason };
   }
+  // Mark turn completed so repeated identical prompts ("continue") always trigger a fresh turn.
+  if (t) {
+    t.s.turnCompleted = true;
+    t.save(t.s);
+  }
+  // Only flush pending memory/backfill queue once Stop is allowed (within remaining time budget).
+  await memoryContext(cfg, payload, 'turn');
   return {};
 }
 

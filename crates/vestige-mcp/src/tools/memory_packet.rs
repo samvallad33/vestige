@@ -84,6 +84,48 @@ fn truncate_turn_text(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+fn is_prefilter_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "have" | "has" | "had"
+            | "are" | "was" | "were" | "will" | "would" | "could" | "should" | "can" | "cant"
+            | "not" | "but" | "you" | "your" | "youre" | "our" | "their" | "them" | "they"
+            | "she" | "him" | "his" | "her" | "its" | "about" | "into" | "onto" | "over"
+            | "under" | "what" | "whats" | "when" | "where" | "which" | "while" | "who"
+            | "why" | "how" | "hows" | "just" | "like" | "then" | "than" | "there" | "here"
+            | "been" | "being" | "did" | "didnt" | "does" | "doesnt" | "dont" | "doing"
+            | "done" | "also" | "very" | "much" | "more" | "most" | "some" | "many" | "any"
+            | "all" | "every" | "still" | "again" | "already" | "really" | "actually"
+            | "literally" | "today" | "yesterday" | "tomorrow" | "morning" | "night" | "bro"
+            | "dude" | "damn" | "fuck" | "fucking" | "wtf" | "hello" | "hey" | "thanks"
+            | "please" | "okay" | "yeah" | "yep" | "nope" | "worked" | "going" | "let"
+            | "else" | "look" | "know" | "think" | "thought" | "tell" | "make" | "made"
+    )
+}
+
+fn is_bogus_person_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "this" | "that" | "these" | "those" | "what" | "which" | "who" | "where" | "when"
+            | "why" | "how" | "here" | "there" | "it" | "its" | "they" | "them" | "we"
+            | "us" | "you" | "your" | "our" | "he" | "she" | "him" | "her" | "someone"
+            | "everyone" | "anyone" | "nobody" | "nothing" | "something" | "everything"
+            | "error" | "agent" | "user" | "system" | "memory" | "reflex" | "hook" | "hooks"
+            | "plugin" | "bridge" | "server" | "client" | "windows" | "linux" | "macos"
+            | "rust" | "node" | "python" | "claude" | "cursor" | "antigravity" | "vestige"
+            | "strata" | "benchmark" | "cache" | "lock" | "pipe" | "socket" | "branch"
+            | "commit" | "merge" | "deploy" | "test" | "tests" | "build" | "check"
+    )
+}
+
+fn is_auto_hook_prose(node: &KnowledgeNode) -> bool {
+    node.tags.iter().any(|t| t == "auto-hook")
+        && !node
+            .tags
+            .iter()
+            .any(|t| t == "pinned" || t == "owner-directive")
+}
+
 fn tokenize_for_prefilter(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -93,14 +135,14 @@ fn tokenize_for_prefilter(text: &str) -> Vec<String> {
                 cur.push(lc);
             }
         } else if !cur.is_empty() {
-            if cur.len() >= 2 {
+            if cur.len() >= 2 && !is_prefilter_stopword(&cur) {
                 out.push(std::mem::take(&mut cur));
             } else {
                 cur.clear();
             }
         }
     }
-    if cur.len() >= 2 {
+    if cur.len() >= 2 && !is_prefilter_stopword(&cur) {
         out.push(cur);
     }
     out
@@ -190,7 +232,11 @@ fn select_prefilter_candidates(
     let mut chosen: Vec<usize> = Vec::with_capacity(PREFILTER_CANDIDATE_CAP);
     let mut seen: HashSet<usize> = HashSet::with_capacity(PREFILTER_CANDIDATE_CAP * 2);
     let mut push = |idx: usize| -> bool {
-        if idx < n && chosen.len() < PREFILTER_CANDIDATE_CAP && seen.insert(idx) {
+        if idx < n
+            && !is_auto_hook_prose(&snapshot.nodes[idx])
+            && chosen.len() < PREFILTER_CANDIDATE_CAP
+            && seen.insert(idx)
+        {
             chosen.push(idx);
         }
         chosen.len() >= PREFILTER_CANDIDATE_CAP
@@ -359,6 +405,11 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
             standing_idx.push(idx);
         }
         for tag in &node.tags {
+            if let Some(name) = tag.strip_prefix("person:")
+                && (name.is_empty() || is_bogus_person_name(&name.to_lowercase()))
+            {
+                continue;
+            }
             if IDENTITY_PREFIXES.iter().any(|p| tag.starts_with(p)) {
                 nodes_by_entity.entry(tag.clone()).or_default().push(idx);
                 by_identity_tag.entry(tag.clone()).or_default().push(idx);
@@ -387,6 +438,7 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                 }
                 if let Some(name) = tag.strip_prefix("person:")
                     && !name.is_empty()
+                    && !is_bogus_person_name(&name.to_lowercase())
                     && person_seen.insert(tag.clone())
                 {
                     person_tags.push(PrecomputedPersonTag {
@@ -684,9 +736,6 @@ fn joins_index(node: &KnowledgeNode, hits: &BTreeSet<String>, has_day_hits: bool
     tag_hit || (has_day_hits && content_matches_day_hit(&node.content, hits))
 }
 
-/// Index-joined memories reserved ahead of lexical hits (salience-pro MAX_FILED_CANDIDATES).
-const MAX_RESERVED: usize = 4;
-
 /// Index tags a prompt meets exactly: `avoid:<thing>`, `day:YYYY-MM-DD`,
 /// `date:YYYY-MM-DD` / `date:YYYY/MM/DD`, `yearly:MM-DD`, and relative date
 /// windows anchored to the prompt's date (or today). Deterministic; no model
@@ -961,28 +1010,60 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         "rerank_latency_us": rerank_latency_us,
         "rerank_used_reasoning": rerank_used_reasoning,
     });
+    // Only promote standing rules that have positive lexical overlap with the prompt
+    // (prevents temporal words like "yesterday" from firing every unrelated owner directive).
+    let q_content_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
+    let has_topic_terms = !q_content_terms.is_empty();
+    let node_has_lexical_overlap = |node: &KnowledgeNode| -> bool {
+        if q_content_terms.is_empty() {
+            return false;
+        }
+        tokenize_for_prefilter(&node.content)
+            .into_iter()
+            .any(|w| w.len() >= 3 && q_content_terms.contains(&w))
+            || node.tags.iter().any(|tg| {
+                tokenize_for_prefilter(tg)
+                    .into_iter()
+                    .any(|w| w.len() >= 3 && q_content_terms.contains(&w))
+            })
+    };
     let standing_rule_indexes: HashSet<usize> = rank_res
         .standing_rules
         .iter()
         .filter_map(|item| pos_by_id.get(item.id.as_str()).copied())
-        .filter(|&idx| is_valid_now(&nodes[idx]))
+        .filter(|&idx| {
+            is_valid_now(&nodes[idx])
+                && !is_auto_hook_prose(&nodes[idx])
+                && (entities.iter().any(|e| nodes[idx].tags.contains(e))
+                    || node_has_lexical_overlap(&nodes[idx]))
+        })
         .collect();
     let mut hits: Vec<lexical::LexicalHit> = Vec::new();
     let mut seen_idx: HashSet<usize> = HashSet::new();
-    for (id, score) in rank_res
-        .standing_rules
+    for (id, score) in ranked_turns
         .iter()
-        .map(|item| (item.id.as_str(), f64::from(item.score)))
-        .chain(ranked_turns.iter().map(|(id, score)| (id.as_str(), *score)))
+        .map(|(id, score)| (id.as_str(), *score))
+        .chain(
+            rank_res
+                .standing_rules
+                .iter()
+                .map(|item| (item.id.as_str(), f64::from(item.score))),
+        )
     {
         let Some(&index) = pos_by_id.get(id) else {
             continue;
         };
-        if !is_valid_now(&nodes[index]) || !seen_idx.insert(index) {
+        if !is_valid_now(&nodes[index])
+            || is_auto_hook_prose(&nodes[index])
+            || !seen_idx.insert(index)
+        {
             continue;
         }
+        let is_standing = standing_rule_indexes.contains(&index);
         let score_micro = (score * 1_000_000.0).round() as i64;
-        if score_micro > 0 || standing_rule_indexes.contains(&index) {
+        if (score_micro > 0 && (!has_topic_terms || node_has_lexical_overlap(&nodes[index]) || !entities.is_empty()))
+            || is_standing
+        {
             hits.push(lexical::LexicalHit {
                 index,
                 score_micro: score_micro.max(1),
@@ -1012,6 +1093,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             for &index in idxs {
                 if seen_out.insert(index)
                     && is_valid_now(&nodes[index])
+                    && !is_auto_hook_prose(&nodes[index])
                     && lexical::allows_person(&nodes[index], &named)
                 {
                     indexes.push(index);
@@ -1019,34 +1101,42 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             }
         }
     }
-    // Date/avoid/facts-of index-joined memories.
+    // Date/avoid/facts-of index-joined memories: when the prompt also specifies a concrete topic
+    // (e.g. "we worked on this yesterday... hook system"), require topic overlap for pure day hits
+    // so unrelated memories mentioning yesterday's date in prose never hijack recall.
+    let non_day_index_hits: BTreeSet<String> = index_hits
+        .iter()
+        .filter(|t| !t.starts_with("day:") && !t.starts_with("date:"))
+        .cloned()
+        .collect();
     if !index_hits.is_empty() {
         for (index, node) in nodes.iter().enumerate() {
             if !seen_out.contains(&index)
                 && is_valid_now(node)
-                && joins_index(node, &index_hits, has_day_hits)
+                && !is_auto_hook_prose(node)
                 && lexical::allows_person(node, &named)
             {
-                seen_out.insert(index);
-                indexes.push(index);
+                let strong_index = !non_day_index_hits.is_empty()
+                    && joins_index(node, &non_day_index_hits, false);
+                let day_index = has_day_hits
+                    && joins_index(node, &index_hits, true)
+                    && (!has_topic_terms || node_has_lexical_overlap(node));
+                if strong_index || day_index {
+                    seen_out.insert(index);
+                    indexes.push(index);
+                }
             }
         }
     }
     let top_score = hits.iter().map(|hit| hit.score_micro).max().unwrap_or(0);
     let on_target = |index: &usize| {
         let node = &nodes[*index];
-        joins_index(node, &index_hits, has_day_hits)
+        (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
             || node.tags.iter().any(|tag| entities.contains(tag))
             || (top_score > 0 && score_of(&node.id) * 2 >= top_score)
     };
     let raised = |index: &usize| tie(&nodes[*index]) > 0 && on_target(index);
     let lowered = |index: &usize| tie(&nodes[*index]) < 0;
-    let mut reserved: HashSet<usize> = HashSet::new();
-    let mut joined: Vec<usize> = indexes
-        .iter()
-        .copied()
-        .filter(|index| joins_index(&nodes[*index], &index_hits, has_day_hits))
-        .collect();
     let guarded = |index: &usize| {
         nodes[*index].tags.iter().any(|tag| {
             ["allergy:", "health:", "condition:", "medication:", "avoid:"]
@@ -1054,33 +1144,32 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 .any(|prefix| tag.starts_with(prefix))
         })
     };
-    joined.sort_by(|a, b| {
-        guarded(b)
-            .cmp(&guarded(a))
-            .then_with(|| compare(&nodes[*a], &nodes[*b], scores))
-    });
+    let exact_entity_or_guarded = |index: &usize| -> bool {
+        let node = &nodes[*index];
+        guarded(index)
+            || (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
+            || node.tags.iter().any(|tag| entities.contains(tag))
+    };
     let ws_tokens: Vec<String> = {
         let mut toks = Vec::new();
-        if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
-            for seg in cwd
-                .replace('\\', "/")
-                .split('/')
-                .rev()
-                .take(2)
+        if let Some(cwd) = args.get("cwd").and_then(Value::as_str)
+            && let Some(leaf) = cwd.replace('\\', "/").split('/').rfind(|s| !s.is_empty())
+        {
+            let low = leaf.trim().to_ascii_lowercase();
+            if low.len() >= 3
+                && !matches!(
+                    low.as_str(),
+                    "users" | "home" | "worktrees" | "documents" | "vestige" | "projects" | "repos" | "src"
+                )
+                && !toks.contains(&low)
             {
-                let low = seg.trim().to_ascii_lowercase();
-                if low.len() >= 3
-                    && !matches!(low.as_str(), "users" | "home" | "worktrees" | "documents")
-                    && !toks.contains(&low)
-                {
-                    toks.push(low);
-                }
+                toks.push(low);
             }
         }
         for raw in prompt.split_whitespace() {
             if let Some(repo) = raw.strip_prefix("repo:") {
                 let low = repo.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_ascii_lowercase();
-                if low.len() >= 3 && !toks.contains(&low) {
+                if low.len() >= 3 && low != "vestige" && !toks.contains(&low) {
                     toks.push(low);
                 }
             }
@@ -1095,26 +1184,19 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         node.tags.iter().any(|t| {
             let tl = t.to_ascii_lowercase();
             ws_tokens.iter().any(|w| tl.contains(w))
-        }) || {
-            let cl = node.content.to_ascii_lowercase();
-            ws_tokens.iter().any(|w| cl.contains(w))
-        }
+        })
     };
-    let is_auto_prose = |index: &usize| -> bool {
-        let tags = &nodes[*index].tags;
-        tags.iter().any(|t| t == "auto-hook")
-            && !tags.iter().any(|t| t == "pinned" || t == "owner-directive")
-    };
-    reserved.extend(joined.into_iter().take(MAX_RESERVED));
-    reserved.extend(standing_rule_indexes.iter().copied());
+    // Relevance-first ranking: exact entity/guarded hits first, then actual retrieval score
+    // (`score_of`) PRIMARY, using RSB `raised`, `workspace_match`, and `lowered` ONLY to break ties
+    // or refine among genuinely relevant candidates (never letting score_of == 0 hijack top slots!).
     indexes.sort_by(|a, b| {
-        is_auto_prose(a)
-            .cmp(&is_auto_prose(b))
+        exact_entity_or_guarded(b)
+            .cmp(&exact_entity_or_guarded(a))
+            .then_with(|| (score_of(&nodes[*b].id) > 0).cmp(&(score_of(&nodes[*a].id) > 0)))
+            .then_with(|| score_of(&nodes[*b].id).cmp(&score_of(&nodes[*a].id)))
             .then_with(|| raised(b).cmp(&raised(a)))
-            .then_with(|| reserved.contains(b).cmp(&reserved.contains(a)))
             .then_with(|| workspace_match(b).cmp(&workspace_match(a)))
             .then_with(|| lowered(a).cmp(&lowered(b)))
-            .then_with(|| score_of(&nodes[*b].id).cmp(&score_of(&nodes[*a].id)))
             .then_with(|| compare(&nodes[*a], &nodes[*b], scores))
     });
     let packed_hits: Vec<lexical::LexicalHit> = indexes
@@ -1168,6 +1250,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 "new_score": receipt["new_score"],
                 "old_stability_q": receipt["old_stability_q"],
                 "new_stability_q": receipt["new_stability_q"],
+                "timestamp_ms": receipt["timestamp_ms"],
             })
         })
         .collect();

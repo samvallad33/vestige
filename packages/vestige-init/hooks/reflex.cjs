@@ -19,8 +19,8 @@ const VESTIGE_LEAVES = new Set([
 const VALID_TOOL_KEYS = {
   session: new Set(['action', 'params', 'cwd', 'repo_tag', 'view', 'tool', 'intention', 'id', 'format', 'path', 'write', 'confirm', 'min_retention', 'max_items', 'scope', 'tags', 'memory_hook', 'source']),
   remember: new Set(['action', 'params', 'content', 'source', 'outputProfile', 'items', 'node_type', 'nodeType', 'tags', 'repo_path', 'files', 'allow_secrets', 'scope', 'entities', 'links', 'attributes', 'provenance', 'intent_id', 'valid_from', 'valid_until', 'supersedes']),
-  recall: new Set(['handle', 'query', 'scope', 'limit', 'offset', 'detail_level', 'valid_at', 'include_suppressed', 'include_retired', 'min_retention', 'node_type', 'sort']),
-  causal_walk: new Set(['action', 'from_handle', 'start_points', 'scope', 'direction', 'max_hops', 'scan_limit', 'commit', 'repoPath', 'include_evidence', 'valid_at', 'provenance']),
+  recall: new Set(['handle', 'id', 'query', 'scope', 'limit', 'offset', 'detail_level', 'valid_at', 'include_suppressed', 'include_retired', 'include_superseded', 'includeCrossScope', 'min_retention', 'abstain_floor', 'node_type', 'sort', 'mode']),
+  causal_walk: new Set(['action', 'from_handle', 'start_points', 'targets', 'files', 'file', 'scope', 'direction', 'max_hops', 'scan_limit', 'commit', 'repoPath', 'include_evidence', 'valid_at', 'provenance', 'promote', 'proposed_diff', 'oracle_cmd', 'expected_id']),
   curate: new Set(['action', 'params', 'scope', 'id', 'memoryId', 'source_id', 'target_id', 'link_type', 'content', 'reason', 'role', 'identity_a', 'identity_b', 'confirm', 'note']),
   precedent: new Set(['query', 'receipt_id', 'since', 'cwd', 'source', 'session', 'rule', 'decision', 'limit', 'repository', 'agent', 'scope', 'commit', 'failure_id', 'out', 'params', 'remove_edge', 'repoPath', 'scan_limit', 'withheld_slots']),
 };
@@ -45,22 +45,41 @@ function vestigeLeaf(toolName) {
   return VESTIGE_LEAVES.has(low) ? low : null;
 }
 
+function coachRulesPath(configFile) {
+  if (process.env.PLUGIN_DATA) {
+    return path.join(process.env.PLUGIN_DATA, 'coach-rules.json');
+  }
+  return path.join(path.dirname(configFile), 'coach-rules.json');
+}
+
+function isValidLearnedRule(rule) {
+  if (!rule || !rule.leaf || !rule.badKey || !rule.goodKey || rule.badKey === rule.goodKey) return false;
+  const validKeys = VALID_TOOL_KEYS[rule.leaf];
+  if (!validKeys) return false;
+  // Never learn a rule that renames a valid key OR maps to an invalid/unrelated key (e.g. `action`).
+  if (validKeys.has(rule.badKey)) return false;
+  if (!validKeys.has(rule.goodKey)) return false;
+  if (rule.goodKey === 'action' && !/^(?:op|cmd|mode|verb)$/i.test(rule.badKey)) return false;
+  return true;
+}
+
 function loadLearnedCoachRules(configFile) {
   if (!configFile) return [];
   try {
-    const p = path.join(path.dirname(configFile), 'coach-rules.json');
+    const p = coachRulesPath(configFile);
     if (!fs.existsSync(p)) return [];
     const data = JSON.parse(fs.readFileSync(p, 'utf8'));
-    return Array.isArray(data.rules) ? data.rules : [];
+    return Array.isArray(data.rules) ? data.rules.filter(isValidLearnedRule) : [];
   } catch {
     return [];
   }
 }
 
 function saveLearnedCoachRule(configFile, rule) {
-  if (!configFile || !rule) return null;
+  if (!configFile || !isValidLearnedRule(rule)) return null;
   try {
-    const p = path.join(path.dirname(configFile), 'coach-rules.json');
+    const p = coachRulesPath(configFile);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
     const existing = loadLearnedCoachRules(configFile);
     if (existing.some(r => r.leaf === rule.leaf && r.badKey === rule.badKey && r.goodKey === rule.goodKey)) {
       return existing.find(r => r.leaf === rule.leaf && r.badKey === rule.badKey && r.goodKey === rule.goodKey);
@@ -328,10 +347,18 @@ function argumentsFor(client, event, input) {
   const pick = (...keys) => { for (const k of keys) if (typeof input[k] === 'string' && input[k]) return input[k]; return ''; };
   const toolInput = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {};
   const response = input.tool_response && typeof input.tool_response === 'object' ? input.tool_response : {};
-  const exitCode = typeof response.exit_code === 'number'
-    ? response.exit_code
-    : (typeof response.status === 'number' ? response.status : (response.error || response.stderr ? 1 : 0));
-  
+  const hasExplicitErr = Boolean(
+    response.isError === true ||
+    (typeof response.error === 'string' && response.error.trim()) ||
+    (response.error && typeof response.error === 'object') ||
+    (typeof input.error === 'string' && input.error.trim())
+  );
+  const exitCode = hasExplicitErr
+    ? 1
+    : (typeof response.exit_code === 'number'
+      ? response.exit_code
+      : (typeof response.status === 'number' ? response.status : (response.stderr ? 1 : 0)));
+
   let canonEvent = canonical(client, event);
   if (canonEvent === 'PostToolUse' && exitCode !== 0) {
     canonEvent = 'PostToolUseFailure';
@@ -346,7 +373,9 @@ function argumentsFor(client, event, input) {
     agent: pick('agent_id', 'agentId'),
     command: typeof toolInput.command === 'string' ? toolInput.command : pick('command'),
     source: pick('source'),
-    error: pick('error', 'error_message') || (typeof response.stderr === 'string' ? response.stderr : ''),
+    error: pick('error', 'error_message')
+      || (typeof response.error === 'string' ? response.error : '')
+      || (typeof response.stderr === 'string' ? response.stderr : ''),
     interrupt: input.is_interrupt === true ? 'true' : '',
     file: typeof toolInput.file_path === 'string'
       ? toolInput.file_path
@@ -358,11 +387,19 @@ function argumentsFor(client, event, input) {
             ? toolInput.TargetFile
             : (typeof toolInput.Path === 'string'
               ? toolInput.Path
-              : (typeof toolInput.notebook_path === 'string'
-                ? toolInput.notebook_path
-                : (Array.isArray(toolInput.edits) && toolInput.edits[0] && typeof toolInput.edits[0].file_path === 'string'
-                  ? toolInput.edits[0].file_path
-                  : '')))))),
+              : (typeof toolInput.File === 'string'
+                ? toolInput.File
+                : (typeof toolInput.SearchPath === 'string'
+                  ? toolInput.SearchPath
+                  : (typeof toolInput.SearchDirectory === 'string'
+                    ? toolInput.SearchDirectory
+                    : (typeof toolInput.DirectoryPath === 'string'
+                      ? toolInput.DirectoryPath
+                      : (typeof toolInput.notebook_path === 'string'
+                        ? toolInput.notebook_path
+                        : (Array.isArray(toolInput.edits) && toolInput.edits[0] && typeof toolInput.edits[0].file_path === 'string'
+                          ? toolInput.edits[0].file_path
+                          : '')))))))))),
     cwd: pick('cwd'),
     summary: pick('compact_summary'),
     trigger: pick('trigger'),
@@ -371,6 +408,11 @@ function argumentsFor(client, event, input) {
     interrupted: response.interrupted === true ? 'true' : '',
     background: toolInput.run_in_background === true ? 'true' : '',
     exit_code: exitCode,
+    from_model: pick('from_model', 'fromModel'),
+    to_model: pick('to_model', 'toModel'),
+    worktree_path: pick('worktree_path', 'worktreePath'),
+    ...(Array.isArray(input.tool_calls) ? { tool_calls: input.tool_calls } : {}),
+    ...(Array.isArray(input.open_intentions) ? { open_intentions: input.open_intentions } : {}),
     // Enforcement inputs. The prompt and final message are read for literal
     // directive phrases and exact handles; Reflex never copies them into the ledger.
     prompt: pick('prompt', 'user_prompt'),
@@ -386,13 +428,17 @@ function argumentsFor(client, event, input) {
 function hostOutput(client, event, context, decision = {}) {
   const canon = canonical(client, event);
   const reason = typeof decision.reason === 'string' ? decision.reason : '';
-  const stopBlock = decision.decision === 'block' && reason && (canon === 'Stop' || canon === 'SubagentStop');
+  const blockAllowed = canon === 'Stop' || canon === 'SubagentStop' || canon === 'PostToolBatch';
+  const stopBlock = decision.decision === 'block' && reason && blockAllowed;
+  const haltLoop = decision.continue === false;
+  const stopReason = typeof decision.stopReason === 'string' ? decision.stopReason : reason;
   const deny = decision.permissionDecision === 'deny' && canon === 'PreToolUse';
   const denyReason = typeof decision.permissionDecisionReason === 'string' ? decision.permissionDecisionReason : 'Vestige ledger denied this call.';
   const updated = !deny && canon === 'PreToolUse' && decision.updatedInput && typeof decision.updatedInput === 'object' ? decision.updatedInput : null;
   if (client === 'cursor') {
     const out = context && CURSOR_CONTEXT.has(event) ? { additional_context: context } : {};
     if (stopBlock) out.followup_message = reason;
+    if (haltLoop) Object.assign(out, { continue: false, stopReason });
     if (deny) Object.assign(out, { permission: 'deny', user_message: denyReason, agent_message: denyReason });
     if (updated) Object.assign(out, { permission: 'allow', updated_input: updated });
     return out;
@@ -400,6 +446,7 @@ function hostOutput(client, event, context, decision = {}) {
   if (client === 'gemini') {
     const out = context ? { hookSpecificOutput: { hookEventName: event, additionalContext: context } } : {};
     if (stopBlock) Object.assign(out, { decision: 'block', reason });
+    if (haltLoop) Object.assign(out, { continue: false, stopReason });
     if (deny) Object.assign(out, { decision: 'deny', reason: denyReason });
     if (updated) {
       out.hookSpecificOutput = {
@@ -411,6 +458,7 @@ function hostOutput(client, event, context, decision = {}) {
   }
   const out = context ? { hookSpecificOutput: { hookEventName: event, additionalContext: context } } : {};
   if (stopBlock) Object.assign(out, { decision: 'block', reason });
+  if (haltLoop) Object.assign(out, { continue: false, stopReason });
   if (deny) out.hookSpecificOutput = { ...(out.hookSpecificOutput || { hookEventName: event }), permissionDecision: 'deny', permissionDecisionReason: denyReason };
   if (updated) {
     out.hookSpecificOutput = {
@@ -424,7 +472,7 @@ function hostOutput(client, event, context, decision = {}) {
   return out;
 }
 
-async function run({ client, configFile, eventFlag, input, deadlineMs = 450 }) {
+async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) {
   let transport;
   try {
     const config = configFile && fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {};

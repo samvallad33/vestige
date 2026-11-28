@@ -507,8 +507,42 @@ pub(crate) fn recorded_backward_walk(
         .clamp(10, 5000) as usize;
 
     let mut rows = start_rows(&args);
-    let starts = classify_starts(storage, scope, &mut rows)?;
+    let mut starts = classify_starts(storage, scope, &mut rows)?;
     let git = resolve_git_frames(storage, scope, &starts, &mut rows)?;
+    // If `stack_frame` or `failing_test` named a repo-relative path that has no `ingest_repo`
+    // file-anchor edge yet, fall back to exact `file:<norm>` memory tags recorded by `remember(files=[...])`.
+    for row in rows.iter_mut() {
+        if row.status != "unresolved" {
+            continue;
+        }
+        let Some(loc) = row.locator.as_ref() else {
+            continue;
+        };
+        let norm = normalize_path(&loc.path);
+        if norm.is_empty() || (!norm.contains('/') && !norm.contains('.')) {
+            continue;
+        }
+        let ids = storage.resolve_handle(&format!("file:{norm}")).ids;
+        let mut found: Vec<vestige_core::KnowledgeNode> = ids
+            .iter()
+            .filter_map(|id| storage.get_node(id).ok().flatten())
+            .map(|node| {
+                duplicate_echo_original(&node)
+                    .and_then(|orig| storage.get_node(&orig).ok().flatten())
+                    .unwrap_or(node)
+            })
+            .filter(|node| in_scope(storage.as_ref(), &node.id, scope).unwrap_or(false))
+            .collect();
+        found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        if let Some(node) = found.first() {
+            if !starts.contains(&node.id) {
+                starts.push(node.id.clone());
+            }
+            row.node_id = Some(node.id.clone());
+            row.status = "walked";
+            row.reason = None;
+        }
+    }
     let walked_starts = if starts.is_empty() {
         git.anchors.clone()
     } else {

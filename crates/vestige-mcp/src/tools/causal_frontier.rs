@@ -1724,11 +1724,21 @@ pub fn pre_edit_fence_summary(
     let repo_root = PathBuf::from(repo_root_str.trim());
     let file_path = Path::new(file);
     let rel = if file_path.is_absolute() {
-        file_path
-            .strip_prefix(&repo_root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| file.replace('\\', "/"))
+        let fp_norm = file.replace('\\', "/");
+        let rr_norm = repo_root_str.trim().replace('\\', "/");
+        let rr_prefix = rr_norm.trim_end_matches('/');
+        if fp_norm.len() > rr_prefix.len()
+            && fp_norm.as_bytes().get(rr_prefix.len()) == Some(&b'/')
+            && fp_norm[..rr_prefix.len()].eq_ignore_ascii_case(rr_prefix)
+        {
+            fp_norm[rr_prefix.len() + 1..].to_string()
+        } else {
+            file_path
+                .strip_prefix(&repo_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or(fp_norm)
+        }
     } else {
         file.trim_start_matches("./").replace('\\', "/")
     };
@@ -1737,7 +1747,7 @@ pub fn pre_edit_fence_summary(
     let blamed = blame_target(&repo_root, &target).unwrap_or_default();
     let mut seed_ids = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for b in blamed.iter().take(8) {
+    for b in blamed.iter().take(24) {
         let short = &b.sha[..b.sha.len().min(7)];
         for handle in [format!("commit:{}", b.sha), format!("commit:{short}")] {
             for id in storage.resolve_handle(&handle).ids {

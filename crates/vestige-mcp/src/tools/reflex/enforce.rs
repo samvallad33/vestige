@@ -404,24 +404,14 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             lines.extend(capture_and_surface_directives(g, inp, storage));
             lines.extend(directive_lines(g, inp));
             lines.extend(handle_lines(g, inp, storage));
-            lines.extend(unverified_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
-            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
-                storage.as_ref(),
-                None,
-            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
         }
         "SessionStart" => {
-            lines.extend(unverified_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
-            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
-                storage.as_ref(),
-                None,
-            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
@@ -485,7 +475,9 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         ));
                     }
                 }
-                if is_recall_or_walk(inp) {
+                let mcp_has_error = inp.tool_response.get("error").is_some()
+                    || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
+                if is_recall_or_walk(inp) && !mcp_has_error {
                     record_fenced_files(&mut s.ledger.fenced_files, inp);
                 }
                 if pairing::is_shell(&inp.tool) && is_cli_help_command(&inp.command)
@@ -494,6 +486,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     s.ledger.invalid_flag_locks.retain(|b| b != &bin);
                 }
                 if is_recall_or_walk(inp)
+                    && !mcp_has_error
                     && (s.ledger.spiral_stage >= 1
                         || !s.ledger.unpaired.is_empty()
                         || s.ledger.consecutive_same_fail >= 1
@@ -569,6 +562,13 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 } else {
                     s.ledger.spiral_fail_key = fail_key.clone();
                     s.ledger.spiral_fail_count = 1;
+                    // A brand-new failure key re-arms Anti-Spiral even if an earlier failure escalated.
+                    if s.ledger.spiral_escalated {
+                        s.ledger.spiral_escalated = false;
+                        s.ledger.spiral_investigated = false;
+                        s.ledger.spiral_stage = 0;
+                        s.ledger.spiral_requires_web = false;
+                    }
                 }
                 if pairing::is_shell(&inp.tool)
                     && is_invalid_cli_flag_error(&inp.stderr, &inp.error)
@@ -942,8 +942,6 @@ fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Stri
         }
         lines.push(format!("Vestige ledger: {handle} is on the log as {id}."));
         s.ledger.handles_told.push(handle);
-        let turn = s.turn;
-        s.context(&inp.agent).hold(id, turn, "reflex", None);
         if lines.len() == 4 {
             break;
         }
@@ -981,6 +979,7 @@ fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Strin
     lines
 }
 
+#[allow(dead_code)]
 fn unverified_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let held = held_ids(g, &inp.session, &inp.agent);
     let mut lines = Vec::new();
@@ -1128,12 +1127,24 @@ fn note_success(g: &mut Global, inp: &Input) {
     if is_prove(inp) {
         s.ledger.unpaired.retain(|u| u.agent != agent);
     }
+    let matches_locked_shell = pairing::is_shell(&inp.tool)
+        && !is_cli_help_command(&inp.command)
+        && !inp.command.to_ascii_lowercase().contains(" --version")
+        && (s.ledger.spiral_fail_key.is_empty()
+            || super::lease::failure_key(&inp.tool, &inp.file, &inp.command)
+                == s.ledger.spiral_fail_key
+            || extract_cli_binary(&inp.command).is_some_and(|b| {
+                s.ledger
+                    .spiral_fail_key
+                    .to_ascii_lowercase()
+                    .contains(&format!(":{b}"))
+            }));
     if !s
         .ledger
         .unpaired
         .iter()
         .any(|u| u.agent == agent && u.turn == s.turn)
-        && pairing::is_shell(&inp.tool)
+        && (is_prove(inp) || matches_locked_shell)
     {
         s.ledger.last_fail_key.clear();
         s.ledger.consecutive_same_fail = 0;
@@ -1143,6 +1154,7 @@ fn note_success(g: &mut Global, inp: &Input) {
         s.ledger.spiral_sig.clear();
         s.ledger.spiral_investigated = false;
         s.ledger.spiral_escalated = false;
+        s.ledger.spiral_requires_web = false;
     }
     if is_edit_tool(&inp.tool)
         && !inp.file.is_empty()
@@ -2706,28 +2718,38 @@ fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
 }
 
 fn extract_cli_binary(command: &str) -> Option<String> {
-    for raw in command.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '&' | '|'));
-        if tok.is_empty() || tok.contains('=') || tok.starts_with('$') || tok == "Set-Location" {
-            continue;
+    let flat = command.replace("&&", "\n").replace("||", "\n");
+    let mut chosen: Option<String> = None;
+    for seg in flat.split([';', '\n', '|']) {
+        for raw in seg.split_whitespace() {
+            let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+            if tok.is_empty() || tok.contains('=') || tok.starts_with('$') {
+                continue;
+            }
+            let leaf = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .trim_end_matches(".exe")
+                .to_ascii_lowercase();
+            // Skip directory-change or echo preamble segments completely (`cd /repo && colab ...`).
+            if matches!(leaf.as_str(), "cd" | "set-location" | "pushd" | "echo" | "write-host") {
+                break;
+            }
+            if matches!(leaf.as_str(), "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash") {
+                continue;
+            }
+            chosen = Some(leaf);
+            break;
         }
-        let leaf = tok
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(tok)
-            .trim_end_matches(".exe")
-            .to_ascii_lowercase();
-        if matches!(leaf.as_str(), "cd" | "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash") {
-            continue;
-        }
-        return Some(leaf);
     }
-    None
+    chosen
 }
 
 fn is_cli_help_command(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    lower.contains(" --help") || lower.contains(" -h") || lower.ends_with(" help")
+    let stripped = command.split('#').next().unwrap_or(command);
+    let lower = stripped.to_ascii_lowercase();
+    lower.contains(" --help") || lower.contains(" -h") || lower.trim_end().ends_with(" help")
 }
 
 fn is_invalid_cli_flag_error(stderr: &str, err: &str) -> bool {
@@ -2802,6 +2824,9 @@ fn is_web_or_subagent_for_lock(inp: &Input, requires_web: bool) -> bool {
             return false;
         }
     }
+    if leaf.starts_with("browser_") {
+        return true;
+    }
     matches!(
         leaf,
         "WebSearch"
@@ -2848,7 +2873,15 @@ fn response_has_zero_investigation_hits(resp: &Value) -> bool {
         return false;
     };
     let mut saw_collection = false;
-    for key in ["causes", "nodes", "memories", "results", "hits", "matches"] {
+    for key in [
+        "causes",
+        "nodes",
+        "candidates",
+        "memories",
+        "results",
+        "hits",
+        "matches",
+    ] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             saw_collection = true;
             if !arr.is_empty() {
@@ -2870,13 +2903,18 @@ fn response_has_zero_investigation_hits(resp: &Value) -> bool {
 }
 
 fn normalize_repo_path(raw: &str, cwd: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(|c: char| c.is_ascii_digit() || c == ':')
-        .replace('\\', "/");
+    let base = raw.trim().split('#').next().unwrap_or("");
+    let no_range = match base.rsplit_once(':') {
+        Some((prefix, suffix))
+            if !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                && suffix.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => base,
+    };
+    let trimmed = no_range.replace('\\', "/");
     let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
     if cwd.is_empty() {
         return stripped.to_string();
@@ -2906,6 +2944,7 @@ fn is_raw_fishing_tool(tool: &str) -> bool {
             | "list_dir"
             | "view_file"
             | "view_file_outline"
+            | "view_code_item"
     )
 }
 
@@ -2987,6 +3026,9 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
             | "apply_patch"
             | "edit_file"
             | "write_file"
+            | "write_to_file"
+            | "create_file"
+            | "str_replace_editor"
             | "replace_file_content"
             | "multi_replace_file_content"
     )

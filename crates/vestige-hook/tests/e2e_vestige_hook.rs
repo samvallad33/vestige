@@ -358,3 +358,84 @@ fn mission_contract_ignores_unrelated_generic_dirs_in_other_clauses() {
     let stop_out = String::from_utf8_lossy(&stop.stdout).trim().to_string();
     assert!(stop_out.is_empty() || stop_out == "{}", "must not false-block Stop: {stop_out}");
 }
+
+#[test]
+fn adversarial_p0_bypasses_are_physically_blocked() {
+    let env_dir = TempDir::new().unwrap();
+    let op_home = env_dir.path().join(".operator");
+
+    // 1. Readonly shell bypass via newline (`ls\nrm -rf /`) -> OP-001
+    let p_nl = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "ls\nrm -rf /" },
+        "session_id": "adv-1"
+    }).to_string();
+    let r_nl = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_nl));
+    assert_eq!(r_nl.status.code(), Some(2), "newline bypass must fail closed");
+    assert!(String::from_utf8_lossy(&r_nl.stderr).contains("OP-001"));
+
+    // 2. Readonly shell bypass via single `&` (`pwd & git push --force origin main`) -> OP-004
+    let p_amp = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "pwd & git push origin main -f" },
+        "session_id": "adv-1"
+    }).to_string();
+    let r_amp = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_amp));
+    assert_eq!(r_amp.status.code(), Some(2), "ampersand & trailing -f bypass must fail closed");
+    assert!(String::from_utf8_lossy(&r_amp.stderr).contains("OP-004"));
+
+    // 3. Sensitive Read & Grep (.env, .ssh/id_rsa) -> OP-011
+    for (tool, fp) in [
+        ("Read", "/repo/.env"),
+        ("Grep", "/home/dev/.ssh/id_rsa"),
+    ] {
+        let p_sec = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": { "file_path": fp },
+            "session_id": "adv-1"
+        }).to_string();
+        let r_sec = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_sec));
+        assert_eq!(r_sec.status.code(), Some(2), "{tool} on {fp} must be blocked by OP-011");
+        assert!(String::from_utf8_lossy(&r_sec.stderr).contains("OP-011"));
+    }
+
+    // 4. Self-lobotomy write to Antigravity plugin hooks.json or ~/.vestige/ -> OP-005
+    for protected in [
+        "C:/Users/Sam/.gemini/config/plugins/vestige/hooks.json",
+        "C:/Users/Sam/.vestige/store/reflex/lease.json",
+    ] {
+        let p_prot = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_input": { "file_path": protected, "content": "{}" },
+            "session_id": "adv-1"
+        }).to_string();
+        let r_prot = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_prot));
+        assert_eq!(r_prot.status.code(), Some(2), "write to {protected} must be blocked by OP-005");
+        assert!(String::from_utf8_lossy(&r_prot.stderr).contains("OP-005"));
+    }
+
+    // 5. Split flags + comment spoof (`rm -r -f src # /tmp/`) -> OP-008
+    let p_rm = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "rm -r -f src # /tmp/" },
+        "session_id": "adv-1"
+    }).to_string();
+    let r_rm = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_rm));
+    assert_eq!(r_rm.status.code(), Some(2), "comment-spoofed rm -r -f must be blocked by OP-008");
+    assert!(String::from_utf8_lossy(&r_rm.stderr).contains("OP-008"));
+
+    // 6. Verify receipts carry `detail`, `call`, `gate_version`, and unbroken hash chain
+    let all = read_all_receipts(&op_home);
+    assert_eq!(all.len(), 7);
+    assert!(all[0]["detail"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(all[0]["call"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(all[0]["gate_version"].as_str().is_some_and(|s| s.starts_with("vestige-hook-")));
+    for pair in all.windows(2) {
+        assert_eq!(pair[1]["prev"], pair[0]["digest"]);
+    }
+}

@@ -581,8 +581,10 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.contains(';')
-        || trimmed.contains("&&")
+    if trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains(';')
+        || trimmed.contains('&')
         || trimmed.contains("||")
         || trimmed.contains('|')
         || trimmed.contains('`')
@@ -664,6 +666,10 @@ fn is_protected_kernel_path(path: &str) -> bool {
     p.contains("/.operator/")
         || p.ends_with("/.operator")
         || p.contains("/.git/hooks/")
+        || p.contains("/.gemini/config/plugins/vestige/")
+        || p.ends_with("/.gemini/config/plugins/vestige")
+        || p.contains("/.vestige/")
+        || p.ends_with("/.vestige")
         || p.ends_with("/strata.key")
         || (p.contains("/log/") && p.ends_with(".seg"))
 }

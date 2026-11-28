@@ -1,5 +1,9 @@
 {
   "name": "vestige",
+  "version": "7.0.0",
+  "description": "Deterministic local memory, causal proof, and fail-closed safety nervous system for Antigravity.",
   "author": "Vestige",
-  "homepage": "https://github.com/samvallad33/vestige"
+  "homepage": "https://github.com/samvallad33/vestige",
+  "repository": "https://github.com/samvallad33/vestige",
+  "logo": "assets/logo.svg"
 }
