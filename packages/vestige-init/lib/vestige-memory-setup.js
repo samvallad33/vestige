@@ -444,12 +444,36 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
     };
     const agyHooksSrc = path.join(__dirname, '..', 'hooks', 'agy-hooks.json');
     const agyBridgeSrc = path.join(__dirname, '..', 'hooks', 'agy-bridge.cjs');
+    const agyPluginAssets = path.join(__dirname, '..', 'hooks', 'agy-plugin');
     if (fs.existsSync(agyHooksSrc) && fs.existsSync(agyBridgeSrc)) {
       const agyPluginJson = path.join(agyRoot, 'plugin.json');
-      if (!fs.existsSync(agyPluginJson)) {
-        setRaw(agyPluginJson, json({ name: 'vestige', author: 'Vestige', homepage: 'https://github.com/samvallad33/vestige' }), 'register Antigravity plugin manifest');
-      }
+      setRaw(agyPluginJson, json({
+        name: 'vestige',
+        description: 'Deterministic local memory, causal proof, and fail-closed safety nervous system for Antigravity.',
+        author: 'Vestige',
+        homepage: 'https://github.com/samvallad33/vestige',
+        repository: 'https://github.com/samvallad33/vestige',
+        logo: 'assets/logo.svg',
+        suggestedPrompts: [
+          'Check Vestige nervous system health and active repo invariants',
+          'Walk the causal history of the latest failing test or commit',
+        ],
+      }), 'register Antigravity plugin manifest');
       setRaw(path.join(agyRoot, 'hooks.json'), fs.readFileSync(agyHooksSrc, 'utf8'), 'install Antigravity 6-event lifecycle hooks');
+      setRaw(path.join(agyRoot, 'mcp_config.json'), json({
+        mcpServers: {
+          vestige: {
+            command: found,
+            args: ['--data-dir', agyDataDir],
+          },
+        },
+      }), 'install Antigravity plugin MCP server config');
+      for (const relAsset of ['rules/AGENTS.md', 'skills/vestige-protocol/SKILL.md', 'assets/logo.svg']) {
+        const assetSrc = path.join(agyPluginAssets, relAsset);
+        if (fs.existsSync(assetSrc)) {
+          setRaw(path.join(agyRoot, relAsset), fs.readFileSync(assetSrc, 'utf8'), `install Antigravity plugin ${relAsset}`);
+        }
+      }
       setRaw(path.join(agyBridge, 'agy-bridge.cjs'), fs.readFileSync(agyBridgeSrc, 'utf8'), 'install Antigravity Reflex/Operator bridge');
       for (const [rel, src] of [
         ['hooks/memory.cjs', '../hooks/memory.cjs'],
@@ -606,8 +630,20 @@ async function inspect(home = os.homedir(), timeout = 2000) {
   for (const relative of ['hooks/memory.cjs','lib/memory-triggers.cjs','config.json','triggers.json']) add(`memory runtime: ${relative}`, fs.existsSync(path.join(home,'.vestige','memory',relative)), 'Rerun init to restore missing runtime files');
   if (fs.existsSync(path.join(home, '.gemini', 'config')) || (manifest?.clients || []).some(c => c.id === 'antigravity')) {
     const agyRoot = path.join(home, '.gemini', 'config', 'plugins', 'vestige');
-    for (const rel of ['hooks.json', 'bridge/agy-bridge.cjs', 'bridge/bridge.json', 'bridge/memory-config.json', 'bridge/hooks/memory.cjs', 'bridge/hooks/reflex.cjs']) {
-      add(`Antigravity plugin: ${rel}`, fs.existsSync(path.join(agyRoot, rel)), 'Rerun npx @vestige/init to install Antigravity hooks');
+    for (const rel of [
+      'plugin.json',
+      'hooks.json',
+      'mcp_config.json',
+      'rules/AGENTS.md',
+      'skills/vestige-protocol/SKILL.md',
+      'assets/logo.svg',
+      'bridge/agy-bridge.cjs',
+      'bridge/bridge.json',
+      'bridge/memory-config.json',
+      'bridge/hooks/memory.cjs',
+      'bridge/hooks/reflex.cjs',
+    ]) {
+      add(`Antigravity plugin: ${rel}`, fs.existsSync(path.join(agyRoot, rel)), 'Rerun npx @vestige/init to install Antigravity plugin bundle');
     }
     try {
       const agyCfg = JSON.parse(fs.readFileSync(path.join(agyRoot, 'bridge', 'bridge.json'), 'utf8'));
@@ -617,7 +653,21 @@ async function inspect(home = os.homedir(), timeout = 2000) {
   }
   if (manifest?.guard) for (const relative of ['guard.cjs','config.json']) add(`protected guard runtime: ${relative}`,fs.existsSync(path.join(home,'.operator','state','vestige-memory',relative)),'Rerun init --guard in your terminal');
   let packet = null; let transport;
-  try { if (!bin) throw new Error('binary missing'); transport = rpc(bin, [], timeout); await transport.ready(); packet = await transport.tool('session', { action: 'start', memory_hook: { limit: 3 } }); }
+  const doctorArgs = (() => {
+    for (const cfgPath of [
+      path.join(home, '.gemini', 'config', 'plugins', 'vestige', 'bridge', 'memory-config.json'),
+      path.join(home, '.vestige', 'memory', 'config.json'),
+    ]) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (Array.isArray(parsed.binaryArgs) && parsed.binaryArgs.length) return parsed.binaryArgs;
+      } catch {}
+    }
+    const defaultStore = path.join(home, '.vestige', 'store');
+    if (fs.existsSync(defaultStore)) return ['--data-dir', defaultStore];
+    return [];
+  })();
+  try { if (!bin) throw new Error('binary missing'); transport = rpc(bin, doctorArgs, timeout); await transport.ready(); packet = await transport.tool('session', { action: 'start', memory_hook: { limit: 3 } }); }
   catch { /* doctor renders the explicit failed check */ } finally { transport?.close(); }
   add('Strata responds with memory-hook schema', Array.isArray(packet?.memories), 'Start or repair vestige-mcp; inspect ~/.vestige/memory/errors.log');
   add('Backfill autofire enabled in responding process', packet?.backfill_autofire === true, 'Unset VESTIGE_BACKFILL_AUTOFIRE=off and restart MCP clients');

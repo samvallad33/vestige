@@ -627,11 +627,18 @@ function sentences(...args) { return loadFactEngine().sentences(...args); }
 
 // A deliberately small declaration grammar. This records the exact utterance and the
 // subject it literally names, not an inferred diagnosis, intent, or restaurant ingredient.
+const NON_PERSON_STARTERS = new Set([
+  'This', 'That', 'These', 'Those', 'Here', 'There', 'What', 'When', 'Where', 'Which',
+  'Who', 'Why', 'How', 'Look', 'Step', 'Note', 'Error', 'Warning', 'Output', 'Result',
+  'Status', 'System', 'Agent', 'Hook', 'Hooks', 'Vestige', 'Strata', 'Cargo', 'Git',
+  'Build', 'Test', 'Fix', 'Bug', 'Plan', 'Code', 'File', 'Path', 'Run', 'Check',
+]);
 function explicitFact(prompt) {
   if (typeof prompt !== 'string' || prompt.length > 4000 || /[?\n]/.test(prompt)) return null;
   const person = /^([\p{Lu}][\p{L}\p{M}'-]{0,79}(?: [\p{Lu}][\p{L}\p{M}'-]{0,79})?) (?:has|is|felt|prefers|likes|loves|hates|works|lives|moved)\b/u.exec(prompt);
   const self = /^I (?:like|prefer|hate|am allergic to)\b/i.test(prompt);
   if (!person && !self) return null;
+  if (person && NON_PERSON_STARTERS.has(person[1].split(/\s+/)[0])) return null;
   const entities = [`person:${person ? person[1] : 'self'}`]; const attributes = [];
   const place = /\bat ([\p{Lu}][\p{L}\p{M}'-]*(?: [\p{Lu}][\p{L}\p{M}'-]*){0,5})(?:[.!]|$)/u.exec(prompt);
   if (place) entities.push(`place:${place[1]}`);
@@ -784,7 +791,7 @@ async function run({ event, client, configFile, input, deadlineMs }) {
     let cause = trigger(prompt, phrases);
     if (['session', 'prompt', 'tool'].includes(event)) {
       // The unified session action preserves exposure dedup and the per-turn budget.
-      packet = await transport.tool('session', { action:'start', memory_hook: { prompt, limit: Math.min(8, event === 'session' ? 8 : cause.limit), trigger: cause,
+      packet = await transport.tool('session', { action:'start', memory_hook: { prompt, cwd: typeof input.cwd === 'string' ? input.cwd : '', limit: Math.min(8, event === 'session' ? 8 : cause.limit), trigger: cause,
         session, host: client, event, source: typeof input.source === 'string' ? input.source : '' } });
       if (!Array.isArray(packet.memories)) throw new Error('binary lacks v6.2 session memory hooks');
       cause = trigger(prompt, phrases, packet.entities || []);

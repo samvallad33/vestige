@@ -734,19 +734,61 @@ fn capture_mission_from_prompt(dir: &Path, session_id: &str, cwd: &str, prompt: 
         || lower.contains("consolidat");
     let mut targets = Vec::new();
     if has_delete {
-        for raw_tok in prompt.split_whitespace() {
-            let cleaned = raw_tok
-                .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '!' | '?'))
-                .trim_end_matches('/');
-            if cleaned.is_empty() || cleaned.starts_with("http://") || cleaned.starts_with("https://") || cleaned.contains("..") || Path::new(cleaned).is_absolute() {
-                continue;
-            }
-            let looks_like_path = cleaned.contains('/')
-                || cleaned.contains('.')
-                || raw_tok.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '(' | ')')).ends_with('/')
-                || (cleaned.len() >= 3 && cwd_path.join(cleaned).is_dir());
-            if looks_like_path && cwd_path.join(cleaned).exists() && !targets.iter().any(|t: &String| t == cleaned) {
-                targets.push(cleaned.to_string());
+        const GENERIC_DIR_WORDS: &[&str] = &[
+            "tests", "test", "hooks", "hook", "docs", "doc", "src", "lib", "bin",
+            "crates", "packages", "scripts", "apps", "build", "dist", "target",
+        ];
+        for clause in prompt.split(['.', '!', '?', '\n', ';']) {
+            let mut tokens_after_delete: Option<usize> = None;
+            for raw_tok in clause.split_whitespace() {
+                let raw_low = raw_tok
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_ascii_lowercase();
+                if matches!(
+                    raw_low.as_str(),
+                    "delete" | "remove" | "prune" | "purge" | "strip" | "rm"
+                ) {
+                    tokens_after_delete = Some(0);
+                    continue;
+                }
+                let Some(dist) = tokens_after_delete else {
+                    continue;
+                };
+                if dist > 6 {
+                    tokens_after_delete = None;
+                    continue;
+                }
+                tokens_after_delete = Some(dist + 1);
+                let unquoted = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '!' | '?'));
+                let was_backticked = unquoted.starts_with('`') && unquoted.ends_with('`');
+                let has_trailing_slash = unquoted.trim_matches(|c: char| matches!(c, '`' | '\'' | '"')).ends_with('/');
+                let cleaned = unquoted
+                    .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '!' | '?'))
+                    .trim_end_matches('/');
+                if cleaned.is_empty()
+                    || cleaned.starts_with("http://")
+                    || cleaned.starts_with("https://")
+                    || cleaned.contains("..")
+                    || Path::new(cleaned).is_absolute()
+                {
+                    continue;
+                }
+                let is_generic_bare_dir = !cleaned.contains('/')
+                    && !cleaned.contains('\\')
+                    && !has_trailing_slash
+                    && !was_backticked
+                    && GENERIC_DIR_WORDS.contains(&cleaned.to_ascii_lowercase().as_str());
+                if is_generic_bare_dir {
+                    continue;
+                }
+                let looks_like_path = cleaned.contains('/')
+                    || cleaned.contains('\\')
+                    || cleaned.contains('.')
+                    || has_trailing_slash
+                    || (cleaned.len() >= 3 && cwd_path.join(cleaned).is_dir());
+                if looks_like_path && cwd_path.join(cleaned).exists() && !targets.iter().any(|t: &String| t == cleaned) {
+                    targets.push(cleaned.to_string());
+                }
             }
         }
     }

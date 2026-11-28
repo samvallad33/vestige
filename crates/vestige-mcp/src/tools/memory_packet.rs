@@ -1059,12 +1059,60 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             .cmp(&guarded(a))
             .then_with(|| compare(&nodes[*a], &nodes[*b], scores))
     });
+    let ws_tokens: Vec<String> = {
+        let mut toks = Vec::new();
+        if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
+            for seg in cwd
+                .replace('\\', "/")
+                .split('/')
+                .rev()
+                .take(2)
+            {
+                let low = seg.trim().to_ascii_lowercase();
+                if low.len() >= 3
+                    && !matches!(low.as_str(), "users" | "home" | "worktrees" | "documents")
+                    && !toks.contains(&low)
+                {
+                    toks.push(low);
+                }
+            }
+        }
+        for raw in prompt.split_whitespace() {
+            if let Some(repo) = raw.strip_prefix("repo:") {
+                let low = repo.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_ascii_lowercase();
+                if low.len() >= 3 && !toks.contains(&low) {
+                    toks.push(low);
+                }
+            }
+        }
+        toks
+    };
+    let workspace_match = |index: &usize| -> bool {
+        if ws_tokens.is_empty() {
+            return false;
+        }
+        let node = &nodes[*index];
+        node.tags.iter().any(|t| {
+            let tl = t.to_ascii_lowercase();
+            ws_tokens.iter().any(|w| tl.contains(w))
+        }) || {
+            let cl = node.content.to_ascii_lowercase();
+            ws_tokens.iter().any(|w| cl.contains(w))
+        }
+    };
+    let is_auto_prose = |index: &usize| -> bool {
+        let tags = &nodes[*index].tags;
+        tags.iter().any(|t| t == "auto-hook")
+            && !tags.iter().any(|t| t == "pinned" || t == "owner-directive")
+    };
     reserved.extend(joined.into_iter().take(MAX_RESERVED));
     reserved.extend(standing_rule_indexes.iter().copied());
     indexes.sort_by(|a, b| {
-        raised(b)
-            .cmp(&raised(a))
+        is_auto_prose(a)
+            .cmp(&is_auto_prose(b))
+            .then_with(|| raised(b).cmp(&raised(a)))
             .then_with(|| reserved.contains(b).cmp(&reserved.contains(a)))
+            .then_with(|| workspace_match(b).cmp(&workspace_match(a)))
             .then_with(|| lowered(a).cmp(&lowered(b)))
             .then_with(|| score_of(&nodes[*b].id).cmp(&score_of(&nodes[*a].id)))
             .then_with(|| compare(&nodes[*a], &nodes[*b], scores))
@@ -1279,5 +1327,73 @@ mod tests {
             .collect();
         assert!(ids.contains(&target_id.as_str()), "expected Maya node in {ids:?}");
         assert!(elapsed_ms < 2_500, "large-store warm memory_packet exceeded budget: {elapsed_ms}ms");
+    }
+
+    #[test]
+    fn workspace_scoped_decisions_outrank_auto_hook_prose_and_unrelated_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::strata_memory::open(dir.path()).unwrap();
+
+        let prose = storage
+            .ingest_in_scope(
+                vestige_core::IngestInput {
+                    content: "Look at the system message for vestige hooks deployment right now".into(),
+                    node_type: "note".into(),
+                    tags: vec!["auto-hook".into(), "auto-verified".into()],
+                    ..vestige_core::IngestInput::default()
+                },
+                "user",
+            )
+            .unwrap()
+            .id;
+
+        let unrelated = storage
+            .ingest_in_scope(
+                vestige_core::IngestInput {
+                    content: "Stara WebGPU shader hook deployment setting".into(),
+                    node_type: "decision".into(),
+                    tags: vec!["stara".into()],
+                    ..vestige_core::IngestInput::default()
+                },
+                "user",
+            )
+            .unwrap()
+            .id;
+
+        let scoped = storage
+            .ingest_in_scope(
+                vestige_core::IngestInput {
+                    content: "Vestige nervous_system_v72 hook deployment invariant".into(),
+                    node_type: "decision".into(),
+                    tags: vec!["file:packages/vestige-init/hooks/agy-bridge.cjs".into()],
+                    ..vestige_core::IngestInput::default()
+                },
+                "user",
+            )
+            .unwrap()
+            .id;
+
+        let res = packet(
+            storage.as_ref(),
+            "user",
+            &json!({
+                "prompt": "hook deployment invariant",
+                "cwd": "C:\\worktrees\\vestige\\nervous_system_v72",
+                "limit": 3
+            }),
+        )
+        .unwrap();
+        let ids: Vec<&str> = res["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids.first().copied(), Some(scoped.as_str()), "expected workspace-scoped decision first, got {ids:?} (prose={prose}, unrelated={unrelated})");
+        let prose_pos = ids.iter().position(|&id| id == prose);
+        let scoped_pos = ids.iter().position(|&id| id == scoped).unwrap();
+        if let Some(p) = prose_pos {
+            assert!(scoped_pos < p, "auto-hook prose must rank behind real workspace decisions: {ids:?}");
+        }
     }
 }

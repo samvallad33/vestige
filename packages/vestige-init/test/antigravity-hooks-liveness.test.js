@@ -237,7 +237,7 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
     const insp = await setup.inspect(tmpHome, 5000);
     assert.ok(insp.clients.some(c => c.id === 'antigravity'));
     const agyChecks = insp.checks.filter(c => c.name.startsWith('Antigravity plugin:'));
-    assert.equal(agyChecks.length, 6);
+    assert.equal(agyChecks.length, 11);
     assert.ok(agyChecks.every(c => c.ok), JSON.stringify(agyChecks));
 
     const again = setup.plan({ home: tmpHome, bin: fakeBin, platform: process.platform, clients: ['antigravity'] });
@@ -402,6 +402,11 @@ test('7. UNDENIABLE E2E: Mid-Conversation Anti-Spiral forces causal_walk/recall 
   const env = createIsolatedBridgeEnv();
   try {
     const sid = `e2e-spiral-${Date.now()}`;
+    env.callBridge('SessionStart', {
+      conversationId: sid,
+      workspacePaths: [REPO_ROOT],
+      cwd: REPO_ROOT,
+    });
     env.callBridge('PreInvocation', {
       conversationId: sid,
       invocationNum: 1,
@@ -492,6 +497,12 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
   const env = createIsolatedBridgeEnv();
   try {
     const sid = `e2e-finish-${Date.now()}`;
+    env.callBridge('SessionStart', {
+      conversationId: sid,
+      workspacePaths: [REPO_ROOT],
+      cwd: REPO_ROOT,
+      transcriptPath: env.txPath,
+    });
     env.callBridge('PreInvocation', {
       conversationId: sid,
       invocationNum: 1,
@@ -567,17 +578,28 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
       },
     });
 
-    // Next PreInvocation MUST surface Vestige Curate Alert for the contradiction!
-    const curatePre = env.callBridge('PreInvocation', {
+    // Contradiction returned by remember MUST hard-deny git commit until curate(...) runs (zero passive nudges).
+    const commitBlockedByCurate = env.callBridge('PreToolUse', {
       conversationId: sid,
-      invocationNum: 2,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
-      lastUserInput: 'From now on never skip anchor receipts before git commit.',
+      stepIdx: 5,
+      toolCall: { id: 'fin-cm-cur', name: 'run_command', args: { CommandLine: 'git commit -m "anchored"' } },
     });
-    assert.match(curatePre.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Vestige Curate Alert:/);
+    assert.equal(commitBlockedByCurate.decision, 'deny', JSON.stringify(commitBlockedByCurate));
+    assert.match(commitBlockedByCurate.reason || '', /Hard Gate \[CURATE\]/);
 
-    // git commit AFTER remember MUST be ALLOWED!
+    // Resolving via curate(...) clears the hard curate lock.
+    env.callBridge('PostToolUse', {
+      conversationId: sid,
+      workspacePaths: [REPO_ROOT],
+      cwd: REPO_ROOT,
+      transcriptPath: env.txPath,
+      stepIdx: 5,
+      toolCall: { id: 'fin-cur-fix', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'curate', Arguments: { action: 'supersede', id: 'mem-000000000000old1' } } },
+    });
+
+    // git commit AFTER remember + curate MUST be ALLOWED!
     const commitAllowed = env.callBridge('PreToolUse', {
       conversationId: sid,
       workspacePaths: [REPO_ROOT],
@@ -608,7 +630,7 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
     assert.equal(curateRewrite.decision, 'allow');
     assert.equal(curateRewrite.overwrite?.Arguments?.action, 'edit');
 
-    // recall(tag=...) -> handle=... AND retired/superseded node alert via PostToolUse -> PreInvocation
+    // recall(tag=...) -> handle=... AND retired/superseded node triggers HARD PreToolUse [CURATE] deny!
     const recallRewrite = env.callBridge('PreToolUse', {
       conversationId: sid,
       workspacePaths: [REPO_ROOT],
@@ -636,24 +658,25 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
       stepIdx: 8,
       toolCall: { id: 'fin-rec', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'recall', Arguments: { handle: 'pinned' } } },
     });
-    const staleAlert = env.callBridge('PreInvocation', {
+    const editBlockedRetired = env.callBridge('PreToolUse', {
       conversationId: sid,
-      invocationNum: 3,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
-      lastUserInput: 'Verify recall retired alert.',
+      stepIdx: 9,
+      toolCall: { id: 'fin-ed-ret', name: 'edit_file', args: { Path: path.join(REPO_ROOT, 'crates/vestige-core/src/lib.rs'), Target: 'a', Replacement: 'b' } },
     });
-    assert.match(staleAlert.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Vestige Curate Alert: recall returned retired/);
+    assert.equal(editBlockedRetired.decision, 'deny', JSON.stringify(editBlockedRetired));
+    assert.match(editBlockedRetired.reason || '', /Hard Gate \[CURATE\]/);
 
-    // Live Stop auto-save persists noteworthy findings to Strata when remember() wasn't called manually
-    const autoSid = `e2e-autosave-${Date.now()}`;
-    const autoToken = `AutoSaveV7Token${Date.now()}`;
-    const autoTx = path.join(env.root, 'autosave-tx.jsonl');
+    // Organ 4 invariant: Stop must NEVER auto-scrape assistant prose or forge remember(...) settlement
+    const autoSid = `e2e-no-autosave-${Date.now()}`;
+    const autoToken = `NoAutoScrapeToken${Date.now()}`;
+    const autoTx = path.join(env.root, 'no-autosave-tx.jsonl');
     fs.writeFileSync(autoTx, [
-      JSON.stringify({ type: 'USER_INPUT', content: 'Verify v7 hook persistence' }),
+      JSON.stringify({ type: 'USER_INPUT', content: 'Verify zero prose auto-scraping at Stop' }),
       JSON.stringify({
         type: 'PLANNER_RESPONSE',
-        content: `Decision: verified ${autoToken} persistence in crates/vestige-mcp/src/tools/reflex.rs; 95/95 passed.`,
+        content: `Decision: ${autoToken} must NOT be scraped from assistant prose into Strata.`,
         tool_calls: [{ name: 'run_command', args: { CommandLine: 'cargo test -p vestige-mcp' } }],
       }),
     ].join('\n') + '\n');
@@ -663,7 +686,7 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
       transcriptPath: autoTx,
-      lastUserInput: 'Verify v7 hook persistence',
+      lastUserInput: 'Verify zero prose auto-scraping at Stop',
     });
     env.callBridge('Stop', {
       conversationId: autoSid,
@@ -672,23 +695,14 @@ test('8. UNDENIABLE E2E: Proof-Carrying Finish + Curate Stale Alert + Stop Auto-
       transcriptPath: autoTx,
       terminationReason: 'NO_TOOL_CALL',
       continuationActive: false,
-      lastUserInput: 'Verify v7 hook persistence',
-      lastAssistantMessage: `Decision: verified ${autoToken} persistence in crates/vestige-mcp/src/tools/reflex.rs; 95/95 passed.`,
+      lastUserInput: 'Verify zero prose auto-scraping at Stop',
+      lastAssistantMessage: `Decision: ${autoToken} must NOT be scraped from assistant prose into Strata.`,
     });
     const recalledAuto = env.mcpCall('recall', { handle: 'auto-hook' });
-    const autoText = JSON.stringify(recalledAuto);
-    assert.ok(autoText.includes(autoToken), `Stop auto-save did not persist ${autoToken} to Strata: ${autoText}`);
-
-    // Auto-save unit check on decision/metric findings vs casual chat
+    assert.ok(!JSON.stringify(recalledAuto).includes(autoToken), 'Stop must not auto-scrape assistant prose into Strata');
     const bridge = require(SHIPPED_BRIDGE_JS);
-    assert.equal(bridge.extractAutoSaveCandidate({ userText: 'thanks', assistantText: 'You are welcome!', sawToolActivity: false }), null);
-    const cand = bridge.extractAutoSaveCandidate({
-      userText: 'run bench',
-      assistantText: 'Decision: keep Q16.16 GeoRAG in crates/vestige-core/src/retrieval/mod.rs; BEAM 100K All@5=78.59% verified.',
-      alreadyRemembered: false,
-      sawToolActivity: true,
-    });
-    assert.ok(cand && cand.node_type === 'decision' && cand.files.includes('crates/vestige-core/src/retrieval/mod.rs'));
+    assert.equal(bridge.autoSaveAtStop, undefined, 'autoSaveAtStop must be completely removed');
+    assert.equal(bridge.extractAutoSaveCandidate, undefined, 'extractAutoSaveCandidate must be completely removed');
   } finally {
     env.cleanup();
   }
@@ -723,7 +737,7 @@ test('10. Silent Watcher: benign Read fast path, sensitive Read fails closed, mi
   const preMatcher = hooksJson.vestige.PreToolUse[0].matcher;
   assert.equal(/\bread_file\b/.test(postMatcher), false, 'PostToolUse matcher must exclude read_file');
   assert.equal(/\bview_file\b/.test(postMatcher), false, 'PostToolUse matcher must exclude view_file');
-  assert.equal(/\bgrep_search\b/.test(preMatcher), false, 'PreToolUse matcher must exclude grep_search');
+  assert.equal(/\bgrep_search\b/.test(preMatcher), true, 'PreToolUse matcher must cover grep_search for Anti-Spiral raw-fishing locks');
 
   const env = createIsolatedBridgeEnv();
   try {
@@ -792,7 +806,7 @@ test('10. Silent Watcher: benign Read fast path, sensitive Read fails closed, mi
       cwd: REPO_ROOT,
       lastUserInput: 'Verify silent watcher dedup',
     });
-    assert.match(mid1.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Operator OP-004/);
+    assert.match(mid1.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Operator stopped .* under OP-004|Operator OP-004/);
 
     const opStop2 = env.callBridge('PreToolUse', {
       conversationId: sid,
@@ -802,7 +816,7 @@ test('10. Silent Watcher: benign Read fast path, sensitive Read fails closed, mi
       toolCall: { id: 'op-d2', name: 'run_command', args: { CommandLine: 'git push --force origin main' } },
     });
     assert.equal(opStop2.decision, 'deny');
-    // Consume the second unique Operator stop receipt first, then test identical repeated retired-node recall alerts
+    // Mid-turn PreInvocation dedup + ZERO soft curate nudges: retired recall triggers hard PreToolUse [CURATE] deny instead of spamming PreInvocation
     const mid2 = env.callBridge('PreInvocation', {
       conversationId: sid,
       invocationNum: 3,
@@ -810,7 +824,7 @@ test('10. Silent Watcher: benign Read fast path, sensitive Read fails closed, mi
       cwd: REPO_ROOT,
       lastUserInput: 'Verify silent watcher dedup',
     });
-    assert.match(mid2.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Operator OP-004/);
+    assert.deepEqual(mid2, {}, `Duplicate mid-turn PreInvocation must be silent: ${JSON.stringify(mid2)}`);
 
     fs.writeFileSync(
       env.txPath,
@@ -829,31 +843,32 @@ test('10. Silent Watcher: benign Read fast path, sensitive Read fails closed, mi
       stepIdx: 5,
       toolCall: { id: 'dedup-r1', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'recall', Arguments: { handle: 'pinned' } } },
     });
-    const dedup1 = env.callBridge('PreInvocation', {
+    const noSoftCurateNudge = env.callBridge('PreInvocation', {
       conversationId: sid,
       invocationNum: 4,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
       lastUserInput: 'Verify silent watcher dedup',
     });
-    assert.match(dedup1.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Vestige Curate Alert: recall returned retired/);
+    assert.equal((noSoftCurateNudge.injectSteps?.[0]?.systemMessage?.systemMessage || '').includes('Vestige Curate Alert'), false);
 
+    // Instead of a soft nudge, mutating after seeing a retired node MUST hard-deny at PreToolUse!
     env.callBridge('PostToolUse', {
       conversationId: sid,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
-      transcriptPath: env.txPath,
       stepIdx: 6,
-      toolCall: { id: 'dedup-r2', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'recall', Arguments: { handle: 'pinned' } } },
+      toolCall: { id: 'clr-op', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'precedent', Arguments: { query: 'stops' } } },
     });
-    const dedup2 = env.callBridge('PreInvocation', {
+    const hardCurateDeny = env.callBridge('PreToolUse', {
       conversationId: sid,
-      invocationNum: 5,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
-      lastUserInput: 'Verify silent watcher dedup',
+      stepIdx: 7,
+      toolCall: { id: 'ed-cur', name: 'edit_file', args: { Path: path.join(REPO_ROOT, 'crates/vestige-core/src/lib.rs'), Target: 'a', Replacement: 'b' } },
     });
-    assert.deepEqual(dedup2, {});
+    assert.equal(hardCurateDeny.decision, 'deny', JSON.stringify(hardCurateDeny));
+    assert.match(hardCurateDeny.reason || '', /Hard Gate \[CURATE\]/);
   } finally {
     env.cleanup();
   }
@@ -902,7 +917,7 @@ test('11. UNDENIABLE E2E: 6-Tool Cognitive Autopilot (Silent Call Coach + Multi-
     });
     assert.equal((afterCoach.injectSteps?.[0]?.systemMessage?.systemMessage || '').includes('[CC-006]'), false);
 
-    // 3) Multi-file unplanned drift guard: 3 source edits without active intention -> single nudge
+    // 3) Multi-file unplanned drift guard: 3 source edits without active intention -> HARD PreToolUse [INTENTION] deny on 4th file (zero passive nudges)
     for (const [idx, rel] of ['crates/vestige-mcp/src/a.rs', 'crates/vestige-mcp/src/b.rs', 'crates/vestige-mcp/src/c.rs'].entries()) {
       env.callBridge('PostToolUse', {
         conversationId: sid,
@@ -913,17 +928,7 @@ test('11. UNDENIABLE E2E: 6-Tool Cognitive Autopilot (Silent Call Coach + Multi-
         toolCall: { id: `mf-${idx}`, name: 'edit_file', args: { Path: path.join(REPO_ROOT, rel), Target: 'a', Replacement: 'b' } },
       });
     }
-    const intNudge = env.callBridge('PreInvocation', {
-      conversationId: sid,
-      invocationNum: 3,
-      workspacePaths: [REPO_ROOT],
-      cwd: REPO_ROOT,
-      lastUserInput: 'Build 3 modules cleanly',
-    });
-    assert.match(intNudge.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Vestige Autopilot \[session\]: 3 source files edited/);
-
-    // 4th edit must NOT re-nag
-    env.callBridge('PostToolUse', {
+    const fourthEditDenied = env.callBridge('PreToolUse', {
       conversationId: sid,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
@@ -931,14 +936,18 @@ test('11. UNDENIABLE E2E: 6-Tool Cognitive Autopilot (Silent Call Coach + Multi-
       stepIdx: 5,
       toolCall: { id: 'mf-4', name: 'edit_file', args: { Path: path.join(REPO_ROOT, 'crates/vestige-mcp/src/d.rs'), Target: 'a', Replacement: 'b' } },
     });
-    const noRepeatNudge = env.callBridge('PreInvocation', {
+    assert.equal(fourthEditDenied.decision, 'deny', JSON.stringify(fourthEditDenied));
+    assert.match(fourthEditDenied.reason || '', /Hard Gate \[INTENTION\]/);
+
+    // Setting an intention clears the hard intention lock
+    env.callBridge('PostToolUse', {
       conversationId: sid,
-      invocationNum: 4,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
-      lastUserInput: 'Build 3 modules cleanly',
+      artifactDirectoryPath: env.artDir,
+      stepIdx: 5,
+      toolCall: { id: 'mf-int', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'session', Arguments: { action: 'intention', params: { action: 'add', description: 'Build 3 modules cleanly' } } } },
     });
-    assert.equal((noRepeatNudge.injectSteps?.[0]?.systemMessage?.systemMessage || '').includes('Vestige Autopilot [session]'), false);
 
     // 4) Sensitive config edit requires precedent(query='scan_secrets') before git commit even after remember()
     env.callBridge('PostToolUse', {

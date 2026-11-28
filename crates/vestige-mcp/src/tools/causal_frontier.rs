@@ -496,6 +496,9 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
             let mut guards_json = Vec::new();
 
             for (node, via, depth) in &guarded {
+                if node_scoped_to_other_files(node, &target.path) {
+                    continue;
+                }
                 let is_pinned = node.tags.iter().any(|t| t == "pinned");
                 let is_fix_or_revert = matches!(via.as_str(), "closes" | "closed_by" | "corrects");
                 let actor = actor_provenance(node);
@@ -1685,6 +1688,27 @@ pub fn git_native_zombie_matches(repo: &Path, proposed_diff: &str) -> (Option<St
     (Some(proposed_pid), matches)
 }
 
+/// Returns `true` when `node` carries explicit `file:<path>` anchors and NONE of them
+/// match `target_path`. Prevents a file-scoped invariant that also carries `commit:<HEAD>`
+/// from falsely fencing unrelated files committed in the same commit.
+fn node_scoped_to_other_files(node: &KnowledgeNode, target_path: &str) -> bool {
+    let norm_target = target_path.trim_start_matches("./").replace('\\', "/");
+    let mut has_file_tag = false;
+    for tag in &node.tags {
+        if let Some(raw) = tag.strip_prefix("file:") {
+            has_file_tag = true;
+            let nft = raw.trim_start_matches("./").replace('\\', "/");
+            if nft == norm_target
+                || nft.ends_with(&format!("/{norm_target}"))
+                || norm_target.ends_with(&format!("/{nft}"))
+            {
+                return false;
+            }
+        }
+    }
+    has_file_tag
+}
+
 /// Synchronous, low-latency Chesterton's Fence check invoked inside Reflex `PreToolUse`
 /// right before an agent calls `Edit` / `Write` / `edit_file` / `write_file`.
 pub fn pre_edit_fence_summary(
@@ -1735,6 +1759,9 @@ pub fn pre_edit_fence_summary(
     let guarded = forward_fence_walk(storage, "user", &seed_ids, &all_edges);
     let mut critical_ids = Vec::new();
     for (node, via, _) in &guarded {
+        if node_scoped_to_other_files(node, &target.path) {
+            continue;
+        }
         let is_pinned = node.tags.iter().any(|t| t == "pinned");
         let is_fix = matches!(via.as_str(), "closes" | "closed_by" | "corrects");
         let is_human = actor_provenance(node) == "human-git";
@@ -2567,5 +2594,45 @@ mod tests {
         let results = sarif["runs"][0]["results"].as_array().unwrap();
         assert!(results.iter().any(|r| r["ruleId"] == "VST-ZOMBIE-001"));
         assert!(results.iter().any(|r| r["ruleId"] == "VST-FENCE-001"));
+    }
+
+    #[test]
+    fn pre_edit_fence_summary_respects_explicit_file_anchor_on_shared_head_commit() {
+        let (storage, _sdir) = open_store();
+        let repo = tempfile::tempdir().unwrap();
+        git_run(repo.path(), &["init", "-q"]);
+        git_run(repo.path(), &["config", "user.email", "dev@example.com"]);
+        git_run(repo.path(), &["config", "user.name", "Dev"]);
+
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/settlement.rs"), "pub fn lock() {}\n").unwrap();
+        std::fs::write(repo.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+        git_run(repo.path(), &["add", "."]);
+        git_run(repo.path(), &["commit", "-q", "-m", "shared head commit"]);
+        let head = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Memory explicitly anchored to src/settlement.rs that also carries commit:<HEAD>.
+        save_node(
+            &storage,
+            "user",
+            "CRITICAL: never invert mutex order in settlement.rs",
+            "decision",
+            &["pinned", "file:src/settlement.rs", &format!("commit:{head}")],
+        );
+
+        let guarded = pre_edit_fence_summary(storage.as_ref(), "src/settlement.rs", Some(repo.path()));
+        assert!(
+            guarded.is_some(),
+            "expected CRITICAL_FENCE on explicitly anchored src/settlement.rs"
+        );
+
+        let unrelated = pre_edit_fence_summary(storage.as_ref(), "src/other.rs", Some(repo.path()));
+        assert!(
+            unrelated.is_none(),
+            "file-scoped memory on src/settlement.rs must not falsely fence unrelated src/other.rs: {unrelated:?}"
+        );
     }
 }

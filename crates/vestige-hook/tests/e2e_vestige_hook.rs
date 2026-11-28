@@ -329,3 +329,32 @@ fn single_use_permit_allows_once_consumes_file_and_preserves_chain() {
         assert_eq!(pair[1]["prev"], pair[0]["digest"]);
     }
 }
+
+#[test]
+fn mission_contract_ignores_unrelated_generic_dirs_in_other_clauses() {
+    let env_dir = TempDir::new().unwrap();
+    let ws = env_dir.path().join("repo");
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::create_dir_all(ws.join("hooks")).unwrap();
+
+    let cap = run_hook(
+        env_dir.path(),
+        &["dispatch", "antigravity", "UserPromptSubmit", "--no-receipt"],
+        Some(&json!({
+            "session_id": "mission-no-false-dirs",
+            "cwd": ws,
+            "prompt": "YES remove autoSaveAtStop. Now add e2e tests and make sure all of these hooks work cleanly."
+        }).to_string()),
+    );
+    assert_eq!(cap.status.code(), Some(0));
+    let cap_out = String::from_utf8_lossy(&cap.stdout).trim().to_string();
+    assert!(cap_out.is_empty(), "must not capture unrelated tests/hooks dirs as delete targets: {cap_out}");
+
+    let stop = run_hook(
+        env_dir.path(),
+        &["dispatch", "antigravity", "Stop", "--no-receipt"],
+        Some(&json!({ "session_id": "mission-no-false-dirs", "cwd": ws }).to_string()),
+    );
+    let stop_out = String::from_utf8_lossy(&stop.stdout).trim().to_string();
+    assert!(stop_out.is_empty() || stop_out == "{}", "must not false-block Stop: {stop_out}");
+}
