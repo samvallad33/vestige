@@ -347,17 +347,33 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         let is_delta_audit_q = (q_low_plan.contains("what changed")
             || q_low_plan.contains("what change ")
             || q_low_plan.contains("change occurred")
+            || q_low_plan.contains("change happened")
+            || q_low_plan.contains("before and after")
+            || q_low_plan.contains("from and to")
             || q_low_plan.contains("switch from and to")
+            || q_low_plan.contains("what happened to")
+            || (q_low_plan.starts_with("which ")
+                && (q_low_plan.contains(" move")
+                    || q_low_plan.contains(" switch")
+                    || q_low_plan.contains(" change")))
             || q_low_plan.contains("remain the same")
             || q_low_plan.contains("remained the same")
             || q_low_plan.contains("stay the same")
             || q_low_plan.contains("stayed the same")
             || ((q_low_plan.starts_with("did ")
                 || q_low_plan.starts_with("has ")
-                || q_low_plan.starts_with("how did "))
+                || q_low_plan.starts_with("have ")
+                || q_low_plan.starts_with("how did ")
+                || q_low_plan.starts_with("how has ")
+                || q_low_plan.starts_with("how have "))
                 && (q_low_plan.contains(" change")
                     || q_low_plan.contains(" changed")
-                    || q_low_plan.contains(" switch"))))
+                    || q_low_plan.contains(" move")
+                    || q_low_plan.contains(" switch")
+                    || q_low_plan.contains(" stay ")
+                    || q_low_plan.contains(" stayed ")
+                    || q_low_plan.contains(" remain ")
+                    || q_low_plan.contains(" remained "))))
             && raw_q.iter().any(|tok| {
                 is_content(tok)
                     && !matches!(
@@ -367,6 +383,9 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                             | "changed"
                             | "changes"
                             | "occurred"
+                            | "happened"
+                            | "move"
+                            | "moved"
                             | "switch"
                             | "switched"
                             | "stay"
@@ -388,6 +407,9 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                             | "changed"
                             | "changes"
                             | "occurred"
+                            | "happened"
+                            | "move"
+                            | "moved"
                             | "switch"
                             | "switched"
                             | "stay"
@@ -420,6 +442,9 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                     | "changed"
                     | "changes"
                     | "occurred"
+                    | "happened"
+                    | "move"
+                    | "moved"
                     | "switch"
                     | "switched"
                     | "stay"

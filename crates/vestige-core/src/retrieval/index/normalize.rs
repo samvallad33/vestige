@@ -13,22 +13,48 @@ pub(in crate::retrieval) fn stem_term(s: &str) -> String {
 /// (excluding URL schemes `http:`/`https:` and `[BLIP caption]`), emitting exact
 /// `(slot_key, slot_value)` pairs so typed attributes affect ranking and supersession.
 pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String)> {
-    // URI schemes are protocol structure, not a topical vocabulary.
-    const SKIP_KEYS: &[&str] = &["http", "https", "mailto", "file"];
+    // URI schemes and generic message/chat metadata headers are protocol structure, not topical state.
+    // hardcode-scan: closed-class (URI schemes and closed structural message metadata headers)
+    const SKIP_KEYS: &[&str] = &[
+        "http",
+        "https",
+        "mailto",
+        "file",
+        "timestamp",
+        "date",
+        "time",
+        "subject",
+        "topic",
+        "title",
+        "short_text",
+        "long_text",
+        "note",
+    ];
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed_line = line.trim();
-        if trimmed_line.starts_with('[') || trimmed_line.starts_with("```") {
+        if trimmed_line.starts_with('[')
+            || trimmed_line.starts_with("```")
+            || trimmed_line.starts_with("---")
+        {
             continue;
         }
         // Check structured `Key: Value` at line/clause head (up to 2 words for key, 1-2 words for value).
         if let Some((lhs, rhs)) = trimmed_line.split_once(':') {
-            let key_words: Vec<&str> = lhs.split_whitespace().collect();
+            let clean_lhs = lhs.trim_start_matches(|c: char| matches!(c, '-' | '*' | '#' | ' ' | '\t'));
+            let key_words: Vec<&str> = clean_lhs.split_whitespace().collect();
             if (1..=2).contains(&key_words.len())
-                && key_words.iter().all(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-'))
+                && key_words.iter().all(|w| {
+                    let wt = w.trim_matches(|c: char| matches!(c, '-' | '_'));
+                    wt.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-')
+                })
             {
-                let norm_key = key_words.join("_").to_lowercase();
-                if !SKIP_KEYS.contains(&norm_key.as_str()) {
+                let norm_key = key_words
+                    .iter()
+                    .map(|w| w.trim_matches(|c: char| matches!(c, '-' | '_')).to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .join("_");
+                if !norm_key.is_empty() && !SKIP_KEYS.contains(&norm_key.as_str()) {
                     for val in rhs
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '$')
                         .filter(|w| !w.is_empty())
@@ -46,7 +72,7 @@ pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String
         for raw in trimmed_line.split_whitespace() {
             let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '_' && c != '-');
             let Some((key, value)) = tok.split_once(':') else { continue };
-            let kl = key.to_lowercase();
+            let kl = key.trim_start_matches(|c: char| matches!(c, '-' | '_')).to_lowercase();
             if kl.len() >= 2
                 && kl.chars().all(|c| c.is_ascii_alphabetic())
                 && !SKIP_KEYS.contains(&kl.as_str())

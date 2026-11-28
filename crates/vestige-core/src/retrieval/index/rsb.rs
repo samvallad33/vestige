@@ -12,6 +12,7 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
     turn_tech_handles: &[Vec<u32>],
     constraint_terms: &DetHashSet<u32>,
     turn_prose_cache: &[String],
+    vocab: &crate::retrieval::Vocab,
     turns: &mut [TurnIx],
 ) -> (Vec<Vec<(u32, usize)>>, Vec<Vec<usize>>, Vec<Option<usize>>) {
     // ---- Ingest-Time Retroactive Salience Backfill (RSB), Contradiction Supersession,
@@ -65,6 +66,25 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
     //    asserts an explicit revision/constraint, record a backward `supersedes` edge (`later -> earlier`).
     //    Crucially, `digit_shift` only triggers supersession on shared proper entities (never bare
     //    constraint terms across unrelated topics/entities).
+    let mut speaker_names: DetHashSet<String> = DetHashSet::default();
+    let mut speaker_eids: DetHashSet<u32> = DetHashSet::default();
+    for t in turns.iter() {
+        let sp = t.speaker.trim();
+        if !sp.is_empty() && sp != "user" && sp != "assistant" {
+            let low = sp.to_ascii_lowercase();
+            if speaker_names.insert(low.clone()) {
+                if let Some(id) = vocab.get(&low) {
+                    speaker_eids.insert(id);
+                }
+                let st = crate::retrieval::stem(&low);
+                if let Some(id) = vocab.get(&crate::retrieval::stem_term(&st)) {
+                    speaker_eids.insert(id);
+                }
+            }
+        }
+    }
+    let has_named_speakers = !speaker_names.is_empty();
+
     let mut ent_user_postings: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
     let mut const_user_postings: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
     for (ti, t) in turns.iter().enumerate() {
@@ -72,7 +92,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
             continue;
         }
         for &eid in &t.entities {
-            ent_user_postings.entry(eid).or_default().push(ti);
+            if !speaker_eids.contains(&eid) {
+                ent_user_postings.entry(eid).or_default().push(ti);
+            }
         }
         for &cid in &t.content {
             if constraint_terms.contains(&cid) {
@@ -114,12 +136,13 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                         .iter()
                         .filter(|w| {
                             w.len() >= 4
+                                && !speaker_names.contains(w.as_str())
                                 && crate::retrieval::is_content(w)
                                 && prev_toks.contains(*w)
                         })
                         .count()
                 };
-                let digit_shift = if allow_digit_shift && shared_substantive >= 2 {
+                let digit_shift = if allow_digit_shift && !has_named_speakers && shared_substantive >= 2 {
                     let later_digits = digit_token_set(lat_prose);
                     let prev_digits = digit_token_set(prev_prose);
                     !later_digits.is_empty() && !prev_digits.is_empty() && later_digits != prev_digits
@@ -128,7 +151,9 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 };
                 let lat_low = lat_prose.to_ascii_lowercase();
                 // hardcode-scan: closed-class (explicit state-replacement adverbs)
-                let explicit_replacement = !typed_slot_tokens(lat_prose).is_empty()
+                let explicit_replacement = (shared_substantive >= 2
+                    && (same_sess_later || torrens_pair_key_match == Some(true))
+                    && !typed_slot_tokens(lat_prose).is_empty())
                     || lat_low.contains("instead of ")
                     || lat_low.contains("no longer ")
                     || lat_low.contains("rather than ")
@@ -142,7 +167,7 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                     || lat_low.contains("changed the policy")
                     || lat_low.contains("anymore");
                 let has_rev_cue = explicit_replacement || digit_shift;
-                let contradict_id = if allow_digit_shift && shared_substantive >= 2 {
+                let contradict_id = if allow_digit_shift && !has_named_speakers && shared_substantive >= 2 {
                     crate::advanced::contradiction::SubjectIdentity::AlreadyEstablished
                 } else {
                     crate::advanced::contradiction::SubjectIdentity::FromTextOverlap
@@ -150,6 +175,8 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 let contradicts = torrens_pair_key_match == Some(true)
                     || (lat_prose.len() <= 420
                         && prev_prose.len() <= 420
+                        && (same_sess_later || shared_substantive >= 3)
+                        && (!has_named_speakers || shared_substantive >= 2)
                         && crate::advanced::contradiction::appears_contradictory(
                             prev_prose,
                             lat_prose,
@@ -217,9 +244,21 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 || lat_low.contains("moved from ")
                 || lat_low.contains("changed from ")
                 || lat_low.contains("anymore");
+            let shared_role_sub = turns[later]
+                .content
+                .iter()
+                .filter(|id| {
+                    turns[prev].content.contains(id)
+                        && vocab
+                            .names
+                            .get(**id as usize)
+                            .is_some_and(|w| w.len() >= 4 && !w.starts_with('\u{1}') && !speaker_names.contains(w))
+                })
+                .count();
             let contradicts = torrens_pair_key_match == Some(true)
                 || (lat_prose.len() <= 420
                     && prev_prose.len() <= 420
+                    && shared_role_sub >= 2
                     && crate::advanced::contradiction::appears_contradictory(
                         prev_prose,
                         lat_prose,
@@ -431,13 +470,17 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         }
         for idx in 1..list.len() {
             let later = list[idx];
-            let prev = list[idx - 1];
             let s_lat = turns[later].session;
-            let s_prev = turns[prev].session;
-            if s_lat <= s_prev || turns[later].state_slot_edges.contains(&prev) {
-                continue;
+            for back in (0..idx).rev() {
+                let prev = list[back];
+                let s_prev = turns[prev].session;
+                if s_prev < s_lat {
+                    if !turns[later].state_slot_edges.contains(&prev) {
+                        turns[later].state_slot_edges.push(prev);
+                    }
+                    break;
+                }
             }
-            turns[later].state_slot_edges.push(prev);
         }
     }
 

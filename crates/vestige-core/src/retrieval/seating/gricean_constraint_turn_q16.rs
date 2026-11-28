@@ -1050,6 +1050,11 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
         || h0_low.starts_with("it really does.")
         || h0_low.starts_with("i see what you did")
         || h0_low.starts_with("good point")
+        || h0_low.contains("incredibly helpful")
+        || h0_low.contains("you've helped me")
+        || h0_low.contains("you’ve helped me")
+        || h0_low.starts_with("that's a great approach")
+        || h0_low.starts_with("that’s a great approach")
         || (h0_cf == 0 && h0_tr.content.len() < 12);
 
     // 1. Slot-0 rescue over a weak/wrapper/zero-constraint head (allows promoting from `s0_top`

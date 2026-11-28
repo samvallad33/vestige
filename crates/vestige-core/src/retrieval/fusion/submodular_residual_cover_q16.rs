@@ -79,7 +79,12 @@ pub(in crate::retrieval) fn detect_cover_regime(
         || ql.contains("chronological")
         || ql.contains("what order")
         || ql.contains("which order")
+        || ql.contains("in the order")
         || ql.contains("order in which")
+        || ql.contains("from first to last")
+        || ql.contains("from earliest to latest")
+        || ql.contains("from oldest to newest")
+        || ql.contains("from latest to earliest")
         || ql.contains("sequence of")
         || ql.contains("timeline of")
     {
@@ -225,7 +230,7 @@ fn run_open_circuit_bridge_peeling(
     let target_k = inp.k.min(5).min(final_turn_indices.len().max(1));
     let mut selected: Vec<usize> = vec![h0];
     let preserve_cap = target_k.saturating_sub(1).min(3);
-    // Inspect strictly Slots 1..=2 so distinct-session incumbents stay locked while same-session
+    // Inspect Slots 1..=3 so distinct-session incumbents stay locked while same-session
     // clones or empty slots yield cleanly to a residual `newly_covered > 0` bridge turn.
     let allow_sup = crate::retrieval::graph::ghostcurrent_mdl_q16::is_state_delta_or_contradiction_query(inp.query);
     for &ti in final_turn_indices.iter().skip(1).take(2) {
@@ -393,12 +398,36 @@ fn run_multi_session_instance_cover(
     } else {
         raw_h0
     };
+    let h0_cov_bits = inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask;
+    // Identify rarest exact query group bit attested in `final_turn_indices` (`"beach"`, `"dog"`, etc.)
+    // so multi-session spread never evicts multi-turn matching evidence for `cov == 0` distractors.
+    let star_bit = if h0_cov_bits != 0 {
+        let mut best_bit = 0u64;
+        let mut best_df = usize::MAX;
+        for gi in 0..64 {
+            let bit = 1u64 << gi;
+            if (h0_cov_bits & bit) != 0 {
+                let df_c = final_turn_indices
+                    .iter()
+                    .take(24)
+                    .filter(|&&ti| (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & bit) != 0)
+                    .count();
+                if df_c > 0 && df_c < best_df {
+                    best_df = df_c;
+                    best_bit = bit;
+                }
+            }
+        }
+        best_bit
+    } else {
+        0
+    };
     let mut selected: Vec<usize> = vec![h0];
     let mut used_sessions: DetHashSet<usize> = DetHashSet::default();
     used_sessions.insert(inp.ix.turns[h0].session);
 
     // Pass 1: align turns with the globally-optimized Top-`target_k` distinct sessions first,
-    // preferring Berberich TIMEX + user-attributed substantive turns over assistant echoes.
+    // requiring exact coverage of `q_group_mask` (and `star_bit` when present in `h0`).
     for &si in final_session_indices.iter().take(target_k) {
         if selected.len() >= target_k {
             break;
@@ -407,7 +436,10 @@ fn run_multi_session_instance_cover(
             continue;
         }
         let best_in_s = if inp.s_score.get(si).copied().unwrap_or(0.0) > 0.0 {
-            best_substantive_turn_in_session(inp, si)
+            best_substantive_turn_in_session(inp, si).filter(|&ti| {
+                let tm = inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask;
+                tm != 0 && (star_bit == 0 || (tm & star_bit) != 0)
+            })
         } else {
             None
         };
@@ -416,18 +448,19 @@ fn run_multi_session_instance_cover(
             used_sessions.insert(si);
         } else if let Some(&ti) = final_turn_indices.iter().find(|&&ti| {
             let tr = &inp.ix.turns[ti];
+            let tm = inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask;
             tr.session == si
                 && !tr.is_backchannel
                 && !turn_is_superseded(inp.ix, ti)
-                && ((inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0
-                    || inp.t_scene.get(ti).copied().unwrap_or(0.0) > 0.0)
+                && tm != 0
+                && (star_bit == 0 || (tm & star_bit) != 0)
         }) {
             selected.push(ti);
             used_sessions.insert(si);
         }
     }
 
-    // Pass 2: fill any remaining distinct-session turn slots from `final_turn_indices`.
+    // Pass 2: fill any remaining distinct-session turn slots from `final_turn_indices` covering `q_group_mask`.
     for &ti in final_turn_indices.iter().skip(1) {
         if selected.len() >= target_k {
             break;
@@ -437,8 +470,8 @@ fn run_multi_session_instance_cover(
         {
             continue;
         }
-        let has_cov = (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0
-            || inp.t_scene.get(ti).copied().unwrap_or(0.0) > 0.0;
+        let tm = inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask;
+        let has_cov = tm != 0 && (star_bit == 0 || (tm & star_bit) != 0);
         if has_cov {
             selected.push(ti);
             used_sessions.insert(tr.session);
@@ -505,6 +538,27 @@ fn run_chronological_stratified_spine(
 
     if qualified_sessions.len() < 2 {
         return;
+    }
+    // Preserve calibrated Top-5 session/turn ordering when `final_session_indices[..5]` already spans
+    // distinct chronological dates with higher exact query coverage than the spine picks.
+    if inp.eff_it.is_event_sequence && !crate::retrieval::eff_summary_request(inp.query) {
+        let top_cur_days: DetHashSet<i64> = final_session_indices
+            .iter()
+            .take(target_k)
+            .filter_map(|&si| inp.ix.session_ts.get(si).copied())
+            .filter(|&ts| ts > 0)
+            .map(|ts| ts.div_euclid(86_400))
+            .collect();
+        if top_cur_days.len() >= target_k.min(3) {
+            let cur_exact: u32 = final_turn_indices
+                .iter()
+                .take(target_k)
+                .map(|&ti| (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask).count_ones())
+                .sum();
+            if cur_exact >= (target_k as u32) {
+                return;
+            }
+        }
     }
 
     // Sort qualified sessions chronologically by `(session_ts, si)`.

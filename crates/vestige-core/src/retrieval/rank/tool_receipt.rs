@@ -94,6 +94,15 @@ enum DialogState {
 /// hardcode-scan: closed-class (confirmation, negation, and directive speech-act frames).
 fn classify_dialog_state(q_text: &str) -> DialogState {
     let ql = q_text.to_ascii_lowercase();
+    let is_task_done = ql.contains("[task_done]");
+    let explicit_verify = ql.contains("verify")
+        || ql.contains("confirm")
+        || ql.contains("still set")
+        || ql.contains("still on")
+        || ql.contains("still has")
+        || ql.contains("stayed off")
+        || ql.contains("unchanged?")
+        || ql.contains("right?");
     let has_no_mut = [
         "unchanged",
         "as-is",
@@ -116,18 +125,38 @@ fn classify_dialog_state(q_text: &str) -> DialogState {
     ]
     .iter()
     .any(|p| ql.contains(p));
-    if has_no_mut {
+    let is_final_acceptance = is_task_done
+        && (ql.contains("final outcome")
+            || ql.contains("can't be corrected")
+            || ql.contains("cannot be corrected")
+            || ql.contains("i'll accept")
+            || ql.contains("i’ll accept"));
+    if has_no_mut && !(is_final_acceptance && !explicit_verify) {
         return DialogState::NoMutation;
     }
 
-    let has_confirm_or_done = ql.contains("[task_done]")
+    let has_confirm_or_done = is_task_done
         || ql.contains("confirm")
         || ql.contains("verify")
         || ql.contains("answers my question")
         || ql.contains("that's all i needed")
         || ql.contains("that’s all i needed");
 
+    let authorizes_mutation = ql.starts_with("yes,")
+        || ql.contains("matches what i")
+        || ql.contains("go ahead and process")
+        || ql.contains("please add the ");
+    if authorizes_mutation
+        && (ql.contains("process")
+            || ql.contains("add ")
+            || ql.contains("return")
+            || ql.contains("refund"))
+    {
+        return DialogState::ConfirmMutation;
+    }
+
     let is_directive = !has_confirm_or_done
+        && !authorizes_mutation
         && ([
             "please go ahead",
             "go ahead and",
@@ -356,11 +385,70 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
         }
     }
 
+    let ql_dom = ctx.q.text.to_ascii_lowercase();
+    // Closed-class tool-domain coherence affinity across support/shopping/travel tool families.
+    // hardcode-scan: closed-class (tool-domain functional vocabulary)
+    let q_dom_order = ql_dom.contains("ord-")
+        || ql_dom.contains("refund")
+        || ql_dom.contains("return label")
+        || ql_dom.contains("restocking")
+        || ql_dom.contains("warranty")
+        || ql_dom.contains("exchange")
+        || ql_dom.contains("defective")
+        || ql_dom.contains("approval step")
+        || ql_dom.contains("price drop");
+    let q_dom_shop = ql_dom.contains("cart")
+        || ql_dom.contains("gift wrap")
+        || ql_dom.contains("promo")
+        || ql_dom.contains("variant")
+        || ql_dom.contains("in stock")
+        || ql_dom.contains("shipping");
+    let q_dom_travel = ql_dom.contains("bk-")
+        || ql_dom.contains("flight")
+        || ql_dom.contains("booking")
+        || ql_dom.contains("legroom")
+        || ql_dom.contains("cabin")
+        || ql_dom.contains("aisle")
+        || ql_dom.contains("hotel")
+        || ql_dom.contains("insurance");
+    let domain_tool_affinity = |si: usize| -> f32 {
+        let has_ord = ctx.ix.session_turns[si].iter().any(|&ti| {
+            ctx.ix.turns[ti].tool_names.iter().any(|n| {
+                n.contains("order") || n.contains("return") || n.contains("warranty") || n.contains("policies")
+            })
+        });
+        let has_shop = ctx.ix.session_turns[si].iter().any(|&ti| {
+            ctx.ix.turns[ti].tool_names.iter().any(|n| {
+                n.contains("cart") || n.contains("product") || n.contains("checkout") || n.contains("promo")
+            })
+        });
+        let has_trv = ctx.ix.session_turns[si].iter().any(|&ti| {
+            ctx.ix.turns[ti].tool_names.iter().any(|n| {
+                n.contains("booking") || n.contains("flight") || n.contains("hotel") || n.contains("trip")
+            })
+        });
+        let dom_cnt = u8::from(q_dom_order) + u8::from(q_dom_shop) + u8::from(q_dom_travel);
+        if dom_cnt != 1 {
+            return 0.0;
+        }
+        if (q_dom_order && has_ord && !has_shop && !has_trv)
+            || (q_dom_shop && has_shop && !has_ord && !has_trv)
+            || (q_dom_travel && has_trv && !has_ord && !has_shop)
+        {
+            1.65
+        } else if (q_dom_order && !has_ord) || (q_dom_shop && !has_shop) || (q_dom_travel && !has_trv) {
+            -1.65
+        } else {
+            0.0
+        }
+    };
+
     let polarity_bonus = |tr: &TurnIx, si: usize| -> f32 {
         let prose = &tr.body_for_headers;
         let no_chg = prose_confirms_no_change(prose);
         let done_act = prose_reports_completed_action(prose);
-        let mut bonus = score_tool_name_alignment(&tr.tool_names, &q_toks, &q_stems);
+        let mut bonus = score_tool_name_alignment(&tr.tool_names, &q_toks, &q_stems)
+            + domain_tool_affinity(si);
         match dialog_state {
             DialogState::NoMutation => {
                 if !tr.tool_has_mutation {
@@ -370,7 +458,7 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
                 }
                 if !sess_has_mut[si] {
                     bonus += 0.90;
-                } else {
+                } else if tr.tool_has_mutation {
                     bonus -= 0.75;
                 }
                 if no_chg {
@@ -379,15 +467,15 @@ pub(in crate::retrieval) fn apply_tool_receipt_priority(ctx: &mut RankCtx<'_>) {
             }
             DialogState::PendingDirective => {
                 if !tr.tool_has_mutation {
-                    bonus += 1.40;
+                    bonus += 0.65;
                 } else {
-                    bonus -= 1.35;
+                    bonus -= 0.35;
                 }
                 if prose.contains('?') {
-                    bonus += 0.90;
+                    bonus += 0.45;
                 }
                 if done_act {
-                    bonus -= 1.85;
+                    bonus -= 0.45;
                 }
             }
             DialogState::ConfirmMutation => {

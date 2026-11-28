@@ -4044,8 +4044,15 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     let s0 = ix.turns[t0].session;
 
     // Protect a condition-matched standing rule already seated at Slot 0 by Stage 12 Step 2
-    // from being evicted by downstream rare-anchor or habitus tie-breakers.
-    if ix.turns[t0].is_standing_policy {
+    // from being evicted by downstream rare-anchor or habitus tie-breakers (never protect an
+    // unmatched rule on non-rule factual queries!).
+    if ix.turns[t0].is_standing_policy
+        && (ctx.eff_it.task_under_rules
+            || ix
+                .standing_rules
+                .iter()
+                .any(|r| r.turn == t0 && rule_condition_matches(ix, r, ctx.plan, &q_toks)))
+    {
         return;
     }
 
@@ -4069,9 +4076,48 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
     let want_dur_unit = q_low.starts_with("how long ");
     let t0_body_q = ix.turns[t0].body_for_headers.as_str();
     let t0_low_q = t0_body_q.to_ascii_lowercase();
-    let t0_has_digit = t0_body_q.bytes().any(|b| b.is_ascii_digit());
+    let has_digit_or_num_word = |s_raw: &str| {
+        s_raw.bytes().any(|b| b.is_ascii_digit())
+            || s_raw.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "one"
+                        | "two"
+                        | "three"
+                        | "four"
+                        | "five"
+                        | "six"
+                        | "seven"
+                        | "eight"
+                        | "nine"
+                        | "ten"
+                        | "eleven"
+                        | "twelve"
+                        | "thirteen"
+                        | "fourteen"
+                        | "fifteen"
+                        | "sixteen"
+                        | "seventeen"
+                        | "eighteen"
+                        | "nineteen"
+                        | "twenty"
+                        | "thirty"
+                        | "forty"
+                        | "fifty"
+                        | "sixty"
+                        | "seventy"
+                        | "eighty"
+                        | "ninety"
+                        | "hundred"
+                        | "half"
+                        | "couple"
+                        | "several"
+                )
+            })
+    };
+    let t0_has_digit = has_digit_or_num_word(t0_body_q);
     let has_dur_unit = |s_low: &str| {
-        s_low.bytes().any(|b| b.is_ascii_digit())
+        has_digit_or_num_word(s_low)
             && (s_low.contains(" year")
                 || s_low.contains(" month")
                 || s_low.contains(" week")

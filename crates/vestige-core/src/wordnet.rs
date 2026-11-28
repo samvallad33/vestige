@@ -846,6 +846,48 @@ pub fn upward_hypernyms(word: &str, max_hops: usize) -> Vec<&'static str> {
     out
 }
 
+/// Same upward-only hypernym closure as [`upward_hypernyms`], including normalized
+/// multi-word WordNet phrases (`"operating system"`, `"birth control"`, etc.).
+pub fn upward_hypernym_phrases(word: &str, max_hops: usize) -> Vec<&'static str> {
+    let t = table();
+    let mut visited: Vec<u32> = Vec::new();
+    let mut frontier: Vec<u32> = senses(word).to_vec();
+    for &s in &frontier {
+        push_unique(&mut visited, s);
+    }
+    for _ in 0..max_hops {
+        let mut next = Vec::new();
+        for s in frontier {
+            for &p in t.parents.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+                if !visited.contains(&p) {
+                    visited.push(p);
+                    next.push(p);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    let mut out: Vec<&'static str> = visited
+        .iter()
+        .flat_map(|s| {
+            t.lemmas
+                .get(s)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .chain(t.phrases.get(s).map(Vec::as_slice).unwrap_or(&[]).iter())
+        })
+        .map(String::as_str)
+        .filter(|l| *l != word)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Walk `@`/`@i` hypernyms PLUS `#p`/`#m` part/member holonyms up to `max_hops`,
 /// unlocking geographical & part-whole containment (e.g., `Frankfurt -> Germany`, `Dresden -> Germany`).
 type HopCache = std::sync::Mutex<HashMap<(String, usize), Vec<&'static str>>>;
@@ -1691,14 +1733,15 @@ pub fn heyting_implication_ic_q16(turn_word: &str, query_word: &str) -> u16 {
     }
     let t = table();
     let res: u16 = 'eval: {
-        let (Some(t_syns), Some(q_syns)) = (t.senses.get(&key.0), t.senses.get(&key.1)) else {
+        let (t_syns, q_syns) = (senses(&key.0), senses(&key.1));
+        if t_syns.is_empty() || q_syns.is_empty() {
             break 'eval 0;
-        };
+        }
         if t_syns.iter().any(|s| q_syns.contains(s)) {
             break 'eval 98;
         }
         // Check upward closure from `turn_word` (`tw <= qw`: specific turn entails general query facet).
-        let mut frontier: Vec<u32> = t_syns.clone();
+        let mut frontier: Vec<u32> = t_syns.to_vec();
         for hop in 1..=3usize {
             let mut next: Vec<u32> = Vec::new();
             for s in frontier {

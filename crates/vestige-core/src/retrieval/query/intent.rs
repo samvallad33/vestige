@@ -276,7 +276,11 @@ pub(in crate::retrieval) fn pre_has_answer_payload(pre: &str) -> bool {
     if pre.chars().any(|c| c.is_ascii_digit()) {
         return true;
     }
-    raw_tokens(pre).iter().any(|w| token_is_temporal_word(w))
+    let toks = raw_tokens(pre);
+    if toks.iter().any(|w| token_is_temporal_word(w)) {
+        return true;
+    }
+    toks.iter().filter(|w| is_content(w)).count() >= 5
 }
 
 pub(in crate::retrieval) fn content_term_ids(vocab: &mut Vocab, text: &str, stemming: bool) -> DetHashSet<u32> {

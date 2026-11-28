@@ -1194,6 +1194,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             &turn_tech_handles,
             &constraint_terms,
             &turn_prose_cache,
+            &vocab,
             &mut turns,
         );
 

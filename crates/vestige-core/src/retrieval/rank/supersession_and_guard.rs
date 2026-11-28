@@ -415,7 +415,6 @@ fn has_update_or_supersession_marker(text: &str) -> bool {
         "misremembered",
         "turns out",
         "migrated to",
-        "used to see",
         "mixing up",
         "mixed up",
         "revised down",
@@ -423,7 +422,6 @@ fn has_update_or_supersession_marker(text: &str) -> bool {
         "capped at",
         "now report",
         "shifting the",
-        "realign",
         "switch to",
         "new default",
         "effective immediately",
@@ -446,6 +444,7 @@ fn has_update_or_supersession_marker(text: &str) -> bool {
     ]
     .iter()
     .any(|p| low.contains(p))
+        && !low.contains("used to see")
 }
 
 /// Closed-class epistemic self-correction markers indicating that an earlier memory
@@ -523,15 +522,33 @@ fn compute_topical_and_star(ctx: &RankCtx<'_>) -> (u64, u64, Vec<String>) {
     // Capitalized non-initial proper nouns in the query (`Starlight`, `Siam`, `Basil`,
     // `LeadGen`, `TechSolutions`, `Hanoi`) are canonical entity anchors and take priority
     // over lower-DF generic adjectives/participles like `"approved"`.
+    // Addressee names echoed inside greetings across multiple assistant sessions (e.g., `"Of course, Alex."`)
+    // in anonymous corpora are vocative distractors rather than topical entities.
     let mut proper_words: DetHashSet<String> = DetHashSet::default();
+    let mut addressee_distractors: DetHashSet<String> = DetHashSet::default();
     for (wi, raw_w) in ctx.q.text.split_whitespace().enumerate() {
         let clean = raw_w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
         if wi > 0
             && clean.len() >= 3
             && clean.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         {
-            proper_words.insert(clean.to_ascii_lowercase());
-            proper_words.insert(stem(&clean.to_ascii_lowercase()));
+            let clow = clean.to_ascii_lowercase();
+            proper_words.insert(clow.clone());
+            proper_words.insert(stem(&clow));
+            if !ctx.has_named_speakers_eff && ctx.ns >= 4 {
+                let mut greet_sessions = DetHashSet::default();
+                let voc_comma = format!(", {clow}");
+                let voc_excl = format!("{clow}!");
+                for tr in &ctx.ix.turns {
+                    let bl = tr.body_for_headers.to_ascii_lowercase();
+                    if bl.contains(&voc_comma) || bl.starts_with(&voc_excl) {
+                        greet_sessions.insert(tr.session);
+                    }
+                }
+                if greet_sessions.len() >= 2 {
+                    addressee_distractors.insert(clow);
+                }
+            }
         }
     }
     for gi in 0..max_g {
@@ -544,6 +561,7 @@ fn compute_topical_and_star(ctx: &RankCtx<'_>) -> (u64, u64, Vec<String>) {
             || !is_content(&gword)
             || is_scaffold_token(&gword)
             || speaker_vocab.contains(&gword)
+            || addressee_distractors.contains(&gword)
         {
             continue;
         }
@@ -836,9 +854,18 @@ fn apply_forward_supersession_chain(
 
     for (pos, &cand) in cand_pool.iter().enumerate() {
         let trc = &ctx.ix.turns[cand];
+        let trc_low = trc.body_for_headers.to_ascii_lowercase();
         let pure_q_without_stmt =
             trc.is_pure_info_question && !trc.body_for_headers.contains(". ");
-        if trc.field != 0 || pure_q_without_stmt || trc.is_backchannel || trc.is_standing_policy
+        let is_draft_wrapper = trc_low.contains("draft a brief")
+            || trc_low.contains("now, draft ")
+            || trc_low.contains("title it ");
+        if trc.field != 0
+            || pure_q_without_stmt
+            || trc.is_backchannel
+            || trc.is_standing_policy
+            || turn_is_superseded(ctx.ix, cand)
+            || is_draft_wrapper
         {
             continue;
         }
@@ -862,8 +889,9 @@ fn apply_forward_supersession_chain(
             .iter()
             .any(|eid| query_topical_tids.contains(eid));
 
-        let rescue_weak_t0 = (t0_is_framing_opener || t0_missing_star)
+        let rescue_weak_t0 = (t0_is_framing_opener || (t0_missing_star && t0_exact_topical_cnt < 2 && ctx.t_scene[cand] >= 0.45 * ctx.t_scene[t0].max(1e-6)))
             && (explicit_edge || has_update)
+            && shares_provenance(ctx, t0, cand, topical_mask, star_bit)
             && (cand_has_star
                 || cand_exact_topical_cnt >= 2
                 || (t0_is_framing_opener && cand_exact_topical_cnt > t0_exact_topical_cnt));

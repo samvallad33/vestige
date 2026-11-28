@@ -744,6 +744,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 || ((p[0] == "what" || p[0] == "which") && p[1] == "order")
                 || (p[0] == "sequence" && p[1] == "of")
         })
+        || q_toks_eff.windows(3).any(|w3| w3[0] == "in" && w3[1] == "the" && w3[2] == "order")
+        || q_toks_eff.windows(4).any(|w4| {
+            (w4[0] == "from" && w4[1] == "first" && w4[2] == "to" && w4[3] == "last")
+                || (w4[0] == "from" && w4[1] == "earliest" && w4[2] == "to" && w4[3] == "latest")
+                || (w4[0] == "from" && w4[1] == "oldest" && w4[2] == "to" && w4[3] == "newest")
+                || (w4[0] == "from" && w4[1] == "latest" && w4[2] == "to" && w4[3] == "earliest")
+        })
         || q_toks_eff
             .iter()
             .any(|w| matches!(w.as_str(), "chronological" | "chronologically" | "timeline" | "progression"));

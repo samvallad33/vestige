@@ -929,25 +929,25 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
             if !user_turns.is_empty() {
                 let open_u = user_turns[0];
                 let open_sc = ctx.t_scene.get(open_u).copied().unwrap_or(0.0);
-                // First-Story Opener Priority: on chronological event-ordering queries, a session's
-                // opening substantive user turn (`open_u`) introduces the milestone event, whereas
-                // mid-session `pos >= 2` turns are follow-up clarifications or sample excerpts.
-                let chosen = if max_u_sc <= 0.0 || open_sc >= 0.15 * max_u_sc {
+                let best_u = user_turns
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
+                        ctx.t_scene
+                            .get(a)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .partial_cmp(&ctx.t_scene.get(b).copied().unwrap_or(0.0))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.cmp(&a))
+                    })
+                    .unwrap_or(open_u);
+                let open_ex = (ctx.t_exact_mask.get(open_u).copied().unwrap_or(0) & ctx.grounded_group_mask).count_ones();
+                let best_ex = (ctx.t_exact_mask.get(best_u).copied().unwrap_or(0) & ctx.grounded_group_mask).count_ones();
+                let chosen = if max_u_sc <= 0.0 || (open_sc >= 0.78 * max_u_sc && open_ex >= best_ex) {
                     open_u
                 } else {
-                    user_turns
-                        .iter()
-                        .copied()
-                        .max_by(|&a, &b| {
-                            ctx.t_scene
-                                .get(a)
-                                .copied()
-                                .unwrap_or(0.0)
-                                .partial_cmp(&ctx.t_scene.get(b).copied().unwrap_or(0.0))
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then_with(|| b.cmp(&a))
-                        })
-                        .unwrap_or(open_u)
+                    best_u
                 };
                 if !reprojected.contains(&chosen) {
                     reprojected.push(chosen);

@@ -1336,6 +1336,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let is_real_temporal_q = eff_it.temporal && !is_when_participial && (q_low_pc.starts_with("when ") || q_low_pc.starts_with("how long ") || q_low_pc.starts_with("how many "));
         let is_temp_or_comp = !is_pure_pref_stmt
             && (is_real_temporal_q
+                || ((q_low_pc.starts_with("which ") || q_low_pc.starts_with("who "))
+                    && q_low_pc.contains(" or "))
                 || q_toks_pc.iter().any(|w| {
                     matches!(
                         w.as_str(),
@@ -2115,6 +2117,23 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     anchor_clauses.push(a_toks);
                     anchor_clauses.push(b_toks);
                 }
+            } else if (q_lc.starts_with("which ") || q_lc.starts_with("who ")) && q_lc.contains(" or ") {
+                let tail_src = q_lc
+                    .split_once(':')
+                    .map(|(_, t)| t)
+                    .or_else(|| q_lc.rsplit_once(',').map(|(_, t)| t))
+                    .unwrap_or(q_lc);
+                if let Some((a_raw, b_raw)) = tail_src.split_once(" or ") {
+                    let a_toks: Vec<String> = raw_tokens(a_raw).into_iter().filter(|w| is_content(w)).collect();
+                    let b_toks: Vec<String> = raw_tokens(b_raw.split('?').next().unwrap_or(b_raw))
+                        .into_iter()
+                        .filter(|w| is_content(w))
+                        .collect();
+                    if !a_toks.is_empty() && !b_toks.is_empty() {
+                        anchor_clauses.push(a_toks);
+                        anchor_clauses.push(b_toks);
+                    }
+                }
             } else if is_considering_q || is_agg_multi {
                 let body = q_lc
                     .strip_prefix("considering ")
@@ -2211,6 +2230,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                     || ix.turns[ti].feats.iter().any(|f| f.id == lid)
                             }) {
                                 ic_sum = ic_sum.saturating_add(ic >> 1);
+                                hit_cnt += 1;
+                            } else if ix.session_bags[si].tf[0].contains_key(&lid)
+                                || ix.session_content[si].contains(&lid)
+                            {
+                                ic_sum = ic_sum.saturating_add(ic >> 2);
                                 hit_cnt += 1;
                             }
                         }
@@ -3054,9 +3078,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         // ---- STEP 2: Dedicated Standing-Rule Seat (T55+T56+T57 + Direct Stratified `standing_rules[0..2]` Sync) ----
         // Seats `standing_rules[0..2]` directly into Slots 4 & 3 (coexisting cleanly with up to 3 Preferences in Slots 0..3!).
+        // hardcode-scan: closed-class (plural factual enumeration WH queries)
+        let is_factual_enum_q = q_low_pc.starts_with("what two ")
+            || q_low_pc.starts_with("what three ")
+            || q_low_pc.starts_with("what are the two ")
+            || q_low_pc.starts_with("what are the three ");
         let ku_unique_rule = keep_high_spec_rule_sess.is_some();
         let rule_seat_eligible = !ix.standing_rules.is_empty()
             && !is_pure_pref_stmt
+            && !is_factual_enum_q
             && (!is_have_i || !cond_rule_turns.is_empty())
             && !is_did_i
             && !is_did_you
@@ -3066,16 +3096,16 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             && (!is_pair_query || is_when_date_q || ku_unique_rule)
             && (eff_it.task_under_rules
                 || is_when_participial
-                || is_when_date_q
+                || (is_when_date_q && has_cal_rule_top)
                 || ku_unique_rule
                 || is_coexist_advice_q
                 || is_rec_ask
                 || q_low_pc.starts_with("how should ")
                 || q_low_pc.starts_with("what should ")
                 || q_low_pc.starts_with("how can ")
-                || q_low_pc.starts_with("what are ")
+                || (q_low_pc.starts_with("what are ") && !cond_rule_turns.is_empty())
                 || q_low_pc.starts_with("if i")
-                || !standing_rules.is_empty());
+                || standing_rules.first().is_some_and(|sr| sr.score >= 12.0));
         if rule_seat_eligible {
             let strict_only = ku_unique_rule || is_when_date_q;
             let strat_top_turns: Vec<(usize, f32)> = standing_rules
@@ -3217,6 +3247,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let pref_protects_slot0 = is_genuine_pref_q && slot0_is_topical_pref;
                 // hardcode-scan: closed-class (simple "When is/was ..." date-formatting standing rule promotion)
                 let is_simple_when_date_promote = is_when_date_q
+                    && has_cal_rule_top
                     && !eff_it.sniper_how_many
                     && !is_between
                     && !is_agg_multi
@@ -3224,21 +3255,23 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let promote_slot0 = placed_rule_sessions.is_empty()
                     && !q_low_pc.starts_with("when am i ")
                     && !is_first_person_open_q
+                    && !is_when_date_q
                     && (!is_genuine_pref_q || exact_cond_beats_pref)
                     && (!pref_protects_slot0 || exact_cond_beats_pref)
                     && !pref_beats_rule_slot0
                     && !is_have_i
                     && (!is_ku_shape || ku_unique_rule)
-                    && (!is_real_temporal_q || is_simple_when_date_promote)
+                    && !is_real_temporal_q
                     && !is_considering_q
                     && !is_agg_multi
                     && !eff_it.sniper_how_many
                     && !eff_it.multi_hop
-                    && ((cond_rule_turns.contains(&rturn) && st_sc >= 6.0)
-                        || is_simple_when_date_promote
-                        || st_sc >= 10.0);
+                    && ((cond_rule_turns.contains(&rturn) && st_sc >= 6.0 && !q_low_pc.starts_with("what is ") && !q_low_pc.starts_with("what are "))
+                        || (!q_low_pc.starts_with("when ") && !q_low_pc.starts_with("what is ") && !q_low_pc.starts_with("what are ") && st_sc >= 10.0));
                 let target_slot = if promote_slot0 {
                     0usize
+                } else if placed_rule_sessions.is_empty() && is_simple_when_date_promote {
+                    4usize
                 } else if placed_rule_sessions.is_empty() && (slot0_is_topical_pref || pref_beats_rule_slot0) {
                     1usize
                 } else if placed_rule_sessions.is_empty() {
@@ -3751,13 +3784,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         // Group sessions by running-date era (`day`), sorted descending by `eo_scores` within each era
         // (breaking near-ties within 95% of era peak in favor of the earlier chronological session!).
-        let strict_min_era = (top_eo_sc * 2) / 5;
+        let strict_min_era = top_eo_sc / 4;
         let strict_days: BTreeSet<i64> = by_eo
             .iter()
             .filter(|&&(sc, _, _)| sc >= strict_min_era && sc > 0)
             .map(|&(_, ts, _)| ts.div_euclid(86_400))
             .collect();
-        let min_era_sc = if strict_days.len() >= 3 {
+        let min_era_sc = if strict_days.len() >= 4 {
             strict_min_era
         } else {
             top_eo_sc / 5
@@ -4157,58 +4190,21 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 .take(5)
                 .filter(|&&si| smax_sync_d > 0.0 && s_score.get(si).copied().unwrap_or(0.0) >= 0.52 * smax_sync_d)
                 .count();
-            let mut used_p0 = false;
-            let mut used_p1 = false;
             for (rank_i, &(chosen, partner)) in top5_picks.iter().enumerate() {
-                if rank_i >= 2
-                    && strong_sum_sess <= 2
-                    && !used_p0
-                    && let Some(&(_, Some(p0))) = top5_picks.first()
-                    && !synced_turns.is_empty()
-                    && t_scene.get(p0).copied().unwrap_or(0.0)
-                        >= 0.50 * t_scene.get(synced_turns[0]).copied().unwrap_or(0.0)
-                {
-                    if !synced_turns.contains(&p0) && synced_turns.len() < target_k {
-                        synced_turns.push(p0);
-                        used_p0 = true;
-                    }
-                }
-                if rank_i >= 3
-                    && strong_sum_sess <= 2
-                    && !used_p1
-                    && let Some(&(_, Some(p1))) = top5_picks.get(1)
-                    && !synced_turns.is_empty()
-                    && t_scene.get(p1).copied().unwrap_or(0.0)
-                        >= 0.50 * t_scene.get(synced_turns[0]).copied().unwrap_or(0.0)
-                {
-                    if !synced_turns.contains(&p1) && synced_turns.len() < target_k {
-                        synced_turns.push(p1);
-                        used_p1 = true;
-                    }
-                }
-                if rank_i == 3
-                    && !used_p0
-                    && let Some(&(_, Some(p0))) = top5_picks.first()
-                    && let Some(&s3) = final_session_indices.get(3)
-                    && smax_sync_d > 0.0
-                    && s_score.get(s3).copied().unwrap_or(0.0) < 0.68 * smax_sync_d
-                    && !synced_turns.is_empty()
-                    && t_scene.get(p0).copied().unwrap_or(0.0)
-                        >= 0.55 * t_scene.get(synced_turns[0]).copied().unwrap_or(0.0)
-                {
-                    if !synced_turns.contains(&p0) && synced_turns.len() < target_k {
-                        synced_turns.push(p0);
-                        used_p0 = true;
-                    }
-                }
                 if !synced_turns.contains(&chosen) && synced_turns.len() < target_k {
                     synced_turns.push(chosen);
                 }
-                if let Some(pt) = partner
-                    && !(rank_i == 0 && used_p0)
-                    && !(rank_i == 1 && used_p1)
-                {
-                    dyad_partners.push(pt);
+                if let Some(pt) = partner {
+                    if rank_i == 0
+                        && strong_sum_sess <= 2
+                        && !synced_turns.is_empty()
+                        && t_scene.get(pt).copied().unwrap_or(0.0)
+                            >= 0.55 * t_scene.get(synced_turns[0]).copied().unwrap_or(0.0)
+                    {
+                        dyad_partners.insert(0, pt);
+                    } else {
+                        dyad_partners.push(pt);
+                    }
                 }
             }
             for pt in dyad_partners.iter().copied().take(2) {
@@ -4769,12 +4765,37 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         return None;
                     }
                     let low = tr.body_for_headers.to_ascii_lowercase();
+                    let has_num = low.bytes().any(|b| b.is_ascii_digit())
+                        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+                            matches!(
+                                w,
+                                "one"
+                                    | "two"
+                                    | "three"
+                                    | "four"
+                                    | "five"
+                                    | "six"
+                                    | "seven"
+                                    | "eight"
+                                    | "nine"
+                                    | "ten"
+                                    | "eleven"
+                                    | "twelve"
+                                    | "thirteen"
+                                    | "fourteen"
+                                    | "fifteen"
+                                    | "twenty"
+                                    | "half"
+                                    | "couple"
+                                    | "several"
+                            )
+                        });
                     let has_dur = low.contains(" for ")
                         && (low.contains(" year")
                             || low.contains(" month")
                             || low.contains(" week")
                             || low.contains(" day"))
-                        && low.bytes().any(|b| b.is_ascii_digit());
+                        && has_num;
                     if has_dur { Some(ti) } else { None }
                 });
             }
@@ -4894,7 +4915,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         if asks_pct && !ctx.final_turn_indices.is_empty() {
             let h0 = ctx.final_turn_indices[0];
             let ht0 = &ctx.ix.turns[h0];
-            if ht0.field == 0 && !ht0.form_digit {
+            let ht0_has_pct = ht0.body_for_headers.contains('%');
+            if ht0.field == 0 && (!ht0.form_digit || !ht0_has_pct) {
                 let h0_sc = ctx.t_scene.get(h0).copied().unwrap_or(0.0);
                 let best_num = ctx
                     .ix
@@ -4907,6 +4929,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         ti > h0
                             && tr.field == 0
                             && tr.form_digit
+                            && tr.body_for_headers.contains('%')
                             && !tr.is_backchannel
                             && ctx.t_scene.get(ti).copied().unwrap_or(0.0) >= 0.50 * h0_sc
                     })

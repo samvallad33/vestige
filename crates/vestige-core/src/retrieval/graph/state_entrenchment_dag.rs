@@ -237,9 +237,11 @@ pub(in crate::retrieval) fn apply_agm_entrenchment_demotion(
     }
     let head_bits = t_exact_mask.get(head).copied().unwrap_or(0).count_ones();
     let window = final_turn_indices.len().min(10);
+    let head_is_user = ix.turns[head].field == 0;
     if let Some(fresh_pos) = (1..window).find(|&slot| {
         let ti = final_turn_indices[slot];
         if dag.transitive_stale[ti]
+            || (head_is_user && ix.turns[ti].field != 0)
             || ix.turns[ti].is_question
             || ix.turns[ti].is_backchannel
             || dag.entrenchment[ti] < ENTRENCH_TEMPORARY
@@ -250,7 +252,10 @@ pub(in crate::retrieval) fn apply_agm_entrenchment_demotion(
             return true;
         }
         let ti_mask = t_exact_mask.get(ti).copied().unwrap_or(0);
-        ti_mask != 0 && ti_mask.count_ones() >= head_bits
+        let head_mask = t_exact_mask.get(head).copied().unwrap_or(0);
+        ti_mask != 0
+            && (head_mask == 0 || (ti_mask & head_mask) != 0)
+            && ti_mask.count_ones() >= head_bits
     }) {
         let fresh_ti = final_turn_indices.remove(fresh_pos);
         final_turn_indices.insert(0, fresh_ti);

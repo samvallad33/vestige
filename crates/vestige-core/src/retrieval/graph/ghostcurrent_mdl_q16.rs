@@ -89,8 +89,16 @@ pub(in crate::retrieval) fn is_state_delta_query(q_text: &str) -> bool {
         || low.contains("stay the same")
         || low.contains("stayed the same")
         || low.contains("recently move")
+        || low.contains("what happened to")
+        || (low.starts_with("which ")
+            && (low.contains(" move") || low.contains(" switch") || low.contains(" change")))
         || (low.contains(" did the user ") && low.contains(" switch"))
-        || ((low.starts_with("did ") || low.starts_with("has ") || low.starts_with("how did "))
+        || ((low.starts_with("did ")
+            || low.starts_with("has ")
+            || low.starts_with("have ")
+            || low.starts_with("how did ")
+            || low.starts_with("how has ")
+            || low.starts_with("how have "))
             && (low.contains(" change")
                 || low.contains(" changed")
                 || low.contains(" switch")
@@ -297,6 +305,12 @@ pub(in crate::retrieval) fn evaluate_epistemic_deficit_gate(
         || is_contradiction_q
         || (inp.q_group_cnt >= 2 && head0_cov < inp.q_group_cnt);
 
+    let head0_substantive_anchor = head0_cov >= 2
+        && !inp.ix.turns[h0].is_question
+        && !inp.ix.turns[h0].is_backchannel
+        && !head0_sup
+        && head0_margin_strong;
+
     let can_override_slot0 = deficit_fired
         && (head0_sup
             || head0_q_or_bc
@@ -304,7 +318,7 @@ pub(in crate::retrieval) fn evaluate_epistemic_deficit_gate(
             || head0_cov == 0
             || inp.deficit_a
             || is_contradiction_q
-            || (inp.q_group_cnt >= 2 && head0_cov < inp.q_group_cnt));
+            || (inp.q_group_cnt >= 2 && head0_cov < inp.q_group_cnt && !head0_substantive_anchor));
 
     (deficit_fired, can_override_slot0)
 }

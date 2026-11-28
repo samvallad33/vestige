@@ -270,6 +270,30 @@ fn is_wrapper_or_scaffold(w: &str) -> bool {
 /// hardcode-scan: closed-class (interrogative/modal advice frames and past-recall guards).
 fn is_implicit_advice_frame(q_text: &str) -> bool {
     let ql = q_text.trim().to_ascii_lowercase();
+    if (ql.starts_with("where is our ")
+        || ql.starts_with("where is my ")
+        || ql.starts_with("who is my ")
+        || ql.starts_with("who is our ")
+        || ql.starts_with("when did ")
+        || ql.starts_with("when was "))
+        && ![
+            "recommend",
+            "suggestion",
+            "suggest",
+            "advice",
+            "tips",
+            "should ",
+            "prefer",
+            "optimal",
+            "best way",
+            "most effective",
+            "best ",
+        ]
+        .iter()
+        .any(|p| ql.contains(p))
+    {
+        return false;
+    }
     if [
         "did i",
         "did you",
@@ -1465,43 +1489,61 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
         // `phenelzine -> antidepressant`, `colonoscopy -> procedure`, `asthma -> health condition`).
         let mut tax_sub_score: f32 = 0.0;
         if is_sparse_haystack && profile_q {
-            let q_cw: Vec<String> = raw_tokens(&ctx.q.text)
-                .into_iter()
+            let q_raw = raw_tokens(&ctx.q.text);
+            let mut q_probes: Vec<String> = q_raw
+                .iter()
                 .filter(|w| w.len() >= 4 && crate::retrieval::is_content(w))
+                .cloned()
                 .collect();
+            for win in q_raw.windows(2) {
+                if win.iter().any(|w| crate::retrieval::is_content(w)) {
+                    q_probes.push(format!("{} {}", win[0], win[1]));
+                }
+            }
+            for win in q_raw.windows(3) {
+                if win.iter().any(|w| crate::retrieval::is_content(w)) {
+                    q_probes.push(format!("{} {} {}", win[0], win[1], win[2]));
+                }
+            }
             for &cid in &ctx.ix.turns[u_idx].content {
                 if let Some(u_name) = ctx.ix.vocab.names.get(cid as usize)
                     && !u_name.starts_with('\u{1}')
                     && u_name.len() >= 4
                 {
                     let mut best_u = 0u16;
-                    for qw in &q_cw {
+                    for qw in &q_probes {
                         let h = crate::wordnet::heyting_implication_ic_q16(u_name, qw);
                         if h > best_u {
                             best_u = h;
                         }
                         if best_u < 72
-                            && (crate::wordnet::upward_hypernyms(u_name, 3)
+                            && (crate::wordnet::upward_hypernym_phrases(u_name, 3)
                                 .iter()
-                                .any(|&p| p == qw || p.split('_').any(|sp| sp == qw))
-                                || crate::wordnet::gloss_tokens_of(u_name)
-                                    .iter()
-                                    .any(|&gt| gt == qw)
+                                .any(|&p| {
+                                    p == qw
+                                        || (!qw.contains(' ') && p.split('_').any(|sp| sp == qw))
+                                })
+                                || (!qw.contains(' ')
+                                    && crate::wordnet::gloss_tokens_of(u_name)
+                                        .iter()
+                                        .any(|&gt| gt == qw))
                                 || crate::wikidata::upward_containers(u_name, 2)
                                     .iter()
                                     .any(|&cont| {
                                         cont == qw
-                                            || cont
-                                                .split_ascii_whitespace()
-                                                .any(|sp| sp == qw)
+                                            || (!qw.contains(' ')
+                                                && cont
+                                                    .split_ascii_whitespace()
+                                                    .any(|sp| sp == qw))
                                     })
                                 || crate::conceptnet::two_hop_neighbors(u_name, 10)
                                     .iter()
                                     .any(|&(cn, _)| {
                                         cn == qw
-                                            || cn
-                                                .split_ascii_whitespace()
-                                                .any(|sp| sp == qw)
+                                            || (!qw.contains(' ')
+                                                && cn
+                                                    .split_ascii_whitespace()
+                                                    .any(|sp| sp == qw))
                                     }))
                         {
                             best_u = 72;
@@ -2282,7 +2324,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             &trop_q_toks,
             &empty_sp,
         );
-    let mut ranked_cands: Vec<(f32, usize, usize)> = Vec::new();
+    let mut ranked_cands: Vec<(f32, usize, usize, bool)> = Vec::new();
 
     for ti in pool {
         let tr = &ctx.ix.turns[ti];
@@ -2478,7 +2520,12 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         } else {
             0.0
         };
-        let aside_bonus = if aside_surprisal >= 0.72 && (has_stance || anaphoric_val) && has_real_concept {
+        let has_slot0_concept = has_real_concept && (d + f + g_meet + haz_res + next_d * 0.5 + next_f * 0.5 + sheaf_pos + heyting_pos >= 0.75 || trop_q16 >= 16_384);
+        let aside_bonus = if aside_surprisal >= 0.72
+            && (has_stance || anaphoric_val)
+            && has_real_concept
+            && (d + f + g_meet + haz_res + sheaf_pos + heyting_pos) >= 0.50
+        {
             0.85 * aside_surprisal
         } else {
             0.0
@@ -2498,7 +2545,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             + aside_bonus
             + sess_prior
             + 0.10 * ctx.t_scene[ti].max(0.0);
-        ranked_cands.push((sc, ti, tr.session));
+        ranked_cands.push((sc, ti, tr.session, has_slot0_concept));
     }
 
     if ranked_cands.is_empty() {
@@ -2516,14 +2563,15 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     //    or evict the true gold session from Top-5.
     let mut seated_slot0 = false;
     let slot0_cand = if ctx.final_session_indices.len() >= 5 {
-        ranked_cands.iter().copied().find(|&(_, _, cs)| {
-            ctx.final_session_indices.iter().take(5).any(|&s| s == cs)
-        })
+        ranked_cands
+            .iter()
+            .copied()
+            .find(|&(_, _, cs, anc)| anc && ctx.final_session_indices.iter().take(5).any(|&s| s == cs))
     } else {
-        ranked_cands.first().copied()
+        ranked_cands.iter().copied().find(|&(_, _, _, anc)| anc)
     };
     if t0_weak
-        && let Some((win_sc, win_ti, win_s)) = slot0_cand
+        && let Some((win_sc, win_ti, win_s, _)) = slot0_cand
         && win_sc > base_t0_sc + 0.25
     {
         let max_decl_scene_top5 = ctx
@@ -2590,7 +2638,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         *sess_counts.entry(ctx.ix.turns[h0].session).or_insert(0) += 1;
     }
     let orig_len = ctx.final_turn_indices.len();
-    for &(sc, cti, csess) in ranked_cands.iter().skip(start_idx) {
+    for &(sc, cti, csess, _) in ranked_cands.iter().skip(start_idx) {
         if packed >= max_pack || sc < 2.1 {
             break;
         }

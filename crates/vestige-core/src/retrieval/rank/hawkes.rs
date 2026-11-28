@@ -727,19 +727,37 @@ pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) ->
     // On summarization queries, protect Slots 0..=3 (preserving calibrated Bysani/silhouette Top-4)
     // and only inject at most 1 Hawkes genesis root into Slot 4 when Slot 4's session score is weak.
     // On event-ordering queries, protect Slots 0..=2 and allow up to 2 earlier genesis roots in Slots 3..=4.
-    let protect_n = if is_sum { 4usize } else { 3usize };
-    let max_add = if is_sum { 1usize } else { 2usize };
-    if is_sum {
-        let max_s_sc = ctx.s_score.iter().copied().fold(0.0f32, f32::max);
-        let s4_sc = ctx
-            .final_session_indices
-            .get(4)
-            .and_then(|&si| ctx.s_score.get(si).copied())
-            .unwrap_or(0.0);
-        if max_s_sc > 0.0 && s4_sc >= 0.35 * max_s_sc {
+    let max_s_sc = ctx.s_score.iter().copied().fold(0.0f32, f32::max);
+    let protect_n = if is_sum {
+        if max_s_sc > 0.0
+            && ctx
+                .final_session_indices
+                .get(4)
+                .and_then(|&si| ctx.s_score.get(si).copied())
+                .unwrap_or(0.0)
+                >= 0.35 * max_s_sc
+        {
             return false;
         }
-    }
+        4usize
+    } else {
+        let mut p = 3usize;
+        while p < 5 && p < ctx.final_session_indices.len() {
+            let si = ctx.final_session_indices[p];
+            let sc = ctx.s_score.get(si).copied().unwrap_or(0.0);
+            let ex = ctx.s_exact_mask.get(si).copied().unwrap_or(0) & ctx.grounded_group_mask;
+            if (max_s_sc > 0.0 && sc >= 0.35 * max_s_sc) || ex != 0 {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        if p >= 5 {
+            return false;
+        }
+        p
+    };
+    let max_add = 5usize.saturating_sub(protect_n).min(if is_sum { 1 } else { 2 });
     let mut top5_sessions: Vec<usize> = ctx.final_session_indices.iter().take(protect_n).copied().collect();
     let mut top5_turns: Vec<usize> = ctx.final_turn_indices.iter().take(protect_n).copied().collect();
     let max_top3_sess = top5_sessions.iter().copied().max().unwrap_or(0);
