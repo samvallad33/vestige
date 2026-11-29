@@ -893,6 +893,46 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
     const evContent = fs.readFileSync(evLog, 'utf8');
     assert.ok(evContent.includes('"tool":"causal_walk"'), `tool-events.jsonl missing causal_walk event: ${evContent}`);
     assert.ok(evContent.includes('"tool":"remember"'), `tool-events.jsonl missing remember event: ${evContent}`);
+
+    // 12. OP-FAST-PATH default-deny gate through live agy-bridge + vestige-hook:
+    //     blocks ALL slow/unscoped/cache-killing cargo builds and ONLY allows explicit fast paths!
+    const fpSid = 'adv-fast-path';
+    h.callHook('SessionStart', { conversationId: fpSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    h.callHook('PreInvocation', { conversationId: fpSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'verify OP-FAST-PATH' });
+    for (const [idx, slowCmd] of [
+      'cargo build --release -p vestige-mcp --bin vestige-mcp',
+      'cargo test --workspace',
+      'cargo build',
+      'cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp --bin vestige',
+      'CARGO_INCREMENTAL=0 cargo check -p vestige-mcp',
+      'bash -c "cargo build --release -p vestige-mcp"',
+    ].entries()) {
+      const blocked = h.callHook('PreToolUse', {
+        conversationId: fpSid,
+        workspacePaths: [h.repoDir],
+        cwd: h.repoDir,
+        stepIdx: 10 + idx,
+        toolCall: { id: `fp-deny-${idx}`, name: 'run_command', args: { CommandLine: slowCmd } },
+      });
+      assert.equal(blocked.decision, 'deny', `OP-FAST-PATH MUST deny slow command: ${slowCmd} -> ${JSON.stringify(blocked)}`);
+      assert.match(blocked.reason || '', /OP-FAST-PATH/i);
+      // Clear pendingOperatorStop via precedent(query="stops") so next probe tests OP-FAST-PATH directly
+      h.callHook('PostToolUse', {
+        conversationId: fpSid,
+        workspacePaths: [h.repoDir],
+        cwd: h.repoDir,
+        stepIdx: 20 + idx,
+        toolCall: { id: `fp-prec-${idx}`, name: 'mcp_vestige_precedent', args: { query: 'stops' } },
+      });
+    }
+    const fastOk = h.callHook('PreToolUse', {
+      conversationId: fpSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 30,
+      toolCall: { id: 'fp-allow-1', name: 'run_command', args: { CommandLine: 'cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp' } },
+    });
+    assert.equal(fastOk.decision, 'allow', `OP-FAST-PATH MUST allow bench-fast single-bin build: ${JSON.stringify(fastOk)}`);
   } finally {
     h.cleanup();
   }

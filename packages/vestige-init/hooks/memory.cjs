@@ -227,7 +227,7 @@ function rpc(binary, args = [], timeoutMs = 210, env = process.env) {
         r = await call('tools/call', params);
       } catch (err) {
         if (directAttached && /not initialized|unsupported protocol|invalid params/i.test(String(err && err.message))) {
-          await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vestige-memory-hook', version: '7.0.0' } });
+          await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vestige-memory-hook', version: '7.1.0' } });
           writeRaw('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
           r = await call('tools/call', { name, arguments: arguments_ });
         } else {
@@ -270,7 +270,7 @@ function rpc(binary, args = [], timeoutMs = 210, env = process.env) {
       lines = readline.createInterface({ input: child.stdout });
       lines.on('error', () => rejectAll(new Error('Vestige disconnected')));
       lines.on('line', onLine);
-      await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vestige-memory-hook', version: '7.0.0' } });
+      await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vestige-memory-hook', version: '7.1.0' } });
       writeRaw('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     },
     close,

@@ -439,3 +439,108 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
         assert_eq!(pair[1]["prev"], pair[0]["digest"]);
     }
 }
+
+#[test]
+fn e2e_fast_path_default_deny_blocks_slow_cargo_and_allows_fast_paths() {
+    let env_dir = tempfile::tempdir().unwrap();
+    let data_dir = env_dir.path().join("vestige_data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let run_with_data = |cmd_line: &str| {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd_line },
+            "session_id": "fast-path-1"
+        })
+        .to_string();
+        let op_home = env_dir.path().join(".operator");
+        let mut child = Command::new(HOOK_BIN)
+            .args(["gate", "--source", "antigravity"])
+            .env("HOME", env_dir.path())
+            .env("USERPROFILE", env_dir.path())
+            .env("OPERATOR_HOME", &op_home)
+            .env("VESTIGE_DATA_DIR", &data_dir)
+            .env("VESTIGE_MISSIONS_DIR", env_dir.path().join("missions"))
+            .env("VESTIGE_GPU_DRYRUNS_DIR", env_dir.path().join("gpu"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vestige-hook");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // EVERY slow / unscoped / non-allowlisted cargo path MUST be default-denied with OP-FAST-PATH
+    for blocked in [
+        "cargo build --release -p vestige-mcp --bin vestige-mcp",
+        "cargo build -r -p vestige-mcp",
+        "cargo build --profile release -p vestige-mcp",
+        "cargo build --profile dist -p vestige-mcp",
+        "cargo test --workspace",
+        "cargo clippy --workspace -- -D warnings",
+        "cargo check --all-targets -p vestige-mcp",
+        "cargo build",
+        "cargo test",
+        "cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp --bin vestige",
+        "CARGO_INCREMENTAL=0 cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp",
+        "$env:RUSTC_WRAPPER = ''; cargo check -p vestige-mcp",
+        "cargo clean",
+        "cargo check -p vestige-mcp -j 16",
+        "cargo install --path crates/vestige-mcp",
+        "bash -c \"cargo build --release -p vestige-mcp\"",
+    ] {
+        let out = run_with_data(blocked);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "slow command MUST be default-denied: {blocked}; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("OP-FAST-PATH"),
+            "must cite OP-FAST-PATH for {blocked}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // ONLY verified fast paths + non-cargo commands are allowed
+    for allowed in [
+        "cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp",
+        "cargo build --profile bench-fast -p vestige-hook --bin vestige-hook",
+        "cargo check -p vestige-mcp --lib",
+        "cargo clippy -p vestige-hook -- -D warnings",
+        "cargo test -p vestige-mcp --lib -- tools::memory_packet::tests",
+        "cargo nextest run -p vestige-core",
+        "cargo clean -p vestige-hook",
+        "cargo metadata --format-version 1",
+        "git commit -m \"block cargo build --release with OP-FAST-PATH\"",
+    ] {
+        let out = run_with_data(allowed);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "fast path MUST be allowed: {allowed}; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Owner-only fresh permit in <data_dir>/permits/slow-build.permit unlocks release build
+    let permit_dir = data_dir.join("permits");
+    fs::create_dir_all(&permit_dir).unwrap();
+    fs::write(permit_dir.join("slow-build.permit"), "owner-release-ok\n").unwrap();
+    let permitted = run_with_data("cargo build --release -p vestige-mcp --bin vestige-mcp");
+    assert_eq!(
+        permitted.status.code(),
+        Some(0),
+        "fresh owner permit must unlock release build; stderr={}",
+        String::from_utf8_lossy(&permitted.stderr)
+    );
+}

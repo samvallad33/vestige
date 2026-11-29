@@ -936,6 +936,219 @@ function isShellBlindRead(cmd) {
     && /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|json|go|java|cpp|c|h)\b/i.test(s);
 }
 
+function hasFreshSlowBuildPermit(cfg) {
+  try {
+    const base = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR || path.join(os.homedir(), '.vestige');
+    const permit = path.join(base, 'permits', 'slow-build.permit');
+    const st = fs.statSync(permit);
+    if (!st.isFile()) return false;
+    return (Date.now() - st.mtimeMs) <= 7200 * 1000;
+  } catch {
+    return false;
+  }
+}
+
+function splitShellSegments(cmd) {
+  const out = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; cur += c; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; cur += c; continue; }
+    if (!inSingle && !inDouble) {
+      if (c === '\n' || c === '\r' || c === ';') {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        i += 1;
+        continue;
+      }
+      if (c === '|') {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  const expanded = [];
+  for (const seg of out) {
+    expanded.push(seg);
+    const toks = tokenizeShellSegment(seg);
+    if (toks.length >= 3) {
+      const exe = baseExeName(toks[0]);
+      if (/^(?:bash|sh|zsh|pwsh|powershell|cmd)$/.test(exe)) {
+        for (let idx = 1; idx < toks.length - 1; idx += 1) {
+          const fl = toks[idx].toLowerCase();
+          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc') {
+            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '))) expanded.push(sub);
+            break;
+          }
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
+function tokenizeShellSegment(seg) {
+  const toks = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (const c of seg) {
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (/\s/.test(c) && !inSingle && !inDouble) {
+      if (cur) { toks.push(cur); cur = ''; }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) toks.push(cur);
+  return toks;
+}
+
+function baseExeName(tok) {
+  const s = String(tok || '').replace(/^['"`]+|['"`]+$/g, '');
+  const base = s.split(/[\\/]/).pop().toLowerCase();
+  return base.endsWith('.exe') ? base.slice(0, -4) : base;
+}
+
+function checkCargoFastPath(cmd, cfg) {
+  const raw = String(cmd || '').replace(/(^|\s)#[^\r\n]*/g, '$1');
+  if (!raw.trim()) return null;
+  const segments = splitShellSegments(raw);
+  const cargoArgsList = [];
+  for (const seg of segments) {
+    const toks = tokenizeShellSegment(seg);
+    let idx = 0;
+    while (idx < toks.length) {
+      const low = toks[idx].toLowerCase();
+      if (/^(?:env|time|nice|&|export|set)$/.test(low)) { idx += 1; continue; }
+      if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(toks[idx])) {
+        idx += 1;
+        if (toks[idx] === '=') idx += 2;
+        continue;
+      }
+      break;
+    }
+    if (idx < toks.length && baseExeName(toks[idx]) === 'cargo') {
+      cargoArgsList.push(toks.slice(idx + 1));
+    }
+  }
+  if (cargoArgsList.length === 0) return null;
+  if (hasFreshSlowBuildPermit(cfg)) return null;
+
+  const compact = raw.toLowerCase().replace(/\s+/g, '');
+  if (/cargo_incremental=['"]?0['"]?/.test(compact)) {
+    return 'Slow build blocked (OP-FAST-PATH): setting CARGO_INCREMENTAL=0 disables incremental compilation. Keep incremental enabled on fast paths.';
+  }
+  if (/rustc_wrapper=(?:''|""|[;&]|$)/.test(compact)) {
+    return 'Slow build blocked (OP-FAST-PATH): clearing RUSTC_WRAPPER disables sccache. Keep sccache active on fast paths.';
+  }
+
+  for (const args of cargoArgsList) {
+    if (args.length === 0) {
+      return 'Default-deny (OP-FAST-PATH): bare `cargo` is blocked. Use an explicit scoped fast path: `cargo check -p <crate>`, `cargo clippy -p <crate>`, `cargo test -p <crate>`, or `cargo build --profile bench-fast -p <crate> --bin <single>`.';
+    }
+    let subIdx = 0;
+    while (subIdx < args.length) {
+      const a = args[subIdx];
+      if (a.startsWith('+')) { subIdx += 1; continue; }
+      if (a === '--version' || a === '-V' || a === '--help' || a === '-h') { subIdx = -1; break; }
+      if (a.startsWith('-')) {
+        subIdx += (a === '--color' || a === '-C' || a === '-Z' || a === '--config') ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    if (subIdx === -1) continue;
+    const sub = String(args[subIdx] || '').toLowerCase();
+    const rest = args.slice(subIdx + 1);
+    if (/^(?:metadata|pkgid|locate-project|tree|version|help|fmt|verify-project)$/.test(sub)) continue;
+
+    let hasPackage = false;
+    let hasManifest = false;
+    let hasWorkspace = false;
+    let hasAllTargets = false;
+    let hasReleaseOrDist = false;
+    let hasDocFlag = false;
+    const binTargets = [];
+    for (let i = 0; i < rest.length; i += 1) {
+      const tok = rest[i];
+      if (tok === '--') break;
+      const low = tok.toLowerCase();
+      if (low === '-p' || low === '--package') { hasPackage = true; i += 1; continue; }
+      if (low.startsWith('--package=') || (low.startsWith('-p') && low.length > 2)) { hasPackage = true; continue; }
+      if (low === '--manifest-path') { hasManifest = true; i += 1; continue; }
+      if (low.startsWith('--manifest-path=')) { hasManifest = true; continue; }
+      if (low === '--workspace' || low === '--all') hasWorkspace = true;
+      if (low === '--all-targets' || low === '--bins' || low === '--tests' || low === '--examples') hasAllTargets = true;
+      if (low === '--doc') hasDocFlag = true;
+      if (low === '--release' || low === '-r') hasReleaseOrDist = true;
+      if (low === '--profile') {
+        const pl = String(rest[i + 1] || '').toLowerCase();
+        if (pl === 'release' || pl === 'dist') hasReleaseOrDist = true;
+        i += 1;
+        continue;
+      }
+      if (low === '--profile=release' || low === '--profile=dist') hasReleaseOrDist = true;
+      if (low === '--bin') {
+        if (rest[i + 1]) binTargets.push(rest[i + 1].toLowerCase());
+        i += 1;
+        continue;
+      }
+      if (low.startsWith('--bin=')) binTargets.push(low.slice(6));
+      if (low === '-j' || low === '--jobs') {
+        const n = Number(rest[i + 1]);
+        if (Number.isFinite(n) && n > 4) {
+          return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --jobs ${n}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+        }
+        i += 1;
+        continue;
+      }
+      const jm = /^(?:--jobs=|-j)(\d+)$/.exec(low);
+      if (jm && Number(jm[1]) > 4) {
+        return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} -j ${jm[1]}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+      }
+    }
+
+    if (sub === 'clean') {
+      if (hasPackage) continue;
+      return 'Slow build blocked (OP-FAST-PATH): bare `cargo clean` wipes all compiled caches and forces a 20+ minute rebuild. Use `cargo clean -p <crate>`.';
+    }
+    const isCheckOrTest = /^(?:check|c|clippy|test|t|nextest)$/.test(sub);
+    const isBuildOrRun = /^(?:build|b|run)$/.test(sub);
+    if (!isCheckOrTest && !isBuildOrRun) {
+      return `Default-deny (OP-FAST-PATH): \`cargo ${sub}\` is not on the fast-path allowlist. Allowed fast paths: \`cargo check/clippy/test/nextest -p <crate>\` or \`cargo build --profile bench-fast -p <crate> --bin <single>\` (owner override requires fresh permit at \`~/.vestige/permits/slow-build.permit\`).`;
+    }
+    if (hasReleaseOrDist) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --release/--profile release|dist\` uses single-threaded codegen-units=1 + LTO (20+ min). Use \`cargo build --profile bench-fast -p <crate> --bin <single>\` instead (final release builds require an owner permit at \`~/.vestige/permits/slow-build.permit\`).`;
+    }
+    if (hasWorkspace) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --workspace/--all\` compiles all 20 crates. Scope to the exact package with \`-p <crate>\`.`;
+    }
+    if (hasAllTargets || hasDocFlag) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --all-targets/--bins/--tests/--doc\` builds unnecessary targets. Target \`--lib\`, \`--bin <single>\`, or \`--test <name>\`.`;
+    }
+    if (!hasPackage && !hasManifest && !(isBuildOrRun && binTargets.length === 1)) {
+      return `Default-deny (OP-FAST-PATH): unscoped \`cargo ${sub}\` is blocked. Pass \`-p <crate>\` (e.g., \`cargo ${sub} -p vestige-mcp --lib\` or \`cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp\`).`;
+    }
+    if (isBuildOrRun && binTargets.includes('vestige-mcp') && binTargets.includes('vestige')) {
+      return 'Slow build blocked (OP-FAST-PATH): building both 60MB binaries (`--bin vestige-mcp --bin vestige`) in one command doubles link time. Build only the single binary you changed (`--bin vestige-mcp` OR `--bin vestige`).';
+    }
+  }
+  return null;
+}
+
 function queuePending(session, ctx) {
   if (!ctx || !session) return;
   const t = turnState(session);
@@ -986,10 +1199,40 @@ async function preToolUse(cfg, input) {
       return { decision: 'allow' };
     }
   }
+const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
+const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
+const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+--test|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
+const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat)\b/i;
+const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
+
   if (payload.tool_name === 'Read' && !hasFailLock) {
     const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
     if (readPath && !SENSITIVE_READ_RE.test(readPath)) {
+      const readLimit = Number((payload.tool_input && payload.tool_input.limit) || 0);
+      if (BLOAT_READ_RE.test(readPath) && (!Number.isFinite(readLimit) || readLimit <= 0 || readLimit > 120)) {
+        return deny(
+          `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Reading lockfile/minified/build artifact (${path.basename(readPath)}) floods context with 10k-40k tokens. Use targeted grep/rg or a bounded slice (<=120 lines).`
+        );
+      }
       const isScratch = isScratchOrArtifactEdit(readPath, payload.artifact_dir);
+      if (sessionState && !isScratch) {
+        const normRead = normalizePathForReflex(readPath, payload.cwd);
+        if (normRead) {
+          // Block exact duplicate unchanged (path, offset, limit) reads in the same turn.
+          const rangeKey = `${normRead}:${Number(payload.tool_input.offset || 0)}:${readLimit || 0}`;
+          let mtimeMs = 0;
+          try { mtimeMs = Math.floor(fs.statSync(readPath).mtimeMs); } catch {}
+          sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
+          if (mtimeMs > 0 && sessionState.s.readRangeCache[rangeKey] === mtimeMs) {
+            return deny(
+              `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normRead}\` (same line range, file unmodified this turn). Act on the content already in context instead of re-reading.`
+            );
+          }
+          if (mtimeMs > 0) {
+            sessionState.s.readRangeCache[rangeKey] = mtimeMs;
+          }
+        }
+      }
       if (sessionState && !isScratch && !sessionState.s.causalCheckedThisTurn) {
         const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
         if (blindReads >= 2) {
@@ -1007,8 +1250,8 @@ async function preToolUse(cfg, input) {
           if (!sessionState.s.readFiles.includes(normRead)) {
             sessionState.s.readFiles.push(normRead);
             if (sessionState.s.readFiles.length > 16) sessionState.s.readFiles.shift();
-            sessionState.save(sessionState.s);
           }
+          sessionState.save(sessionState.s);
         }
       }
       return { decision: 'allow' };
@@ -1071,6 +1314,31 @@ async function preToolUse(cfg, input) {
   }
 
   const bashCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '') : '';
+  if (payload.tool_name === 'Bash' && bashCmd) {
+    if (sessionState && sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
+      return deny(
+        'OPERATOR: STOPPED (OP-TRIFECTA-EGRESS ASI03): Lethal Trifecta active (session touched private data AND untrusted external input). Outbound network egress is blocked.'
+      );
+    }
+    const fastPathDeny = checkCargoFastPath(bashCmd, cfg);
+    if (fastPathDeny) {
+      if (sessionState) {
+        sessionState.s.pendingOperatorStop = { rule: 'OP-FAST-PATH', tool: payload.tool_name, ts: Date.now() };
+        sessionState.save(sessionState.s);
+      }
+      return deny(
+        `OPERATOR: STOPPED (OP-FAST-PATH ASI08): ${fastPathDeny}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant fast-path command.`
+      );
+    }
+  }
+  if ((payload.tool_name === 'Edit' || payload.tool_name === 'Write') && sessionState && !sessionState.s.hasActiveIntention) {
+    const editTarget = String((payload.tool_input && payload.tool_input.file_path) || '');
+    if (editTarget && PROTECTED_SUPPLY_CHAIN_RE.test(editTarget)) {
+      return deny(
+        `Vestige Hard Gate [OP-SUPPLY-CHAIN]: Unscoped edit to lockfile or CI workflow (\`${path.basename(editTarget)}\`) blocked without an active intention. Call session(action="intention", params={action:"set", description:"..."}) first.`
+      );
+    }
+  }
   const isShellMutation = payload.tool_name === 'Bash' && isShellSourceMutation(bashCmd);
   if (payload.tool_name === 'Bash' && !hasFailLock && isShellBlindRead(bashCmd)) {
     if (sessionState && !sessionState.s.causalCheckedThisTurn) {
@@ -1415,18 +1683,51 @@ async function postToolUse(cfg, input) {
       t.s.editedFiles.push(normPath);
       if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
     }
+    if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
+      for (const k of Object.keys(t.s.readRangeCache)) {
+        if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
+      }
+    }
     if (editPath && SENSITIVE_READ_RE.test(editPath) &&
         !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(editPath)) {
       t.s.sensitiveFileEdited = normPath;
       t.s.secretScannedThisTurn = false;
+      t.s.readPrivateData = true;
+    }
+    if (Number(t.s.lastGreenVerifyAt || 0) > 0) {
+      t.s.dirtyAfterGreenVerify = true;
     }
     t.s.unanchoredSourceEdits = true;
     t.save(t.s);
   }
 
+  // Lethal Trifecta taint & invisible Unicode steganography / Bidi prompt-injection detection.
+  if (payload.session_id) {
+    const rawOut = extractCommandResultText(input);
+    const tTaint = turnState(payload.session_id);
+    let taintChanged = false;
+    if (/^(?:search_web|read_url_content|browser_.*)$/i.test(payload.tool_name)) {
+      if (!tTaint.s.untrustedTainted) { tTaint.s.untrustedTainted = true; taintChanged = true; }
+    }
+    if (rawOut && STEGO_INJECTION_RE.test(rawOut)) {
+      tTaint.s.untrustedTainted = true;
+      taintChanged = true;
+      queuePending(payload.session_id, 'Vestige Security Alert [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi control characters detected in tool output (possible indirect prompt injection). Session marked untrusted; outbound egress blocked.');
+    }
+    if (taintChanged) tTaint.save(tTaint.s);
+  }
+
   if (!failed && payload.tool_name === 'Bash') {
     postCommitReceiptRun(cfg, payload);
-    if (payload.session_id && isGitCommitCommand(payload.tool_input && payload.tool_input.command)) {
+    const bashCmdDone = String((payload.tool_input && payload.tool_input.command) || '');
+    if (payload.session_id && VERIFY_CMD_RE.test(bashCmdDone)) {
+      const tVer = turnState(payload.session_id);
+      tVer.s.lastGreenVerifyAt = Date.now();
+      tVer.s.dirtyAfterGreenVerify = false;
+      tVer.s.staleGreenBlocks = 0;
+      tVer.save(tVer.s);
+    }
+    if (payload.session_id && isGitCommitCommand(bashCmdDone)) {
       const t = turnState(payload.session_id);
       if (t.s.sensitiveFileEdited || t.s.secretScannedThisTurn) {
         t.s.sensitiveFileEdited = '';
