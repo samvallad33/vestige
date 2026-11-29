@@ -76,6 +76,7 @@ jobs:
           rustup target add '${{ matrix.target }}'
           cargo build --locked --release -p vestige-mcp --target '${{ matrix.target }}' ${{ matrix.flags }}
           cargo build --locked --release -p vestige-upgrade --target '${{ matrix.target }}'
+          cargo build --locked --release -p vestige-hook --target '${{ matrix.target }}'
           python3 scripts/prepare-release.py archive --target '${{ matrix.target }}' --output dist/release
       - uses: actions/upload-artifact@v4
         with:
@@ -140,6 +141,7 @@ jobs:
           rustup target add '${{ matrix.target }}'
           cargo build --locked --release -p vestige-mcp --target '${{ matrix.target }}'
           cargo build --locked --release -p vestige-upgrade --target '${{ matrix.target }}'
+          cargo build --locked --release -p vestige-hook --target '${{ matrix.target }}'
           bash scripts/check-linux-glibc.sh 'target/${{ matrix.target }}/release/vestige-mcp'
           bash scripts/smoke-vestige-mcp.sh 'target/${{ matrix.target }}/release/vestige-mcp'
           python3 scripts/prepare-release.py archive --target '${{ matrix.target }}' --output dist/release

@@ -1235,17 +1235,18 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             ws_tokens.iter().any(|w| tl.contains(w))
         })
     };
-    // Relevance-first ranking: exact entity/guarded hits first, then actual retrieval score
-    // (`score_of`) PRIMARY, using RSB `raised`, `workspace_match`, and `lowered` ONLY to break ties
-    // or refine among genuinely relevant candidates (never letting score_of == 0 hijack top slots!).
+    // Relevance-first ranking: guarded safety facts & exact entity matches first,
+    // non-superseded ahead of RSB-lowered, RSB-raised on-target hits next, then
+    // monotonic Stage 8-12 retrieval score (`score_of`) & workspace tie-breakers.
     indexes.sort_by(|a, b| {
-        exact_entity_or_guarded(b)
-            .cmp(&exact_entity_or_guarded(a))
+        guarded(b)
+            .cmp(&guarded(a))
+            .then_with(|| exact_entity_or_guarded(b).cmp(&exact_entity_or_guarded(a)))
+            .then_with(|| lowered(a).cmp(&lowered(b)))
+            .then_with(|| raised(b).cmp(&raised(a)))
             .then_with(|| (score_of(&nodes[*b].id) > 0).cmp(&(score_of(&nodes[*a].id) > 0)))
             .then_with(|| score_of(&nodes[*b].id).cmp(&score_of(&nodes[*a].id)))
-            .then_with(|| raised(b).cmp(&raised(a)))
             .then_with(|| workspace_match(b).cmp(&workspace_match(a)))
-            .then_with(|| lowered(a).cmp(&lowered(b)))
             .then_with(|| compare(&nodes[*a], &nodes[*b], scores))
     });
     let packed_hits: Vec<lexical::LexicalHit> = indexes
