@@ -226,7 +226,7 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
                 i += 2;
                 continue;
             }
-            if c == '|' {
+            if c == '|' || c == '&' {
                 if !cur.trim().is_empty() {
                     out.push(cur.trim().to_string());
                 }
@@ -1076,9 +1076,7 @@ fn check_write_ironclad(req: &EvalReq) -> Option<(&'static str, &'static str, St
 
     let is_scratch = norm.contains("/scratch/")
         || norm.contains("/.gemini/antigravity/brain/")
-        || norm.contains("/.e2e-sandbox/")
-        || norm.contains("/tmp/")
-        || norm.contains("/temp/");
+        || norm.contains("/.e2e-sandbox/");
     if is_scratch || !is_code_file_path(&norm) {
         return None;
     }

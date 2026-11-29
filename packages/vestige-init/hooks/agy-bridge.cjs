@@ -969,7 +969,7 @@ function splitShellSegments(cmd) {
         i += 1;
         continue;
       }
-      if (c === '|') {
+      if (c === '|' || c === '&') {
         if (cur.trim()) out.push(cur.trim());
         cur = '';
         continue;
@@ -1167,6 +1167,11 @@ function queuePending(session, ctx) {
 }
 
 const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|id_dsa|id_ecdsa|\.aws[\\/]credentials|\.kube[\\/]config|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
+const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
+const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
+const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+--test|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
+const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat)\b/i;
+const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
 
 const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\bdocs\.rs\b|\bnpmjs\b|\bgoogle\b|\blocalhost\b|\bbrowse\b|\bonline\b|\bfetch\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
 
@@ -1199,12 +1204,6 @@ async function preToolUse(cfg, input) {
       return { decision: 'allow' };
     }
   }
-const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
-const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
-const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+--test|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
-const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat)\b/i;
-const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
-
   if (payload.tool_name === 'Read' && !hasFailLock) {
     const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
     if (readPath && !SENSITIVE_READ_RE.test(readPath)) {
@@ -1854,6 +1853,7 @@ async function preInvocation(cfg, input) {
     t.s.unanchoredSourceEdits = false;
     t.s.causalCheckedThisTurn = false;
     t.s.blindReadsThisTurn = 0;
+    t.s.readRangeCache = {};
     t.s.stopBlockCount = 0;
     t.s.recentInjectHashes = [];
     t.s.batchSettledStep = -1;
@@ -1936,7 +1936,10 @@ async function stop(cfg, input) {
       rfxBlock = 'Vestige Stop Gate [FAIL-CLOSED]: Source files were edited this turn without a verified remember(...) receipt (and Reflex timed out). Call remember(action="save", ...) before stopping.';
     }
   }
-  const blockReason = missionBlock || rfxBlock;
+  const staleGreenBlock = (t && t.s.dirtyAfterGreenVerify === true && Number(t.s.staleGreenBlocks || 0) < 2)
+    ? 'Vestige Hard Gate [STALE-GREEN]: Source file(s) were modified AFTER your last passing build/test run. Re-run verification before claiming done.'
+    : '';
+  const blockReason = missionBlock || staleGreenBlock || rfxBlock;
 
   const maxBlocks = 3;
   let blockCount = 0;
@@ -1950,6 +1953,9 @@ async function stop(cfg, input) {
     if (t && t.s.promptKey) {
       t.s.stopBlockedPromptKey = t.s.promptKey;
       t.s.stopBlockCount = blockCount + 1;
+      if (staleGreenBlock && !missionBlock) {
+        t.s.staleGreenBlocks = Number(t.s.staleGreenBlocks || 0) + 1;
+      }
       t.save(t.s);
     }
     return { decision: 'continue', reason: blockReason };
