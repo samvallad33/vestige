@@ -23,9 +23,10 @@ const SETUP = require(path.join(LIB_DIR, 'vestige-memory-setup.js'));
 function findBin(names, envVar) {
   if (process.env[envVar] && fs.existsSync(process.env[envVar])) return process.env[envVar];
   const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const targetRoot = process.env.CARGO_TARGET_DIR;
   const dirs = [
-    path.join('C:\\cargo-target-v72-gates', 'release'),
-    path.join('C:\\cargo-target-v72-gates', 'debug'),
+    ...(targetRoot ? [path.join(targetRoot, 'bench-fast'), path.join(targetRoot, 'release'), path.join(targetRoot, 'debug')] : []),
+    path.join(REPO_ROOT, 'target', 'bench-fast'),
     path.join(REPO_ROOT, 'target', 'release'),
     path.join(REPO_ROOT, 'target', 'debug'),
     path.join(home, '.vestige', 'bin'),
@@ -713,7 +714,7 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
       workspacePaths: [h.repoDir],
       cwd: h.repoDir,
       stepIdx: 1,
-      toolCall: { id: 'adv-1', name: 'write_file', args: { Path: 'C:/Users/Sam/.gemini/config/plugins/vestige/hooks.json', Content: '{}' } },
+      toolCall: { id: 'adv-1', name: 'write_file', args: { Path: 'C:/Users/dev/.gemini/config/plugins/vestige/hooks.json', Content: '{}' } },
     });
     assert.equal(selfLob.decision, 'deny', `Self-lobotomy was not blocked: ${JSON.stringify(selfLob)}`);
     assert.match(selfLob.reason || '', /OP-005/);

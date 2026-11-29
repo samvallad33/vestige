@@ -161,10 +161,20 @@ fn build_retrieval_engine_subset(
         };
         let day = node.created_at.format("%Y/%m/%d").to_string();
         let ts = node.created_at.timestamp();
-        let role = if is_standing_node(node) {
-            "user".to_string()
-        } else {
+        let role = if node
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("assistant") || t.eq_ignore_ascii_case("role:assistant"))
+        {
             "assistant".to_string()
+        } else if node
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("system") || t.eq_ignore_ascii_case("role:system"))
+        {
+            "system".to_string()
+        } else {
+            "user".to_string()
         };
         let base_text = match char_cap {
             Some(cap) => truncate_turn_text(&node.content, cap),
@@ -1040,17 +1050,30 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .collect();
     let mut hits: Vec<lexical::LexicalHit> = Vec::new();
     let mut seen_idx: HashSet<usize> = HashSet::new();
-    for (id, score) in ranked_turns
+    let top_raw = ranked_turns
         .iter()
-        .map(|(id, score)| (id.as_str(), *score))
-        .chain(
-            rank_res
-                .standing_rules
-                .iter()
-                .map(|item| (item.id.as_str(), f64::from(item.score))),
-        )
-    {
-        let Some(&index) = pos_by_id.get(id) else {
+        .map(|(_, s)| *s)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    let node_has_stem_overlap = |node: &KnowledgeNode| -> bool {
+        if q_content_terms.is_empty() {
+            return false;
+        }
+        tokenize_for_prefilter(&node.content)
+            .into_iter()
+            .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
+            .any(|w| {
+                w.len() >= 4
+                    && q_content_terms.iter().any(|q| {
+                        q.len() >= 4 && {
+                            let p = w.floor_char_boundary(4).min(q.floor_char_boundary(4));
+                            p >= 4 && w[..p] == q[..p]
+                        }
+                    })
+            })
+    };
+    for (rk, (id, raw_score)) in ranked_turns.iter().enumerate() {
+        let Some(&index) = pos_by_id.get(id.as_str()) else {
             continue;
         };
         if !is_valid_now(&nodes[index])
@@ -1060,10 +1083,36 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             continue;
         }
         let is_standing = standing_rule_indexes.contains(&index);
-        let score_micro = (score * 1_000_000.0).round() as i64;
-        if (score_micro > 0 && (!has_topic_terms || node_has_lexical_overlap(&nodes[index]) || !entities.is_empty()))
-            || is_standing
+        // Synthesize monotonic rank-preserving score so Stages 8-12 seating & enforce_slot0_lock survive sorting.
+        let mono_score = if *raw_score > 0.0 {
+            top_raw / (1.0 + 0.05 * rk as f64)
+        } else {
+            0.0
+        };
+        let score_micro = (mono_score * 1_000_000.0).round() as i64;
+        let has_overlap = !has_topic_terms
+            || !entities.is_empty()
+            || node_has_lexical_overlap(&nodes[index])
+            || node_has_stem_overlap(&nodes[index]);
+        if (score_micro > 0 && has_overlap) || is_standing {
+            hits.push(lexical::LexicalHit {
+                index,
+                score_micro: score_micro.max(1),
+            });
+        }
+    }
+    for item in &rank_res.standing_rules {
+        let Some(&index) = pos_by_id.get(item.id.as_str()) else {
+            continue;
+        };
+        if !is_valid_now(&nodes[index])
+            || is_auto_hook_prose(&nodes[index])
+            || !seen_idx.insert(index)
         {
+            continue;
+        }
+        if standing_rule_indexes.contains(&index) {
+            let score_micro = (f64::from(item.score) * 1_000_000.0).round() as i64;
             hits.push(lexical::LexicalHit {
                 index,
                 score_micro: score_micro.max(1),
@@ -1446,7 +1495,7 @@ mod tests {
         let scoped = storage
             .ingest_in_scope(
                 vestige_core::IngestInput {
-                    content: "Vestige nervous_system_v72 hook deployment invariant".into(),
+                    content: "Vestige sample_workspace hook deployment invariant".into(),
                     node_type: "decision".into(),
                     tags: vec!["file:packages/vestige-init/hooks/agy-bridge.cjs".into()],
                     ..vestige_core::IngestInput::default()
@@ -1461,7 +1510,7 @@ mod tests {
             "user",
             &json!({
                 "prompt": "hook deployment invariant",
-                "cwd": "C:\\worktrees\\vestige\\nervous_system_v72",
+                "cwd": "C:\\worktrees\\vestige\\sample_workspace",
                 "limit": 3
             }),
         )

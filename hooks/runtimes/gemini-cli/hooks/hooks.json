@@ -6,7 +6,7 @@
           {
             "name": "vestige-session-start",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event SessionStart",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event SessionStart",
             "timeout": 10000
           }
         ]
@@ -18,7 +18,7 @@
           {
             "name": "vestige-before-agent",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event BeforeAgent",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event BeforeAgent",
             "timeout": 10000
           }
         ]
@@ -31,7 +31,7 @@
           {
             "name": "vestige-before-tool",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event BeforeTool",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event BeforeTool",
             "timeout": 15000
           }
         ]
@@ -44,7 +44,7 @@
           {
             "name": "vestige-after-tool",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event AfterTool",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event AfterTool",
             "timeout": 10000
           }
         ]
@@ -56,7 +56,7 @@
           {
             "name": "vestige-pre-compress",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event PreCompress",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event PreCompress",
             "timeout": 10000
           }
         ]
@@ -68,7 +68,7 @@
           {
             "name": "vestige-after-agent",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event AfterAgent",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event AfterAgent",
             "timeout": 10000
           }
         ]
@@ -80,7 +80,7 @@
           {
             "name": "vestige-session-end",
             "type": "command",
-            "command": "node \"${extensionPath}/../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event SessionEnd",
+            "command": "node \"${extensionPath}/../../../packages/vestige-init/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event SessionEnd",
             "timeout": 5000
           }
         ]

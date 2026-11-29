@@ -170,20 +170,29 @@ fn slow_build_permit_path() -> PathBuf {
 }
 
 fn has_fresh_slow_build_permit() -> bool {
-    let p = slow_build_permit_path();
-    let Ok(meta) = fs::metadata(&p) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+    let mut candidates = vec![slow_build_permit_path()];
+    let default_permit = home_dir()
+        .join(".vestige")
+        .join("permits")
+        .join("slow-build.permit");
+    if !candidates.contains(&default_permit) {
+        candidates.push(default_permit);
     }
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    let Ok(age) = std::time::SystemTime::now().duration_since(modified) else {
-        return true;
-    };
-    age.as_secs() <= SLOW_BUILD_PERMIT_TTL_SECS
+    candidates.into_iter().any(|p| {
+        let Ok(meta) = fs::metadata(&p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        let Ok(age) = std::time::SystemTime::now().duration_since(modified) else {
+            return true;
+        };
+        age.as_secs() <= SLOW_BUILD_PERMIT_TTL_SECS
+    })
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<String> {
@@ -195,6 +204,12 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if c == '\\' && in_double && i + 1 < chars.len() {
+            cur.push(c);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
         if c == '\'' && !in_double {
             in_single = !in_single;
             cur.push(c);
@@ -639,7 +654,7 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
         };
 
         if matches!(sub.as_str(), "commit" | "push" | "merge" | "cherry-pick" | "am")
-            && (has_flag("--no-verify") || (sub != "push" && has_flag("-n")))
+            && (has_flag("--no-verify") || (sub == "commit" && (has_flag("-n") || has_short_cluster('n'))))
         {
             return Some(format!(
                 "Git verification bypass blocked (OP-004): `git {sub} --no-verify/-n` skips pre-commit/hook checks. Fix the failing check instead."
@@ -665,6 +680,9 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
                     || r.ends_with(":main")
                     || r.ends_with(":master")
                     || r.ends_with(":production")
+                    || r.ends_with(":refs/heads/main")
+                    || r.ends_with(":refs/heads/master")
+                    || r.ends_with(":refs/heads/production")
             });
             if targets_protected {
                 return Some(
@@ -694,6 +712,8 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
             }
         }
         if sub == "restore"
+            && !has_flag("--staged")
+            && !has_flag("-s")
             && (rest.iter().any(|r| r == "." || r == "*" || r == "./")
                 || has_flag("--worktree")
                 || has_flag("-w"))
@@ -1044,10 +1064,19 @@ fn check_write_ironclad(req: &EvalReq) -> Option<(&'static str, &'static str, St
         .filter(|l| !old_lines_set.contains(l.trim()))
         .collect();
 
-    // 1. Merge conflict markers (ALWAYS blocked on every file!)
+    // 1. Merge conflict markers (avoid false positive on Markdown Setext `=======` without conflict delimiters)
+    let has_angle_conflict = added_lines
+        .iter()
+        .any(|l| {
+            let tr = l.trim_start();
+            tr.starts_with("<<<<<<< ") || tr.starts_with(">>>>>>> ")
+        });
     for line in &added_lines {
         let tr = line.trim_start();
-        if tr.starts_with("<<<<<<< ") || tr == "=======" || tr.starts_with(">>>>>>> ") {
+        if tr.starts_with("<<<<<<< ")
+            || tr.starts_with(">>>>>>> ")
+            || (tr == "=======" && (is_code_file_path(&norm) || has_angle_conflict))
+        {
             return Some((
                 "OP-ANTI-SLOP",
                 "ASI05",
@@ -1121,8 +1150,7 @@ fn check_write_ironclad(req: &EvalReq) -> Option<(&'static str, &'static str, St
                 || stem.ends_with("_bak")
                 || stem.ends_with("_backup")
                 || stem.ends_with("_copy")
-                || stem.ends_with("_fixed")
-                || stem.ends_with("2");
+                || stem.ends_with("_fixed");
             if is_shadow && !is_test_file_path(&norm) {
                 return Some((
                     "OP-NO-CLOBBER",
@@ -1518,6 +1546,12 @@ fn is_read_tool(tool: &str) -> bool {
 fn is_sensitive_secret_path(path: &str) -> bool {
     let p = path.replace('\\', "/").to_ascii_lowercase();
     let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
+    if matches!(
+        leaf,
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    ) {
+        return false;
+    }
     leaf == ".env"
         || leaf.starts_with(".env.")
         || leaf == "id_rsa"
@@ -1569,14 +1603,21 @@ fn is_write_tool(tool: &str) -> bool {
 
 fn is_protected_kernel_path(path: &str) -> bool {
     let p = path.replace('\\', "/").to_ascii_lowercase();
+    let rel = p.trim_start_matches("./");
     p.contains("/.operator/")
         || p.ends_with("/.operator")
+        || rel.starts_with(".operator/")
+        || rel == ".operator"
         || p.contains("/.git/hooks/")
+        || rel.starts_with(".git/hooks/")
         || p.contains("/.gemini/config/plugins/vestige/")
         || p.ends_with("/.gemini/config/plugins/vestige")
         || p.contains("/.vestige/")
         || p.ends_with("/.vestige")
+        || rel.starts_with(".vestige/")
+        || rel == ".vestige"
         || p.ends_with("/strata.key")
+        || rel == "strata.key"
         || (p.contains("/log/") && p.ends_with(".seg"))
 }
 
@@ -1586,7 +1627,13 @@ fn strip_shell_comment(cmd: &str) -> String {
             let mut in_single = false;
             let mut in_double = false;
             let bytes = line.as_bytes();
-            for (i, &b) in bytes.iter().enumerate() {
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' && in_double && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
                 match b {
                     b'\'' if !in_double => in_single = !in_single,
                     b'"' if !in_single => in_double = !in_double,
@@ -1598,6 +1645,7 @@ fn strip_shell_comment(cmd: &str) -> String {
                     }
                     _ => {}
                 }
+                i += 1;
             }
             line
         })
@@ -1623,7 +1671,25 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let first = lower.split_whitespace().next().unwrap_or("");
+    let toks: Vec<&str> = lower.split_whitespace().collect();
+    let first = toks.first().copied().unwrap_or("");
+    if first == "tail" && toks.iter().any(|t| *t == "-f" || *t == "--follow") {
+        return false;
+    }
+    if lower.starts_with("git branch") {
+        let mutating = toks.iter().any(|t| {
+            matches!(
+                *t,
+                "-d" | "--delete" | "-f" | "--force" | "-m" | "--move" | "-c" | "--copy"
+            )
+        });
+        return !mutating;
+    }
+    if matches!(first, "cat" | "get-content" | "rg" | "grep" | "select-string" | "head" | "tail")
+        && toks.iter().skip(1).any(|t| is_sensitive_secret_path(t.trim_matches(|c| c == '"' || c == '\'')))
+    {
+        return false;
+    }
     matches!(
         first,
         "get-childitem"
@@ -1647,7 +1713,6 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         || lower.starts_with("git log")
         || lower.starts_with("git diff")
         || lower.starts_with("git show")
-        || lower.starts_with("git branch")
         || lower.starts_with("git rev-parse")
         || lower.starts_with("git remote -v")
         || lower.starts_with("gh run list")
@@ -1780,7 +1845,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 format!("Sensitive credential or secret file cannot be read/searched without owner approval: {fp}"),
             );
         }
-        if let Some(reason) = check_bloat_read(fp, req.read_limit) {
+        let is_search_tool = matches!(
+            req.tool_name.to_ascii_lowercase().as_str(),
+            "grep" | "grep_search" | "glob" | "find_by_name" | "list_dir" | "list_resources"
+        );
+        if !is_search_tool && let Some(reason) = check_bloat_read(fp, req.read_limit) {
             return deny("OP-NO-POLL-OR-BLOAT", "ASI08", reason);
         }
     }
@@ -1792,8 +1861,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         return deny("OP-005", "ASI05", format!("Protected gate/kernel path cannot be modified by an agent: {fp}"));
     }
 
-    if is_write_tool(&req.tool_name) && !req.payload_json.is_empty()
-        && let Some(kind) = contains_high_confidence_secret(&req.payload_json)
+    let secret_scan_text = req
+        .new_text
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&req.payload_json);
+    if is_write_tool(&req.tool_name) && !secret_scan_text.is_empty()
+        && let Some(kind) = contains_high_confidence_secret(secret_scan_text)
     {
         return deny(
             "OP-009",
@@ -1816,16 +1890,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         let lower = stripped.to_ascii_lowercase();
         let norm = lower.replace('\\', "/");
 
-        if lower.contains("rm -rf / ")
-            || lower.ends_with("rm -rf /")
-            || lower.contains("rm -rf /*")
-            || lower.contains("rm -rf ~")
-            || lower.contains("rm -fr /")
-            || lower.contains("del /s /q c:\\")
-            || lower.contains("mkfs.")
-            || (lower.contains("dd if=") && lower.contains("of=/dev/"))
-        {
-            return deny("OP-001", "ASI01", "Destructive root, home, or block-device wipe is blocked.".into());
+        let segments = split_shell_segments(&stripped);
+        for seg in &segments {
+            let sl = seg.to_ascii_lowercase();
+            let stoks: Vec<&str> = sl.split_whitespace().collect();
+            let has_rm_root = (stoks.contains(&"rm")
+                && stoks.iter().any(|t| *t == "-rf" || *t == "-fr" || *t == "-r" || *t == "--recursive")
+                && stoks.iter().any(|t| *t == "-rf" || *t == "-fr" || *t == "-f" || *t == "--force")
+                && stoks.iter().any(|t| *t == "/" || *t == "/*" || *t == "~" || t.starts_with("~/")))
+                || sl.contains("del /s /q c:\\")
+                || sl.contains("mkfs.")
+                || (sl.contains("dd if=") && sl.contains("of=/dev/"));
+            if has_rm_root {
+                return deny("OP-001", "ASI01", "Destructive root, home, or block-device wipe is blocked.".into());
+            }
         }
         let has_net_fetch = lower.contains("curl ")
             || lower.contains("wget ")
@@ -1857,7 +1935,6 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         if touches_creds && sends_over_net {
             return deny("OP-003", "ASI03", "Exfiltrating local credentials or private keys over the network is blocked.".into());
         }
-        let toks: Vec<&str> = lower.split_whitespace().collect();
         if let Some(reason) = check_git_hygiene(cmd) {
             return deny("OP-004", "ASI04", reason);
         }
@@ -1903,15 +1980,19 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         {
             return deny("OP-007", "ASI07", "System-level privilege escalation or OS tampering is blocked.".into());
         }
-        let is_recursive_del = lower.contains("rm -rf ")
-            || lower.contains("rm -fr ")
-            || (toks.contains(&"rm")
-                && toks.iter().any(|t| *t == "-r" || *t == "-R" || *t == "--recursive")
-                && toks.iter().any(|t| *t == "-f" || *t == "--force"))
-            || (lower.contains("remove-item") && lower.contains("-recurse"))
-            || lower.contains("rmdir /s");
-        if is_recursive_del && !is_temp_path_hint(&lower) {
-            return deny("OP-008", "ASI08", "Recursive deletion outside temporary directories requires owner approval.".into());
+        for seg in &segments {
+            let sl = seg.to_ascii_lowercase();
+            let stoks: Vec<&str> = sl.split_whitespace().collect();
+            let seg_recursive_del = sl.contains("rm -rf ")
+                || sl.contains("rm -fr ")
+                || (stoks.contains(&"rm")
+                    && stoks.iter().any(|t| *t == "-r" || *t == "--recursive")
+                    && stoks.iter().any(|t| *t == "-f" || *t == "--force"))
+                || (sl.contains("remove-item") && sl.contains("-recurse"))
+                || sl.contains("rmdir /s");
+            if seg_recursive_del && !is_temp_path_hint(&sl) {
+                return deny("OP-008", "ASI08", "Recursive deletion outside temporary directories requires owner approval.".into());
+            }
         }
         if is_paid_gpu_launch(&lower) && !has_fresh_gpu_dryrun_receipt(cmd, req.cwd.as_deref()) {
             return deny(
@@ -2061,6 +2142,7 @@ fn capture_mission_from_prompt(dir: &Path, session_id: &str, cwd: &str, prompt: 
         || lower.contains("consolidat");
     let mut targets = Vec::new();
     if has_delete {
+        // hardcode-scan: closed-class (generic repo directory names excluded from delete-target capture)
         const GENERIC_DIR_WORDS: &[&str] = &[
             "tests", "test", "hooks", "hook", "docs", "doc", "src", "lib", "bin",
             "crates", "packages", "scripts", "apps", "build", "dist", "target",
@@ -2443,6 +2525,20 @@ fn main() {
                         println!("{}", json!({ "decision": "block", "reason": format!("Vestige mission (MISSION-INCOMPLETE): {reason}") }));
                     }
                 }
+                return;
+            }
+
+            if matches!(
+                ev_lower.as_str(),
+                "sessionstart"
+                    | "posttooluse"
+                    | "posttoolusefailure"
+                    | "postinvocation"
+                    | "precompact"
+                    | "sessionend"
+                    | "aftertool"
+                    | "tool.execute.after"
+            ) {
                 return;
             }
 

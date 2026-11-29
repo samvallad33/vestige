@@ -7,11 +7,14 @@
  * Usage:
  *   node aider-vestige.mjs [any aider flags]
  */
-const { spawnSync } = require('node:child_process');
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const bridge = [
   process.env.VESTIGE_BRIDGE_PATH,

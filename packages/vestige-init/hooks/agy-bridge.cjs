@@ -937,15 +937,18 @@ function isShellBlindRead(cmd) {
 }
 
 function hasFreshSlowBuildPermit(cfg) {
-  try {
-    const base = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR || path.join(os.homedir(), '.vestige');
-    const permit = path.join(base, 'permits', 'slow-build.permit');
-    const st = fs.statSync(permit);
-    if (!st.isFile()) return false;
-    return (Date.now() - st.mtimeMs) <= 7200 * 1000;
-  } catch {
-    return false;
+  const candidates = [];
+  const dataBase = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR;
+  if (dataBase) candidates.push(path.join(dataBase, 'permits', 'slow-build.permit'));
+  const defaultPermit = path.join(os.homedir(), '.vestige', 'permits', 'slow-build.permit');
+  if (!candidates.includes(defaultPermit)) candidates.push(defaultPermit);
+  for (const permit of candidates) {
+    try {
+      const st = fs.statSync(permit);
+      if (st.isFile() && (Date.now() - st.mtimeMs) <= 7200 * 1000) return true;
+    } catch {}
   }
+  return false;
 }
 
 function splitShellSegments(cmd) {
@@ -1217,8 +1220,8 @@ async function preToolUse(cfg, input) {
       if (sessionState && !isScratch) {
         const normRead = normalizePathForReflex(readPath, payload.cwd);
         if (normRead) {
-          // Block exact duplicate unchanged (path, offset, limit) reads in the same turn.
-          const rangeKey = `${normRead}:${Number(payload.tool_input.offset || 0)}:${readLimit || 0}`;
+          // Block exact duplicate unchanged (path, offset, limit, byte_offset) reads in the same turn.
+          const rangeKey = `${normRead}:${Number(payload.tool_input.offset || 0)}:${readLimit || 0}:${Number(payload.tool_input.byte_offset || 0)}`;
           let mtimeMs = 0;
           try { mtimeMs = Math.floor(fs.statSync(readPath).mtimeMs); } catch {}
           sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
@@ -1708,12 +1711,16 @@ async function postToolUse(cfg, input) {
     if (/^(?:search_web|read_url_content|browser_.*)$/i.test(payload.tool_name)) {
       if (!tTaint.s.untrustedTainted) { tTaint.s.untrustedTainted = true; taintChanged = true; }
     }
+    let stegoDetected = false;
     if (rawOut && STEGO_INJECTION_RE.test(rawOut)) {
       tTaint.s.untrustedTainted = true;
       taintChanged = true;
-      queuePending(payload.session_id, 'Vestige Security Alert [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi control characters detected in tool output (possible indirect prompt injection). Session marked untrusted; outbound egress blocked.');
+      stegoDetected = true;
     }
     if (taintChanged) tTaint.save(tTaint.s);
+    if (stegoDetected) {
+      queuePending(payload.session_id, 'Vestige Security Alert [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi control characters detected in tool output (possible indirect prompt injection). Session marked untrusted; outbound egress blocked.');
+    }
   }
 
   if (!failed && payload.tool_name === 'Bash') {
@@ -1801,8 +1808,8 @@ async function preInvocation(cfg, input) {
   t.s.seenGhost = Array.isArray(t.s.seenGhost) ? t.s.seenGhost : [];
   t.s.shownMemoryIds = Array.isArray(t.s.shownMemoryIds) ? t.s.shownMemoryIds : [];
   const prompt = payload.prompt || '';
-  const promptKey = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16);
-  const isNewTurn = t.s.promptKey !== promptKey || Number(input.invocationNum) === 1 || t.s.turnCompleted === true;
+  const promptKey = prompt ? crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16) : (t.s.promptKey || '');
+  const isNewTurn = (prompt.length > 0 && t.s.promptKey !== promptKey) || Number(input.invocationNum) === 1 || t.s.turnCompleted === true;
   const isMidTurn = !isNewTurn;
   const parts = [];
 
@@ -1942,16 +1949,15 @@ async function stop(cfg, input) {
   const blockReason = missionBlock || staleGreenBlock || rfxBlock;
 
   const maxBlocks = 3;
+  const stopKey = (t && t.s.promptKey) || '__turn__';
   let blockCount = 0;
-  if (t && t.s.promptKey) {
-    if (t.s.stopBlockedPromptKey === t.s.promptKey) {
-      blockCount = Number(t.s.stopBlockCount || 0);
-    }
+  if (t && t.s.stopBlockedPromptKey === stopKey) {
+    blockCount = Number(t.s.stopBlockCount || 0);
   }
   const allowStopBlock = !input.terminationReason || input.terminationReason === 'NO_TOOL_CALL';
   if (blockReason && allowStopBlock && blockCount < maxBlocks) {
-    if (t && t.s.promptKey) {
-      t.s.stopBlockedPromptKey = t.s.promptKey;
+    if (t) {
+      t.s.stopBlockedPromptKey = stopKey;
       t.s.stopBlockCount = blockCount + 1;
       if (staleGreenBlock && !missionBlock) {
         t.s.staleGreenBlocks = Number(t.s.staleGreenBlocks || 0) + 1;

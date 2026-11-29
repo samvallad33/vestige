@@ -337,8 +337,9 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
         if (client.dialect === 'cursor') add(client.hookFile, ['version'], 1, 'merge memory hooks');
         for (const [eventName, event] of Object.entries(EVENTS[client.dialect])) {
           const command = [node, path.join(base, 'hooks', 'memory.cjs'), '--config', path.join(base, 'config.json'), '--client', client.dialect, '--event', event].map(p => quote(p, platform)).join(' ');
-          const handler = { type: 'command', command, timeout: 1 };
-          const entry = client.dialect === 'cursor' ? { command, timeout: 1, failClosed: false } : { hooks: [handler] };
+          const timeout = client.dialect === 'gemini' ? 15000 : 10;
+          const handler = { type: 'command', command, timeout };
+          const entry = client.dialect === 'cursor' ? { command, timeout: 10, failClosed: false } : { hooks: [handler] };
           add(client.hookFile, ['hooks', eventName], entry, 'merge memory hooks alongside existing hooks', true);
         }
         if (reflex) {
@@ -363,7 +364,8 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
         for (const ev of bridgeSpec.events) {
           const command = mkCmd(ev);
           if (bridgeSpec.schema === 'copilot') {
-            add(client.hookFile, ['hooks', ev], { type: 'command', ...(platform === 'win32' ? { powershell: command } : { bash: command }), timeoutSec: 15 }, `merge ${client.name} Vestige hooks`, true);
+            const psCmd = command.startsWith('"') ? `& ${command}` : command;
+            add(client.hookFile, ['hooks', ev], { type: 'command', ...(platform === 'win32' ? { powershell: psCmd } : { bash: command }), timeoutSec: 15 }, `merge ${client.name} Vestige hooks`, true);
           } else if (bridgeSpec.schema === 'cursor') {
             const fc = enforce && ['preToolUse', 'stop'].includes(ev);
             add(client.hookFile, ['hooks', ev], { command, timeout: 12, failClosed: fc, ...(['preToolUse', 'postToolUse'].includes(ev) ? { matcher: '.*' } : {}) }, `merge ${client.name} Vestige hooks`, true);

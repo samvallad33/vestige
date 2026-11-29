@@ -859,10 +859,25 @@ function packLines(text, maxChars = 1600) {
 
 // ---------------------------------------------------------------- canonical handlers
 
+function isLiveDaemonEndpoint(dataDir) {
+  if (!dataDir) return false;
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, '.serve.endpoint'), 'utf8').trim();
+    const parts = raw.split(/\s+/);
+    if (parts.length !== 3) return false;
+    const pid = Number(parts[2]);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
 async function handleSessionStart(cfg, payload) {
   const startSource = ['startup', 'resume', 'clear', 'compact', 'fork'].includes(payload.source) ? payload.source : 'startup';
   const startPayload = { ...payload, source: startSource };
-  const hasLiveDaemon = Boolean(cfg.dataDir && fs.existsSync(path.join(cfg.dataDir, '.serve.endpoint')));
+  const hasLiveDaemon = isLiveDaemonEndpoint(cfg.dataDir);
   let capsule, intentions, mem, rfxOut;
   if (hasLiveDaemon) {
     [, capsule, intentions, mem, rfxOut] = await Promise.all([
@@ -1185,43 +1200,6 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
 
 async function handleStop(cfg, payload, input, nativeEvent) {
   await memoryContext(cfg, payload, 'turn');
-  const candidate = agy.extractAutoSaveCandidate({
-    userText: payload.prompt || '',
-    assistantText: payload.last_assistant_message || '',
-    alreadyRemembered: Boolean(payload.session_id && turnState(cfg.runtime, payload.session_id).s.rememberedThisTurn),
-    sawToolActivity: true,
-  });
-  if (candidate && payload.session_id) {
-    const t = turnState(cfg.runtime, payload.session_id);
-    if (!t.s.rememberedThisTurn && !t.s.unanchoredSourceEdits) {
-      const client = await openRpc(cfg, Math.min(4000, cfg.memoryDeadlineMs || 4000)).catch(() => null);
-      if (client) {
-        try {
-          const res = await client.tool('remember', {
-            action: 'save',
-            node_type: candidate.node_type === 'decision' ? 'note' : candidate.node_type,
-            content: candidate.content,
-            tags: candidate.tags,
-            scope: 'personal',
-            intent_id: `auto-stop-${cfg.runtime}-${t.s.promptKey || 'turn'}`,
-          }).catch(() => null);
-          const autoId = res && (res.nodeId || res.echoNodeId || res.replayOf);
-          if (autoId) {
-            await reflexRun(cfg, {
-              ...payload,
-              hook_event_name: 'PostToolUse',
-              tool_name: 'mcp__vestige__remember',
-              tool_input: { action: 'save' },
-              tool_response: { exit_code: 0, nodeId: autoId, success: true },
-            }, 'PostToolUse');
-          }
-        } finally {
-          client.close();
-        }
-      }
-    }
-  }
-
   if (nativeEvent === 'afterAgentResponse') return {};
   const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
   const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
@@ -1229,13 +1207,14 @@ async function handleStop(cfg, payload, input, nativeEvent) {
   const reason = missionBlock || (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
   const t = payload.session_id ? turnState(cfg.runtime, payload.session_id) : null;
   const maxBlocks = 3;
+  const stopKey = (t && t.s.promptKey) || '__turn__';
   let blockCount = 0;
-  if (t && t.s.promptKey && t.s.stopBlockedPromptKey === t.s.promptKey) {
+  if (t && t.s.stopBlockedPromptKey === stopKey) {
     blockCount = Number(t.s.stopBlockCount || 0);
   }
   if (reason && blockCount < maxBlocks) {
-    if (t && t.s.promptKey) {
-      t.s.stopBlockedPromptKey = t.s.promptKey;
+    if (t) {
+      t.s.stopBlockedPromptKey = stopKey;
       t.s.stopBlockCount = blockCount + 1;
       t.save(t.s);
     }

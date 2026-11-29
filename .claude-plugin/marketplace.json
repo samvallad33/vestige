@@ -1,20 +1,20 @@
 {
   "name": "vestige",
   "description": "Vestige marketplace. One plugin installs the Causal Proof Engine MCP server, the Reflex hook fragments, and the Operator Lite gate.",
-  "version": "6.2.2",
+  "version": "7.1.0",
   "owner": {
     "name": "Sam Valladares",
-    "email": "samvalladares21@gmail.com",
+    "email": "143034159+samvallad33@users.noreply.github.com",
     "url": "https://github.com/samvallad33"
   },
   "plugins": [
     {
       "name": "vestige",
       "source": "./plugins/vestige",
-      "description": "Vestige for Claude Code: Strata MCP server, Reflex hooks, and the Operator Lite gate.",
+      "description": "Vestige for Claude Code: Strata MCP server, Reflex hooks, and the native Rust Operator gate.",
       "author": {
         "name": "Sam Valladares",
-        "email": "samvalladares21@gmail.com",
+        "email": "143034159+samvallad33@users.noreply.github.com",
         "url": "https://github.com/samvallad33"
       },
       "homepage": "https://github.com/samvallad33/vestige",

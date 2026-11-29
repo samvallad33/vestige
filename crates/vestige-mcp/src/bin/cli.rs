@@ -1753,23 +1753,6 @@ fn main() -> anyhow::Result<()> {
             json,
         } => run_forgotten_lesson(failure_id, scope, json),
         Commands::Prove(args) => {
-            let data_dir = cli_data_dir()?;
-            let ipc_args = serde_json::json!({
-                "action": "prove",
-                "from_handle": args.logged_write,
-                "good_ref": args.good,
-                "bad_ref": args.bad,
-                "test_cmd": args.test,
-                "repo": args.repo
-            });
-            if let Some(resp) = route_cli_command(&data_dir, "causal_walk", ipc_args)? {
-                if let Some(card) = resp.get("proof_card").and_then(|c| c.as_str()) {
-                    println!("{card}");
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                }
-                return Ok(());
-            }
             let code =
                 vestige_mcp::walk_verify::run(&args, || Ok((open_storage()?, cli_data_dir()?)))?;
             if code != 0 {
@@ -3274,12 +3257,16 @@ fn replace_binary(source: &Path, destination: &Path) -> anyhow::Result<()> {
 
     #[cfg(windows)]
     if destination.exists() {
-        fs::remove_file(destination).with_context(|| {
-            format!(
-                "failed to replace {}. Close running Vestige processes and retry",
-                destination.display()
-            )
-        })?;
+        let backup = destination.with_extension("exe.old");
+        let _ = fs::remove_file(&backup);
+        if fs::rename(destination, &backup).is_err() {
+            fs::remove_file(destination).with_context(|| {
+                format!(
+                    "failed to replace {}. Close running Vestige processes and retry",
+                    destination.display()
+                )
+            })?;
+        }
     }
 
     fs::rename(&temp_destination, destination).with_context(|| {

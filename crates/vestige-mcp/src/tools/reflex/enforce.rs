@@ -403,6 +403,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             }
             lines.extend(capture_and_surface_directives(g, inp, storage));
             lines.extend(directive_lines(g, inp));
+            lines.extend(unverified_lines(g, inp, storage));
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
@@ -789,9 +790,6 @@ fn note_directives(g: &mut Global, inp: &Input) {
 
 fn is_conversational_venting_or_question(prompt: &str) -> bool {
     let trimmed = prompt.trim();
-    if trimmed.ends_with('?') {
-        return true;
-    }
     let lower = trimmed.to_ascii_lowercase();
     let has_explicit_marker = [
         "rule:",
@@ -808,7 +806,7 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
     if has_explicit_marker {
         return false;
     }
-    if trimmed.contains('?') {
+    if trimmed.ends_with('?') || trimmed.contains('?') {
         return true;
     }
     const VENTING_OR_CONVERSATIONAL: &[&str] = &[
@@ -831,7 +829,9 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
 
 fn is_standing_directive_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim();
-    trimmed.chars().count() >= 16 && !is_conversational_venting_or_question(trimmed)
+    trimmed.chars().count() >= 16
+        && !trimmed.ends_with('?')
+        && !is_conversational_venting_or_question(trimmed)
 }
 
 /// Autonomic pre-turn directive capture: persists standing directives into Strata
@@ -2686,7 +2686,12 @@ fn is_recall_or_walk(inp: &Input) -> bool {
 
 fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
     let mut push_path = |raw: &str| {
-        let norm = normalize_repo_path(raw, &inp.cwd);
+        let trimmed = raw
+            .trim()
+            .strip_prefix("file:")
+            .or_else(|| raw.trim().strip_prefix("FILE:"))
+            .unwrap_or(raw.trim());
+        let norm = normalize_repo_path(trimmed, &inp.cwd);
         if !norm.is_empty() && !fenced.iter().any(|f| f == &norm) {
             fenced.push(norm);
             if fenced.len() > 64 {
@@ -2710,6 +2715,14 @@ fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         push_path(s);
+                    } else if let Some(m) = item.as_object() {
+                        for k in ["frame", "file", "path", "name"] {
+                            if let Some(s) = m.get(k).and_then(Value::as_str)
+                                && (s.contains('/') || s.contains('\\') || s.contains('.'))
+                            {
+                                push_path(s);
+                            }
+                        }
                     }
                 }
             }
@@ -2768,6 +2781,7 @@ fn is_invalid_cli_flag_error(stderr: &str, err: &str) -> bool {
 
 fn classify_spiral_escalation(sig: &str, cmd: &str, stderr: &str) -> (&'static str, bool) {
     let combined = format!("{sig} {cmd} {stderr}").to_ascii_lowercase();
+    // hardcode-scan: closed-class (protocol/runtime error hints routing Stage-2 escalation to web/docs)
     const WEB_OR_UI_HINTS: &[&str] = &[
         "http",
         "https",
@@ -3226,6 +3240,10 @@ fn commit_handles(text: &str) -> Vec<String> {
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i + 8 < bytes.len() {
+        if !lower.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         if lower[i..].starts_with("commit:")
             && let Some(sha) = hex_run(&lower[i + "commit:".len()..], 7, 40)
         {
@@ -4204,8 +4222,8 @@ mod tests {
                 event: "PostToolUse".into(),
                 session: sess.into(),
                 tool: "Edit".into(),
-                cwd: r"C:\Users\Sam\repo".into(),
-                file: r"C:\Users\Sam\repo\crates\vestige-core\src\lib.rs".into(),
+                cwd: r"C:\Users\dev\repo".into(),
+                file: r"C:\Users\dev\repo\crates\vestige-core\src\lib.rs".into(),
                 ..Input::default()
             },
             &store,

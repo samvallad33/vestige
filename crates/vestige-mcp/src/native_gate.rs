@@ -185,6 +185,10 @@ pub struct GateReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
     pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_version: Option<String>,
     pub action_digest: String,
     pub provider_id: String,
     pub latency_us: u64,
@@ -486,6 +490,8 @@ fn append_receipt_with_decision_and_action(
         command: req.command.clone(),
         via,
         why: verdict.reason.clone(),
+        detail: Some(verdict.reason.clone()),
+        gate_version: Some(format!("vestige-gate-{}", env!("CARGO_PKG_VERSION"))),
         action_digest,
         provider_id: verdict.provider_id.clone(),
         latency_us: verdict.latency_us,

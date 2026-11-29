@@ -59,7 +59,7 @@ const targetDir = path.join(__dirname, '..', 'bin');
 const archivePath = path.join(targetDir, archiveName);
 const checksumPath = path.join(targetDir, `${archiveName}.sha256`);
 const expectedArchiveMembers = new Set(
-  ['vestige-mcp', 'vestige', 'vestige-restore', 'vestige-upgrade'].map((name) =>
+  ['vestige-mcp', 'vestige', 'vestige-hook', 'vestige-restore', 'vestige-upgrade'].map((name) =>
     isWindows ? `${name}.exe` : name
   )
 );
@@ -201,7 +201,7 @@ function validateArchiveEntries(archivePath) {
 function makeExecutable(binDir) {
   if (isWindows) return;
 
-  const binaries = ['vestige-mcp', 'vestige', 'vestige-restore', 'vestige-upgrade'];
+  const binaries = ['vestige-mcp', 'vestige', 'vestige-hook', 'vestige-restore', 'vestige-upgrade'];
   for (const bin of binaries) {
     const binPath = path.join(binDir, bin);
     if (fs.existsSync(binPath)) {

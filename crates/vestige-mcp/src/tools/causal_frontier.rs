@@ -1145,10 +1145,10 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         .unwrap_or(16);
 
     tokio::task::spawn_blocking(move || {
-        let target_sha = git_stdout(&repo, &["rev-parse", &commit_ref])?
+        let target_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &commit_ref])?
             .trim()
             .to_ascii_lowercase();
-        let parent_sha = git_stdout(&repo, &["rev-parse", &format!("{target_sha}^")])?
+        let parent_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &format!("{target_sha}^")])?
             .trim()
             .to_ascii_lowercase();
 

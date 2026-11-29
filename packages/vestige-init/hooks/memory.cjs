@@ -139,12 +139,18 @@ async function tryDirectAttach(binary, args = [], timeoutMs = 80, env = process.
   const [addr, token, pidStr] = parts;
   const pid = Number(pidStr);
   if (!token || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err && err.code === 'ESRCH') return null;
+  }
   let target;
   if (addr === 'unix') {
     const sockPath = path.join(dir, '.serve.sock');
     if (!fs.existsSync(sockPath)) return null;
     target = { path: sockPath };
   } else if (addr.startsWith('pipe:') && addr.length > 5) {
+    if (process.platform !== 'win32') return null;
     target = { path: addr.slice(5) };
   } else {
     const port = Number(addr);

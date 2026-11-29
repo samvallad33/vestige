@@ -1,11 +1,11 @@
 {
   "name": "vestige",
   "displayName": "Vestige",
-  "version": "6.2.2",
-  "description": "Causal Proof Engine for Claude Code. Starts the Vestige MCP server and loads the Reflex hook fragments plus the Operator Lite gate.",
+  "version": "7.1.0",
+  "description": "Causal Proof Engine for Claude Code. Starts the Vestige MCP server and loads the Reflex hook fragments.",
   "author": {
     "name": "Sam Valladares",
-    "email": "samvalladares21@gmail.com",
+    "email": "143034159+samvallad33@users.noreply.github.com",
     "url": "https://github.com/samvallad33"
   },
   "homepage": "https://github.com/samvallad33/vestige",
@@ -14,10 +14,8 @@
   "keywords": ["vestige", "mcp", "memory", "strata", "reflex", "operator"],
   "hooks": [
     "./hooks/settings.rules.fragment.json",
-    "./hooks/settings.stop-memory.fragment.json",
     "./hooks/settings.preflight.fragment.json",
-    "./hooks/settings.sanhedrin.fragment.json",
-    "./hooks/operator-lite.fragment.json"
+    "./hooks/settings.sanhedrin.fragment.json"
   ],
   "mcpServers": "./mcp/vestige.json"
 }

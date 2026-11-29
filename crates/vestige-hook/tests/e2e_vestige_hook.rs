@@ -404,8 +404,8 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
 
     // 4. Self-lobotomy write to Antigravity plugin hooks.json or ~/.vestige/ -> OP-005
     for protected in [
-        "C:/Users/Sam/.gemini/config/plugins/vestige/hooks.json",
-        "C:/Users/Sam/.vestige/store/reflex/lease.json",
+        "C:/Users/dev/.gemini/config/plugins/vestige/hooks.json",
+        "C:/Users/dev/.vestige/store/reflex/lease.json",
     ] {
         let p_prot = json!({
             "hook_event_name": "PreToolUse",

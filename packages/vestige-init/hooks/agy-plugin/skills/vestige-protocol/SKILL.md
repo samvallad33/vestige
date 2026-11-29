@@ -12,9 +12,9 @@ Use this skill when resolving a Vestige hard gate (`[BOOT]`, `[INTENTION]`, `[FE
 | Gate / Block | Exact Next Call |
 | :--- | :--- |
 | `[BOOT]` | `session(action="start")` |
-| `[INTENTION]` | `session(action="intention", params={"action": "add", "description": "..."})` |
+| `[INTENTION]` | `session(action="intention", params={"action": "set", "description": "..."})` |
 | `[FENCE/LABILE]` | `causal_walk(action="fence", repoPath="<abs>", targets=["<rel>"])` or `recall(handle="<id>")` |
-| `[CURATE]` | `curate(action="supersede" | "demote" | "edit", ...)` |
+| `[CURATE]` | `curate(action="edit" | "demote" | "suppress", ...)` |
 | `[PRECEDENT]` | `precedent(query="stops")` (or `precedent(query="scan_secrets")` before committing sensitive edits) |
 | `[CC-013]` | Run `<cli> --help` before retrying flags |
 | `[CC-014]` | Replace offline `research` with `invoke_subagent(TypeName="browser", Model="flash", ...)` |

@@ -555,7 +555,7 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
         "tool": rec.get("tool").cloned().unwrap_or(Value::Null),
         "action_preview": rec.get("action_preview").cloned().unwrap_or(Value::Null),
         "rule": rec.get("rule").or_else(|| rec.get("commitment")).cloned().unwrap_or(Value::Null),
-        "detail": rec.get("detail").cloned().unwrap_or(Value::Null),
+        "detail": rec.get("detail").or_else(|| rec.get("why")).cloned().unwrap_or(Value::Null),
         "digest": rec.get("digest").cloned().unwrap_or(Value::Null),
     });
     // `prev` is the digest this receipt chains to; `normalized` and

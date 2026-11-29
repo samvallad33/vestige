@@ -1792,8 +1792,8 @@ impl McpServer {
         };
         record_canonical_tool_event(
             self.storage.as_ref(),
-            &operation_name,
-            operation_args.as_ref(),
+            &request.name,
+            request.arguments.as_ref(),
             &result,
         );
         if is_session_status && let Ok(content) = &mut result {
