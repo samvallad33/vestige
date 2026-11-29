@@ -67,7 +67,8 @@ fn truncate(s: &str, limit: usize) -> String {
     if s.len() <= limit {
         return s.to_string();
     }
-    let cut = &s[..limit];
+    let end = s.floor_char_boundary(limit);
+    let cut = &s[..end];
     if let Some(i) = cut.rfind(". ")
         && i > limit / 2
     {

@@ -34,11 +34,12 @@ runs:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
-          target/release/vestige
-        key: vestige-bin-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          ${{ github.action_path }}/target/release/vestige
+        key: vestige-bin-${{ runner.os }}-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
 
     - name: Build Vestige binary if not cached
       shell: bash
+      working-directory: ${{ github.action_path }}
       run: |
         if [ ! -x target/release/vestige ]; then
           cargo build --release -p vestige-mcp --bin vestige
@@ -48,7 +49,7 @@ runs:
       if: inputs.mode == 'shield' || inputs.mode == 'both'
       shell: bash
       run: |
-        ./target/release/vestige shield \
+        "${{ github.action_path }}/target/release/vestige" shield \
           --repo "$GITHUB_WORKSPACE" \
           --base "${{ inputs.base_sha }}" \
           --head "${{ inputs.head_sha }}" \
@@ -60,7 +61,7 @@ runs:
       if: inputs.mode == 'pr-audit' || inputs.mode == 'both'
       shell: bash
       run: |
-        ./target/release/vestige pr-audit \
+        "${{ github.action_path }}/target/release/vestige" pr-audit \
           --repo "$GITHUB_WORKSPACE" \
           --base "${{ inputs.base_sha }}" \
           --head "${{ inputs.head_sha }}" \
@@ -70,14 +71,14 @@ runs:
 
     - name: Upload Shield SARIF to GitHub Code Scanning
       if: always() && inputs.upload_sarif == 'true' && hashFiles('vestige-shield.sarif') != ''
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: vestige-shield.sarif
         category: vestige-shield
 
     - name: Upload Causal Gate SARIF to GitHub Code Scanning
       if: always() && inputs.upload_sarif == 'true' && hashFiles('vestige-causal-gate.sarif') != ''
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: vestige-causal-gate.sarif
         category: vestige-causal-gate

@@ -148,11 +148,17 @@ pub async fn execute(
         None => SessionContextArgs::default(),
     };
     if let Some(hook) = &args.memory_hook {
-        let scope = args.scope.as_deref().unwrap_or("user").trim();
+        let scope = args.scope.as_deref().unwrap_or("user").trim().to_string();
         if scope.is_empty() || scope.len() > 200 || scope.chars().any(char::is_control) {
             return Err("invalid hook scope".into());
         }
-        return super::memory_packet::packet(storage.as_ref(), scope, hook);
+        let storage_bg = Arc::clone(storage);
+        let hook_bg = hook.clone();
+        return tokio::task::spawn_blocking(move || {
+            super::memory_packet::packet(storage_bg.as_ref(), &scope, &hook_bg)
+        })
+        .await
+        .map_err(|e| format!("memory_hook worker failed: {e}"))?;
     }
 
     // Per-query search width honors the active profile (e.g. `research` widens

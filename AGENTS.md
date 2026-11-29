@@ -143,3 +143,5 @@ Do not commit private absolute paths, local agent memory paths, unpublished
 planning files, real credentials, personal operating notes, or private repo
 locations. Example environment variables in docs must be empty placeholders or
 obviously fake examples.
+
+

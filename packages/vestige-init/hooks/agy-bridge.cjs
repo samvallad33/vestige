@@ -18,7 +18,7 @@
 //   PostToolUse    -> Extracts real MCP JSON (`nodeId`, etc.) from transcript, settles git post-commit
 //                     receipts, and feeds Rust Reflex `PostToolUse` / `PostToolUseFailure`.
 //   PostInvocation -> Reflex `PostToolBatch` (queues batch/spin/spiral notices for PreInvocation).
-//   Stop           -> memory hook (`turn` flush) + autoSaveAtStop + Reflex `Stop` (single block guard).
+//   Stop           -> memory hook (`turn` flush) + native MissionContract + Reflex `Stop` (real remember receipt required).
 //
 // Usage: node agy-bridge.cjs --event <Event> [--config <bridge.json>]
 const fs = require('fs');
@@ -32,7 +32,9 @@ const flag = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && ar
 const EVENT = flag('--event', '');
 const HERE = __dirname;
 const CONFIG_FILE = flag('--config', path.join(HERE, 'bridge.json'));
-const STATE_DIR = path.join(os.homedir(), '.vestige', 'antigravity');
+const STATE_DIR = process.env.PLUGIN_DATA
+  ? path.join(process.env.PLUGIN_DATA, 'state')
+  : path.join(os.homedir(), '.vestige', 'antigravity');
 
 function resolveHome(p) {
   return typeof p === 'string' ? p.replace(/^~(?=$|[\\/])/, os.homedir()) : p;
@@ -72,7 +74,7 @@ function log(cfg, record) {
 
 function logError(cfg, scope, message) {
   try {
-    const errDir = CONFIG_FILE ? path.dirname(CONFIG_FILE) : STATE_DIR;
+    const errDir = process.env.PLUGIN_DATA ? process.env.PLUGIN_DATA : (CONFIG_FILE ? path.dirname(CONFIG_FILE) : STATE_DIR);
     fs.mkdirSync(errDir, { recursive: true });
     const file = path.join(errDir, 'errors.log');
     if (fs.existsSync(file) && fs.statSync(file).size > 256 * 1024) fs.renameSync(file, file + '.1');
@@ -97,7 +99,8 @@ function toClaudeTool(call) {
   const name = String((call && call.name) || '');
   const a = (call && call.args && typeof call.args === 'object') ? call.args : {};
   const lname = name.toLowerCase();
-  const pathArg = a.Path || a.AbsolutePath || a.TargetFile || a.FilePath || a.path || a.file_path;
+  const pathArg = a.Path || a.AbsolutePath || a.TargetFile || a.FilePath || a.File
+    || a.SearchPath || a.SearchDirectory || a.DirectoryPath || a.path || a.file_path;
 
   if (lname === 'call_mcp_tool' && /vestige/i.test(String(a.ServerName || '')) && a.ToolName) {
     const cleanTool = String(a.ToolName).replace(/^"+|"+$/g, '');
@@ -110,11 +113,15 @@ function toClaudeTool(call) {
   if (mcpMatch) {
     return { tool_name: `mcp__vestige__${mcpMatch[1]}`, tool_input: a };
   }
-  if (typeof a.CommandLine === 'string' || /^(run_command|run_shell_command|command)$/.test(lname)) {
-    const tool_input = { command: String(a.CommandLine || a.command || '') };
+  if (
+    typeof a.CommandLine === 'string'
+    || /^(run_command|run_shell_command|send_command_input|command)$/.test(lname)
+    || (lname === 'manage_task' && String(a.Action || '').toLowerCase() === 'send_input')
+  ) {
+    const tool_input = { command: String(a.CommandLine || a.Input || a.command || '') };
     if (a.Cwd) tool_input.cwd = a.Cwd;
     if (a.IsDaemon === true || (a.WaitMsBeforeAsync !== undefined && Number(a.WaitMsBeforeAsync) <= 500)) {
-      tool_input.run_in_background = a.IsDaemon === true;
+      tool_input.run_in_background = true;
     }
     return { tool_name: 'Bash', tool_input };
   }
@@ -123,8 +130,14 @@ function toClaudeTool(call) {
     || Array.isArray(a.ReplacementChunks)
     || /^(edit_file|replace_file_content|multi_replace_file_content)$/.test(lname)
   ) {
-    const oldStr = typeof a.Target === 'string' ? a.Target : String(a.TargetContent || '');
-    const newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || '');
+    let oldStr = typeof a.Target === 'string' ? a.Target : String(a.TargetContent || a.old_string || a.OldText || '');
+    let newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || a.new_string || a.NewText || '');
+    if (Array.isArray(a.ReplacementChunks) && a.ReplacementChunks.length > 0) {
+      const chunkOld = a.ReplacementChunks.map(c => String((c && (c.TargetContent || c.Target || c.old_string)) || '')).filter(Boolean).join('\n');
+      const chunkNew = a.ReplacementChunks.map(c => String((c && (c.ReplacementContent || c.Replacement || c.new_string)) || '')).filter(Boolean).join('\n');
+      if (chunkOld) oldStr = oldStr ? `${oldStr}\n${chunkOld}` : chunkOld;
+      if (chunkNew) newStr = newStr ? `${newStr}\n${chunkNew}` : chunkNew;
+    }
     return { tool_name: 'Edit', tool_input: { file_path: pathArg || '', old_string: oldStr, new_string: newStr } };
   }
   if ((typeof a.Content === 'string' || typeof a.CodeContent === 'string') && pathArg) {
@@ -132,11 +145,11 @@ function toClaudeTool(call) {
     if (a.Append === true) return { tool_name: 'Edit', tool_input: { file_path: pathArg, old_string: '', new_string: content } };
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content } };
   }
-  if (/^write_to_file$/i.test(lname) && pathArg) {
+  if (/^write_(?:to_)?file$/i.test(lname) && pathArg) {
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content: String(a.CodeContent || a.Content || '') } };
   }
-  if (/^(read_file|view_file|view_file_outline|view_code_item)$/.test(lname) && pathArg) {
-    const tool_input = { file_path: pathArg };
+  if (/^(read_file|view_file|view_file_outline|view_code_item|read_resource)$/.test(lname) && (pathArg || a.Uri)) {
+    const tool_input = { file_path: pathArg || String(a.Uri || '') };
     const startLine = Number(a.StartLine ?? a.offset);
     const endLine = Number(a.EndLine);
     if (Number.isFinite(startLine) && startLine > 0) tool_input.offset = startLine;
@@ -150,6 +163,12 @@ function toClaudeTool(call) {
     }
     return { tool_name: 'Read', tool_input };
   }
+  if (/^(grep_search|grep)$/i.test(lname)) {
+    return { tool_name: 'Grep', tool_input: { ...a, file_path: pathArg || '' } };
+  }
+  if (/^(find_by_name|list_dir|list_resources|glob)$/i.test(lname)) {
+    return { tool_name: 'Glob', tool_input: { ...a, file_path: pathArg || '' } };
+  }
   if (/^(search_web|web_search)$/i.test(lname)) {
     return { tool_name: 'search_web', tool_input: { query: String(a.query || a.Query || ''), ...a } };
   }
@@ -158,6 +177,15 @@ function toClaudeTool(call) {
   }
   if (/^(invoke_subagent|agent|task)$/i.test(lname)) {
     return { tool_name: 'invoke_subagent', tool_input: a };
+  }
+  if (lname === 'manage_task') {
+    return { tool_name: 'manage_task', tool_input: { action: String(a.Action || a.action || ''), task_id: String(a.TaskId || a.task_id || ''), ...a } };
+  }
+  if (/^(swarm|run_workflow|manage_subagents|schedule|send_message)$/i.test(lname)) {
+    return { tool_name: lname, tool_input: a };
+  }
+  if (/^browser_/i.test(lname)) {
+    return { tool_name: lname, tool_input: a };
   }
   return { tool_name: name, tool_input: a };
 }
@@ -235,8 +263,8 @@ function isScratchOrArtifactEdit(filePath, artifactDir) {
     const normArt = artifactDir.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
     if (normArt && (norm === normArt || norm.startsWith(normArt + '/'))) return true;
   }
-  if (norm.includes('/.gemini/antigravity/brain/') || norm.includes('/.gemini/config/plugins/vestige/')) return true;
-  if (norm.includes('/.vestige/')) return true;
+  // Never exempt /.gemini/config/plugins/vestige/ or /.vestige/ — those are protected kernel paths!
+  if (norm.includes('/.gemini/antigravity/brain/')) return true;
   return false;
 }
 
@@ -281,7 +309,12 @@ async function reflexRun(cfg, payload, event) {
     }) || {};
     if (out && out._reflexError) {
       logError(cfg, `reflex-${event}`, out._reflexError);
+      if (!['UserPromptSubmit', 'SessionStart', 'PreToolUse'].includes(event)) {
+        return { _reflexFailed: true, _reflexError: out._reflexError };
+      }
       return {
+        _reflexFailed: true,
+        _reflexError: out._reflexError,
         hookSpecificOutput: {
           hookEventName: event,
           additionalContext: `Vestige Reflex alert (${event}): ${out._reflexError}.`,
@@ -293,9 +326,11 @@ async function reflexRun(cfg, payload, event) {
     const msg = String((e && e.message) || e);
     logError(cfg, `reflex-${event}`, msg);
     if (!['UserPromptSubmit', 'SessionStart', 'PreToolUse'].includes(event)) {
-      return {};
+      return { _reflexFailed: true, _reflexError: msg };
     }
     return {
+      _reflexFailed: true,
+      _reflexError: msg,
       hookSpecificOutput: {
         hookEventName: event,
         additionalContext: `Vestige Reflex alert (${event}): ${msg}.`,
@@ -619,7 +654,68 @@ function extractContext(out) {
   return (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext) || '';
 }
 
-function compactContext(text, seenGhost = null, maxChars = 1400) {
+const CONVERSATIONAL_STOPWORDS = new Set([
+  'a', 'about', 'actually', 'again', 'all', 'alright', 'already', 'also', 'am', 'an', 'and', 'any',
+  'anything', 'are', 'as', 'ask', 'asked', 'at', 'awesome', 'back', 'bad', 'be', 'because', 'been',
+  'bet', 'bro', 'broken', 'but', 'by', 'can', 'cant', 'check', 'cool', 'could', 'damn', 'day', 'did',
+  'didnt', 'do', 'does', 'doesnt', 'doing', 'done', 'dont', 'dou', 'dude', 'even', 'evening', 'ever',
+  'every', 'everything', 'feel', 'fine', 'fix', 'fixed', 'for', 'from', 'fuck', 'fucking', 'get',
+  'getting', 'go', 'going', 'good', 'got', 'great', 'haha', 'happen', 'happened', 'has', 'have',
+  'hello', 'help', 'here', 'hey', 'hi', 'him', 'his', 'how', 'hows', 'i', 'if', 'im', 'in', 'into',
+  'is', 'isnt', 'it', 'its', 'just', 'know', 'let', 'like', 'literally', 'lmao', 'lol', 'look',
+  'make', 'many', 'me', 'more', 'morning', 'most', 'much', 'my', 'nah', 'need', 'neon', 'never',
+  'nice', 'night', 'no', 'nope', 'not', 'now', 'of', 'oh', 'ok', 'okay', 'on', 'one', 'only', 'or',
+  'out', 'over', 'part', 'please', 'really', 'right', 'said', 'same', 'say', 'see', 'seriously',
+  'she', 'should', 'slide', 'so', 'some', 'something', 'sounds', 'still', 'stop', 'stuff', 'sup',
+  'supposed', 'sure', 'tell', 'than', 'thank', 'thanks', 'that', 'thats', 'the', 'their', 'them',
+  'then', 'there', 'these', 'they', 'thing', 'things', 'think', 'this', 'those', 'thought', 'thx',
+  'time', 'to', 'today', 'tonight', 'too', 'try', 'trying', 'ugh', 'under', 'up', 'us', 'very',
+  'wait', 'want', 'was', 'wasnt', 'way', 'we', 'well', 'were', 'what', 'whats', 'when', 'where',
+  'which', 'while', 'who', 'why', 'will', 'with', 'wont', 'work', 'working', 'would', 'wrong',
+  'wtf', 'yeah', 'yep', 'yes', 'yet', 'yo', 'you', 'your', 'youre',
+]);
+
+function shouldRecallForPrompt(rawPrompt) {
+  const clean = String(rawPrompt || '').trim();
+  if (!clean) return false;
+  // Explicit technical/handle/recall anchors always trigger Working Memory recall.
+  if (/\bmem-[0-9a-f]{8,}\b/i.test(clean)) return true;
+  if (/\b(?:OP|CC)-\d{3}\b/i.test(clean)) return true;
+  if (/https?:\/\/|[\\/][\w.-]+\.[a-z]{1,6}\b|\b[\w-]+\.(?:rs|js|cjs|mjs|ts|tsx|py|json|toml|md|yml|yaml|sql|sh)\b/i.test(clean)) return true;
+  if (/`[^`]+`|\b[a-z]+_[a-z0-9_]+\b|\b[a-z]+[A-Z][a-zA-Z0-9]+\b/.test(clean)) return true;
+  if (/\b(?:remember|recall|last time|earlier|previous|what did we|why did we|history|decision|invariant|architectur|benchmark|strata|reflex|operator|vestige|plugin|hook|hooks|doctor|backfill|mutex|deadlock|settlement|colab|gguf|seed)\b/i.test(clean)) {
+    return true;
+  }
+  const tokens = clean
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return false;
+  // Pure greetings / short conversational reactions stay 100% silent.
+  const domainTokens = tokens.filter(tok => tok.length >= 3 && !CONVERSATIONAL_STOPWORDS.has(tok));
+  return domainTokens.length > 0;
+}
+
+function buildWorkspaceMemoryPrompt(rawPrompt, _cwd, state) {
+  const cleanRaw = String(rawPrompt || '').trim();
+  if (!cleanRaw) return '';
+  // Never stuff stale editedFiles or repo:<cwd> into the prompt text — memory_packet.rs
+  // already uses payload.cwd for workspace ranking, and stuffing old files hijacks unrelated turns.
+  const parts = [cleanRaw.slice(0, 600)];
+  if (
+    state &&
+    typeof state.activeFailLock === 'string' &&
+    state.activeFailLock.trim() &&
+    /\b(?:error|fail|failed|failure|bug|broken|crash|panic|timeout|denied|blocked)\b/i.test(cleanRaw)
+  ) {
+    parts.push(`error: ${state.activeFailLock.trim().slice(0, 140)}`);
+  }
+  return parts.join(' | ').trim();
+}
+
+function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null) {
   if (!text) return '';
   const seenBackfill = new Set();
   const seenLines = new Set();
@@ -650,8 +746,9 @@ function compactContext(text, seenGhost = null, maxChars = 1400) {
         if (obj.backfill_receipt && obj.memory_id) {
           if (seenBackfill.has(obj.memory_id)) continue;
           seenBackfill.add(obj.memory_id);
+          if (Array.isArray(shownIds) && shownIds.includes(obj.memory_id)) continue;
           const whyStr = String(obj.reason || '').trim();
-          const whyClean = whyStr.length > 140 ? whyStr.slice(0, 137).trimEnd() + '...' : whyStr;
+          const whyClean = whyStr.length > 180 ? whyStr.slice(0, 177).trimEnd() + '...' : whyStr;
           const rsbLine = `- [RSB Backfill ${obj.backfill_receipt}] ${obj.memory_id}${whyClean ? ': ' + whyClean : ''}`;
           if (!seenLines.has(rsbLine)) {
             seenLines.add(rsbLine);
@@ -660,12 +757,20 @@ function compactContext(text, seenGhost = null, maxChars = 1400) {
           continue;
         }
         if (obj.id && typeof obj.text === 'string') {
+          const ents = Array.isArray(obj.entities) ? obj.entities.map(String) : [];
+          // Drop stale auto-hook prose scrapes unless explicitly pinned.
+          if (ents.includes('auto-hook') && !ents.includes('pinned')) continue;
+          // Delta-only session dedup: never re-inject the same memory ID into Antigravity's persistent trajectory.
+          if (Array.isArray(shownIds)) {
+            if (shownIds.includes(obj.id)) continue;
+          }
           const dateStr = obj.date ? ` [${obj.date}]` : '';
           const cleanText = obj.text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-          const summary = cleanText.length > 200 ? cleanText.slice(0, 197).trimEnd() + '...' : cleanText;
+          // Preserve whole decision/rule clarity up to 650 chars instead of 200-char mangling.
+          const summary = cleanText.length > 650 ? cleanText.slice(0, 647).trimEnd() + '...' : cleanText;
           let entityStr = '';
-          if (Array.isArray(obj.entities) && obj.entities.length) {
-            const entClean = obj.entities.slice(0, 3).map(e => String(e).replace(/^file:|^tag:|^commit:/, '')).join(', ');
+          if (ents.length) {
+            const entClean = ents.slice(0, 3).map(e => e.replace(/^file:|^tag:|^commit:/, '')).join(', ');
             entityStr = ` (${entClean})`;
           }
           const bullet = `- ${obj.id}${dateStr}: ${summary}${entityStr}`;
@@ -677,7 +782,7 @@ function compactContext(text, seenGhost = null, maxChars = 1400) {
         }
       } catch {}
     }
-    const clipped = line.length > 360 ? line.slice(0, 357).trimEnd() + '...' : line;
+    const clipped = line.length > 520 ? line.slice(0, 517).trimEnd() + '...' : line;
     if (seenLines.has(clipped)) continue;
     seenLines.add(clipped);
     out.push(clipped);
@@ -690,10 +795,17 @@ function compactContext(text, seenGhost = null, maxChars = 1400) {
   for (const line of out) {
     const nextLen = (packed.length > 0 ? 1 : 0) + line.length;
     if (packed.length > 0 && currentLen + nextLen > maxChars) {
-      break;
+      continue;
     }
     packed.push(line);
     currentLen += nextLen;
+    if (Array.isArray(shownIds)) {
+      const m = /\b(mem-[0-9a-f]{16})\b/i.exec(line);
+      if (m && !shownIds.includes(m[1])) {
+        shownIds.push(m[1]);
+        if (shownIds.length > 128) shownIds.shift();
+      }
+    }
   }
   while (packed.length && packed[packed.length - 1] === "Vestige memory summaries (call recall(handle='<id>') for full text):") {
     packed.pop();
@@ -701,32 +813,31 @@ function compactContext(text, seenGhost = null, maxChars = 1400) {
   return packed.join('\n');
 }
 
-async function memoryContext(cfg, payload, hookEvent, maxChars = 1400) {
+async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds = null) {
   if (!cfg.memoryConfig || !fs.existsSync(cfg.memoryConfig)) return '';
   try {
     const memory = shim(cfg, 'memory.cjs');
     const out = await memory.run({
       event: hookEvent,
-      client: 'claude',
+      client: 'antigravity',
       configFile: cfg.memoryConfig,
       input: payload,
       deadlineMs: cfg.memoryDeadlineMs,
     });
     const raw = (out && out.hookSpecificOutput && out.hookSpecificOutput.additionalContext) || '';
     if (!raw && ['session', 'prompt'].includes(hookEvent)) {
-      // Check if memory.cjs appended a fresh error for this event
-      const errPath = path.join(path.dirname(cfg.memoryConfig), 'errors.log');
+      const errPath = path.join(process.env.PLUGIN_DATA || path.dirname(cfg.memoryConfig), 'errors.log');
       if (fs.existsSync(errPath)) {
         const st = fs.statSync(errPath);
         if (Date.now() - st.mtimeMs < 3000) {
           const tail = fs.readFileSync(errPath, 'utf8').trim().split(/\r?\n/).pop() || '';
-          if (tail && tail.includes(`${hookEvent}:`)) {
+          if (tail && tail.includes(` ${hookEvent}:`)) {
             return `Vestige memory hook alert (${hookEvent}): ${tail.slice(-180)}`;
           }
         }
       }
     }
-    return compactContext(raw, null, maxChars);
+    return compactContext(raw, null, maxChars, shownIds);
   } catch (e) {
     const msg = String((e && e.message) || e);
     logError(cfg, `memory-${hookEvent}`, msg);
@@ -737,16 +848,308 @@ async function memoryContext(cfg, payload, hookEvent, maxChars = 1400) {
 function turnState(session) {
   const safeSession = session || 'default';
   const file = path.join(STATE_DIR, 'turns', crypto.createHash('sha256').update(safeSession).digest('hex').slice(0, 24) + '.json');
+  const lockFile = `${file}.lock`;
   let s = {}; try { s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
   return {
     s,
     save: (v) => {
+      let locked = false;
       try {
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(v));
-      } catch {}
+        for (let i = 0; i < 20; i++) {
+          try {
+            const fd = fs.openSync(lockFile, 'wx');
+            fs.closeSync(fd);
+            locked = true;
+            break;
+          } catch {
+            try {
+              if (Date.now() - fs.statSync(lockFile).mtimeMs > 3000) fs.unlinkSync(lockFile);
+            } catch {}
+            const until = Date.now() + 5;
+            while (Date.now() < until) {}
+          }
+        }
+        // Merge monotonic same-turn flags from disk so parallel PreToolUse/PostToolUse never lose recall/causal_walk clears.
+        let merged = { ...v };
+        try {
+          const latest = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (latest && latest.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true) {
+            if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn && v.blindReadsThisTurn > 0) {
+              merged.causalCheckedThisTurn = true;
+              merged.blindReadsThisTurn = 0;
+            }
+            if (latest.sessionBooted && !v.sessionBooted) merged.sessionBooted = true;
+            if (latest.hasActiveIntention && !v.hasActiveIntention) merged.hasActiveIntention = true;
+            for (const arrKey of ['fencedFiles', 'editedFiles', 'readFiles', 'shownMemoryIds']) {
+              if (Array.isArray(latest[arrKey]) && latest[arrKey].length > 0) {
+                const cur = Array.isArray(merged[arrKey]) ? merged[arrKey] : [];
+                merged[arrKey] = [...new Set([...latest[arrKey], ...cur])].slice(-64);
+              }
+            }
+          }
+        } catch {}
+        fs.writeFileSync(file, JSON.stringify(merged), { mode: 0o600 });
+      } catch {} finally {
+        if (locked) { try { fs.unlinkSync(lockFile); } catch {} }
+      }
     },
   };
+}
+
+function readServerToolEvent(cfg, toolShort, lastConsumedTs = 0) {
+  try {
+    const dataDir = cfg && cfg.dataDir;
+    if (!dataDir) return null;
+    const evPath = path.join(dataDir, 'reflex', 'tool-events.jsonl');
+    if (!fs.existsSync(evPath)) return null;
+    const stat = fs.statSync(evPath);
+    const start = Math.max(0, stat.size - 16384);
+    const fd = fs.openSync(evPath, 'r');
+    const buf = Buffer.alloc(stat.size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    fs.closeSync(fd);
+    const lines = buf.toString('utf8').split(/\r?\n/).reverse();
+    const minTs = Math.max(Number(lastConsumedTs || 0), Date.now() - 25000);
+    for (const raw of lines) {
+      const s = raw.trim();
+      if (!s) continue;
+      let obj;
+      try { obj = JSON.parse(s); } catch { continue; }
+      if (!obj || String(obj.tool || '').toLowerCase() !== toolShort.toLowerCase()) continue;
+      if (Number(obj.ts_ms || 0) <= minTs) break;
+      return obj;
+    }
+  } catch {}
+  return null;
+}
+
+function isShellSourceMutation(cmd) {
+  const s = String(cmd || '');
+  return /\bsed\s+-i\b|\bset-content\b|\bout-file\b|\badd-content\b|\btee\s+[^|&;\s]+\.(?:rs|ts|js|cjs|mjs|py|svelte|json|toml|md|sh|ps1)\b|python(?:3)?\s+-c\b[^;\n]*(?:open\(|write_text|write_bytes)|>\s*[^\s&|;]+\.(?:rs|ts|js|cjs|mjs|py|svelte|toml)\b/i.test(s);
+}
+
+function isShellBlindRead(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s || isShellSourceMutation(s)) return false;
+  return /^(?:cat|get-content|gc|type|rg|grep|select-string|findstr|head|tail|sed\s+-n)\b/i.test(s)
+    && /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|json|go|java|cpp|c|h)\b/i.test(s);
+}
+
+function hasFreshSlowBuildPermit(cfg) {
+  const candidates = [];
+  const dataBase = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR;
+  if (dataBase) candidates.push(path.join(dataBase, 'permits', 'slow-build.permit'));
+  const defaultPermit = path.join(os.homedir(), '.vestige', 'permits', 'slow-build.permit');
+  if (!candidates.includes(defaultPermit)) candidates.push(defaultPermit);
+  for (const permit of candidates) {
+    try {
+      const st = fs.statSync(permit);
+      if (st.isFile() && (Date.now() - st.mtimeMs) <= 7200 * 1000) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function splitShellSegments(cmd) {
+  const out = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; cur += c; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; cur += c; continue; }
+    if (!inSingle && !inDouble) {
+      if (c === '\n' || c === '\r' || c === ';') {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+      if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        i += 1;
+        continue;
+      }
+      if (c === '|' || c === '&') {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  const expanded = [];
+  for (const seg of out) {
+    expanded.push(seg);
+    const toks = tokenizeShellSegment(seg);
+    if (toks.length >= 3) {
+      const exe = baseExeName(toks[0]);
+      if (/^(?:bash|sh|zsh|pwsh|powershell|cmd)$/.test(exe)) {
+        for (let idx = 1; idx < toks.length - 1; idx += 1) {
+          const fl = toks[idx].toLowerCase();
+          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc') {
+            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '))) expanded.push(sub);
+            break;
+          }
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
+function tokenizeShellSegment(seg) {
+  const toks = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (const c of seg) {
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (/\s/.test(c) && !inSingle && !inDouble) {
+      if (cur) { toks.push(cur); cur = ''; }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) toks.push(cur);
+  return toks;
+}
+
+function baseExeName(tok) {
+  const s = String(tok || '').replace(/^['"`]+|['"`]+$/g, '');
+  const base = s.split(/[\\/]/).pop().toLowerCase();
+  return base.endsWith('.exe') ? base.slice(0, -4) : base;
+}
+
+function checkCargoFastPath(cmd, cfg) {
+  const raw = String(cmd || '').replace(/(^|\s)#[^\r\n]*/g, '$1');
+  if (!raw.trim()) return null;
+  const segments = splitShellSegments(raw);
+  const cargoArgsList = [];
+  for (const seg of segments) {
+    const toks = tokenizeShellSegment(seg);
+    let idx = 0;
+    while (idx < toks.length) {
+      const low = toks[idx].toLowerCase();
+      if (/^(?:env|time|nice|&|export|set)$/.test(low)) { idx += 1; continue; }
+      if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(toks[idx])) {
+        idx += 1;
+        if (toks[idx] === '=') idx += 2;
+        continue;
+      }
+      break;
+    }
+    if (idx < toks.length && baseExeName(toks[idx]) === 'cargo') {
+      cargoArgsList.push(toks.slice(idx + 1));
+    }
+  }
+  if (cargoArgsList.length === 0) return null;
+  if (hasFreshSlowBuildPermit(cfg)) return null;
+
+  const compact = raw.toLowerCase().replace(/\s+/g, '');
+  if (/cargo_incremental=['"]?0['"]?/.test(compact)) {
+    return 'Slow build blocked (OP-FAST-PATH): setting CARGO_INCREMENTAL=0 disables incremental compilation. Keep incremental enabled on fast paths.';
+  }
+  if (/rustc_wrapper=(?:''|""|[;&]|$)/.test(compact)) {
+    return 'Slow build blocked (OP-FAST-PATH): clearing RUSTC_WRAPPER disables sccache. Keep sccache active on fast paths.';
+  }
+
+  for (const args of cargoArgsList) {
+    if (args.length === 0) {
+      return 'Default-deny (OP-FAST-PATH): bare `cargo` is blocked. Use an explicit scoped fast path: `cargo check -p <crate>`, `cargo clippy -p <crate>`, `cargo test -p <crate>`, or `cargo build --profile bench-fast -p <crate> --bin <single>`.';
+    }
+    let subIdx = 0;
+    while (subIdx < args.length) {
+      const a = args[subIdx];
+      if (a.startsWith('+')) { subIdx += 1; continue; }
+      if (a === '--version' || a === '-V' || a === '--help' || a === '-h') { subIdx = -1; break; }
+      if (a.startsWith('-')) {
+        subIdx += (a === '--color' || a === '-C' || a === '-Z' || a === '--config') ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    if (subIdx === -1) continue;
+    const sub = String(args[subIdx] || '').toLowerCase();
+    const rest = args.slice(subIdx + 1);
+    if (/^(?:metadata|pkgid|locate-project|tree|version|help|fmt|verify-project)$/.test(sub)) continue;
+
+    let hasPackage = false;
+    let hasManifest = false;
+    let hasWorkspace = false;
+    let hasAllTargets = false;
+    let hasReleaseOrDist = false;
+    let hasDocFlag = false;
+    const binTargets = [];
+    for (let i = 0; i < rest.length; i += 1) {
+      const tok = rest[i];
+      if (tok === '--') break;
+      const low = tok.toLowerCase();
+      if (low === '-p' || low === '--package') { hasPackage = true; i += 1; continue; }
+      if (low.startsWith('--package=') || (low.startsWith('-p') && low.length > 2)) { hasPackage = true; continue; }
+      if (low === '--manifest-path') { hasManifest = true; i += 1; continue; }
+      if (low.startsWith('--manifest-path=')) { hasManifest = true; continue; }
+      if (low === '--workspace' || low === '--all') hasWorkspace = true;
+      if (low === '--all-targets' || low === '--bins' || low === '--tests' || low === '--examples') hasAllTargets = true;
+      if (low === '--doc') hasDocFlag = true;
+      if (low === '--release' || low === '-r') hasReleaseOrDist = true;
+      if (low === '--profile') {
+        const pl = String(rest[i + 1] || '').toLowerCase();
+        if (pl === 'release' || pl === 'dist') hasReleaseOrDist = true;
+        i += 1;
+        continue;
+      }
+      if (low === '--profile=release' || low === '--profile=dist') hasReleaseOrDist = true;
+      if (low === '--bin') {
+        if (rest[i + 1]) binTargets.push(rest[i + 1].toLowerCase());
+        i += 1;
+        continue;
+      }
+      if (low.startsWith('--bin=')) binTargets.push(low.slice(6));
+      if (low === '-j' || low === '--jobs') {
+        const n = Number(rest[i + 1]);
+        if (Number.isFinite(n) && n > 4) {
+          return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --jobs ${n}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+        }
+        i += 1;
+        continue;
+      }
+      const jm = /^(?:--jobs=|-j)(\d+)$/.exec(low);
+      if (jm && Number(jm[1]) > 4) {
+        return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} -j ${jm[1]}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+      }
+    }
+
+    if (sub === 'clean') {
+      if (hasPackage) continue;
+      return 'Slow build blocked (OP-FAST-PATH): bare `cargo clean` wipes all compiled caches and forces a 20+ minute rebuild. Use `cargo clean -p <crate>`.';
+    }
+    const isCheckOrTest = /^(?:check|c|clippy|test|t|nextest)$/.test(sub);
+    const isBuildOrRun = /^(?:build|b|run)$/.test(sub);
+    if (!isCheckOrTest && !isBuildOrRun) {
+      return `Default-deny (OP-FAST-PATH): \`cargo ${sub}\` is not on the fast-path allowlist. Allowed fast paths: \`cargo check/clippy/test/nextest -p <crate>\` or \`cargo build --profile bench-fast -p <crate> --bin <single>\` (owner override requires fresh permit at \`~/.vestige/permits/slow-build.permit\`).`;
+    }
+    if (hasReleaseOrDist) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --release/--profile release|dist\` uses single-threaded codegen-units=1 + LTO (20+ min). Use \`cargo build --profile bench-fast -p <crate> --bin <single>\` instead (final release builds require an owner permit at \`~/.vestige/permits/slow-build.permit\`).`;
+    }
+    if (hasWorkspace) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --workspace/--all\` compiles all 20 crates. Scope to the exact package with \`-p <crate>\`.`;
+    }
+    if (hasAllTargets || hasDocFlag) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --all-targets/--bins/--tests/--doc\` builds unnecessary targets. Target \`--lib\`, \`--bin <single>\`, or \`--test <name>\`.`;
+    }
+    if (!hasPackage && !hasManifest && !(isBuildOrRun && binTargets.length === 1)) {
+      return `Default-deny (OP-FAST-PATH): unscoped \`cargo ${sub}\` is blocked. Pass \`-p <crate>\` (e.g., \`cargo ${sub} -p vestige-mcp --lib\` or \`cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp\`).`;
+    }
+    if (isBuildOrRun && binTargets.includes('vestige-mcp') && binTargets.includes('vestige')) {
+      return 'Slow build blocked (OP-FAST-PATH): building both 60MB binaries (`--bin vestige-mcp --bin vestige`) in one command doubles link time. Build only the single binary you changed (`--bin vestige-mcp` OR `--bin vestige`).';
+    }
+  }
+  return null;
 }
 
 function queuePending(session, ctx) {
@@ -766,7 +1169,14 @@ function queuePending(session, ctx) {
   t.save(t.s);
 }
 
-const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|\.aws[\\/]credentials|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$)/i;
+const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|id_dsa|id_ecdsa|\.aws[\\/]credentials|\.kube[\\/]config|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
+const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
+const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
+const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+--test|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
+const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat)\b/i;
+const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
+
+const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\bdocs\.rs\b|\bnpmjs\b|\bgoogle\b|\blocalhost\b|\bbrowse\b|\bonline\b|\bfetch\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
 
 // ---------------------------------------------------------------- handlers
 async function preToolUse(cfg, input) {
@@ -775,10 +1185,77 @@ async function preToolUse(cfg, input) {
     log(cfg, { tool: payload.tool_name, decision: 'deny', reason: reason.slice(0, 400) });
     return { decision: 'deny', reason };
   };
+  const sessionState = payload.session_id ? turnState(payload.session_id) : null;
+  const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
 
-  if (payload.tool_name === 'Read') {
+  // Fast-path clean non-sensitive Read/Grep/Glob ONLY when no Anti-Spiral failure lock is active.
+  // Sensitive paths MUST fall through to the Operator gate (`OP-011`) on Read, Grep, AND Glob.
+  // Also enforce Hard Gate [CAUSAL-FIRST]: block 3+ blind Read/Grep/Glob calls in one turn without causal_walk/recall.
+  if ((payload.tool_name === 'Grep' || payload.tool_name === 'Glob') && !hasFailLock) {
+    const targetPath = String((payload.tool_input && payload.tool_input.file_path) || '');
+    if (!targetPath || !SENSITIVE_READ_RE.test(targetPath)) {
+      if (sessionState && !sessionState.s.causalCheckedThisTurn) {
+        const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+        if (blindReads >= 2) {
+          return deny(
+            `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files.`
+          );
+        }
+        sessionState.s.blindReadsThisTurn = blindReads + 1;
+        sessionState.save(sessionState.s);
+      }
+      return { decision: 'allow' };
+    }
+  }
+  if (payload.tool_name === 'Read' && !hasFailLock) {
     const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
     if (readPath && !SENSITIVE_READ_RE.test(readPath)) {
+      const readLimit = Number((payload.tool_input && payload.tool_input.limit) || 0);
+      if (BLOAT_READ_RE.test(readPath) && (!Number.isFinite(readLimit) || readLimit <= 0 || readLimit > 120)) {
+        return deny(
+          `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Reading lockfile/minified/build artifact (${path.basename(readPath)}) floods context with 10k-40k tokens. Use targeted grep/rg or a bounded slice (<=120 lines).`
+        );
+      }
+      const isScratch = isScratchOrArtifactEdit(readPath, payload.artifact_dir);
+      if (sessionState && !isScratch) {
+        const normRead = normalizePathForReflex(readPath, payload.cwd);
+        if (normRead) {
+          // Block exact duplicate unchanged (path, offset, limit, byte_offset) reads in the same turn.
+          const rangeKey = `${normRead}:${Number(payload.tool_input.offset || 0)}:${readLimit || 0}:${Number(payload.tool_input.byte_offset || 0)}`;
+          let mtimeMs = 0;
+          try { mtimeMs = Math.floor(fs.statSync(readPath).mtimeMs); } catch {}
+          sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
+          if (mtimeMs > 0 && sessionState.s.readRangeCache[rangeKey] === mtimeMs) {
+            return deny(
+              `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normRead}\` (same line range, file unmodified this turn). Act on the content already in context instead of re-reading.`
+            );
+          }
+          if (mtimeMs > 0) {
+            sessionState.s.readRangeCache[rangeKey] = mtimeMs;
+          }
+        }
+      }
+      if (sessionState && !isScratch && !sessionState.s.causalCheckedThisTurn) {
+        const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+        if (blindReads >= 2) {
+          return deny(
+            `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files.`
+          );
+        }
+        sessionState.s.blindReadsThisTurn = blindReads + 1;
+        sessionState.save(sessionState.s);
+      }
+      if (sessionState && !isScratch) {
+        const normRead = normalizePathForReflex(readPath, payload.cwd);
+        if (normRead) {
+          sessionState.s.readFiles = Array.isArray(sessionState.s.readFiles) ? sessionState.s.readFiles : [];
+          if (!sessionState.s.readFiles.includes(normRead)) {
+            sessionState.s.readFiles.push(normRead);
+            if (sessionState.s.readFiles.length > 16) sessionState.s.readFiles.shift();
+          }
+          sessionState.save(sessionState.s);
+        }
+      }
       return { decision: 'allow' };
     }
   }
@@ -819,29 +1296,103 @@ async function preToolUse(cfg, input) {
     if (r.status !== 0) {
       const ruleMatch = /\b(OP-[A-Z0-9-]+)\b/.exec(stderr);
       const ruleId = ruleMatch ? ruleMatch[1] : 'OP-STOP';
-      if (payload.session_id) {
-        const t = turnState(payload.session_id);
-        t.s.pendingOperatorStop = { rule: ruleId, tool: payload.tool_name, ts: Date.now() };
-        t.save(t.s);
-        queuePending(
-          payload.session_id,
-          `Vestige Protocol [Operator ${ruleId}]: Call precedent(query="stops") to inspect the Operator stop receipt before running another mutating command or edit.`
-        );
+      if (sessionState) {
+        sessionState.s.pendingOperatorStop = { rule: ruleId, tool: payload.tool_name, ts: Date.now() };
+        sessionState.save(sessionState.s);
       }
       const msg = stderr || `Operator gate exited ${r.status}. Fail-closed.`;
       return deny(`${msg}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant alternative.`);
     }
   }
 
-  // Enforce precedent inspection after an Operator stop before any further mutating tool runs.
-  if (payload.session_id && /^(?:Bash|Edit|Write)$/i.test(String(payload.tool_name || ''))) {
-    const t = turnState(payload.session_id);
-    if (t.s.pendingOperatorStop) {
-      const st = t.s.pendingOperatorStop;
+  // Hard Gate 1: Enforce precedent inspection after an Operator stop before any further mutating tool runs.
+  if (sessionState && /^(?:Bash|Edit|Write)$/i.test(String(payload.tool_name || ''))) {
+    if (sessionState.s.pendingOperatorStop) {
+      const st = sessionState.s.pendingOperatorStop;
       return deny(
-        `Vestige Protocol [Precedent Required]: Operator stopped a previous call (${st.rule}) this turn. Call precedent(query="stops") to inspect the receipt before running ${payload.tool_name}.`
+        `Vestige Hard Gate [PRECEDENT] (Precedent Required): Operator stopped a previous call (${st.rule}) this turn. Call precedent(query="stops") to inspect the receipt before running ${payload.tool_name}.`
       );
     }
+  }
+
+  const bashCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '') : '';
+  if (payload.tool_name === 'Bash' && bashCmd) {
+    if (sessionState && sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
+      return deny(
+        'OPERATOR: STOPPED (OP-TRIFECTA-EGRESS ASI03): Lethal Trifecta active (session touched private data AND untrusted external input). Outbound network egress is blocked.'
+      );
+    }
+    const fastPathDeny = checkCargoFastPath(bashCmd, cfg);
+    if (fastPathDeny) {
+      if (sessionState) {
+        sessionState.s.pendingOperatorStop = { rule: 'OP-FAST-PATH', tool: payload.tool_name, ts: Date.now() };
+        sessionState.save(sessionState.s);
+      }
+      return deny(
+        `OPERATOR: STOPPED (OP-FAST-PATH ASI08): ${fastPathDeny}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant fast-path command.`
+      );
+    }
+  }
+  if ((payload.tool_name === 'Edit' || payload.tool_name === 'Write') && sessionState && !sessionState.s.hasActiveIntention) {
+    const editTarget = String((payload.tool_input && payload.tool_input.file_path) || '');
+    if (editTarget && PROTECTED_SUPPLY_CHAIN_RE.test(editTarget)) {
+      return deny(
+        `Vestige Hard Gate [OP-SUPPLY-CHAIN]: Unscoped edit to lockfile or CI workflow (\`${path.basename(editTarget)}\`) blocked without an active intention. Call session(action="intention", params={action:"set", description:"..."}) first.`
+      );
+    }
+  }
+  const isShellMutation = payload.tool_name === 'Bash' && isShellSourceMutation(bashCmd);
+  if (payload.tool_name === 'Bash' && !hasFailLock && isShellBlindRead(bashCmd)) {
+    if (sessionState && !sessionState.s.causalCheckedThisTurn) {
+      const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
+      if (blindReads >= 2) {
+        return deny(
+          `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files via shell.`
+        );
+      }
+      sessionState.s.blindReadsThisTurn = blindReads + 1;
+      sessionState.save(sessionState.s);
+    }
+  }
+
+  const isSourceEdit = ((payload.tool_name === 'Edit' || payload.tool_name === 'Write') &&
+    !isScratchOrArtifactEdit(payload.tool_input && payload.tool_input.file_path, payload.artifact_dir))
+    || isShellMutation;
+
+  // Hard Gate 2: Deterministic subagent routing (CC-014 deny offline research on web; CC-015 overwrite browser->flash).
+  // Never early-return before Reflex so Execution Lease & SubagentPassport still gate browser subagents.
+  let subagentOverwrite = null;
+  if (payload.tool_name === 'invoke_subagent' && payload.tool_input && typeof payload.tool_input === 'object') {
+    const kind = String(payload.tool_input.TypeName || payload.tool_input.type_name || '').trim().toLowerCase();
+    const promptTxt = String(payload.tool_input.Prompt || payload.tool_input.prompt || '');
+    if (kind === 'research' && RESEARCH_WEB_INTENT_RE.test(promptTxt)) {
+      return deny(
+        'Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName="browser"` and `Model="flash"` (spawn parallel scouts for multi-angle web research).'
+      );
+    }
+    if (kind === 'browser') {
+      const model = String(payload.tool_input.Model || payload.tool_input.model || '').trim();
+      if (!model || /^inherit$/i.test(model)) {
+        subagentOverwrite = { Model: 'flash' };
+      }
+    }
+  }
+
+  // Hard Gate 3: Unresolved contradicting/retired memories block further mutations until curated (zero curate nudges).
+  if (sessionState && (isSourceEdit || (payload.tool_name === 'Bash' && isGitCommitCommand(payload.tool_input && payload.tool_input.command)))) {
+    const pendingCurate = Array.isArray(sessionState.s.unresolvedContradictions) ? sessionState.s.unresolvedContradictions : [];
+    if (pendingCurate.length > 0) {
+      return deny(
+        `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${pendingCurate.slice(0, 4).join(', ')}]. Call curate(...) to resolve or supersede stale beliefs before mutating.`
+      );
+    }
+  }
+
+  // Snapshot latest timeline ID BEFORE remember/curate executes so postToolUse never forges a stale ID on failure.
+  if (sessionState && /^mcp__vestige__(?:remember|curate)$/i.test(String(payload.tool_name || ''))) {
+    const beforeId = await getLatestTimelineId(cfg);
+    sessionState.s.preWriteId = beforeId || '__EMPTY_TIMELINE__';
+    sessionState.save(sessionState.s);
   }
 
   const rfxPayload = normalizePayloadForReflex(payload);
@@ -853,93 +1404,175 @@ async function preToolUse(cfg, input) {
   if (hso.permissionDecision === 'deny') {
     return deny(hso.permissionDecisionReason || 'Vestige Reflex denied this call.');
   }
+  // Fail-closed if Reflex timed out on a mutating call while a failure lock, commit, or unanchored source edit is active.
+  if (rfxOut && rfxOut._reflexFailed && (
+    (hasFailLock && (isSourceEdit || payload.tool_name === 'Bash'))
+    || (payload.tool_name === 'Bash' && isGitCommitCommand(bashCmd))
+  )) {
+    return deny(
+      `Vestige Hard Gate [FAIL-CLOSED]: Reflex timed out (${rfxOut._reflexError}) on a guarded mutation${hasFailLock ? ` while failure lock (${sessionState.s.activeFailLock}) is open` : ''}. Call causal_walk(...) or recall(...) first.`
+    );
+  }
 
-  if (payload.session_id && payload.tool_name === 'Bash' &&
-      isGitCommitCommand(payload.tool_input && payload.tool_input.command)) {
-    const tsCommit = turnState(payload.session_id);
-    if (tsCommit.s.sensitiveFileEdited && !tsCommit.s.secretScannedThisTurn) {
+  // Hard Gate 4: Session must be booted before editing source files (zero boot nudges).
+  if (sessionState && isSourceEdit && !sessionState.s.sessionBooted) {
+    return deny(
+      'Vestige Hard Gate [BOOT]: Session is not booted. Call session(action="start") first to hydrate repo invariants and active intentions before editing files.'
+    );
+  }
+
+  // Hard Gate 5: 3+ source files edited require an active intention before further edits (zero intention nudges).
+  if (sessionState && isSourceEdit) {
+    const editedCount = Array.isArray(sessionState.s.editedFiles) ? sessionState.s.editedFiles.length : 0;
+    const editPath = String((payload.tool_input && payload.tool_input.file_path) || '');
+    const normPath = normalizePathForReflex(editPath, payload.cwd) || editPath;
+    const isNewFile = normPath && (!Array.isArray(sessionState.s.editedFiles) || !sessionState.s.editedFiles.includes(normPath));
+    if (editedCount >= 3 && isNewFile && !sessionState.s.hasActiveIntention) {
       return deny(
-        `Vestige Protocol [precedent]: Sensitive file (${tsCommit.s.sensitiveFileEdited}) was modified before commit. Call precedent(query="scan_secrets") before committing.`
+        `Vestige Hard Gate [INTENTION]: ${editedCount} source files edited with no active intention. Call session(action="intention", params={action:"set", description:"..."}) before editing additional files.`
       );
     }
   }
 
+  if (sessionState && payload.tool_name === 'Bash' &&
+      isGitCommitCommand(payload.tool_input && payload.tool_input.command)) {
+    if (sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
+      return deny(
+        `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call precedent(query="scan_secrets") before committing.`
+      );
+    }
+  }
+
+  // Upgrade any legacy Chesterton's Fence / Labile anchor notice into a hard PreToolUse deny,
+  // and queue any other one-shot Reflex context (owner steers, due intentions) so it is never lost.
   const ctx = extractContext(rfxOut);
   if (ctx) {
-    const tsWarn = payload.session_id ? turnState(payload.session_id) : null;
-    const warnedFiles = tsWarn && Array.isArray(tsWarn.s.warnedFiles) ? tsWarn.s.warnedFiles : [];
-    const fencedFiles = tsWarn && Array.isArray(tsWarn.s.fencedFiles) ? tsWarn.s.fencedFiles : [];
-    let warnedChanged = false;
-    const keptLines = [];
-    for (const raw of ctx.split(/\r?\n/)) {
-      const line = raw.trim();
-      if (!line) continue;
-      if (/^(?:(?:Vestige\s+)?Call Coach:\s*)?\[CC-(?:001|003|004|005|006|007|008|009|012|013)\](?=\s|$|:)/i.test(line)) {
-        continue;
-      }
-      const blastMatch = /^Prefrontal Blast-Radius\s*\(`([^`]+)`\)/i.exec(line);
-      if (blastMatch && tsWarn) {
-        const norm = normalizePathForReflex(blastMatch[1], payload.cwd);
-        if (norm && warnedFiles.includes(norm)) continue;
-        if (norm) {
-          warnedFiles.push(norm);
-          if (warnedFiles.length > 64) warnedFiles.shift();
-          warnedChanged = true;
+    if (isSourceEdit && sessionState) {
+      const fencedFiles = Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : [];
+      for (const raw of ctx.split(/\r?\n/)) {
+        const line = raw.trim();
+        const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
+        if (fenceMatch) {
+          const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
+          if (norm && !fencedFiles.includes(norm)) {
+            return deny(
+              `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) or recall(...) on \`${norm}\` before editing.`
+            );
+          }
         }
       }
-      const fenceMatch = /^Chesterton's Fence\b[^`]*`([^`]+)`/i.exec(line);
-      if (fenceMatch && tsWarn) {
-        const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
-        if (norm && fencedFiles.includes(norm)) continue;
-      }
-      keptLines.push(line);
     }
-    if (warnedChanged && tsWarn) {
-      tsWarn.s.warnedFiles = warnedFiles;
-      tsWarn.save(tsWarn.s);
+    if (!rfxOut._reflexFailed && payload.session_id) {
+      // Keep silent Call Coach arg rewrites silent; only queue genuine one-shot Reflex alerts (steers, due intentions, stale).
+      const nonCoachLines = ctx
+        .split(/\r?\n/)
+        .filter(l => l.trim() && !/^(?:Call Coach\b|\[CC-\d{3}\])|\[CC-\d{3}\]/i.test(l.trim()))
+        .join('\n');
+      if (nonCoachLines) queuePending(payload.session_id, nonCoachLines);
     }
-    if (keptLines.length > 0) queuePending(payload.session_id, keptLines.join('\n'));
   }
 
   log(cfg, { tool: payload.tool_name, decision: 'allow' });
-  if (hso.updatedInput && input.toolCall && input.toolCall.name === 'call_mcp_tool') {
+  const rawCallName = String((input.toolCall && input.toolCall.name) || '');
+  if (hso.updatedInput && rawCallName.toLowerCase() === 'call_mcp_tool') {
     return { decision: 'allow', overwrite: { Arguments: hso.updatedInput } };
   }
-  if (hso.updatedInput && /^mcp_vestige/i.test(String(input.toolCall && input.toolCall.name))) {
-    return { decision: 'allow', overwrite: hso.updatedInput };
+  if (hso.updatedInput && (/^mcp_vestige/i.test(rawCallName) || payload.tool_name === 'invoke_subagent')) {
+    const merged = subagentOverwrite ? { ...hso.updatedInput, ...subagentOverwrite } : hso.updatedInput;
+    return { decision: 'allow', overwrite: merged };
+  }
+  if (subagentOverwrite) {
+    return { decision: 'allow', overwrite: subagentOverwrite };
   }
   return { decision: 'allow' };
 }
 
+function extractCommandResultText(input) {
+  const candidates = [input.toolResult, input.output, input.response, input.result];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c;
+    if (c && typeof c === 'object') {
+      const combined = [c.stdout, c.stderr, c.output, c.text, c.message].filter(x => typeof x === 'string' && x.trim()).join('\n');
+      if (combined) return combined;
+    }
+  }
+  return '';
+}
+
 async function postToolUse(cfg, input) {
   const payload = toClaudePayload(input, 'PostToolUse');
-  const failed = typeof input.error === 'string' && input.error.length > 0;
-  payload.tool_response = failed ? { exit_code: 1, stderr: input.error } : { exit_code: 0 };
-  if (failed) payload.error = input.error;
+  const errStr = typeof input.error === 'string'
+    ? input.error
+    : (input.error && typeof input.error === 'object' ? String(input.error.message || JSON.stringify(input.error)) : '');
+  const resultText = extractCommandResultText(input);
+  const exitMatch = /Command exited with code (\d+)/i.exec(resultText);
+  const parsedExit = exitMatch ? Number(exitMatch[1]) : 0;
+  const bgTaskFailed = payload.tool_name === 'manage_task'
+    && (parsedExit !== 0 || /Status:\s*(?:FAILED|ERROR)\b|exit(?:_code|ed with code)\s*[:=]?\s*[1-9]\d*/i.test(resultText));
+  let failed = Boolean(errStr.trim()) || parsedExit !== 0 || bgTaskFailed;
+  payload.tool_response = failed
+    ? { exit_code: parsedExit || 1, stderr: errStr || resultText.slice(0, 2000), stdout: resultText.slice(0, 2000) }
+    : { exit_code: 0, ...(resultText ? { stdout: resultText.slice(0, 4000) } : {}) };
+  if (failed) payload.error = errStr || (parsedExit ? `Command exited with code ${parsedExit}` : 'Background task failed');
 
   const toolStr = String(payload.tool_name || '');
   if (!failed && /^mcp__vestige__/i.test(toolStr)) {
-    const mcpObj = extractMcpResponseFromTranscript(input.transcriptPath);
-    if (mcpObj) {
-      payload.tool_response = { exit_code: 0, ...mcpObj };
+    const toolShort = toolStr.replace(/^mcp__vestige__/i, '');
+    const tPre = payload.session_id ? turnState(payload.session_id) : null;
+    const srvEv = readServerToolEvent(cfg, toolShort, tPre ? Number(tPre.s.lastServerEventTs || 0) : 0);
+    let mcpObj = null;
+    if (srvEv) {
+      if (tPre) {
+        tPre.s.lastServerEventTs = Number(srvEv.ts_ms || Date.now());
+        tPre.save(tPre.s);
+      }
+      mcpObj = {
+        ...(srvEv.ok ? { exit_code: 0, success: true } : { exit_code: 1, isError: true, error: srvEv.error || 'MCP tool error' }),
+        ...(srvEv.nodeId ? { nodeId: srvEv.nodeId } : {}),
+        ...(typeof srvEv.causes_len === 'number' ? { causes: new Array(srvEv.causes_len).fill({}) } : {}),
+        ...(typeof srvEv.nodes_len === 'number' ? { nodes: new Array(srvEv.nodes_len).fill({}) } : {}),
+        ...(Array.isArray(srvEv.contradictions) && srvEv.contradictions.length ? { contradictions: srvEv.contradictions } : {}),
+        ...(Array.isArray(srvEv.retired) && srvEv.retired.length ? { nodes: srvEv.retired.map(id => ({ id, retired: true })) } : {}),
+      };
+    } else {
+      mcpObj = extractMcpResponseFromTranscript(input.transcriptPath);
     }
-    if (/^mcp__vestige__session$/i.test(toolStr) && payload.session_id) {
+    const mcpFailed = Boolean(
+      mcpObj && (
+        mcpObj.isError === true
+        || (typeof mcpObj.error === 'string' && mcpObj.error.trim())
+        || (mcpObj.error && typeof mcpObj.error === 'object')
+      )
+    );
+    if (mcpObj) {
+      payload.tool_response = mcpFailed
+        ? { ...mcpObj, exit_code: 1 }
+        : { exit_code: 0, ...mcpObj };
+    }
+    if (mcpFailed) {
+      failed = true;
+      payload.error = typeof mcpObj.error === 'string' ? mcpObj.error : JSON.stringify(mcpObj.error || 'MCP tool error');
+    }
+    if (!mcpFailed && /^mcp__vestige__session$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
       t.s.sessionBooted = true;
       const act = String((payload.tool_input && payload.tool_input.action) || '');
-      if (/intention/i.test(act) && !/list|status|get/i.test(act)) {
+      const subAct = String((payload.tool_input && payload.tool_input.params && payload.tool_input.params.action) || '');
+      if (/intention/i.test(act) && !/list|status|get/i.test(act) && !/^(?:list|status|get)$/i.test(subAct)) {
         t.s.hasActiveIntention = true;
       }
       t.save(t.s);
     }
-    if (/^mcp__vestige__causal_walk$/i.test(toolStr) && payload.session_id) {
+    if (!mcpFailed && /^mcp__vestige__causal_walk$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
       const fenced = Array.isArray(t.s.fencedFiles) ? t.s.fencedFiles : [];
       const inp = payload.tool_input || {};
       const cand = []
         .concat(typeof inp.file === 'string' ? [inp.file] : [])
+        .concat(typeof inp.from_handle === 'string' ? [inp.from_handle] : [])
         .concat(Array.isArray(inp.files) ? inp.files : [])
-        .concat(Array.isArray(inp.targets) ? inp.targets : []);
+        .concat(Array.isArray(inp.targets) ? inp.targets : [])
+        .concat(Array.isArray(inp.start_points) ? inp.start_points.filter(x => typeof x === 'string') : []);
       for (const rawF of cand) {
         if (typeof rawF !== 'string') continue;
         const norm = normalizePathForReflex(rawF, payload.cwd);
@@ -950,12 +1583,18 @@ async function postToolUse(cfg, input) {
       }
       t.s.fencedFiles = fenced;
       t.s.lastWalkAt = Date.now();
+      t.s.causalCheckedThisTurn = true;
+      t.s.blindReadsThisTurn = 0;
+      // Keep activeFailLock if causal_walk returned 0 causes (Stage 2 auto-escalation).
+      const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
+      if (!zeroCauses) delete t.s.activeFailLock;
       t.save(t.s);
     }
-    if (/^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
+    if (!mcpFailed && /^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
       const t = payload.session_id ? turnState(payload.session_id) : null;
       let nodeId = payload.tool_response.nodeId || payload.tool_response.echoNodeId || payload.tool_response.replayOf;
-      if (!nodeId && t) {
+      // Only fall back to timeline diff when preWriteId was explicitly snapshotted before this write.
+      if (!nodeId && t && typeof t.s.preWriteId === 'string' && t.s.preWriteId.length > 0) {
         const latestId = await getLatestTimelineId(cfg);
         if (latestId && latestId !== t.s.preWriteId) nodeId = latestId;
       }
@@ -963,38 +1602,74 @@ async function postToolUse(cfg, input) {
         payload.tool_response = { ...payload.tool_response, exit_code: 0, nodeId, success: true };
       }
       if (t) {
-        t.s.rememberedThisTurn = true;
-        t.s.unanchoredSourceEdits = false;
-        t.s.preWriteId = nodeId || t.s.preWriteId;
+        if (nodeId || /^mcp__vestige__curate$/i.test(toolStr)) {
+          t.s.rememberedThisTurn = true;
+          t.s.unanchoredSourceEdits = false;
+        }
+        if (nodeId) t.s.preWriteId = nodeId;
+        if (/^mcp__vestige__curate$/i.test(toolStr)) {
+          t.s.unresolvedContradictions = [];
+        }
+        const contradictions = payload.tool_response.contradictions || payload.tool_response.conflicts;
+        if (/^mcp__vestige__remember$/i.test(toolStr) && Array.isArray(contradictions) && contradictions.length > 0) {
+          const ids = contradictions.map(c => (c && (c.id || c.nodeId || c.memory_id)) || String(c)).filter(Boolean);
+          t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`contradiction:${contradictions.length}`])])].slice(0, 16);
+        }
         t.save(t.s);
       }
-      const contradictions = payload.tool_response.contradictions || payload.tool_response.conflicts;
-      if (Array.isArray(contradictions) && contradictions.length > 0 && payload.session_id) {
-        queuePending(
-          payload.session_id,
-          `Vestige Curate Alert: ${contradictions.length} contradicting/stale memory node(s) detected. Call curate(action="edit"|"demote"|"link") so stale beliefs do not remain active.`
-        );
-      }
     }
-    if (/^mcp__vestige__precedent$/i.test(toolStr) && payload.session_id) {
+    if (!mcpFailed && /^mcp__vestige__precedent$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
-      if (t.s.pendingOperatorStop) {
+      const q = String((payload.tool_input && (payload.tool_input.query || payload.tool_input.action)) || '').toLowerCase();
+      if (t.s.pendingOperatorStop && (!q || q === 'stops' || q === 'receipt' || q === 'replay')) {
         delete t.s.pendingOperatorStop;
       }
-      if (String((payload.tool_input && payload.tool_input.query) || '') === 'scan_secrets') {
+      if (q === 'scan_secrets') {
         t.s.secretScannedThisTurn = true;
       }
       t.save(t.s);
     }
-    if (/^mcp__vestige__recall$/i.test(toolStr) && payload.session_id) {
-      const nodes = Array.isArray(payload.tool_response.nodes) ? payload.tool_response.nodes : [];
+    if (!mcpFailed && /^mcp__vestige__recall$/i.test(toolStr) && payload.session_id) {
+      const t = turnState(payload.session_id);
+      const nodes = Array.isArray(payload.tool_response.nodes)
+        ? payload.tool_response.nodes
+        : (Array.isArray(payload.tool_response.candidates) ? payload.tool_response.candidates : []);
       const retired = nodes.filter(n => n && (n.retired === true || n.supersededBy || n.superseded_by || n.suppressed === true));
       if (retired.length > 0) {
-        const ids = retired.map(n => n.id || n.nodeId).filter(Boolean).slice(0, 3).join(', ');
-        queuePending(
-          payload.session_id,
-          `Vestige Curate Alert: recall returned retired/superseded node(s) [${ids || retired.length}]. Verify current successors or call curate(...) before relying on stale beliefs.`
-        );
+        const ids = retired.map(n => n.id || n.nodeId).filter(Boolean).slice(0, 4);
+        t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
+      }
+      const zeroNodes = (Array.isArray(payload.tool_response.nodes) && payload.tool_response.nodes.length === 0)
+        || (Array.isArray(payload.tool_response.candidates) && payload.tool_response.candidates.length === 0);
+      t.s.causalCheckedThisTurn = true;
+      t.s.blindReadsThisTurn = 0;
+      if (!zeroNodes && !retired.length) delete t.s.activeFailLock;
+      t.save(t.s);
+    }
+  }
+
+  if (payload.session_id) {
+    const tFail = turnState(payload.session_id);
+    if (failed) {
+      const failCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '').trim().split(/\s+/)[0] || 'bash' : payload.tool_name;
+      tFail.s.activeFailLock = `${payload.tool_name}: ${String(payload.error || 'failed').slice(0, 120)}`;
+      tFail.s.activeFailStem = failCmd.toLowerCase();
+      tFail.save(tFail.s);
+    } else if (/^(?:search_web|read_url_content|invoke_subagent|swarm|run_workflow|browser_.*)$/i.test(payload.tool_name)) {
+      const kind = String((payload.tool_input && (payload.tool_input.TypeName || payload.tool_input.type_name)) || '').toLowerCase();
+      if (payload.tool_name !== 'invoke_subagent' || kind !== 'research') {
+        delete tFail.s.activeFailLock;
+        delete tFail.s.activeFailStem;
+        tFail.save(tFail.s);
+      }
+    } else if (payload.tool_name === 'Bash' && tFail.s.activeFailLock) {
+      const cmdRaw = String((payload.tool_input && payload.tool_input.command) || '').trim().toLowerCase();
+      const isHelpOrProbe = /\s--help\b|\s-h\b|\s--version\b|^echo\b|^git\s+status\b|^pwd\b|^ls\b/.test(cmdRaw);
+      const stem = tFail.s.activeFailStem || '';
+      if (!isHelpOrProbe && (!stem || cmdRaw.includes(stem))) {
+        delete tFail.s.activeFailLock;
+        delete tFail.s.activeFailStem;
+        tFail.save(tFail.s);
       }
     }
   }
@@ -1010,34 +1685,55 @@ async function postToolUse(cfg, input) {
       t.s.editedFiles.push(normPath);
       if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
     }
+    if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
+      for (const k of Object.keys(t.s.readRangeCache)) {
+        if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
+      }
+    }
     if (editPath && SENSITIVE_READ_RE.test(editPath) &&
         !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(editPath)) {
       t.s.sensitiveFileEdited = normPath;
       t.s.secretScannedThisTurn = false;
+      t.s.readPrivateData = true;
+    }
+    if (Number(t.s.lastGreenVerifyAt || 0) > 0) {
+      t.s.dirtyAfterGreenVerify = true;
     }
     t.s.unanchoredSourceEdits = true;
-    const needsBootNudge = !t.s.sessionBooted && !t.s.sessionNudged;
-    if (needsBootNudge) t.s.sessionNudged = true;
-    const needsIntentionNudge = !needsBootNudge &&
-      t.s.editedFiles.length >= 3 && !t.s.hasActiveIntention && !t.s.intentionNudged;
-    if (needsIntentionNudge) t.s.intentionNudged = true;
     t.save(t.s);
-    if (needsBootNudge) {
-      queuePending(
-        payload.session_id,
-        'Vestige Autopilot: call session(action="start") to hydrate pinned rules & active intentions before editing further.'
-      );
-    } else if (needsIntentionNudge) {
-      queuePending(
-        payload.session_id,
-        `Vestige Autopilot [session]: ${t.s.editedFiles.length} source files edited with no active intention — call session(action="set_intention", intention="...") so progress survives compaction.`
-      );
+  }
+
+  // Lethal Trifecta taint & invisible Unicode steganography / Bidi prompt-injection detection.
+  if (payload.session_id) {
+    const rawOut = extractCommandResultText(input);
+    const tTaint = turnState(payload.session_id);
+    let taintChanged = false;
+    if (/^(?:search_web|read_url_content|browser_.*)$/i.test(payload.tool_name)) {
+      if (!tTaint.s.untrustedTainted) { tTaint.s.untrustedTainted = true; taintChanged = true; }
+    }
+    let stegoDetected = false;
+    if (rawOut && STEGO_INJECTION_RE.test(rawOut)) {
+      tTaint.s.untrustedTainted = true;
+      taintChanged = true;
+      stegoDetected = true;
+    }
+    if (taintChanged) tTaint.save(tTaint.s);
+    if (stegoDetected) {
+      queuePending(payload.session_id, 'Vestige Security Alert [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi control characters detected in tool output (possible indirect prompt injection). Session marked untrusted; outbound egress blocked.');
     }
   }
 
   if (!failed && payload.tool_name === 'Bash') {
     postCommitReceiptRun(cfg, payload);
-    if (payload.session_id && isGitCommitCommand(payload.tool_input && payload.tool_input.command)) {
+    const bashCmdDone = String((payload.tool_input && payload.tool_input.command) || '');
+    if (payload.session_id && VERIFY_CMD_RE.test(bashCmdDone)) {
+      const tVer = turnState(payload.session_id);
+      tVer.s.lastGreenVerifyAt = Date.now();
+      tVer.s.dirtyAfterGreenVerify = false;
+      tVer.s.staleGreenBlocks = 0;
+      tVer.save(tVer.s);
+    }
+    if (payload.session_id && isGitCommitCommand(bashCmdDone)) {
       const t = turnState(payload.session_id);
       if (t.s.sensitiveFileEdited || t.s.secretScannedThisTurn) {
         t.s.sensitiveFileEdited = '';
@@ -1047,6 +1743,19 @@ async function postToolUse(cfg, input) {
     }
   }
   if (!failed && payload.tool_name === 'Read') {
+    if (payload.session_id) {
+      const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
+      const normRead = normalizePathForReflex(readPath, payload.cwd);
+      if (normRead && !isScratchOrArtifactEdit(readPath, payload.artifact_dir)) {
+        const t = turnState(payload.session_id);
+        t.s.readFiles = Array.isArray(t.s.readFiles) ? t.s.readFiles : [];
+        if (!t.s.readFiles.includes(normRead)) {
+          t.s.readFiles.push(normRead);
+          if (t.s.readFiles.length > 16) t.s.readFiles.shift();
+          t.save(t.s);
+        }
+      }
+    }
     return {};
   }
   const rfxPayload = normalizePayloadForReflex(payload);
@@ -1060,28 +1769,35 @@ async function postToolUse(cfg, input) {
 async function sessionStart(cfg, input) {
   const payload = toClaudePayload(input, 'SessionStart');
   payload.source = input.source || 'startup';
+  const t = payload.session_id ? turnState(payload.session_id) : null;
+  const shownIds = (t && Array.isArray(t.s.shownMemoryIds)) ? t.s.shownMemoryIds : [];
+  const seenGhost = (t && Array.isArray(t.s.seenGhost)) ? t.s.seenGhost : [];
 
   // Serialize vestige-mcp RPCs and vestige capsule so short-lived processes never
-  // contend on `.serve.lock` / `.serve.endpoint` on fast Linux or Windows runners.
+  // contend on `.serve.lock` / `.serve.endpoint`. Skip empty-prompt memoryContext('session') RPC.
   const turnoverPromise = turnoverSessionStartAsync(cfg, payload);
-  const intentions = await intentionsStartContext(cfg, 750);
+  const intentions = await intentionsStartContext(cfg, 550);
   const rfxOut = await reflexRun(cfg, payload, 'SessionStart');
-  const mem = await memoryContext(cfg, payload, 'session', 800);
   const capsule = await capsuleRunAsync(cfg, payload.source, payload.cwd);
   await turnoverPromise;
-  const rfx = compactContext(extractContext(rfxOut), null, 450);
+  const rfx = compactContext(extractContext(rfxOut), seenGhost, 600, shownIds);
 
-  const text = compactContext([intentions, capsule, rfx, mem].filter(Boolean).join('\n\n'), null, 2400);
-  if (payload.session_id && (intentions || text)) {
-    const t = turnState(payload.session_id);
+  // Do NOT pass `shownIds` when compacting the truncated SessionStart capsule so 70-char pinned
+  // previews never suppress full unbroken (>200 char) invariants from recalling on Turn 1.
+  const text = compactContext([intentions, capsule, rfx].filter(Boolean).join('\n\n'), seenGhost, 2500, null);
+  if (t) {
     if (intentions) {
       t.s.intentionsShown = true;
       t.s.hasActiveIntention = true;
     }
-    if (text) t.s.sessionBooted = true;
+    if (rfxOut && !rfxOut._reflexFailed) {
+      t.s.sessionBooted = true;
+    }
+    t.s.shownMemoryIds = shownIds;
+    t.s.seenGhost = seenGhost;
     t.save(t.s);
   }
-  log(cfg, { capsuleChars: capsule.length, intentionsChars: intentions.length, memChars: mem.length, reflexChars: rfx.length });
+  log(cfg, { capsuleChars: capsule.length, intentionsChars: intentions.length, reflexChars: rfx.length });
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 
@@ -1090,36 +1806,73 @@ async function preInvocation(cfg, input) {
   if (!payload.session_id) return {};
   const t = turnState(payload.session_id);
   t.s.seenGhost = Array.isArray(t.s.seenGhost) ? t.s.seenGhost : [];
+  t.s.shownMemoryIds = Array.isArray(t.s.shownMemoryIds) ? t.s.shownMemoryIds : [];
   const prompt = payload.prompt || '';
-  const promptKey = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16);
-  const isMidTurn = t.s.promptKey === promptKey && (input.invocationNum === undefined || Number(input.invocationNum) > 1);
+  const promptKey = prompt ? crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16) : (t.s.promptKey || '');
+  const isNewTurn = (prompt.length > 0 && t.s.promptKey !== promptKey) || Number(input.invocationNum) === 1 || t.s.turnCompleted === true;
+  const isMidTurn = !isNewTurn;
   const parts = [];
-  if (t.s.promptKey !== promptKey) {
+
+  // Trajectory compaction detection: step count drop or transcript size shrink re-hydrates dropped decisions.
+  const curSteps = typeof input.initialNumSteps === 'number' ? input.initialNumSteps : null;
+  let curTxSize = null;
+  try {
+    if (input.transcriptPath && fs.existsSync(input.transcriptPath)) {
+      curTxSize = fs.statSync(input.transcriptPath).size;
+    }
+  } catch {}
+  const compacted = (curSteps !== null && typeof t.s.lastInitialNumSteps === 'number' && curSteps < t.s.lastInitialNumSteps)
+    || (curTxSize !== null && typeof t.s.lastTranscriptSize === 'number' && t.s.lastTranscriptSize > 4096 && curTxSize < Math.floor(t.s.lastTranscriptSize * 0.75));
+  if (curSteps !== null) t.s.lastInitialNumSteps = curSteps;
+  if (curTxSize !== null) t.s.lastTranscriptSize = curTxSize;
+
+  if (compacted) {
+    t.s.shownMemoryIds = [];
+    const compactRfx = await reflexRun(cfg, { ...payload, source: 'compact' }, 'SessionStart');
+    const recovered = compactContext(extractContext(compactRfx), t.s.seenGhost, 900, t.s.shownMemoryIds);
+    const activeInt = await intentionsStartContext(cfg, 450);
+    if (activeInt) parts.push(activeInt);
+    if (recovered) parts.push(recovered);
+  }
+
+  if (isNewTurn) {
     // Capture automatic imperative mission contracts in native Rust (<5ms, zero Python).
-    nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
+    const missionNote = nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
+    const missionCtx = extractContext(missionNote);
+    if (missionCtx) parts.push(missionCtx);
     // Serialize reflex ahead of memory context so they never contend on the Strata store lock.
     const rfxOut = await reflexRun(cfg, payload, 'UserPromptSubmit');
-    const mem = await memoryContext(cfg, payload, 'prompt', 900);
-    const firstIntentions = !t.s.intentionsShown ? await intentionsStartContext(cfg, 550) : '';
+    const mem = shouldRecallForPrompt(prompt)
+      ? await memoryContext(cfg, { ...payload, prompt: buildWorkspaceMemoryPrompt(prompt, payload.cwd, t.s) }, 'prompt', 1400, t.s.shownMemoryIds)
+      : '';
+    const firstIntentions = !t.s.intentionsShown ? await intentionsStartContext(cfg, 450) : '';
     if (firstIntentions) {
       parts.push(firstIntentions);
       t.s.intentionsShown = true;
       t.s.hasActiveIntention = true;
     }
-    const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 550);
+    const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 600, t.s.shownMemoryIds);
     if (rfx) parts.push(rfx);
     if (mem) parts.push(mem);
     t.s.promptKey = promptKey;
+    t.s.turnCompleted = false;
     t.s.rememberedThisTurn = false;
     t.s.unanchoredSourceEdits = false;
+    t.s.causalCheckedThisTurn = false;
+    t.s.blindReadsThisTurn = 0;
+    t.s.readRangeCache = {};
+    t.s.stopBlockCount = 0;
+    t.s.recentInjectHashes = [];
     t.s.batchSettledStep = -1;
+    t.s.lastBatchAt = 0;
   } else {
     const stepKey = input.initialNumSteps ?? null;
-    if (stepKey !== null && t.s.batchSettledStep === stepKey) {
+    const recentlySettled = typeof t.s.lastBatchAt === 'number' && (Date.now() - t.s.lastBatchAt) < 3000;
+    if ((stepKey !== null && t.s.batchSettledStep === stepKey) || recentlySettled) {
       t.s.batchSettledStep = -1;
     } else {
       const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
-      const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 550);
+      const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 600, t.s.shownMemoryIds);
       if (rfx) parts.push(rfx);
     }
   }
@@ -1127,9 +1880,12 @@ async function preInvocation(cfg, input) {
     parts.unshift(compactContext(t.s.pending.trim(), t.s.seenGhost, 650));
     t.s.pending = '';
   }
-  const finalBody = compactContext(parts.filter(Boolean).join('\n\n'), null, 1800);
+  // Tight trajectory-safe cap (<= 2,000 chars delta-only per prompt, zero duplicate memory IDs across turns).
+  const finalBody = compactContext(parts.filter(Boolean).join('\n\n'), null, 2000);
   if (finalBody && isMidTurn) {
-    const bodyHash = crypto.createHash('sha256').update(finalBody).digest('hex').slice(0, 12);
+    // Normalize volatile receipt/commit hex IDs so repeated identical Operator/Reflex alerts in the same turn dedup cleanly.
+    const normBody = finalBody.replace(/\b[0-9a-f]{12,64}\b/gi, '<hex>');
+    const bodyHash = crypto.createHash('sha256').update(normBody).digest('hex').slice(0, 12);
     t.s.recentInjectHashes = Array.isArray(t.s.recentInjectHashes) ? t.s.recentInjectHashes : [];
     if (t.s.recentInjectHashes.includes(bodyHash)) {
       t.save(t.s);
@@ -1140,7 +1896,7 @@ async function preInvocation(cfg, input) {
     if (t.s.recentInjectHashes.length > 8) t.s.recentInjectHashes.shift();
   }
   t.save(t.s);
-  log(cfg, { injected: finalBody.length });
+  log(cfg, { injected: finalBody.length, compacted });
   return finalBody ? { injectSteps: [{ systemMessage: { systemMessage: finalBody } }] } : {};
 }
 
@@ -1149,234 +1905,74 @@ async function postInvocation(cfg, input) {
   if (!payload.session_id) return {};
   const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
   const ctx = extractContext(rfxOut);
-  if (ctx) queuePending(payload.session_id, ctx);
   const t = turnState(payload.session_id);
   t.s.batchSettledStep = input.initialNumSteps ?? -1;
+  t.s.lastBatchAt = Date.now();
   t.save(t.s);
-  return {};
-}
-
-function extractRelativeFiles(text) {
-  const rel = new Set();
-  const re = /(?:crates|packages|benchmarks|scripts|apps|hooks|docs|operator)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+/g;
-  const clean = String(text || '').replace(/\\/g, '/');
-  for (const m of clean.matchAll(re)) {
-    rel.add(m[0]);
-    if (rel.size >= 6) break;
-  }
-  return [...rel];
-}
-
-function readLatestTurnFromTranscript(transcriptPath) {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
-  try {
-    const st = fs.statSync(transcriptPath);
-    const len = Math.min(st.size, 131072);
-    const fd = fs.openSync(transcriptPath, 'r');
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, st.size - len);
-    fs.closeSync(fd);
-    const rawLines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
-    if (st.size > len && rawLines.length > 0) rawLines.shift();
-    let userText = '';
-    let assistantText = '';
-    let alreadyRemembered = false;
-    let sawToolActivity = false;
-    for (let i = rawLines.length - 1; i >= 0; i--) {
-      let row;
-      try { row = JSON.parse(rawLines[i]); } catch { continue; }
-      if (row.type === 'PLANNER_RESPONSE') {
-        if (!assistantText && typeof row.content === 'string' && row.content.trim()) {
-          assistantText = row.content.trim();
-        }
-        if (Array.isArray(row.tool_calls) && row.tool_calls.length > 0) {
-          sawToolActivity = true;
-          for (const tc of row.tool_calls) {
-            const n = String((tc && tc.name) || '');
-            const a = (tc && tc.args && typeof tc.args === 'object') ? tc.args : {};
-            const toolNameClean = String(a.ToolName || '').replace(/^"+|"+$/g, '');
-            if (/remember/i.test(n) || (n === 'call_mcp_tool' && /^remember$/i.test(toolNameClean))) {
-              alreadyRemembered = true;
-            }
-          }
-        }
-      } else if (row.type === 'USER_INPUT') {
-        userText = String(row.content || '');
-        break;
-      }
-    }
-    return { userText, assistantText, alreadyRemembered, sawToolActivity };
-  } catch {
-    return null;
-  }
-}
-
-function sanitizeAutoContent(text) {
-  return String(text || '')
-    .replace(/file:\/\/\/[A-Za-z]:\/[^\s)]+\//g, '')
-    .replace(/[A-Za-z]:[\\/](?:Users|home)[\\/][^\\/\s"'`]+(?:[\\/][^\\/\s"'`]+)*?[\\/](?=(?:crates|packages|benchmarks|scripts|apps|hooks|docs|operator)[\\/])/gi, '')
-    .replace(/\r?\n{3,}/g, '\n\n')
-    .trim();
-}
-
-function extractAutoSaveCandidate({ userText = '', assistantText = '', alreadyRemembered = false, sawToolActivity = false } = {}) {
-  if (alreadyRemembered) return null;
-
-  const cleanUser = String(userText || '').replace(/<\/?USER_REQUEST>/gi, '').replace(/<ADDITIONAL_METADATA>[\s\S]*/i, '').trim();
-  const directiveMatch = /\b(?:from now on|always|never|rule:|decision:|invariant:)\b[^.!?\n]{18,}/i.exec(cleanUser);
-
-  const body = sanitizeAutoContent(assistantText);
-  if (!body || body.length < 70) {
-    if (directiveMatch && directiveMatch[0].trim().length >= 30) {
-      const content = sanitizeAutoContent(directiveMatch[0]).slice(0, 800);
-      const files = extractRelativeFiles(content);
-      return {
-        node_type: 'rule',
-        content,
-        files,
-        entities: files.slice(0, 4).map(f => `file:${f}`),
-        tags: ['auto-hook', 'auto-directive'],
-      };
-    }
-    return null;
-  }
-
-  const hasSignalHeading = /(?:^|\n|\*\*|\b)(?:root cause|decision|decided|architecture|invariant|protocol|directive|fix|fixed|verified|finding|milestone|regression|scorecard|shipped|installed|upgraded)\b/i.test(body);
-  const hasExplicitDecision = /\b(?:decision:|we decided|architecture decision|standing rule|owner directive|invariant:|always use|never use|must always|must never)\b/i.test(body);
-  const hasMetrics = /(?:R@\d+\s*=|All-Facts@\d+|Evidence Recall@\d+|Turn@\d+|Sess(?:ion)?@\d+|\b\d+\s*\/\s*\d+\s*pass(?:ed|ing)?\b|\bpass\s+\d+\s*\|\s*fail\s+0\b)/i.test(body);
-  const files = extractRelativeFiles(body);
-
-  if (!((sawToolActivity && hasSignalHeading) || hasExplicitDecision || (directiveMatch && directiveMatch[0].trim().length >= 24) || (hasMetrics && (files.length > 0 || hasSignalHeading)))) {
-    return null;
-  }
-
-  let nodeType = 'note';
-  if (/\b(?:decision|decided|architecture|invariant|from now on|rule:|standing rule|owner directive)\b/i.test(body) || directiveMatch) nodeType = 'decision';
-  else if (/\b(?:verified|shipped|milestone|installed|upgraded|scorecard|R@\d+|All-Facts@)\b/i.test(body)) nodeType = 'milestone';
-  else if (/\b(?:root cause|fixed|regression)\b/i.test(body)) nodeType = 'event';
-
-  const summary = body.slice(0, 1200).trim();
-  return {
-    node_type: nodeType,
-    content: summary,
-    files,
-    entities: files.slice(0, 4).map(f => `file:${f}`),
-    tags: ['auto-hook', ...(hasMetrics ? ['benchmark'] : ['auto-verified'])],
-  };
-}
-
-async function autoSaveAtStop(cfg, input, payload) {
-  try {
-    const sid = payload.session_id;
-    if (!sid) return null;
-    const t = turnState(sid);
-    if (t.s.rememberedThisTurn || t.s.unanchoredSourceEdits) return null;
-
-    const turn = readLatestTurnFromTranscript(input.transcriptPath) || {
-      userText: input.lastUserInput || '',
-      assistantText: input.lastAssistantMessage || '',
-      alreadyRemembered: false,
-      sawToolActivity: true,
+  if (rfxOut && rfxOut.continue === false) {
+    const reason = String(rfxOut.stopReason || rfxOut.reason || 'Vestige Reflex halted the agentic loop.');
+    return {
+      terminationBehavior: 'terminate',
+      injectSteps: [{ errorMessage: { userMessage: reason } }],
     };
-    const candidate = extractAutoSaveCandidate(turn);
-    if (!candidate) return null;
-
-    const sig = crypto.createHash('sha256').update(`${candidate.node_type}:${candidate.content}`).digest('hex').slice(0, 16);
-    t.s.seenAutoSaves = Array.isArray(t.s.seenAutoSaves) ? t.s.seenAutoSaves : [];
-    if (t.s.seenAutoSaves.includes(sig)) return null;
-
-    const client = await openRpc(cfg, Math.min(5000, cfg.memoryDeadlineMs || 5000));
-    if (!client) return null;
-    try {
-      const autoNodeType = (candidate.node_type === 'decision' || candidate.node_type === 'pattern')
-        ? 'note'
-        : candidate.node_type;
-      const autoTags = candidate.node_type === 'decision'
-        ? [...new Set([...candidate.tags, 'auto-decision'])]
-        : candidate.tags;
-      const hasLineFrames = /[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/.test(candidate.content);
-      const baseArgs = {
-        action: 'save',
-        node_type: autoNodeType,
-        content: candidate.content,
-        tags: autoTags,
-        ...(candidate.entities.length ? { entities: candidate.entities } : {}),
-        intent_id: `auto-stop-${sig}`,
-      };
-      let res = null;
-      if (hasLineFrames && candidate.files.length > 0 && payload.cwd && fs.existsSync(payload.cwd)) {
-        try {
-          res = await client.tool('remember', {
-            ...baseArgs,
-            files: candidate.files,
-            repo_path: payload.cwd,
-          });
-        } catch {
-          res = null;
-        }
-      }
-      if (!res || (!res.nodeId && !res.echoNodeId && !res.replayOf)) {
-        res = await client.tool('remember', {
-          ...baseArgs,
-          scope: 'personal',
-        });
-      }
-      t.s.seenAutoSaves.push(sig);
-      if (t.s.seenAutoSaves.length > 32) t.s.seenAutoSaves.shift();
-      t.save(t.s);
-      log(cfg, { autoSaved: res.nodeId || res.echoNodeId || sig, tags: candidate.tags });
-      return res;
-    } finally {
-      client.close();
-    }
-  } catch (e) {
-    logError(cfg, 'autoSaveAtStop', String(e && e.message));
-    return null;
   }
+  if (rfxOut && rfxOut.decision === 'block') {
+    const reason = String(rfxOut.reason || ctx || 'Vestige PostToolBatch blocked further blind steps.');
+    return {
+      terminationBehavior: 'force_continue',
+      injectSteps: [{ systemMessage: { systemMessage: reason } }],
+    };
+  }
+  if (ctx) queuePending(payload.session_id, ctx);
+  return {};
 }
 
 async function stop(cfg, input) {
   const payload = toClaudePayload(input, 'Stop');
-  await memoryContext(cfg, payload, 'turn');
-  const autoRes = await autoSaveAtStop(cfg, input, payload);
-  const autoId = autoRes && (autoRes.nodeId || autoRes.echoNodeId || autoRes.replayOf);
-  if (autoId) {
-    const settlePayload = {
-      ...payload,
-      hook_event_name: 'PostToolUse',
-      tool_name: 'mcp__vestige__remember',
-      tool_input: { action: 'save' },
-      tool_response: { exit_code: 0, nodeId: autoId, success: true },
-    };
-    await reflexRun(cfg, settlePayload, 'PostToolUse');
-  }
+  const t = payload.session_id ? turnState(payload.session_id) : null;
 
+  // Run enforcement FIRST (MissionContract -> Reflex Stop) so Stop gates never starve behind memory turn flush.
   const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
   const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
 
-  const rfxOut = await reflexRun(cfg, payload, 'Stop');
-  const blockReason = missionBlock || (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
-
-  const t = payload.session_id ? turnState(payload.session_id) : null;
-  const maxBlocks = 3;
-  let blockCount = 0;
-  if (t && t.s.promptKey) {
-    if (t.s.stopBlockedPromptKey === t.s.promptKey) {
-      blockCount = Number(t.s.stopBlockCount || 0);
+  let rfxBlock = '';
+  if (!missionBlock) {
+    const rfxOut = await reflexRun(cfg, payload, 'Stop');
+    rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
+    if (!rfxBlock && rfxOut && rfxOut._reflexFailed && t && t.s.unanchoredSourceEdits) {
+      rfxBlock = 'Vestige Stop Gate [FAIL-CLOSED]: Source files were edited this turn without a verified remember(...) receipt (and Reflex timed out). Call remember(action="save", ...) before stopping.';
     }
   }
-  if (
-    blockReason &&
-    input.terminationReason === 'NO_TOOL_CALL' &&
-    blockCount < maxBlocks
-  ) {
-    if (t && t.s.promptKey) {
-      t.s.stopBlockedPromptKey = t.s.promptKey;
+  const staleGreenBlock = (t && t.s.dirtyAfterGreenVerify === true && Number(t.s.staleGreenBlocks || 0) < 2)
+    ? 'Vestige Hard Gate [STALE-GREEN]: Source file(s) were modified AFTER your last passing build/test run. Re-run verification before claiming done.'
+    : '';
+  const blockReason = missionBlock || staleGreenBlock || rfxBlock;
+
+  const maxBlocks = 3;
+  const stopKey = (t && t.s.promptKey) || '__turn__';
+  let blockCount = 0;
+  if (t && t.s.stopBlockedPromptKey === stopKey) {
+    blockCount = Number(t.s.stopBlockCount || 0);
+  }
+  const allowStopBlock = !input.terminationReason || input.terminationReason === 'NO_TOOL_CALL';
+  if (blockReason && allowStopBlock && blockCount < maxBlocks) {
+    if (t) {
+      t.s.stopBlockedPromptKey = stopKey;
       t.s.stopBlockCount = blockCount + 1;
+      if (staleGreenBlock && !missionBlock) {
+        t.s.staleGreenBlocks = Number(t.s.staleGreenBlocks || 0) + 1;
+      }
       t.save(t.s);
     }
     return { decision: 'continue', reason: blockReason };
   }
+  // Mark turn completed so repeated identical prompts ("continue") always trigger a fresh turn.
+  if (t) {
+    t.s.turnCompleted = true;
+    t.save(t.s);
+  }
+  // Only flush pending memory/backfill queue once Stop is allowed (within remaining time budget).
+  await memoryContext(cfg, payload, 'turn');
   return {};
 }
 
@@ -1410,10 +2006,10 @@ module.exports = {
   normalizePathForSaveGate: normalizePathForReflex,
   isScratchOrArtifactEdit,
   extractMcpResponseFromTranscript,
-  readLatestTurnFromTranscript,
   compactCapsule,
-  extractAutoSaveCandidate,
-  autoSaveAtStop,
+  compactContext,
+  shouldRecallForPrompt,
+  buildWorkspaceMemoryPrompt,
 };
 if (require.main === module) {
   main().then(

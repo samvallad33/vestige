@@ -2,7 +2,7 @@
 # Build: docker build -f Dockerfile.airgap -t ghcr.io/samvallad33/vestige:airgap .
 # Run:   docker run --rm --network=none -v "$PWD:/repo:ro" ghcr.io/samvallad33/vestige:airgap shield --repo /repo --base HEAD~1 --head HEAD
 
-FROM rust:1.88-alpine AS builder
+FROM rust:1.91-alpine AS builder
 RUN apk add --no-cache musl-dev pkgconfig
 WORKDIR /src
 COPY . .

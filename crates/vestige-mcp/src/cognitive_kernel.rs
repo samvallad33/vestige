@@ -759,11 +759,27 @@ pub fn simulate_edit_blast_radius(
         if retired.contains(&node.id) {
             continue;
         }
+        const GENERIC_LEAVES: &[&str] = &[
+            "lib.rs",
+            "mod.rs",
+            "main.rs",
+            "index.ts",
+            "index.js",
+            "index.cjs",
+            "package.json",
+            "cargo.toml",
+            "readme.md",
+        ];
+        let leaf_lower = leaf.to_ascii_lowercase();
+        let specific_leaf = !leaf.is_empty()
+            && leaf.len() >= 5
+            && !GENERIC_LEAVES.contains(&leaf_lower.as_str());
         let touches_file = node.tags.iter().any(|t| {
             let t_norm = t.replace('\\', "/");
             t_norm == format!("file:{norm}")
-                || (!leaf.is_empty() && t_norm.ends_with(leaf))
-        }) || (!leaf.is_empty() && leaf.len() >= 5 && node.content.contains(leaf));
+                || t_norm.ends_with(&format!("/{norm}"))
+                || (specific_leaf && t_norm.ends_with(&format!("/{leaf}")))
+        }) || (specific_leaf && node.content.contains(leaf));
 
         let is_failure = node.tags.iter().any(|t| {
             t == "operator-stop" || t == "failure" || t == "bug" || t == "regression"

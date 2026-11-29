@@ -118,6 +118,7 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
     let router = Router::new()
         // SvelteKit Dashboard v2.0 (embedded static build)
         .route("/dashboard", get(static_files::serve_dashboard_spa))
+        .route("/dashboard/", get(static_files::serve_dashboard_spa))
         .route(
             "/dashboard/{*path}",
             get(static_files::serve_dashboard_asset),

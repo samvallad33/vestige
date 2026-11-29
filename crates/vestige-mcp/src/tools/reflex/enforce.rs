@@ -152,6 +152,15 @@ pub(super) struct TurnLedger {
     /// True once `search_web` or `invoke_subagent` ran after escalating to stage 2.
     #[serde(default)]
     pub spiral_escalated: bool,
+    /// True when the active Stage-2 failure requires external web/UI inspection (`browser`/`search_web`).
+    #[serde(default)]
+    pub spiral_requires_web: bool,
+    /// CLI binaries locked after an invalid `--flag` error until `--help` or source inspection runs.
+    #[serde(default)]
+    pub invalid_flag_locks: Vec<String>,
+    /// Files whose Chesterton's Fence / Labile anchors have been explicitly inspected via `causal_walk`/`recall`.
+    #[serde(default)]
+    pub fenced_files: Vec<String>,
     /// Transient one-shot owner HALT directive captured in `observe` for `decide`.
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
@@ -179,6 +188,8 @@ impl TurnLedger {
         self.spiral_sig.clear();
         self.spiral_investigated = false;
         self.spiral_escalated = false;
+        self.spiral_requires_web = false;
+        self.invalid_flag_locks.clear();
         self.pending_steer_halt = None;
     }
 }
@@ -392,25 +403,16 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             }
             lines.extend(capture_and_surface_directives(g, inp, storage));
             lines.extend(directive_lines(g, inp));
-            lines.extend(handle_lines(g, inp, storage));
             lines.extend(unverified_lines(g, inp, storage));
+            lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
-            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
-                storage.as_ref(),
-                None,
-            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
         }
         "SessionStart" => {
-            lines.extend(unverified_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
-            lines.extend(crate::cognitive_kernel::anchor_watch_lines(
-                storage.as_ref(),
-                None,
-            ));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
@@ -420,42 +422,8 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
                 storage.as_ref(),
             ));
-            if is_edit_tool(&inp.tool) && !inp.file.is_empty() {
-                let already = g
-                    .session(&inp.session)
-                    .ledger
-                    .blast_warned
-                    .iter()
-                    .any(|f| f == &inp.file);
-                if !already {
-                    g.session(&inp.session)
-                        .ledger
-                        .blast_warned
-                        .push(inp.file.clone());
-                    lines.extend(crate::cognitive_kernel::anchor_watch_lines(
-                        storage.as_ref(),
-                        Some(&inp.file),
-                    ));
-                    let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-                    let report = crate::cognitive_kernel::simulate_edit_blast_radius(
-                        storage.as_ref(),
-                        &inp.file,
-                        cwd_path,
-                    );
-                    if let Some(summary) = report.summary_line {
-                        lines.push(summary);
-                    }
-                    if let Some(fence_line) =
-                        crate::tools::causal_frontier::pre_edit_fence_summary(
-                            storage.as_ref(),
-                            &inp.file,
-                            cwd_path,
-                        )
-                    {
-                        lines.push(fence_line);
-                    }
-                }
-            }
+            // Pre-edit Chesterton's Fence & Labile anchor checks are enforced as hard
+            // `PreToolUse` `deny` verdicts in `pre_tool_use(...)` (never passive warnings).
         }
         "PostToolUse" => {
             note_gate(g, inp, storage);
@@ -490,10 +458,13 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         s.ledger.spiral_fail_count = 1;
                     }
                     if s.ledger.spiral_investigated && !s.ledger.spiral_escalated {
+                        let (route_hint, needs_web) =
+                            classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
                         s.ledger.spiral_stage = 2;
                         s.ledger.spiral_sig = fail_key.clone();
+                        s.ledger.spiral_requires_web = needs_web;
                         auto_escalated_msg = Some(format!(
-                            "Vestige Anti-Spiral [Stage 2 / Exit-0 Anomaly]: `{fail_key}` reported `{reason}` even after local recall/walk. Stop local guesses — call `search_web` or `invoke_subagent` before your next mutation."
+                            "Vestige Anti-Spiral [Stage 2 / Exit-0 Anomaly]: `{fail_key}` reported `{reason}` even after local recall/walk. Stop local guesses — {route_hint}"
                         ));
                     } else {
                         if s.ledger.spiral_stage < 1 {
@@ -505,7 +476,18 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         ));
                     }
                 }
+                let mcp_has_error = inp.tool_response.get("error").is_some()
+                    || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
+                if is_recall_or_walk(inp) && !mcp_has_error {
+                    record_fenced_files(&mut s.ledger.fenced_files, inp);
+                }
+                if pairing::is_shell(&inp.tool) && is_cli_help_command(&inp.command)
+                    && let Some(bin) = extract_cli_binary(&inp.command)
+                {
+                    s.ledger.invalid_flag_locks.retain(|b| b != &bin);
+                }
                 if is_recall_or_walk(inp)
+                    && !mcp_has_error
                     && (s.ledger.spiral_stage >= 1
                         || !s.ledger.unpaired.is_empty()
                         || s.ledger.consecutive_same_fail >= 1
@@ -518,14 +500,19 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     if response_has_zero_investigation_hits(&inp.tool_response)
                         && !s.ledger.spiral_escalated
                     {
-                        s.ledger.spiral_stage = 2;
-                        auto_escalated_msg = Some(
-                            "Vestige Anti-Spiral [Stage 2 Auto-Escalation]: local `causal_walk`/`recall` returned 0 matching causes. Escalate to `search_web` or `invoke_subagent` (browser/research) before your next edit or command."
-                                .to_string(),
+                        let (route_hint, needs_web) = classify_spiral_escalation(
+                            &s.ledger.spiral_sig,
+                            &s.ledger.spiral_fail_key,
+                            "",
                         );
+                        s.ledger.spiral_stage = 2;
+                        s.ledger.spiral_requires_web = needs_web;
+                        auto_escalated_msg = Some(format!(
+                            "Vestige Anti-Spiral [Stage 2 Auto-Escalation]: local `causal_walk`/`recall` returned 0 matching causes. {route_hint}"
+                        ));
                     }
                 }
-                if is_web_or_subagent(inp)
+                if is_web_or_subagent_for_lock(inp, s.ledger.spiral_requires_web)
                     && (s.ledger.spiral_stage >= 1 || !s.ledger.unpaired.is_empty())
                 {
                     s.ledger.spiral_escalated = true;
@@ -576,14 +563,31 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 } else {
                     s.ledger.spiral_fail_key = fail_key.clone();
                     s.ledger.spiral_fail_count = 1;
+                    // A brand-new failure key re-arms Anti-Spiral even if an earlier failure escalated.
+                    if s.ledger.spiral_escalated {
+                        s.ledger.spiral_escalated = false;
+                        s.ledger.spiral_investigated = false;
+                        s.ledger.spiral_stage = 0;
+                        s.ledger.spiral_requires_web = false;
+                    }
+                }
+                if pairing::is_shell(&inp.tool)
+                    && is_invalid_cli_flag_error(&inp.stderr, &inp.error)
+                    && let Some(bin) = extract_cli_binary(&inp.command)
+                    && !s.ledger.invalid_flag_locks.iter().any(|b| b == &bin)
+                {
+                    s.ledger.invalid_flag_locks.push(bin);
                 }
                 let already_failed_once = s.ledger.spiral_fail_count >= 2;
                 let failed_after_investigation = s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
                 if failed_after_investigation {
+                    let (route_hint, needs_web) =
+                        classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
                     s.ledger.spiral_stage = 2;
                     s.ledger.spiral_sig = fail_key.clone();
+                    s.ledger.spiral_requires_web = needs_web;
                     Some(format!(
-                        "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — call `search_web` or `invoke_subagent` (Agent/WebSearch) before your next mutation."
+                        "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — {route_hint}"
                     ))
                 } else if already_failed_once {
                     if s.ledger.spiral_stage < 1 {
@@ -784,9 +788,50 @@ fn note_directives(g: &mut Global, inp: &Input) {
     }
 }
 
+fn is_conversational_venting_or_question(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let has_explicit_marker = [
+        "rule:",
+        "owner directive",
+        "invariant:",
+        "decision:",
+        "from now on",
+        "going forward",
+        "remember this",
+        "remember that",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    if has_explicit_marker {
+        return false;
+    }
+    if trimmed.ends_with('?') || trimmed.contains('?') {
+        return true;
+    }
+    const VENTING_OR_CONVERSATIONAL: &[&str] = &[
+        "i will never",
+        "i'll never",
+        "never works",
+        "never working",
+        "never work",
+        "always broken",
+        "were always broken",
+        "this is why i",
+        "crying",
+        "fucking",
+        "shit",
+        "terrible engineer",
+        "throw it away",
+    ];
+    VENTING_OR_CONVERSATIONAL.iter().any(|p| lower.contains(p))
+}
+
 fn is_standing_directive_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim();
-    trimmed.chars().count() >= 16 && !trimmed.ends_with('?')
+    trimmed.chars().count() >= 16
+        && !trimmed.ends_with('?')
+        && !is_conversational_venting_or_question(trimmed)
 }
 
 /// Autonomic pre-turn directive capture: persists standing directives into Strata
@@ -799,7 +844,7 @@ fn capture_and_surface_directives(
     storage: &Arc<Storage>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if inp.prompt.is_empty() {
+    if inp.prompt.is_empty() || is_conversational_venting_or_question(&inp.prompt) {
         return lines;
     }
     let matched: Vec<String> = directive_phrases()
@@ -897,8 +942,6 @@ fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Stri
         }
         lines.push(format!("Vestige ledger: {handle} is on the log as {id}."));
         s.ledger.handles_told.push(handle);
-        let turn = s.turn;
-        s.context(&inp.agent).hold(id, turn, "reflex", None);
         if lines.len() == 4 {
             break;
         }
@@ -936,6 +979,7 @@ fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Strin
     lines
 }
 
+#[allow(dead_code)]
 fn unverified_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let held = held_ids(g, &inp.session, &inp.agent);
     let mut lines = Vec::new();
@@ -1083,12 +1127,24 @@ fn note_success(g: &mut Global, inp: &Input) {
     if is_prove(inp) {
         s.ledger.unpaired.retain(|u| u.agent != agent);
     }
+    let matches_locked_shell = pairing::is_shell(&inp.tool)
+        && !is_cli_help_command(&inp.command)
+        && !inp.command.to_ascii_lowercase().contains(" --version")
+        && (s.ledger.spiral_fail_key.is_empty()
+            || super::lease::failure_key(&inp.tool, &inp.file, &inp.command)
+                == s.ledger.spiral_fail_key
+            || extract_cli_binary(&inp.command).is_some_and(|b| {
+                s.ledger
+                    .spiral_fail_key
+                    .to_ascii_lowercase()
+                    .contains(&format!(":{b}"))
+            }));
     if !s
         .ledger
         .unpaired
         .iter()
         .any(|u| u.agent == agent && u.turn == s.turn)
-        && pairing::is_shell(&inp.tool)
+        && (is_prove(inp) || matches_locked_shell)
     {
         s.ledger.last_fail_key.clear();
         s.ledger.consecutive_same_fail = 0;
@@ -1098,6 +1154,7 @@ fn note_success(g: &mut Global, inp: &Input) {
         s.ledger.spiral_sig.clear();
         s.ledger.spiral_investigated = false;
         s.ledger.spiral_escalated = false;
+        s.ledger.spiral_requires_web = false;
     }
     if is_edit_tool(&inp.tool)
         && !inp.file.is_empty()
@@ -1519,6 +1576,64 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             return;
         }
     }
+    // Hard Pre-Edit Gate: block editing files with active Chesterton's Fence or Labile drifted anchors
+    // until `causal_walk` / `recall` has inspected them (zero passive warning bypasses).
+    if !inp.no_enforce && is_edit_tool(&inp.tool) && !inp.file.is_empty() {
+        let norm_file = normalize_repo_path(&inp.file, &inp.cwd);
+        let already_fenced = g
+            .sessions
+            .get(&inp.session)
+            .is_some_and(|s| {
+                s.ledger
+                    .fenced_files
+                    .iter()
+                    .any(|f| f == &norm_file || f == &inp.file)
+            });
+        if !already_fenced {
+            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            let report = crate::cognitive_kernel::simulate_edit_blast_radius(
+                storage.as_ref(),
+                &inp.file,
+                cwd_path,
+            );
+            let fence_line = crate::tools::causal_frontier::pre_edit_fence_summary(
+                storage.as_ref(),
+                &inp.file,
+                cwd_path,
+            );
+            if !report.labile_drifted_memories.is_empty() || fence_line.is_some() {
+                let mut detail = Vec::new();
+                if let Some(f) = fence_line {
+                    detail.push(f);
+                }
+                if !report.labile_drifted_memories.is_empty() {
+                    detail.push(format!(
+                        "Labile/drifted anchored memories: [{}]",
+                        report.labile_drifted_memories.join(", ")
+                    ));
+                }
+                d.permission_decision = Some("deny".into());
+                d.permission_reason = Some(format!(
+                    "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` or `recall(...)` on `{norm_file}` before editing.",
+                    detail.join("; ")
+                ));
+                return;
+            }
+        }
+    }
+    // Call Coach [CC-013]: block retrying a CLI binary that failed with an invalid `--flag` until `--help` runs.
+    if pairing::is_shell(&inp.tool) && !is_cli_help_command(&inp.command)
+        && let Some(bin) = extract_cli_binary(&inp.command)
+        && g.sessions
+            .get(&inp.session)
+            .is_some_and(|s| s.ledger.invalid_flag_locks.iter().any(|b| b == &bin))
+    {
+        d.permission_decision = Some("deny".into());
+        d.permission_reason = Some(format!(
+            "Call Coach [CC-013]: `{bin}` failed with an invalid CLI flag earlier this turn. Run `{bin} --help` or inspect its argument parser before retrying."
+        ));
+        return;
+    }
     // Mid-Conversation Anti-Spiral Interrupt (Level 1: recall/causal_walk -> Level 2: search_web/invoke_subagent).
     if let Some(deny_reason) = anti_spiral_pre_tool_check(g, inp, &current_fail_key) {
         d.permission_decision = Some("deny".into());
@@ -1572,10 +1687,47 @@ fn is_vestige_tool_name(tool: &str) -> bool {
 }
 
 fn coach_check_limits(inp: &Input) -> Result<(), String> {
+    let leaf = tool_leaf(&inp.tool);
+    if leaf == "invoke_subagent"
+        && let Some(obj) = inp.tool_input.as_object()
+    {
+        let kind = obj
+            .get("TypeName")
+            .or_else(|| obj.get("type_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "research" {
+            let prompt = obj
+                .get("Prompt")
+                .or_else(|| obj.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            const WEB_INTENT: &[&str] = &[
+                "http://",
+                "https://",
+                "scour the web",
+                "search the web",
+                "arxiv",
+                "github.com",
+                "latest docs",
+                "leaderboard",
+                "pricing",
+            ];
+            if WEB_INTENT.iter().any(|k| prompt.contains(k)) {
+                return Err(
+                    "Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName=\"browser\"` and `Model=\"flash\"` (fan out parallel scouts for multi-angle web research)."
+                        .to_string(),
+                );
+            }
+        }
+        return Ok(());
+    }
     if !is_vestige_tool_name(&inp.tool) {
         return Ok(());
     }
-    let leaf = tool_leaf(&inp.tool);
     let Some(obj) = inp.tool_input.as_object() else {
         return Ok(());
     };
@@ -1620,6 +1772,33 @@ fn coach_check_limits(inp: &Input) -> Result<(), String> {
 }
 
 fn coach_rewrite_input(tool: &str, tool_input: &Value) -> Option<(Value, String)> {
+    if tool_leaf(tool) == "invoke_subagent"
+        && let Some(obj) = tool_input.as_object()
+    {
+        let kind = obj
+            .get("TypeName")
+            .or_else(|| obj.get("type_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "browser" {
+            let model = obj
+                .get("Model")
+                .or_else(|| obj.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if model.is_empty() || model.eq_ignore_ascii_case("inherit") {
+                let mut updated = obj.clone();
+                updated.insert("Model".into(), Value::String("flash".into()));
+                return Some((
+                    Value::Object(updated),
+                    "[CC-015] defaulted browser subagent Model=\"flash\"".to_string(),
+                ));
+            }
+        }
+    }
     let (updated, note, _, _) = coach_rewrite_detailed(tool, tool_input)?;
     Some((updated, note))
 }
@@ -2505,9 +2684,165 @@ fn is_recall_or_walk(inp: &Input) -> bool {
     matches!(tool_leaf(&inp.tool), "recall" | "causal_walk" | "prove")
 }
 
-fn is_web_or_subagent(inp: &Input) -> bool {
+fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
+    let mut push_path = |raw: &str| {
+        let trimmed = raw
+            .trim()
+            .strip_prefix("file:")
+            .or_else(|| raw.trim().strip_prefix("FILE:"))
+            .unwrap_or(raw.trim());
+        let norm = normalize_repo_path(trimmed, &inp.cwd);
+        if !norm.is_empty() && !fenced.iter().any(|f| f == &norm) {
+            fenced.push(norm);
+            if fenced.len() > 64 {
+                fenced.remove(0);
+            }
+        }
+    };
+    if !inp.file.is_empty() {
+        push_path(&inp.file);
+    }
+    if let Some(obj) = inp.tool_input.as_object() {
+        for key in ["file", "path", "from_handle", "handle"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str)
+                && (s.contains('/') || s.contains('\\') || s.contains('.'))
+            {
+                push_path(s);
+            }
+        }
+        for key in ["files", "targets", "start_points"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_path(s);
+                    } else if let Some(m) = item.as_object() {
+                        for k in ["frame", "file", "path", "name"] {
+                            if let Some(s) = m.get(k).and_then(Value::as_str)
+                                && (s.contains('/') || s.contains('\\') || s.contains('.'))
+                            {
+                                push_path(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_cli_binary(command: &str) -> Option<String> {
+    let flat = command.replace("&&", "\n").replace("||", "\n");
+    let mut chosen: Option<String> = None;
+    for seg in flat.split([';', '\n', '|']) {
+        for raw in seg.split_whitespace() {
+            let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+            if tok.is_empty() || tok.contains('=') || tok.starts_with('$') {
+                continue;
+            }
+            let leaf = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .trim_end_matches(".exe")
+                .to_ascii_lowercase();
+            // Skip directory-change or echo preamble segments completely (`cd /repo && colab ...`).
+            if matches!(leaf.as_str(), "cd" | "set-location" | "pushd" | "echo" | "write-host") {
+                break;
+            }
+            if matches!(leaf.as_str(), "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash") {
+                continue;
+            }
+            chosen = Some(leaf);
+            break;
+        }
+    }
+    chosen
+}
+
+fn is_cli_help_command(command: &str) -> bool {
+    let stripped = command.split('#').next().unwrap_or(command);
+    let lower = stripped.to_ascii_lowercase();
+    lower.contains(" --help") || lower.contains(" -h") || lower.trim_end().ends_with(" help")
+}
+
+fn is_invalid_cli_flag_error(stderr: &str, err: &str) -> bool {
+    let combined = format!("{stderr}\n{err}").to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "unrecognized arguments:",
+        "unknown flag",
+        "unknown option",
+        "unexpected argument",
+        "no such option",
+        "invalid option",
+        "flag provided but not defined",
+    ];
+    PATTERNS.iter().any(|p| combined.contains(p))
+}
+
+fn classify_spiral_escalation(sig: &str, cmd: &str, stderr: &str) -> (&'static str, bool) {
+    let combined = format!("{sig} {cmd} {stderr}").to_ascii_lowercase();
+    // hardcode-scan: closed-class (protocol/runtime error hints routing Stage-2 escalation to web/docs)
+    const WEB_OR_UI_HINTS: &[&str] = &[
+        "http",
+        "https",
+        "api",
+        "colab",
+        "modal",
+        "huggingface",
+        "pip ",
+        "npm ",
+        "pnpm ",
+        "curl",
+        "fetch",
+        "browser",
+        "dom",
+        "svelte",
+        "vite",
+        "webgpu",
+        "localhost",
+        "timeout",
+        "401",
+        "403",
+        "404",
+        "429",
+        "500",
+        "unrecognized arguments",
+        "unknown flag",
+        "cuda",
+    ];
+    if WEB_OR_UI_HINTS.iter().any(|k| combined.contains(k)) {
+        (
+            "call `search_web` or spawn 2-4 parallel `invoke_subagent` calls (`TypeName=\"browser\"`, `Model=\"flash\"`) to scour official docs/GitHub/live UI before your next mutation.",
+            true,
+        )
+    } else {
+        (
+            "call `search_web` or `invoke_subagent` (`TypeName=\"browser\"` `Model=\"flash\"` for external docs, or `TypeName=\"research\"` for large local codebase surveys) before your next mutation.",
+            false,
+        )
+    }
+}
+
+fn is_web_or_subagent_for_lock(inp: &Input, requires_web: bool) -> bool {
+    let leaf = tool_leaf(&inp.tool);
+    if leaf == "invoke_subagent" && requires_web {
+        let kind = inp
+            .tool_input
+            .get("TypeName")
+            .or_else(|| inp.tool_input.get("type_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "research" {
+            return false;
+        }
+    }
+    if leaf.starts_with("browser_") {
+        return true;
+    }
     matches!(
-        tool_leaf(&inp.tool),
+        leaf,
         "WebSearch"
             | "WebFetch"
             | "search_web"
@@ -2552,7 +2887,15 @@ fn response_has_zero_investigation_hits(resp: &Value) -> bool {
         return false;
     };
     let mut saw_collection = false;
-    for key in ["causes", "nodes", "memories", "results", "hits", "matches"] {
+    for key in [
+        "causes",
+        "nodes",
+        "candidates",
+        "memories",
+        "results",
+        "hits",
+        "matches",
+    ] {
         if let Some(arr) = obj.get(key).and_then(Value::as_array) {
             saw_collection = true;
             if !arr.is_empty() {
@@ -2574,13 +2917,18 @@ fn response_has_zero_investigation_hits(resp: &Value) -> bool {
 }
 
 fn normalize_repo_path(raw: &str, cwd: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(|c: char| c.is_ascii_digit() || c == ':')
-        .replace('\\', "/");
+    let base = raw.trim().split('#').next().unwrap_or("");
+    let no_range = match base.rsplit_once(':') {
+        Some((prefix, suffix))
+            if !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                && suffix.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => base,
+    };
+    let trimmed = no_range.replace('\\', "/");
     let stripped = trimmed.strip_prefix("./").unwrap_or(&trimmed);
     if cwd.is_empty() {
         return stripped.to_string();
@@ -2610,6 +2958,7 @@ fn is_raw_fishing_tool(tool: &str) -> bool {
             | "list_dir"
             | "view_file"
             | "view_file_outline"
+            | "view_code_item"
     )
 }
 
@@ -2646,8 +2995,9 @@ fn anti_spiral_pre_tool_check(
         } else {
             &s.ledger.last_fail_key
         };
+        let (route_hint, _) = classify_spiral_escalation(sig, &s.ledger.spiral_fail_key, "");
         return Some(format!(
-            "Vestige Anti-Spiral [Stage 2]: `causal_walk`/`recall` did not resolve `{sig}`. Escalate by calling `search_web` or `invoke_subagent` (Agent/WebSearch) before editing, running shell commands, or reading more files."
+            "Vestige Anti-Spiral [Stage 2]: `causal_walk`/`recall` did not resolve `{sig}`. Escalate before editing, running shell commands, or reading more files: {route_hint}"
         ));
     }
 
@@ -2690,6 +3040,9 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
             | "apply_patch"
             | "edit_file"
             | "write_file"
+            | "write_to_file"
+            | "create_file"
+            | "str_replace_editor"
             | "replace_file_content"
             | "multi_replace_file_content"
     )
@@ -2887,6 +3240,10 @@ fn commit_handles(text: &str) -> Vec<String> {
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i + 8 < bytes.len() {
+        if !lower.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
         if lower[i..].starts_with("commit:")
             && let Some(sha) = hex_run(&lower[i + "commit:".len()..], 7, 40)
         {
@@ -3865,8 +4222,8 @@ mod tests {
                 event: "PostToolUse".into(),
                 session: sess.into(),
                 tool: "Edit".into(),
-                cwd: r"C:\Users\Sam\repo".into(),
-                file: r"C:\Users\Sam\repo\crates\vestige-core\src\lib.rs".into(),
+                cwd: r"C:\Users\dev\repo".into(),
+                file: r"C:\Users\dev\repo\crates\vestige-core\src\lib.rs".into(),
                 ..Input::default()
             },
             &store,
@@ -4266,5 +4623,236 @@ mod tests {
             "",
         );
         assert_eq!(d.permission_decision.as_deref(), Some("deny"), "exit-0 anomaly must trigger anti-spiral: {d:?}");
+    }
+
+    #[test]
+    fn venting_and_questions_are_never_auto_pinned_as_owner_directives() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::strata_memory::open(dir.path()).unwrap();
+        let mut g = Global::load(dir.path().to_path_buf());
+        for noisy in [
+            "this is why i will never succeed because the hooks were ALWAYS broken",
+            "why should we never do this in production?",
+            "STOP FUCKING WIRING NUDGES, IT NEVER WORKS",
+        ] {
+            let lines = observe(
+                &mut g,
+                &Input {
+                    event: "UserPromptSubmit".into(),
+                    session: "s-no-vent".into(),
+                    prompt: noisy.into(),
+                    ..Input::default()
+                },
+                &store,
+            );
+            assert!(
+                !lines.iter().any(|l| l.contains("auto-saved owner directive")),
+                "noisy prompt was falsely pinned: {noisy} -> {lines:?}"
+            );
+        }
+        assert!(
+            g.session("s-no-vent").ledger.pending.is_empty(),
+            "noisy prompts must not pollute pending directives"
+        );
+        assert!(store.resolve_handle("auto-reflex-directive").ids.is_empty());
+    }
+
+    #[test]
+    fn cc013_invalid_cli_flag_locks_binary_until_help_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::strata_memory::open(dir.path()).unwrap();
+        let mut g = Global::load(dir.path().to_path_buf());
+        let sess = "s-cc013-cli-flag";
+
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUseFailure".into(),
+                session: sess.into(),
+                tool: "run_command".into(),
+                command: "colab run --bad-flag train.py".into(),
+                stderr: "error: unrecognized arguments: --bad-flag".into(),
+                tool_response: json!({ "exit_code": 2 }),
+                ..Input::default()
+            },
+            &store,
+        );
+        // Satisfy Stage-1 investigation so CC-013 is directly verified.
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "mcp__vestige__causal_walk".into(),
+                tool_response: json!({ "causes": [{"id": "mem-0000000000000001"}] }),
+                ..Input::default()
+            },
+            &store,
+        );
+        let d_block = decide(
+            &mut g,
+            &Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "run_command".into(),
+                command: "colab run --another-guess train.py".into(),
+                ..Input::default()
+            },
+            &store,
+            "",
+        );
+        assert_eq!(d_block.permission_decision.as_deref(), Some("deny"), "{d_block:?}");
+        assert!(
+            d_block.permission_reason.as_deref().is_some_and(|r| r.contains("CC-013") && r.contains("colab")),
+            "{:?}",
+            d_block.permission_reason
+        );
+
+        // Running `--help` is allowed and clears the lock.
+        let d_help = decide(
+            &mut g,
+            &Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "run_command".into(),
+                command: "colab run --help".into(),
+                ..Input::default()
+            },
+            &store,
+            "",
+        );
+        assert_ne!(d_help.permission_decision.as_deref(), Some("deny"), "{d_help:?}");
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "run_command".into(),
+                command: "colab run --help".into(),
+                tool_response: json!({ "exit_code": 0 }),
+                ..Input::default()
+            },
+            &store,
+        );
+        let d_retry = decide(
+            &mut g,
+            &Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "run_command".into(),
+                command: "colab run --gpu L4 train.py".into(),
+                ..Input::default()
+            },
+            &store,
+            "",
+        );
+        assert_ne!(d_retry.permission_decision.as_deref(), Some("deny"), "{d_retry:?}");
+    }
+
+    #[test]
+    fn cc014_and_cc015_subagent_hard_routing_and_stage2_web_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::strata_memory::open(dir.path()).unwrap();
+        let mut g = Global::load(dir.path().to_path_buf());
+        let sess = "s-subagent-router";
+
+        // CC-014: offline `research` subagent asking to browse a URL is hard-denied.
+        let d_research_web = decide(
+            &mut g,
+            &Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "invoke_subagent".into(),
+                tool_input: json!({
+                    "TypeName": "research",
+                    "Role": "Web Scout",
+                    "Prompt": "Check https://arxiv.org/abs/2501.00001 and latest docs"
+                }),
+                ..Input::default()
+            },
+            &store,
+            "",
+        );
+        assert_eq!(d_research_web.permission_decision.as_deref(), Some("deny"));
+        assert!(d_research_web.permission_reason.as_deref().is_some_and(|r| r.contains("CC-014") && r.contains("browser")));
+
+        // CC-015: `browser` subagent without Model auto-rewrites to Model="flash".
+        let d_browser_rw = decide(
+            &mut g,
+            &Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "invoke_subagent".into(),
+                tool_input: json!({
+                    "TypeName": "browser",
+                    "Role": "Docs Scout",
+                    "Prompt": "Inspect official API reference"
+                }),
+                ..Input::default()
+            },
+            &store,
+            "",
+        );
+        assert_eq!(d_browser_rw.permission_decision.as_deref(), Some("allow"));
+        assert_eq!(
+            d_browser_rw.updated_input.as_ref().and_then(|v| v.get("Model")).and_then(Value::as_str),
+            Some("flash")
+        );
+
+        // Stage-2 external web/API lock must NOT unlock when offline `research` runs, ONLY when `browser` or `search_web` runs.
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUseFailure".into(),
+                session: sess.into(),
+                tool: "run_command".into(),
+                command: "colab run train.py".into(),
+                stderr: "HTTP 429 timeout".into(),
+                tool_response: json!({ "exit_code": 1 }),
+                ..Input::default()
+            },
+            &store,
+        );
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "mcp__vestige__causal_walk".into(),
+                tool_response: json!({ "causes": [] }),
+                ..Input::default()
+            },
+            &store,
+        );
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "invoke_subagent".into(),
+                tool_input: json!({ "TypeName": "research", "Prompt": "inspect local crate" }),
+                ..Input::default()
+            },
+            &store,
+        );
+        assert!(
+            !g.session(sess).ledger.spiral_escalated,
+            "offline research must not clear a Stage-2 external web lock"
+        );
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "invoke_subagent".into(),
+                tool_input: json!({ "TypeName": "browser", "Model": "flash", "Prompt": "check Colab 429 docs" }),
+                ..Input::default()
+            },
+            &store,
+        );
+        assert!(
+            g.session(sess).ledger.spiral_escalated,
+            "browser subagent must clear Stage-2 external web lock"
+        );
     }
 }

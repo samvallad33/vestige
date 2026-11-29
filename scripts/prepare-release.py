@@ -25,7 +25,7 @@ TARGETS = {
     "x86_64-pc-windows-msvc": "win32-x64",
     "aarch64-linux-android": None,
 }
-BINARIES = ["vestige-mcp", "vestige", "vestige-restore", "vestige-upgrade"]
+BINARIES = ["vestige-mcp", "vestige", "vestige-hook", "vestige-restore", "vestige-upgrade"]
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 JSON_MANIFESTS = [
     "package.json", "apps/dashboard/package.json", "packages/vestige-init/package.json",

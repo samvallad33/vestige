@@ -159,6 +159,8 @@ docs/business/
 # Local agent tooling — never commit
 /.codex/
 /.agents/
+*.vestige-projection.lock
+packages/vestige-init/.e2e-sandbox/
 
 # Operator Lite test_destructive.py throwaway homes (removed at the end of a run)
 /operator-lite/oplite-destructive-*/

@@ -100,7 +100,7 @@ fn run_live_suite(only: Option<&str>) -> anyhow::Result<()> {
 fn build_architecture_profiles() -> Vec<Value> {
     let mut list = Vec::new();
     list.push(json!({
-        "system": "Vestige v6.2.2 (Local Rust)",
+        "system": format!("Vestige v{} (Local Rust)", env!("CARGO_PKG_VERSION")),
         "embeddings": "None (0)",
         "llm_calls": 0,
         "cost_per_1k_usd": 0.0,

@@ -140,7 +140,7 @@ jobs:
           export VESTIGE_HOOK_BIN="$PWD/target/debug/vestige-hook${ext}"
           export VESTIGE_MCP_BIN="$PWD/target/debug/vestige-mcp${ext}"
           export VESTIGE_BIN="$PWD/target/debug/vestige${ext}"
-          node --test packages/vestige-init/test/antigravity-hooks-liveness.test.js packages/vestige-init/test/multi-runtime-hooks.test.js
+          node --test packages/vestige-init/test/antigravity-hooks-liveness.test.js packages/vestige-init/test/multi-runtime-hooks.test.js packages/vestige-init/test/nervous-system-5-organs-e2e.test.js
 
   dashboard:
     name: Dashboard Build
