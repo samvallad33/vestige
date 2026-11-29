@@ -56,6 +56,18 @@ fn record_canonical_tool_event(
     {
         return;
     }
+    // Never write to the data dir on dry-run / preview calls.
+    if let Some(a) = args {
+        let is_dry_run = a.get("dry_run").and_then(|v| v.as_bool()) == Some(true)
+            || a.get("dryRun").and_then(|v| v.as_bool()) == Some(true)
+            || a.get("params")
+                .and_then(|p| p.get("dry_run").or_else(|| p.get("dryRun")))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+        if is_dry_run {
+            return;
+        }
+    }
     let now_ms = Utc::now().timestamp_millis();
     let action = args
         .and_then(|a| a.get("action").or_else(|| a.get("query")).and_then(|v| v.as_str()))
