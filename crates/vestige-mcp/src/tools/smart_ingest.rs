@@ -193,11 +193,16 @@ pub fn schema() -> Value {
             {"required":["items"], "not":{"required":["content"]}}
         ]
     });
-    s["properties"]["outputProfile"] = serde_json::json!({
-        "type": "string",
-        "enum": ["compact", "standard", "full"],
-        "description": "'compact' (default): proof fields only ({decision, nodeId, receiptId, canonicalHash, scope}). 'standard': proof fields plus entities and importance."
-    });
+    if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
+        props.insert(
+            "outputProfile".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["compact", "standard", "full"],
+                "description": "'compact' (default): proof fields only ({decision, nodeId, receiptId, canonicalHash, scope}). 'standard': proof fields plus entities and importance."
+            }),
+        );
+    }
     for field in ["entities", "attributes"] {
         let description = if field == "entities" {
             "Explicit case-sensitive identities, e.g. person:Maya or place:Bangkok Garden. Stored as exact tags; never inferred from prose."
@@ -205,8 +210,17 @@ pub fn schema() -> Value {
             "Explicit facts, e.g. allergy:peanut or preference:ambience=quiet. Stored as exact tags."
         };
         let property = serde_json::json!({"type":"array","maxItems":64,"items":{"type":"string","maxLength":512},"description":description});
-        s["properties"][field] = property.clone();
-        s["properties"]["items"]["items"]["properties"][field] = property;
+        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(field.to_string(), property.clone());
+            if let Some(item_props) = props
+                .get_mut("items")
+                .and_then(|v| v.get_mut("items"))
+                .and_then(|v| v.get_mut("properties"))
+                .and_then(Value::as_object_mut)
+            {
+                item_props.insert(field.to_string(), property);
+            }
+        }
     }
     s
 }
@@ -357,9 +371,10 @@ fn parse_validity_timestamp(
         return Ok(Some(timestamp.with_timezone(&Utc)));
     }
     if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(Some(Utc.from_utc_datetime(
-            &date.and_hms_opt(0, 0, 0).expect("midnight is valid"),
-        )));
+        let naive_dt = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| format!("Invalid {field}: midnight is out of range"))?;
+        return Ok(Some(Utc.from_utc_datetime(&naive_dt)));
     }
     Err(format!("Invalid {field}: expected RFC3339 or YYYY-MM-DD"))
 }
@@ -398,10 +413,9 @@ fn infer_as_of_dates(content: &str) -> Vec<(DateTime<Utc>, String)> {
         }
         let date_start = phrase_start + "as of ".len();
         let date_end = date_start + 10;
-        if date_end > bytes.len() {
+        let Some(candidate) = bytes.get(date_start..date_end) else {
             continue;
-        }
-        let candidate = &bytes[date_start..date_end];
+        };
         if !candidate.iter().enumerate().all(|(index, byte)| {
             matches!(index, 4 | 7) && *byte == b'-'
                 || !matches!(index, 4 | 7) && byte.is_ascii_digit()
@@ -420,12 +434,13 @@ fn infer_as_of_dates(content: &str) -> Vec<(DateTime<Utc>, String)> {
         let Ok(date) = NaiveDate::parse_from_str(raw_date, "%Y-%m-%d") else {
             continue;
         };
-        let timestamp = Utc.from_utc_datetime(
-            &date
-                .and_hms_opt(0, 0, 0)
-                .expect("a parsed date always has a valid midnight"),
-        );
-        let phrase = std::str::from_utf8(&bytes[phrase_start..date_end])
+        let Some(naive_dt) = date.and_hms_opt(0, 0, 0) else {
+            continue;
+        };
+        let timestamp = Utc.from_utc_datetime(&naive_dt);
+        let phrase = bytes
+            .get(phrase_start..date_end)
+            .and_then(|slice| std::str::from_utf8(slice).ok())
             .unwrap_or("as of <date>")
             .to_string();
         inferred.entry(timestamp).or_insert(phrase);
@@ -446,8 +461,9 @@ fn resolve_validity_range(
     let mut ambiguous_phrases = Vec::new();
 
     if range.from.is_none() {
-        if inferred.len() == 1 {
-            let (timestamp, phrase) = inferred[0].clone();
+        if inferred.len() == 1
+            && let Some((timestamp, phrase)) = inferred.first().cloned()
+        {
             if range.until.is_some_and(|until| until <= timestamp) {
                 // An incidental prose date at or after the explicit validUntil
                 // is not caller intent; abstain from inference instead of
@@ -720,7 +736,13 @@ fn take_links(
     }
     for (index, links) in &pending {
         let scope = index
-            .and_then(|i| args["items"][i].get("scope").and_then(Value::as_str))
+            .and_then(|i| {
+                args.get("items")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.get(i))
+                    .and_then(|item| item.get("scope"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or(&default_scope);
         strata_memory::check_links(storage.as_ref(), scope, links)?;
     }
@@ -784,12 +806,14 @@ fn take_intent_ids(args: Option<Value>) -> Result<(Option<Value>, TakenIntents),
     };
     let mut intents = TakenIntents::default();
     if let Some(raw) = args.as_object_mut().and_then(remove_intent_id) {
-        intents.single = Some(validate_intent_id(raw)?);
+        intents.single = Some(validate_intent_id(&raw)?);
     }
     if let Some(items) = args.get_mut("items").and_then(Value::as_array_mut) {
         for item in items.iter_mut() {
             let raw = item.as_object_mut().and_then(remove_intent_id);
-            intents.items.push(raw.map(validate_intent_id).transpose()?);
+            intents
+                .items
+                .push(raw.as_ref().map(validate_intent_id).transpose()?);
         }
     }
     Ok((Some(args), intents))
@@ -798,7 +822,7 @@ fn take_intent_ids(args: Option<Value>) -> Result<(Option<Value>, TakenIntents),
 /// `intent_id` is a capability-scoped id: 1..=128 chars of
 /// `[A-Za-z0-9._:-]` (the schema's pattern, enforced here so the store's
 /// intent index only ever sees one canonical shape).
-fn validate_intent_id(raw: Value) -> Result<String, String> {
+fn validate_intent_id(raw: &Value) -> Result<String, String> {
     let Some(id) = raw.as_str() else {
         return Err("intent_id must be a string".to_string());
     };
@@ -977,25 +1001,36 @@ fn auto_connect_slot(storage: &Arc<Storage>, slot: &mut Value, node_id: &str, sc
                 // The one write that admitted every edge above.
                 "receiptId": report.receipt_id,
             });
-            if !report.skipped_common_tags.is_empty() {
-                auto_obj["skippedCommonTags"] = serde_json::json!(report.skipped_common_tags);
-            }
-            if !report.skipped.is_empty() {
-                auto_obj["skipped"] = serde_json::json!(
-                    report
-                        .skipped
-                        .iter()
-                        .map(|skipped| serde_json::json!({
-                            "tag": skipped.tag,
-                            "carriers": skipped.carriers,
-                            "scopeSize": skipped.scope_size,
-                            "reason": skipped.reason.to_string(),
-                        }))
-                        .collect::<Vec<_>>()
-                );
-            }
-            if report.not_linked > 0 {
-                auto_obj["notLinked"] = serde_json::json!(report.not_linked);
+            if let Some(obj) = auto_obj.as_object_mut() {
+                if !report.skipped_common_tags.is_empty() {
+                    obj.insert(
+                        "skippedCommonTags".to_string(),
+                        serde_json::json!(report.skipped_common_tags),
+                    );
+                }
+                if !report.skipped.is_empty() {
+                    obj.insert(
+                        "skipped".to_string(),
+                        serde_json::json!(
+                            report
+                                .skipped
+                                .iter()
+                                .map(|skipped| serde_json::json!({
+                                    "tag": skipped.tag,
+                                    "carriers": skipped.carriers,
+                                    "scopeSize": skipped.scope_size,
+                                    "reason": skipped.reason.to_string(),
+                                }))
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                }
+                if report.not_linked > 0 {
+                    obj.insert(
+                        "notLinked".to_string(),
+                        serde_json::json!(report.not_linked),
+                    );
+                }
             }
             slot["autoConnect"] = auto_obj;
         }
@@ -1103,7 +1138,7 @@ fn attach_intent_record(
     storage: &Arc<Storage>,
     response: &mut Value,
     scope: &str,
-    record: IntentRecord<'_>,
+    record: &IntentRecord<'_>,
 ) {
     let IntentRecord {
         intent_id,
@@ -1112,7 +1147,7 @@ fn attach_intent_record(
         submitted_content,
         submitted_source,
         stored_tags,
-    } = record;
+    } = *record;
     let Some(intent_id) = intent_id else {
         return;
     };
@@ -1137,7 +1172,10 @@ fn attach_intent_record(
 /// indexes it as a dedup target — plus one `evidence_of` edge to the
 /// original, each with its own effect receipt, and the caller is told
 /// `reinforce` with proof fields for the whole pipeline.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "duplicate reinforcement threads storage, hashes, validity, and tag reports across internal pipeline"
+)]
 fn reinforce_duplicate(
     storage: &Arc<Storage>,
     scope: &str,
@@ -1206,14 +1244,13 @@ fn reinforce_duplicate(
     };
     let edge_exists = storage
         .get_connections_for_memory(&echo_id)
-        .map(|edges| {
+        .is_ok_and(|edges| {
             edges.iter().any(|edge| {
                 edge.link_type == "evidence_of"
                     && edge.source_id == echo_id
                     && edge.target_id == original
             })
-        })
-        .unwrap_or(false);
+        });
     let edge = if edge_exists {
         Ok(Vec::new())
     } else {
@@ -1242,15 +1279,21 @@ fn reinforce_duplicate(
         "tagSuggestionStatus": tag_suggestions.status,
         "acceptedTagSuggestions": accepted_tag_suggestions,
     });
-    match edge {
-        Ok(written) => response["links"] = serde_json::json!(written),
-        Err(err) => response["linkError"] = serde_json::json!(err),
+    if let Some(obj) = response.as_object_mut() {
+        match edge {
+            Ok(written) => {
+                obj.insert("links".to_string(), serde_json::json!(written));
+            }
+            Err(err) => {
+                obj.insert("linkError".to_string(), serde_json::json!(err));
+            }
+        }
     }
     attach_intent_record(
         storage,
         &mut response,
         scope,
-        IntentRecord {
+        &IntentRecord {
             intent_id,
             node_id: &echo_id,
             effect_seq: echo_seq,
@@ -1341,7 +1384,7 @@ fn lean_response(value: &mut Value) {
     if obj
         .get("acceptedTagSuggestions")
         .and_then(Value::as_object)
-        .is_some_and(|m| m.is_empty())
+        .is_some_and(serde_json::Map::is_empty)
     {
         obj.remove("acceptedTagSuggestions");
     }
@@ -1424,7 +1467,7 @@ fn validity_is_empty(validity: &Value) -> bool {
 fn scope_credential_refusal(scope: &str) -> Option<String> {
     let kinds: Vec<String> = scan_secrets(scope)
         .into_iter()
-        .filter(|finding| finding.blocks_ingestion())
+        .filter(vestige_core::SecretFinding::blocks_ingestion)
         .map(|finding| finding.kind.to_string())
         .collect();
     (!kinds.is_empty()).then(|| StorageError::SecretDetected { kinds }.to_string())
@@ -1443,7 +1486,7 @@ async fn execute_verbose(
         return Err("Provide either content or items, never both; no memories were stored".into());
     }
     let args: SmartIngestArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
     let scope = args
@@ -1476,8 +1519,7 @@ async fn execute_verbose(
             "smart" => false,
             other => {
                 return Err(format!(
-                    "Invalid batchMergePolicy '{}'. Must be 'force_create' or 'smart'.",
-                    other
+                    "Invalid batchMergePolicy '{other}'. Must be 'force_create' or 'smart'."
                 ));
             }
         };
@@ -1657,7 +1699,7 @@ async fn execute_verbose(
             &node_content,
             &node_type,
             importance_composite,
-            importance_snapshot.clone(),
+            importance_snapshot,
         );
 
         let failure_hooks =
@@ -1680,7 +1722,7 @@ async fn execute_verbose(
             storage,
             &mut response,
             &scope,
-            IntentRecord {
+            &IntentRecord {
                 intent_id: intents.single.as_deref(),
                 node_id: &node_id,
                 effect_seq,
@@ -1770,7 +1812,7 @@ async fn execute_verbose(
             storage,
             &mut response,
             &scope,
-            IntentRecord {
+            &IntentRecord {
                 intent_id: intents.single.as_deref(),
                 node_id: &node_id,
                 effect_seq,
@@ -1885,13 +1927,12 @@ async fn run_failure_hooks(
                 let promoted = result
                     .get("causes")
                     .and_then(Value::as_array)
-                    .map(|causes| {
+                    .map_or(0, |causes| {
                         causes
                             .iter()
                             .filter(|c| c.get("promoted") == Some(&Value::Bool(true)))
                             .count()
-                    })
-                    .unwrap_or(0);
+                    });
                 hooks.insert(
                     "backfill".to_string(),
                     serde_json::json!({
@@ -1935,6 +1976,7 @@ struct BatchSettings<'a> {
 /// Unlike the old `session_checkpoint` tool, batch mode runs the full cognitive
 /// pre-ingest (importance scoring, intent detection) and post-ingest (synaptic
 /// tagging, novelty update, hippocampal indexing) pipelines per item.
+#[allow(clippy::unused_async, reason = "async batch ingest handler signature")]
 async fn execute_batch(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -1984,11 +2026,12 @@ async fn execute_batch(
         .collect();
     let mut processing_order: Vec<usize> = (0..items.len()).collect();
     processing_order.sort_by(|&left, &right| {
-        moments[left]
-            .is_none()
-            .cmp(&moments[right].is_none())
-            .then(moments[left].cmp(&moments[right]))
-            .then(canonical_hashes[left].cmp(&canonical_hashes[right]))
+        let ml = moments.get(left).copied().flatten();
+        let mr = moments.get(right).copied().flatten();
+        ml.is_none()
+            .cmp(&mr.is_none())
+            .then(ml.cmp(&mr))
+            .then(canonical_hashes.get(left).cmp(&canonical_hashes.get(right)))
             .then(left.cmp(&right))
     });
     let mut items: Vec<Option<BatchItem>> = items.into_iter().map(Some).collect();
@@ -2000,10 +2043,9 @@ async fn execute_batch(
     let mut errors = 0u32;
     let mut replayed = 0u32;
     let mut reinforced = 0u32;
-    let mut batch_created_node_ids: Vec<String> = Vec::new();
 
     for &i in &processing_order {
-        let Some(item) = items[i].take() else {
+        let Some(item) = items.get_mut(i).and_then(Option::take) else {
             continue;
         };
         let intent_id = item_intents.get(i).cloned().flatten();
@@ -2036,8 +2078,10 @@ async fn execute_batch(
                         &digest,
                         &item.content,
                     );
-                    result["index"] = serde_json::json!(i);
-                    result["status"] = serde_json::json!("replayed");
+                    if let Some(obj) = result.as_object_mut() {
+                        obj.insert("index".to_string(), serde_json::json!(i));
+                        obj.insert("status".to_string(), serde_json::json!("replayed"));
+                    }
                     results.push(result);
                     continue;
                 }
@@ -2201,13 +2245,12 @@ async fn execute_batch(
                 Ok(node) => {
                     let node_id = node.id.clone();
                     let node_content = node.content.clone();
-                    let node_type = node.node_type.clone();
+                    let node_type = node.node_type;
                     // INGEST-V5: this item's create effect, resolved before
                     // any post-hook can append more.
                     let effect_seq = storage.node_effect_seq(&node_id);
 
                     created += 1;
-                    batch_created_node_ids.push(node_id.clone());
                     let synaptic_capture = run_post_ingest_with_snapshot(
                         storage,
                         cognitive,
@@ -2215,7 +2258,7 @@ async fn execute_batch(
                         &node_content,
                         &node_type,
                         importance_composite,
-                        importance_snapshot.clone(),
+                        importance_snapshot,
                     );
 
                     let mut result = serde_json::json!({
@@ -2244,7 +2287,7 @@ async fn execute_batch(
                         storage,
                         &mut result,
                         &scope,
-                        IntentRecord {
+                        &IntentRecord {
                             intent_id: intent_id.as_deref(),
                             node_id: &node_id,
                             effect_seq,
@@ -2293,7 +2336,7 @@ async fn execute_batch(
                 match reinforce_duplicate(
                     storage,
                     &scope,
-                    &canonical_hashes[i],
+                    canonical_hashes.get(i).map_or("", String::as_str),
                     &item.content,
                     intent_id.as_deref(),
                     &original,
@@ -2304,8 +2347,10 @@ async fn execute_batch(
                     &hook_tags,
                 ) {
                     Ok(mut result) => {
-                        result["index"] = serde_json::json!(i);
-                        result["status"] = serde_json::json!("saved");
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("index".to_string(), serde_json::json!(i));
+                            obj.insert("status".to_string(), serde_json::json!("saved"));
+                        }
                         results.push(result);
                     }
                     Err(reason) => {
@@ -2323,13 +2368,12 @@ async fn execute_batch(
                 Ok(node) => {
                     let node_id = node.id.clone();
                     let node_content = node.content.clone();
-                    let node_type = node.node_type.clone();
+                    let node_type = node.node_type;
                     // INGEST-V5: this item's create effect, resolved before
                     // any post-hook can append more.
                     let effect_seq = storage.node_effect_seq(&node_id);
 
                     created += 1;
-                    batch_created_node_ids.push(node_id.clone());
                     let synaptic_capture = run_post_ingest_with_snapshot(
                         storage,
                         cognitive,
@@ -2337,7 +2381,7 @@ async fn execute_batch(
                         &node_content,
                         &node_type,
                         importance_composite,
-                        importance_snapshot.clone(),
+                        importance_snapshot,
                     );
 
                     let mut result = serde_json::json!({
@@ -2364,7 +2408,7 @@ async fn execute_batch(
                         storage,
                         &mut result,
                         &scope,
-                        IntentRecord {
+                        &IntentRecord {
                             intent_id: intent_id.as_deref(),
                             node_id: &node_id,
                             effect_seq,
@@ -2430,7 +2474,10 @@ const CAPTURE_NODE_TYPES: &[&str] = &[
     "correction",
 ];
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "post-ingest hook requires storage, engine, node metadata, composite importance, and synaptic snapshot"
+)]
 fn run_post_ingest_with_snapshot(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -2438,6 +2485,7 @@ fn run_post_ingest_with_snapshot(
     content: &str,
     node_type: &str,
     importance_composite: f64,
+    #[allow(clippy::needless_pass_by_value, reason = "snapshot struct passed from pre-ingest pipeline")]
     importance_snapshot: SynapticSignalSnapshot,
 ) -> Option<Value> {
     let project = project_name_for_node(storage.as_ref(), node_id);

@@ -213,66 +213,95 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
             expected: 0.0,
         };
     }
+    let i64_to_f64 = |v: i64| -> f64 {
+        let hi = i32::try_from(v >> 32).unwrap_or(0);
+        let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+        f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+    };
     let max_age = weeks
         .iter()
         .map(|week| (as_of_week - week).max(0))
         .max()
         .unwrap_or(0);
-    let ages = max_age + 1;
-    let mut cells = vec![vec![0i64; ages as usize]; weeks.len()];
+    let max_age_usize = usize::try_from(max_age).unwrap_or(0);
+    let ages = max_age_usize + 1;
+    let mut cells = vec![vec![0i64; ages]; weeks.len()];
     let mut exposure = vec![0i64; weeks.len()];
     for close in closes {
-        if let Ok(row) = weeks.binary_search(&close.week) {
-            exposure[row] += 1;
+        if let Ok(row) = weeks.binary_search(&close.week)
+            && let Some(slot) = exposure.get_mut(row)
+        {
+            *slot += 1;
         }
     }
     for item in matched {
         if let Ok(row) = weeks.binary_search(&item.close.week)
             && item.age <= max_age
+            && let Ok(age_idx) = usize::try_from(item.age)
+            && let Some(cell) = cells.get_mut(row).and_then(|r| r.get_mut(age_idx))
         {
-            cells[row][item.age as usize] += 1;
+            *cell += 1;
         }
     }
-    let mut cumulative = vec![vec![0i64; ages as usize]; weeks.len()];
+    let mut cumulative = vec![vec![0i64; ages]; weeks.len()];
     for (row, line) in cells.iter().enumerate() {
         let mut total = 0;
         for (age, count) in line.iter().enumerate() {
             total += count;
-            cumulative[row][age] = total;
-        }
-    }
-    let mut factors = vec![1.0; max_age.max(0) as usize];
-    for age in 0..max_age as usize {
-        let mut num = 0i64;
-        let mut den = 0i64;
-        for (row, week) in weeks.iter().enumerate() {
-            let observed = as_of_week - week;
-            if observed > age as i64 {
-                num += cumulative[row][age + 1];
-                den += cumulative[row][age];
+            if let Some(cell) = cumulative.get_mut(row).and_then(|r| r.get_mut(age)) {
+                *cell = total;
             }
         }
-        factors[age] = if den == 0 {
-            1.0
-        } else {
-            num as f64 / den as f64
-        };
     }
-    let ldf: Vec<f64> = (0..=max_age as usize)
-        .map(|age| factors[age..].iter().product::<f64>())
+    let mut factors = vec![1.0; max_age_usize];
+    for age in 0..max_age_usize {
+        let mut num = 0i64;
+        let mut den = 0i64;
+        let age_i64 = i64::try_from(age).unwrap_or(i64::MAX);
+        for (row, week) in weeks.iter().enumerate() {
+            let observed = as_of_week - week;
+            if observed > age_i64
+                && let Some(row_cum) = cumulative.get(row)
+            {
+                num += row_cum.get(age + 1).copied().unwrap_or(0);
+                den += row_cum.get(age).copied().unwrap_or(0);
+            }
+        }
+        if let Some(factor) = factors.get_mut(age) {
+            *factor = if den == 0 {
+                1.0
+            } else {
+                i64_to_f64(num) / i64_to_f64(den)
+            };
+        }
+    }
+    let ldf: Vec<f64> = (0..=max_age_usize)
+        .map(|age| factors.get(age..).map_or(1.0, |s| s.iter().product::<f64>()))
         .collect();
     let mut used_exposure = 0.0;
     let mut observed_total = 0.0;
     let mut remaining = vec![0.0; weeks.len()];
     let mut ultimate = vec![0.0; weeks.len()];
     for (row, week) in weeks.iter().enumerate() {
-        let age = (as_of_week - week).clamp(0, max_age) as usize;
-        let reported = cumulative[row][age] as f64;
-        let developed = if ldf[age] == 0.0 { 1.0 } else { 1.0 / ldf[age] };
-        used_exposure += exposure[row] as f64 * developed;
+        let age = usize::try_from((as_of_week - week).clamp(0, max_age)).unwrap_or(0);
+        let reported = i64_to_f64(
+            cumulative
+                .get(row)
+                .and_then(|r| r.get(age))
+                .copied()
+                .unwrap_or(0),
+        );
+        let ldf_age = ldf.get(age).copied().unwrap_or(1.0);
+        let developed = if ldf_age == 0.0 { 1.0 } else { 1.0 / ldf_age };
+        used_exposure += i64_to_f64(exposure.get(row).copied().unwrap_or(0)) * developed;
         observed_total += reported;
-        ultimate[row] = reported * ldf[age];
-        remaining[row] = (ultimate[row] - reported).max(0.0);
+        let ult = reported * ldf_age;
+        if let Some(u) = ultimate.get_mut(row) {
+            *u = ult;
+        }
+        if let Some(r) = remaining.get_mut(row) {
+            *r = (ult - reported).max(0.0);
+        }
     }
     let mu = if used_exposure == 0.0 {
         0.0
@@ -281,16 +310,28 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
     };
     let mut expected = 0.0;
     for (row, week) in weeks.iter().enumerate() {
-        let age = (as_of_week - week).clamp(0, max_age) as usize;
-        let developed = if ldf[age] == 0.0 { 1.0 } else { 1.0 / ldf[age] };
-        let cape = (exposure[row] as f64 * mu * (1.0 - developed)).max(0.0);
+        let age = usize::try_from((as_of_week - week).clamp(0, max_age)).unwrap_or(0);
+        let ldf_age = ldf.get(age).copied().unwrap_or(1.0);
+        let developed = if ldf_age == 0.0 { 1.0 } else { 1.0 / ldf_age };
+        let cape = (i64_to_f64(exposure.get(row).copied().unwrap_or(0)) * mu * (1.0 - developed))
+            .max(0.0);
         // Prefer Cape Cod when the current week has no observed reopens yet;
         // classic chain-ladder would project zero from a zero start.
-        if cumulative[row][age] == 0 {
-            remaining[row] = cape;
-            ultimate[row] = cape;
+        if cumulative
+            .get(row)
+            .and_then(|r| r.get(age))
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
+            if let Some(r) = remaining.get_mut(row) {
+                *r = cape;
+            }
+            if let Some(u) = ultimate.get_mut(row) {
+                *u = cape;
+            }
         }
-        expected += remaining[row];
+        expected += remaining.get(row).copied().unwrap_or(0.0);
     }
     Projection {
         weeks,
@@ -320,6 +361,11 @@ fn likely_handles(
         last_failure: String,
         reopened_after_last: bool,
     }
+    let i64_to_f64 = |v: i64| -> f64 {
+        let hi = i32::try_from(v >> 32).unwrap_or(0);
+        let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+        f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+    };
     let mut by_handle: BTreeMap<String, Row> = BTreeMap::new();
     for close in closes {
         let row = by_handle.entry(close.handle.clone()).or_default();
@@ -329,8 +375,8 @@ fn likely_handles(
         if close.at_ms >= row.last_close_ms {
             row.last_close_ms = close.at_ms;
             row.last_close_week = close.week;
-            row.last_fix = close.fix.clone();
-            row.last_failure = close.failure.clone();
+            row.last_fix.clone_from(&close.fix);
+            row.last_failure.clone_from(&close.failure);
             row.reopened_after_last = false;
         }
     }
@@ -348,7 +394,7 @@ fn likely_handles(
             let rate = if row.closes == 0 {
                 0.0
             } else {
-                row.reopens as f64 / row.closes as f64
+                i64_to_f64(row.reopens) / i64_to_f64(row.closes)
             };
             let week_remaining = remaining_by_week
                 .get(&row.last_close_week)
@@ -361,7 +407,7 @@ fn likely_handles(
             let residual = if exposure == 0 {
                 0.0
             } else {
-                week_remaining / exposure as f64
+                week_remaining / i64_to_f64(exposure)
             };
             (handle, row, rate, residual)
         })
@@ -441,9 +487,9 @@ pub fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, Str
                 "week": week,
                 "week_start_ms": week * WEEK_MS,
                 "closes": exposure_by_week.get(week).copied().unwrap_or(0),
-                "cells": projection.cells[row],
-                "expected_remaining": round4(projection.remaining[row]),
-                "expected_ultimate": round4(projection.ultimate[row]),
+                "cells": projection.cells.get(row).cloned().unwrap_or_default(),
+                "expected_remaining": round4(projection.remaining.get(row).copied().unwrap_or(0.0)),
+                "expected_ultimate": round4(projection.ultimate.get(row).copied().unwrap_or(0.0)),
             })
         })
         .collect();

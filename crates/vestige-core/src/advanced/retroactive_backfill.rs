@@ -684,7 +684,10 @@ pub fn plan_salience(
 
             let (direction, new_stability, reason, shared_entity) =
                 if let Some(relation) = relation {
-                    let shared_entity = shared_person.cloned().unwrap_or_else(|| shared[0].clone());
+                    let shared_entity = shared_person
+                        .cloned()
+                        .or_else(|| shared.first().cloned())
+                        .unwrap_or_default();
                     (
                         SalienceDirection::Lower,
                         lowered_stability(candidate.stability),
@@ -696,7 +699,8 @@ pub fn plan_salience(
                 } else if let Some((key, previous, current)) = preference_conflict {
                     let shared_entity = shared_person
                         .cloned()
-                        .expect("preference conflicts require an exact shared person");
+                        .or_else(|| shared.first().cloned())
+                        .unwrap_or_default();
                     let person = typed_tag_value(&shared_entity, "person:")
                         .unwrap_or(shared_entity.as_str());
                     (
@@ -708,7 +712,10 @@ pub fn plan_salience(
                         shared_entity,
                     )
                 } else {
-                    let shared_entity = shared_person.cloned().unwrap_or_else(|| shared[0].clone());
+                    let shared_entity = shared_person
+                        .cloned()
+                        .or_else(|| shared.first().cloned())
+                        .unwrap_or_default();
                     let reason = if health_trigger {
                         personal_health_reason(candidate, &shared_entity)
                     } else {
@@ -876,7 +883,10 @@ impl RetroactiveBackfill {
             };
         }
 
-        let failure_entities: HashSet<&str> = failure.entities.iter().map(|s| s.as_str()).collect();
+        let failure_entities: HashSet<&str> = failure.entities.iter().map(String::as_str).collect();
+        let lookback_days_f64 = f64::from(
+            i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
+        );
 
         // Inverse document frequency over the IN-WINDOW pool: an entity that
         // nearly every record carries (issue-template paths, the product's own
@@ -887,10 +897,7 @@ impl RetroactiveBackfill {
         // the failure would otherwise deflate the very cause being ranked.
         let in_window: Vec<&BackfillCandidate> = candidates
             .iter()
-            .filter(|c| {
-                c.age_days_before_failure > 0.0
-                    && c.age_days_before_failure <= self.lookback_days as f64
-            })
+            .filter(|c| c.age_days_before_failure > 0.0 && c.age_days_before_failure <= lookback_days_f64)
             .collect();
         let n = in_window.len();
         let mut df: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -903,8 +910,9 @@ impl RetroactiveBackfill {
         // carries weighs ~0, a rare one weighs ln((1+n)/2); a shared file path
         // is worth ~3x a shared English word before rarity is even considered.
         let idf = |e: &str| -> f64 {
-            let d = df.get(e).copied().unwrap_or(0) as f64;
-            ((1.0 + n as f64) / (1.0 + d)).ln().max(0.0) * normalized_tier(e).weight()
+            let d = f64::from(u32::try_from(df.get(e).copied().unwrap_or(0)).unwrap_or(u32::MAX));
+            let n_f = f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+            ((1.0 + n_f) / (1.0 + d)).ln().max(0.0) * normalized_tier(e).weight()
         };
 
         let mut rejected: Vec<RejectedCandidate> = Vec::new();
@@ -935,7 +943,7 @@ impl RetroactiveBackfill {
                     });
                     return None;
                 }
-                if c.age_days_before_failure > self.lookback_days as f64 {
+                if c.age_days_before_failure > lookback_days_f64 {
                     rejected.push(RejectedCandidate {
                         memory_id: c.id.clone(),
                         reason: format!("outside the {}d lookback window", self.lookback_days),
@@ -1034,10 +1042,9 @@ impl RetroactiveBackfill {
                 let window_entities: HashSet<&str> = candidates
                     .iter()
                     .filter(|c| {
-                        c.age_days_before_failure > 0.0
-                            && c.age_days_before_failure <= self.lookback_days as f64
+                        c.age_days_before_failure > 0.0 && c.age_days_before_failure <= lookback_days_f64
                     })
-                    .flat_map(|c| c.entities.iter().map(|s| s.as_str()))
+                    .flat_map(|c| c.entities.iter().map(String::as_str))
                     .collect();
                 let missing: Vec<String> = failure
                     .entities
@@ -1085,9 +1092,11 @@ impl RetroactiveBackfill {
     /// dissimilarity bonus would make this vector search with the sign flipped.
     fn score(&self, c: &BackfillCandidate, shared: &[String], idf: &impl Fn(&str) -> f64) -> f64 {
         let entity_term: f64 = shared.iter().map(|e| idf(e)).sum();
+        let lookback_days_f64 = f64::from(
+            i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
+        );
         // gentle recency-in-the-past: 1.0 at the failure, fading with age
-        let recency_term =
-            0.3 * (1.0 / (1.0 + c.age_days_before_failure / self.lookback_days as f64));
+        let recency_term = 0.3 * (1.0 / (1.0 + c.age_days_before_failure / lookback_days_f64));
         let change_term = if c.is_change_record {
             CHANGE_RECORD_BONUS
         } else {

@@ -1,6 +1,6 @@
 //! Wave 9 (#631–#640): Chemistry-inspired reaction, buffering, chelation & gating operators.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -140,8 +140,8 @@ pub fn evaluate_titration_threshold(
     witnesses: &[String],
     equivalence_threshold: usize,
 ) -> TitrationReceipt {
-    let unique: BTreeMap<&String, ()> = witnesses.iter().map(|w| (w, ())).collect();
-    let list: Vec<String> = unique.keys().map(|k| (*k).clone()).collect();
+    let unique: std::collections::BTreeSet<&str> = witnesses.iter().map(String::as_str).collect();
+    let list: Vec<String> = unique.into_iter().map(str::to_string).collect();
     let promoted = list.len() >= equivalence_threshold;
     let mut h = blake3::Hasher::new();
     h.update(hypothesis_id.as_bytes());

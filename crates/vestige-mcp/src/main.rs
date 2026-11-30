@@ -10,6 +10,12 @@
 //! GhostLink composition over recorded edges, and intentions with triggers.
 //! Builds with the legacy-sqlite feature keep the v3 engine.
 
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI/MCP binary entrypoint intentionally writes user-facing output to stdout/stderr"
+)]
+
 // Supplies the `__isoc23_*` and `__cxa_call_terminate` symbols that the
 // statically linked ONNX Runtime archive imports from glibc >= 2.38 and
 // libstdc++ >= GCC 13. Compiled into each binary root rather than into the
@@ -70,6 +76,7 @@ fn parse_args() -> Config {
     parse_args_from(std::env::args_os().collect(), data_dir_from_env())
 }
 
+#[allow(clippy::needless_pass_by_value, reason = "main and unit tests pass owned Vec<OsString>")]
 fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config {
     let mut data_dir = env_data_dir;
     let mut http_port: u16 = std::env::var("VESTIGE_HTTP_PORT")
@@ -77,15 +84,13 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
         .and_then(|s| s.parse().ok())
         .unwrap_or(3928);
     let mut http_enabled = std::env::var("VESTIGE_HTTP_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false);
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let dashboard_enabled = std::env::var("VESTIGE_DASHBOARD_ENABLED")
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false);
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let mut i = 1;
 
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
+    while let Some(raw_arg) = args.get(i) {
+        let arg = raw_arg.to_string_lossy();
         match arg.as_ref() {
             "--help" | "-h" => {
                 println!("Vestige MCP Server v{}", env!("CARGO_PKG_VERSION"));
@@ -148,17 +153,17 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
             }
             "--data-dir" => {
                 i += 1;
-                if i >= args.len() {
+                let Some(val) = args.get(i) else {
                     eprintln!("error: --data-dir requires a path argument");
                     eprintln!("Usage: vestige-mcp --data-dir <PATH>");
                     std::process::exit(1);
-                }
-                if args[i].as_os_str().is_empty() {
+                };
+                if val.as_os_str().is_empty() {
                     eprintln!("error: --data-dir requires a non-empty path argument");
                     eprintln!("Usage: vestige-mcp --data-dir <PATH>");
                     std::process::exit(1);
                 }
-                data_dir = Some(PathBuf::from(&args[i]));
+                data_dir = Some(PathBuf::from(val));
             }
             arg if arg.starts_with("--data-dir=") => {
                 // Safe: we just verified the prefix exists with starts_with
@@ -179,33 +184,27 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
             "--http-port" => {
                 http_enabled = true;
                 i += 1;
-                if i >= args.len() {
+                let Some(val) = args.get(i) else {
                     eprintln!("error: --http-port requires a port number");
                     eprintln!("Usage: vestige-mcp --http-port <PORT>");
                     std::process::exit(1);
-                }
-                let port = args[i].to_string_lossy();
-                http_port = match port.parse() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        eprintln!("error: invalid port number '{}'", port);
-                        std::process::exit(1);
-                    }
+                };
+                let port = val.to_string_lossy();
+                http_port = if let Ok(p) = port.parse() { p } else {
+                    eprintln!("error: invalid port number '{port}'");
+                    std::process::exit(1);
                 };
             }
             arg if arg.starts_with("--http-port=") => {
                 http_enabled = true;
                 let val = arg.strip_prefix("--http-port=").unwrap_or("");
-                http_port = match val.parse() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        eprintln!("error: invalid port number '{}'", val);
-                        std::process::exit(1);
-                    }
+                http_port = if let Ok(p) = val.parse() { p } else {
+                    eprintln!("error: invalid port number '{val}'");
+                    std::process::exit(1);
                 };
             }
             arg => {
-                eprintln!("error: unknown argument '{}'", arg);
+                eprintln!("error: unknown argument '{arg}'");
                 eprintln!("Usage: vestige-mcp [OPTIONS]");
                 eprintln!("Try 'vestige-mcp --help' for more information.");
                 std::process::exit(1);
@@ -461,9 +460,7 @@ async fn serve() {
     let (strata_dir, db_path) = match storage_path.as_deref() {
         Some(db_path) => {
             let dir = db_path
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(|| db_path.to_path_buf());
+                .parent().map_or_else(|| db_path.to_path_buf(), std::path::Path::to_path_buf);
             (dir, db_path.to_path_buf())
         }
         None => match default_strata_dir() {
@@ -561,7 +558,7 @@ async fn serve() {
     // now, not only when the consolidation cycle next runs. Best-effort.
     match storage.prune_agent_traces() {
         Ok(deleted) if deleted > 0 => {
-            info!(deleted, "Pruned expired agent trace events at startup")
+            info!(deleted, "Pruned expired agent trace events at startup");
         }
         Ok(_) => {}
         Err(e) => warn!("Startup trace retention sweep failed: {}", e),
@@ -624,7 +621,7 @@ async fn serve() {
                 let should_run = match storage_clone.get_last_consolidation() {
                     Ok(Some(last)) => {
                         let elapsed = chrono::Utc::now() - last;
-                        let stale = elapsed > chrono::Duration::hours(interval_hours as i64);
+                        let stale = elapsed > chrono::Duration::hours(i64::try_from(interval_hours).unwrap_or(i64::MAX));
                         if !stale {
                             info!(
                                 last_consolidation = %last,
@@ -690,13 +687,12 @@ async fn serve() {
                 // it produces is a reviewable PR — it never mutates a memory
                 // row — so enabling it is safe, just not silent.
                 if std::env::var("VESTIGE_DREAM_COMPILE_AUTOFIRE")
-                    .map(|v| {
+                    .is_ok_and(|v| {
                         let v = v.trim();
                         v.eq_ignore_ascii_case("1")
                             || v.eq_ignore_ascii_case("true")
                             || v.eq_ignore_ascii_case("on")
                     })
-                    .unwrap_or(false)
                 {
                     let config = vestige_core::DreamCompileConfig::default();
                     match vestige_mcp::tools::dream_compile::run_strata_dream_compile(
@@ -814,7 +810,7 @@ async fn serve() {
             Ok(token) => {
                 let bind =
                     std::env::var("VESTIGE_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
-                eprintln!("Vestige HTTP transport: http://{}:{}/mcp", bind, http_port);
+                eprintln!("Vestige HTTP transport: http://{bind}:{http_port}/mcp");
                 if let Ok(path) = protocol::auth::token_path() {
                     eprintln!("Auth token file: {}", path.display());
                 }

@@ -201,7 +201,7 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
             if trimmed.starts_with("given that ") || tr.is_question || tr.content.len() <= 8 {
                 return true;
             }
-            let q_stems_sub: std::collections::BTreeSet<String> = raw_tokens(&q_low)
+            let q_stems_sub: crate::retrieval::DetHashSet<String> = raw_tokens(&q_low)
                 .into_iter()
                 .filter(|w| crate::retrieval::is_content(w))
                 .map(|w| crate::retrieval::stem(&w))
@@ -296,15 +296,15 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
 
     let q_low = q_text.to_ascii_lowercase();
     let n_docs = (ix.turns.len() as u32).max(1);
-    let mut q_toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut q_stems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut q_toks: crate::retrieval::DetHashSet<String> = crate::retrieval::DetHashSet::default();
+    let mut q_stems: crate::retrieval::DetHashSet<String> = crate::retrieval::DetHashSet::default();
     for w in raw_tokens(&q_low) {
         if crate::retrieval::is_content(&w) {
             q_stems.insert(crate::retrieval::stem(&w));
             q_toks.insert(w);
         }
     }
-    let mut seen_t: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut seen_t: crate::retrieval::DetHashSet<u32> = crate::retrieval::DetHashSet::default();
     let mut ic_total: u64 = 0;
     let mut ic_in_query: u64 = 0;
     let mut novel_content_cnt: usize = 0;

@@ -5,6 +5,9 @@
 //! records. Full record text is packed into about 3_000 tokens. A prompt that
 //! names a recorded person does not pull in a different person's records.
 use chrono::{Datelike, Days, NaiveDate, Weekday};
+use daachorse::DoubleArrayAhoCorasick;
+use rapidhash::HashMapExt;
+use rapidhash::fast::RapidHashMap;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -24,33 +27,22 @@ const PREFILTER_CANDIDATE_CAP: usize = 160;
 /// still carry full stored `node.content`.
 const LARGE_STORE_TURN_CHAR_CAP: usize = 1_600;
 
-/// Pre-lowercased identity tag record for O(1) prompt matching without per-query allocations.
-struct PrecomputedEntityTag {
-    raw: String,
-    lower: String,
-    surface_lower: String,
-    leaf_lower: Option<String>,
-    leaf_spaced_lower: Option<String>,
-}
-
-/// Pre-lowercased `person:` tag record for O(1) prompt matching.
-struct PrecomputedPersonTag {
-    raw: String,
-    lower: String,
-    name_lower: String,
-}
-
 #[derive(Clone)]
 struct PacketSnapshot {
     nodes: Arc<Vec<KnowledgeNode>>,
     pos_by_id: Arc<HashMap<String, usize>>,
-    scores: Arc<BTreeMap<String, i128>>,
+    scores: Arc<RapidHashMap<String, i128>>,
     receipts: Arc<Vec<Value>>,
+    receipts_by_memory: Arc<RapidHashMap<String, Vec<usize>>>,
+    has_temporal_bounds: bool,
     links_by_source: Arc<HashMap<String, Vec<vestige_core::retrieval::TurnLink>>>,
-    entity_tags: Arc<Vec<PrecomputedEntityTag>>,
-    person_tags: Arc<Vec<PrecomputedPersonTag>>,
+    entity_tags: Arc<Vec<String>>,
+    person_tags: Arc<Vec<String>>,
+    entity_ac: Option<Arc<DoubleArrayAhoCorasick<u32>>>,
+    surface_entities: Arc<Vec<Vec<usize>>>,
+    surface_persons: Arc<Vec<Vec<usize>>>,
     nodes_by_entity: Arc<HashMap<String, Vec<usize>>>,
-    by_identity_tag: Arc<BTreeMap<String, Vec<usize>>>,
+    index_tag_postings: Arc<RapidHashMap<String, Vec<usize>>>,
     postings: Arc<HashMap<String, Vec<(u32, u16)>>>,
     doc_len: Arc<Vec<u32>>,
     avg_dl: f32,
@@ -148,6 +140,30 @@ fn tokenize_for_prefilter(text: &str) -> Vec<String> {
     out
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Turn::stability is f32; finite FSRS stability fits within f32"
+)]
+fn f64_to_f32(v: f64) -> f32 {
+    v as f32
+}
+
+fn u32_to_f32(v: u32) -> f32 {
+    let hi = u16::try_from(v >> 16).unwrap_or(0);
+    let lo = u16::try_from(v & 0xFFFF).unwrap_or(0);
+    f32::from(hi) * 65_536.0 + f32::from(lo)
+}
+
+fn usize_to_f32(v: usize) -> f32 {
+    u32_to_f32(u32::try_from(v).unwrap_or(u32::MAX))
+}
+
+fn u64_to_f32(v: u64) -> f32 {
+    let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
+    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+    u32_to_f32(hi) * 4_294_967_296.0 + u32_to_f32(lo)
+}
+
 fn build_retrieval_engine_subset(
     nodes: &[KnowledgeNode],
     indices: &[usize],
@@ -194,7 +210,7 @@ fn build_retrieval_engine_subset(
             role,
             content,
             links: links_by_source.get(&node.id).cloned().unwrap_or_default(),
-            stability: node.stability as f32,
+            stability: f64_to_f32(node.stability),
         });
     }
     let sessions: Vec<vestige_core::retrieval::Session> = by_day
@@ -219,31 +235,39 @@ fn select_prefilter_candidates(
     let n = snapshot.nodes.len();
     let mut bm25: HashMap<usize, f32> = HashMap::new();
     let q_terms: HashSet<String> = tokenize_for_prefilter(prompt).into_iter().collect();
-    let n_f = (n.max(1)) as f32;
+    let n_f = usize_to_f32(n.max(1));
     let avg_dl = snapshot.avg_dl.max(1.0);
     for term in &q_terms {
         let Some(post) = snapshot.postings.get(term) else {
             continue;
         };
-        let df = post.len() as f32;
+        let df = usize_to_f32(post.len());
         let idf = ((n_f - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
         for &(doc_u32, tf_u16) in post {
             let idx = doc_u32 as usize;
-            let tf = tf_u16 as f32;
-            let dl = snapshot.doc_len.get(idx).copied().unwrap_or(1) as f32;
+            let tf = f32::from(tf_u16);
+            let dl = u32_to_f32(snapshot.doc_len.get(idx).copied().unwrap_or(1));
             let score = idf * (tf * 2.2) / (tf + 1.2 * (0.25 + 0.75 * (dl / avg_dl)));
             *bm25.entry(idx).or_insert(0.0) += score;
         }
     }
 
     let mut ranked_bm25: Vec<(usize, f32)> = bm25.into_iter().collect();
-    ranked_bm25.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let bm25_cmp = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if ranked_bm25.len() > 96 {
+        ranked_bm25.select_nth_unstable_by(96, bm25_cmp);
+        if let Some(top) = ranked_bm25.get_mut(..96) {
+            top.sort_by(bm25_cmp);
+        }
+        ranked_bm25.truncate(96);
+    } else {
+        ranked_bm25.sort_by(bm25_cmp);
+    }
 
     let mut chosen: Vec<usize> = Vec::with_capacity(PREFILTER_CANDIDATE_CAP);
     let mut seen: HashSet<usize> = HashSet::with_capacity(PREFILTER_CANDIDATE_CAP * 2);
     let mut push = |idx: usize| -> bool {
-        if idx < n
-            && !is_auto_hook_prose(&snapshot.nodes[idx])
+        if snapshot.nodes.get(idx).is_some_and(|node| !is_auto_hook_prose(node))
             && chosen.len() < PREFILTER_CANDIDATE_CAP
             && seen.insert(idx)
         {
@@ -261,13 +285,22 @@ fn select_prefilter_candidates(
         }
     }
     // 2. Top exact-token BM25 matches.
-    for (idx, _) in ranked_bm25.into_iter().take(96) {
+    for (idx, _) in ranked_bm25 {
         push(idx);
     }
-    // 3. Date/avoid index-joined memories (bounded scan).
+    // 3. Date/avoid index-joined memories via O(1) tag postings (zero full-store scan).
     if !index_hits.is_empty() {
-        for (idx, node) in snapshot.nodes.iter().enumerate() {
-            if joins_index(node, index_hits, has_day_hits) && push(idx) {
+        let mut idx_candidates: Vec<usize> = Vec::new();
+        for hit in index_hits {
+            if let Some(list) = snapshot.index_tag_postings.get(hit.as_str()) {
+                idx_candidates.extend_from_slice(list);
+            }
+        }
+        idx_candidates.sort_unstable();
+        idx_candidates.dedup();
+        let _ = has_day_hits;
+        for idx in idx_candidates {
+            if push(idx) {
                 break;
             }
         }
@@ -285,14 +318,14 @@ fn select_prefilter_candidates(
 
 fn fast_bridges(
     nodes: &[KnowledgeNode],
-    by_tag: &BTreeMap<String, Vec<usize>>,
+    by_tag: &HashMap<String, Vec<usize>>,
     seed_indexes: &[usize],
     limit: usize,
 ) -> Vec<lexical::TagBridge> {
+    const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
     if limit == 0 || seed_indexes.is_empty() {
         return Vec::new();
     }
-    const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
     let is_id_tag = |tag: &str| IDENTITY_PREFIXES.iter().any(|p| tag.starts_with(p));
     let mut start: BTreeSet<&str> = BTreeSet::new();
     for &idx in seed_indexes {
@@ -337,10 +370,9 @@ fn fast_bridges(
                     if far == middle || seed_set.contains(&far) || !found_seen.insert(far) {
                         continue;
                     }
-                    if nodes[far]
-                        .tags
-                        .iter()
-                        .any(|t| start.contains(t.as_str()))
+                    if nodes
+                        .get(far)
+                        .is_some_and(|n| n.tags.iter().any(|t| start.contains(t.as_str())))
                     {
                         continue;
                     }
@@ -362,6 +394,9 @@ fn fast_bridges(
     found
 }
 
+type EntitySurface = (String, String, String, Option<String>, Option<String>);
+const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
+
 fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot, String> {
     let stamp = crate::circuit_index::fast_store_stamp(storage);
     let key = (storage.db_path().to_path_buf(), scope.to_string());
@@ -382,6 +417,16 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         .collect();
     let receipts = Arc::new(storage.salience_receipts().map_err(|e| e.to_string())?);
     let score_map = scores_from_receipts(receipts.as_ref());
+    let mut receipts_by_memory: RapidHashMap<String, Vec<usize>> =
+        RapidHashMap::with_capacity(receipts.len());
+    for (ri, row) in receipts.iter().enumerate().rev() {
+        if let Some(id) = row["memory_id"].as_str() {
+            receipts_by_memory.entry(id.to_owned()).or_default().push(ri);
+        }
+    }
+    let has_temporal_bounds = live_nodes
+        .iter()
+        .any(|n| n.valid_from.is_some() || n.valid_until.is_some());
 
     let mut links_by_source: HashMap<String, Vec<vestige_core::retrieval::TurnLink>> =
         HashMap::new();
@@ -396,25 +441,60 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
             });
     }
 
+
     let mut pos_by_id: HashMap<String, usize> = HashMap::with_capacity(live_nodes.len());
     let mut entity_seen: HashSet<String> = HashSet::new();
-    let mut entity_tags: Vec<PrecomputedEntityTag> = Vec::new();
+    let mut entity_surfaces: Vec<EntitySurface> = Vec::new();
     let mut person_seen: HashSet<String> = HashSet::new();
-    let mut person_tags: Vec<PrecomputedPersonTag> = Vec::new();
+    let mut person_surfaces: Vec<(String, String, String)> = Vec::new();
     let mut nodes_by_entity: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut by_identity_tag: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut index_tag_postings: RapidHashMap<String, Vec<usize>> = RapidHashMap::new();
     let mut postings: HashMap<String, Vec<(u32, u16)>> = HashMap::new();
     let mut doc_len: Vec<u32> = Vec::with_capacity(live_nodes.len());
     let mut total_tokens: u64 = 0;
     let mut standing_idx: Vec<usize> = Vec::new();
-    const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
 
     for (idx, node) in live_nodes.iter().enumerate() {
         pos_by_id.insert(node.id.clone(), idx);
         if is_standing_node(node) {
             standing_idx.push(idx);
         }
+        let mut push_idx_tag = |key: &str| {
+            let list = index_tag_postings.entry(key.to_owned()).or_default();
+            if list.last().copied() != Some(idx) {
+                list.push(idx);
+            }
+        };
+        for raw in node
+            .content
+            .split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/'))
+        {
+            if raw.len() == 10
+                && let Some(date) = parse_iso_or_slash_date(raw)
+            {
+                let key = format!("day:{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+                push_idx_tag(&key);
+            }
+        }
         for tag in &node.tags {
+            if tag.starts_with("avoid:")
+                || tag.starts_with("yearly:")
+                || tag.starts_with("facts-of:")
+                || tag.starts_with("day:")
+                || tag.starts_with("date:")
+            {
+                push_idx_tag(tag);
+            }
+            if tag.starts_with("date:") || tag.starts_with("day:") {
+                for raw in tag.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/')) {
+                    if raw.len() == 10
+                        && let Some(date) = parse_iso_or_slash_date(raw)
+                    {
+                        let key = format!("day:{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+                        push_idx_tag(&key);
+                    }
+                }
+            }
             if let Some(name) = tag.strip_prefix("person:")
                 && (name.is_empty() || is_bogus_person_name(&name.to_lowercase()))
             {
@@ -422,13 +502,11 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
             }
             if IDENTITY_PREFIXES.iter().any(|p| tag.starts_with(p)) {
                 nodes_by_entity.entry(tag.clone()).or_default().push(idx);
-                by_identity_tag.entry(tag.clone()).or_default().push(idx);
                 if entity_seen.insert(tag.clone()) {
                     let lower = tag.to_lowercase();
                     let surface_lower = lower
                         .split_once(':')
-                        .map(|(_, s)| s.to_string())
-                        .unwrap_or_default();
+                        .map_or_default(|(_, s)| s.to_string());
                     let (leaf_lower, leaf_spaced_lower) = if lower.starts_with("symbol:")
                         && let Some((_, leaf)) = lower.rsplit_once(':')
                         && !leaf.is_empty()
@@ -438,24 +516,24 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                     } else {
                         (None, None)
                     };
-                    entity_tags.push(PrecomputedEntityTag {
-                        raw: tag.clone(),
+                    entity_surfaces.push((
+                        tag.clone(),
                         lower,
                         surface_lower,
                         leaf_lower,
                         leaf_spaced_lower,
-                    });
+                    ));
                 }
                 if let Some(name) = tag.strip_prefix("person:")
                     && !name.is_empty()
                     && !is_bogus_person_name(&name.to_lowercase())
                     && person_seen.insert(tag.clone())
                 {
-                    person_tags.push(PrecomputedPersonTag {
-                        raw: tag.clone(),
-                        lower: tag.to_lowercase(),
-                        name_lower: name.to_lowercase(),
-                    });
+                    person_surfaces.push((
+                        tag.clone(),
+                        tag.to_lowercase(),
+                        name.to_lowercase(),
+                    ));
                 }
             }
         }
@@ -485,15 +563,83 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         }
         doc_len.push(dl);
         total_tokens = total_tokens.saturating_add(u64::from(dl));
+        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         for (tok, count) in tf {
-            postings.entry(tok).or_default().push((idx as u32, count));
+            postings.entry(tok).or_default().push((idx_u32, count));
         }
     }
     let avg_dl = if live_nodes.is_empty() {
         1.0
     } else {
-        (total_tokens as f32 / live_nodes.len() as f32).max(1.0)
+        (u64_to_f32(total_tokens) / usize_to_f32(live_nodes.len())).max(1.0)
     };
+
+    let (entity_ac, surface_entities, surface_persons) = {
+        fn register_pat<'a>(
+            pat: &'a str,
+            ent_idx: Option<usize>,
+            per_idx: Option<usize>,
+            pat_to_id: &mut RapidHashMap<&'a str, u32>,
+            patterns: &mut Vec<(&'a str, u32)>,
+            se: &mut Vec<Vec<usize>>,
+            sp: &mut Vec<Vec<usize>>,
+        ) {
+            if pat.is_empty() {
+                return;
+            }
+            let pid = if let Some(&id) = pat_to_id.get(pat) {
+                id
+            } else {
+                let id = u32::try_from(patterns.len()).unwrap_or(u32::MAX);
+                pat_to_id.insert(pat, id);
+                patterns.push((pat, id));
+                se.push(Vec::new());
+                sp.push(Vec::new());
+                id
+            };
+            let pid_usize = pid as usize;
+            if let Some(ei) = ent_idx
+                && let Some(slot) = se.get_mut(pid_usize)
+            {
+                slot.push(ei);
+            }
+            if let Some(pi) = per_idx
+                && let Some(slot) = sp.get_mut(pid_usize)
+            {
+                slot.push(pi);
+            }
+        }
+        let mut pat_to_id: RapidHashMap<&str, u32> = RapidHashMap::new();
+        let mut patterns: Vec<(&str, u32)> = Vec::new();
+        let mut se: Vec<Vec<usize>> = Vec::new();
+        let mut sp: Vec<Vec<usize>> = Vec::new();
+        for (ei, (_, lower, surface_lower, leaf_lower, leaf_spaced_lower)) in
+            entity_surfaces.iter().enumerate()
+        {
+            register_pat(lower, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            register_pat(surface_lower, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            if let Some(ref leaf) = *leaf_lower {
+                register_pat(leaf, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            }
+            if let Some(ref spaced) = *leaf_spaced_lower {
+                register_pat(spaced, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            }
+        }
+        for (pi, (_, lower, name_lower)) in person_surfaces.iter().enumerate() {
+            register_pat(lower, None, Some(pi), &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            register_pat(name_lower, None, Some(pi), &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+        }
+        let ac = if patterns.is_empty() {
+            None
+        } else {
+            DoubleArrayAhoCorasick::with_values(patterns)
+                .ok()
+                .map(Arc::new)
+        };
+        (ac, se, sp)
+    };
+    let entity_tags: Vec<String> = entity_surfaces.into_iter().map(|(raw, ..)| raw).collect();
+    let person_tags: Vec<String> = person_surfaces.into_iter().map(|(raw, ..)| raw).collect();
 
     let full_retrieval = if live_nodes.len() <= FULL_ENGINE_NODE_CAP {
         let all_idx: Vec<usize> = (0..live_nodes.len()).collect();
@@ -512,11 +658,16 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         pos_by_id: Arc::new(pos_by_id),
         scores: Arc::new(score_map),
         receipts,
+        receipts_by_memory: Arc::new(receipts_by_memory),
+        has_temporal_bounds,
         links_by_source: Arc::new(links_by_source),
         entity_tags: Arc::new(entity_tags),
         person_tags: Arc::new(person_tags),
+        entity_ac,
+        surface_entities: Arc::new(surface_entities),
+        surface_persons: Arc::new(surface_persons),
         nodes_by_entity: Arc::new(nodes_by_entity),
-        by_identity_tag: Arc::new(by_identity_tag),
+        index_tag_postings: Arc::new(index_tag_postings),
         postings: Arc::new(postings),
         doc_len: Arc::new(doc_len),
         avg_dl,
@@ -540,8 +691,8 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
     Ok(snapshot)
 }
 
-pub(crate) fn scores_from_receipts(receipts: &[Value]) -> BTreeMap<String, i128> {
-    let mut scores = BTreeMap::new();
+pub(crate) fn scores_from_receipts(receipts: &[Value]) -> RapidHashMap<String, i128> {
+    let mut scores = RapidHashMap::with_capacity(receipts.len());
     for row in receipts {
         if let (Some(id), Some(old), Some(new)) = (
             row["memory_id"].as_str(),
@@ -554,7 +705,7 @@ pub(crate) fn scores_from_receipts(receipts: &[Value]) -> BTreeMap<String, i128>
     scores
 }
 
-pub(crate) fn scores(storage: &Storage) -> BTreeMap<String, i128> {
+pub(crate) fn scores(storage: &Storage) -> RapidHashMap<String, i128> {
     let receipts = storage.salience_receipts().unwrap_or_default();
     scores_from_receipts(&receipts)
 }
@@ -562,7 +713,7 @@ pub(crate) fn scores(storage: &Storage) -> BTreeMap<String, i128> {
 pub(crate) fn compare(
     a: &KnowledgeNode,
     b: &KnowledgeNode,
-    scores: &BTreeMap<String, i128>,
+    scores: &RapidHashMap<String, i128>,
 ) -> std::cmp::Ordering {
     scores
         .get(&b.id)
@@ -574,6 +725,7 @@ pub(crate) fn compare(
         .then_with(|| b.id.cmp(&a.id))
 }
 
+#[cfg(test)]
 fn phrase_lower(text_lower: &str, surface_lower: &str) -> bool {
     if surface_lower.is_empty() {
         return false;
@@ -780,13 +932,16 @@ pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
 
     // Do not expand relative offsets when the question is asking "how many days/weeks/months ago"
     let asks_how_long_ago = words.windows(4).any(|w| {
-        w[0] == "how"
-            && matches!(w[1], "many" | "long")
+        let [w0, w1, w2, w3] = *w else {
+            return false;
+        };
+        w0 == "how"
+            && matches!(w1, "many" | "long")
             && matches!(
-                w[2],
+                w2,
                 "day" | "days" | "week" | "weeks" | "month" | "months" | "year" | "years"
             )
-            && matches!(w[3], "ago" | "passed" | "have" | "had")
+            && matches!(w3, "ago" | "passed" | "have" | "had")
     });
     if !asks_how_long_ago {
         let anchor = explicit_dates
@@ -799,12 +954,17 @@ pub(crate) fn index_tags(prompt: &str) -> BTreeSet<String> {
             {
                 tags.insert(format!("day:{}", d.format("%Y-%m-%d")));
             }
-            if *word == "ago" && i >= 2 {
-                let unit = words[i - 1];
-                let raw_n = if i >= 4 && words[i - 3] == "couple" && words[i - 2] == "of" {
+            if *word == "ago"
+                && i >= 2
+                && let Some(&unit) = words.get(i - 1)
+            {
+                let raw_n = if i >= 4
+                    && words.get(i - 3).copied() == Some("couple")
+                    && words.get(i - 2).copied() == Some("of")
+                {
                     Some(2)
                 } else {
-                    word_number(words[i - 2])
+                    words.get(i - 2).and_then(|w| word_number(w))
                 };
                 if let Some(n) = raw_n {
                     let center_tol = if unit.starts_with("day") {
@@ -879,8 +1039,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .unwrap_or_else(|| {
             storage
                 .get_all_nodes_in_scope(scope, i32::MAX, 0)
-                .map(|v| v.len())
-                .unwrap_or(0)
+                .map_or(0, |v| v.len())
         });
         return Ok(json!({
             "memory_count": count,
@@ -901,34 +1060,58 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let is_valid_now = |n: &KnowledgeNode| {
         n.valid_from.is_none_or(|t| t <= now) && n.valid_until.is_none_or(|t| t > now)
     };
-    let count = nodes.iter().filter(|n| is_valid_now(n)).count();
+    let count = if snapshot.has_temporal_bounds {
+        nodes.iter().filter(|n| is_valid_now(n)).count()
+    } else {
+        nodes.len()
+    };
     let scores = snapshot.scores.as_ref();
     let tie = |node: &KnowledgeNode| scores.get(&node.id).copied().unwrap_or_default();
     let requested = args["limit"].as_u64().unwrap_or(8).clamp(1, 24) as usize;
     let prompt_lower = prompt.to_lowercase();
-    let named: BTreeSet<String> = snapshot
-        .person_tags
-        .iter()
-        .filter(|p| {
-            phrase_lower(&prompt_lower, &p.lower) || phrase_lower(&prompt_lower, &p.name_lower)
-        })
-        .map(|p| p.raw.clone())
-        .collect();
-    let entities: BTreeSet<String> = snapshot
-        .entity_tags
-        .iter()
-        .filter(|e| {
-            phrase_lower(&prompt_lower, &e.lower)
-                || phrase_lower(&prompt_lower, &e.surface_lower)
-                || e.leaf_lower
-                    .as_deref()
-                    .is_some_and(|leaf| phrase_lower(&prompt_lower, leaf))
-                || e.leaf_spaced_lower
-                    .as_deref()
-                    .is_some_and(|spaced| phrase_lower(&prompt_lower, spaced))
-        })
-        .map(|e| e.raw.clone())
-        .collect();
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    let mut entities: BTreeSet<String> = BTreeSet::new();
+    if let Some(ac) = snapshot.entity_ac.as_ref() {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut ent_matched = vec![false; snapshot.entity_tags.len()];
+        let mut per_matched = vec![false; snapshot.person_tags.len()];
+        for m in ac.find_overlapping_iter(&prompt_lower) {
+            let before_ok = prompt_lower[..m.start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !word(c));
+            let after_ok = prompt_lower[m.end()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !word(c));
+            if !(before_ok && after_ok) {
+                continue;
+            }
+            let pid = m.value() as usize;
+            if let Some(ei_list) = snapshot.surface_entities.get(pid) {
+                for &ei in ei_list {
+                    if let Some(seen_ent) = ent_matched.get_mut(ei)
+                        && !*seen_ent
+                        && let Some(tag) = snapshot.entity_tags.get(ei)
+                    {
+                        *seen_ent = true;
+                        entities.insert(tag.clone());
+                    }
+                }
+            }
+            if let Some(pi_list) = snapshot.surface_persons.get(pid) {
+                for &pi in pi_list {
+                    if let Some(seen_per) = per_matched.get_mut(pi)
+                        && !*seen_per
+                        && let Some(tag) = snapshot.person_tags.get(pi)
+                    {
+                        *seen_per = true;
+                        named.insert(tag.clone());
+                    }
+                }
+            }
+        }
+    }
 
     let mut index_hits = index_tags(prompt);
     index_hits.extend(
@@ -981,7 +1164,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             .enumerate()
             .filter_map(|(rank, item)| {
                 let &idx = pos_by_id.get(item.id.as_str())?;
-                let node = &nodes[idx];
+                let node = nodes.get(idx)?;
                 if !is_valid_now(node) {
                     return None;
                 }
@@ -1042,10 +1225,12 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .iter()
         .filter_map(|item| pos_by_id.get(item.id.as_str()).copied())
         .filter(|&idx| {
-            is_valid_now(&nodes[idx])
-                && !is_auto_hook_prose(&nodes[idx])
-                && (entities.iter().any(|e| nodes[idx].tags.contains(e))
-                    || node_has_lexical_overlap(&nodes[idx]))
+            nodes.get(idx).is_some_and(|node| {
+                is_valid_now(node)
+                    && !is_auto_hook_prose(node)
+                    && (entities.iter().any(|e| node.tags.contains(e))
+                        || node_has_lexical_overlap(node))
+            })
         })
         .collect();
     let mut hits: Vec<lexical::LexicalHit> = Vec::new();
@@ -1055,8 +1240,13 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .map(|(_, s)| *s)
         .fold(0.0_f64, f64::max)
         .max(1.0);
+    let q_stem4: HashSet<[u8; 4]> = q_content_terms
+        .iter()
+        .filter(|q| q.len() >= 4 && q.is_char_boundary(4))
+        .filter_map(|q| q.as_bytes().get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()))
+        .collect();
     let node_has_stem_overlap = |node: &KnowledgeNode| -> bool {
-        if q_content_terms.is_empty() {
+        if q_stem4.is_empty() {
             return false;
         }
         tokenize_for_prefilter(&node.content)
@@ -1064,20 +1254,22 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             .chain(node.tags.iter().flat_map(|tg| tokenize_for_prefilter(tg)))
             .any(|w| {
                 w.len() >= 4
-                    && q_content_terms.iter().any(|q| {
-                        q.len() >= 4 && {
-                            let p = w.floor_char_boundary(4).min(q.floor_char_boundary(4));
-                            p >= 4 && w[..p] == q[..p]
-                        }
-                    })
+                    && w.is_char_boundary(4)
+                    && w.as_bytes()
+                        .get(..4)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .is_some_and(|pref| q_stem4.contains(&pref))
             })
     };
     for (rk, (id, raw_score)) in ranked_turns.iter().enumerate() {
         let Some(&index) = pos_by_id.get(id.as_str()) else {
             continue;
         };
-        if !is_valid_now(&nodes[index])
-            || is_auto_hook_prose(&nodes[index])
+        let Some(node) = nodes.get(index) else {
+            continue;
+        };
+        if !is_valid_now(node)
+            || is_auto_hook_prose(node)
             || !seen_idx.insert(index)
         {
             continue;
@@ -1085,15 +1277,19 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let is_standing = standing_rule_indexes.contains(&index);
         // Synthesize monotonic rank-preserving score so Stages 8-12 seating & enforce_slot0_lock survive sorting.
         let mono_score = if *raw_score > 0.0 {
-            top_raw / (1.0 + 0.05 * rk as f64)
+            top_raw / (1.0 + 0.05 * f64::from(u32::try_from(rk).unwrap_or(u32::MAX)))
         } else {
             0.0
         };
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
+        )]
         let score_micro = (mono_score * 1_000_000.0).round() as i64;
         let has_overlap = !has_topic_terms
             || !entities.is_empty()
-            || node_has_lexical_overlap(&nodes[index])
-            || node_has_stem_overlap(&nodes[index]);
+            || node_has_lexical_overlap(node)
+            || node_has_stem_overlap(node);
         if (score_micro > 0 && has_overlap) || is_standing {
             hits.push(lexical::LexicalHit {
                 index,
@@ -1105,13 +1301,20 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(&index) = pos_by_id.get(item.id.as_str()) else {
             continue;
         };
-        if !is_valid_now(&nodes[index])
-            || is_auto_hook_prose(&nodes[index])
+        let Some(node) = nodes.get(index) else {
+            continue;
+        };
+        if !is_valid_now(node)
+            || is_auto_hook_prose(node)
             || !seen_idx.insert(index)
         {
             continue;
         }
         if standing_rule_indexes.contains(&index) {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "score_micro is a bounded non-negative micro-score scaled by 1e6"
+            )]
             let score_micro = (f64::from(item.score) * 1_000_000.0).round() as i64;
             hits.push(lexical::LexicalHit {
                 index,
@@ -1120,20 +1323,26 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         }
     }
     hits.sort_by(|a, b| {
+        let node_b = nodes.get(b.index);
+        let node_a = nodes.get(a.index);
         b.score_micro
             .cmp(&a.score_micro)
-            .then_with(|| tie(&nodes[b.index]).cmp(&tie(&nodes[a.index])))
-            .then_with(|| nodes[b.index].id.cmp(&nodes[a.index].id))
+            .then_with(|| node_b.map_or(0, tie).cmp(&node_a.map_or(0, tie)))
+            .then_with(|| {
+                node_b
+                    .map(|n| n.id.as_str())
+                    .cmp(&node_a.map(|n| n.id.as_str()))
+            })
     });
     let score_map: HashMap<&str, i64> = hits
         .iter()
-        .map(|h| (nodes[h.index].id.as_str(), h.score_micro))
+        .filter_map(|h| nodes.get(h.index).map(|n| (n.id.as_str(), h.score_micro)))
         .collect();
     let score_of = |id: &str| score_map.get(id).copied().unwrap_or(0);
     let mut indexes: Vec<usize> = hits
         .iter()
         .map(|hit| hit.index)
-        .filter(|index| lexical::allows_person(&nodes[*index], &named))
+        .filter(|index| nodes.get(*index).is_some_and(|n| lexical::allows_person(n, &named)))
         .collect();
     let mut seen_out: HashSet<usize> = indexes.iter().copied().collect();
     // Exact entity matches via O(1) `nodes_by_entity` map.
@@ -1141,9 +1350,10 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         if let Some(idxs) = snapshot.nodes_by_entity.get(tag) {
             for &index in idxs {
                 if seen_out.insert(index)
-                    && is_valid_now(&nodes[index])
-                    && !is_auto_hook_prose(&nodes[index])
-                    && lexical::allows_person(&nodes[index], &named)
+                    && let Some(node) = nodes.get(index)
+                    && is_valid_now(node)
+                    && !is_auto_hook_prose(node)
+                    && lexical::allows_person(node, &named)
                 {
                     indexes.push(index);
                 }
@@ -1159,7 +1369,22 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         .cloned()
         .collect();
     if !index_hits.is_empty() {
-        for (index, node) in nodes.iter().enumerate() {
+        let mut idx_candidates: Vec<usize> = Vec::new();
+        for hit in &index_hits {
+            if let Some(list) = snapshot.index_tag_postings.get(hit.as_str()) {
+                for &index in list {
+                    if !seen_out.contains(&index) {
+                        idx_candidates.push(index);
+                    }
+                }
+            }
+        }
+        idx_candidates.sort_unstable();
+        idx_candidates.dedup();
+        for index in idx_candidates {
+            let Some(node) = nodes.get(index) else {
+                continue;
+            };
             if !seen_out.contains(&index)
                 && is_valid_now(node)
                 && !is_auto_hook_prose(node)
@@ -1179,22 +1404,28 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     }
     let top_score = hits.iter().map(|hit| hit.score_micro).max().unwrap_or(0);
     let on_target = |index: &usize| {
-        let node = &nodes[*index];
+        let Some(node) = nodes.get(*index) else {
+            return false;
+        };
         (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
             || node.tags.iter().any(|tag| entities.contains(tag))
             || (top_score > 0 && score_of(&node.id) * 2 >= top_score)
     };
-    let raised = |index: &usize| tie(&nodes[*index]) > 0 && on_target(index);
-    let lowered = |index: &usize| tie(&nodes[*index]) < 0;
+    let raised = |index: &usize| nodes.get(*index).is_some_and(|n| tie(n) > 0) && on_target(index);
+    let lowered = |index: &usize| nodes.get(*index).is_some_and(|n| tie(n) < 0);
     let guarded = |index: &usize| {
-        nodes[*index].tags.iter().any(|tag| {
-            ["allergy:", "health:", "condition:", "medication:", "avoid:"]
-                .iter()
-                .any(|prefix| tag.starts_with(prefix))
+        nodes.get(*index).is_some_and(|n| {
+            n.tags.iter().any(|tag| {
+                ["allergy:", "health:", "condition:", "medication:", "avoid:"]
+                    .iter()
+                    .any(|prefix| tag.starts_with(prefix))
+            })
         })
     };
     let exact_entity_or_guarded = |index: &usize| -> bool {
-        let node = &nodes[*index];
+        let Some(node) = nodes.get(*index) else {
+            return false;
+        };
         guarded(index)
             || (!non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false))
             || node.tags.iter().any(|tag| entities.contains(tag))
@@ -1229,29 +1460,43 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         if ws_tokens.is_empty() {
             return false;
         }
-        let node = &nodes[*index];
+        let Some(node) = nodes.get(*index) else {
+            return false;
+        };
         node.tags.iter().any(|t| {
             let tl = t.to_ascii_lowercase();
             ws_tokens.iter().any(|w| tl.contains(w))
         })
     };
-    // Relevance-first ranking: guarded safety facts & exact entity matches first,
-    // non-superseded ahead of RSB-lowered, RSB-raised on-target hits next, then
-    // monotonic Stage 8-12 retrieval score (`score_of`) & workspace tie-breakers.
-    indexes.sort_by(|a, b| {
-        guarded(b)
-            .cmp(&guarded(a))
-            .then_with(|| exact_entity_or_guarded(b).cmp(&exact_entity_or_guarded(a)))
-            .then_with(|| lowered(a).cmp(&lowered(b)))
-            .then_with(|| raised(b).cmp(&raised(a)))
-            .then_with(|| (score_of(&nodes[*b].id) > 0).cmp(&(score_of(&nodes[*a].id) > 0)))
-            .then_with(|| score_of(&nodes[*b].id).cmp(&score_of(&nodes[*a].id)))
-            .then_with(|| workspace_match(b).cmp(&workspace_match(a)))
-            .then_with(|| compare(&nodes[*a], &nodes[*b], scores))
-    });
-    let packed_hits: Vec<lexical::LexicalHit> = indexes
+    // Relevance-first ranking: precompute sort predicates once per candidate (zero
+    // comparator string scans/allocations across O(K log K) comparisons).
+    let mut keyed: Vec<_> = indexes
         .into_iter()
-        .map(|index| lexical::LexicalHit {
+        .map(|idx| {
+            let id_str = nodes.get(idx).map_or("", |n| n.id.as_str());
+            let k = (
+                guarded(&idx),
+                exact_entity_or_guarded(&idx),
+                !lowered(&idx),
+                raised(&idx),
+                score_of(id_str) > 0,
+                score_of(id_str),
+                workspace_match(&idx),
+            );
+            (k, idx)
+        })
+        .collect();
+    keyed.sort_by(|(ka, ia), (kb, ib)| {
+        kb.cmp(ka).then_with(|| match (nodes.get(*ia), nodes.get(*ib)) {
+            (Some(a), Some(b)) => compare(a, b, scores),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+    });
+    let packed_hits: Vec<lexical::LexicalHit> = keyed
+        .into_iter()
+        .map(|(_, index)| lexical::LexicalHit {
             index,
             score_micro: 1,
         })
@@ -1265,42 +1510,49 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         "stara_total_recall_v2"
     };
     let ranking = vestige_core::retrieval::ENGINE;
-    let ids: BTreeSet<&str> = selected.iter().map(|n| n.id.as_str()).collect();
     let seed_indexes: Vec<usize> = selected
         .iter()
         .filter_map(|node| pos_by_id.get(&node.id).copied())
         .collect();
-    let bridge_rows = fast_bridges(nodes, snapshot.by_identity_tag.as_ref(), &seed_indexes, 4);
+    let bridge_rows = fast_bridges(nodes, snapshot.nodes_by_entity.as_ref(), &seed_indexes, 4);
     let bridges: Vec<Value> = bridge_rows
         .iter()
-        .map(|bridge| {
-            let node = &nodes[bridge.index];
-            json!({
-                "id": node.id,
-                "content": node.content,
-                "tags": node.tags,
-                "path": bridge.path,
+        .filter_map(|bridge| {
+            nodes.get(bridge.index).map(|node| {
+                json!({
+                    "id": node.id,
+                    "content": node.content,
+                    "tags": node.tags,
+                    "path": bridge.path,
+                })
             })
         })
         .collect();
-    let receipts: Vec<Value> = snapshot
-        .receipts
-        .iter()
-        .rev()
-        .filter(|r| r["memory_id"].as_str().is_some_and(|id| ids.contains(id)))
-        .take(8)
-        .map(|receipt| {
-            json!({
-                "receipt_id": receipt["receipt_id"],
-                "memory_id": receipt["memory_id"],
-                "trigger_id": receipt["trigger_id"],
-                "reason": receipt["reason"],
-                "direction": raise_direction(receipt),
-                "old_score": receipt["old_score"],
-                "new_score": receipt["new_score"],
-                "old_stability_q": receipt["old_stability_q"],
-                "new_stability_q": receipt["new_stability_q"],
-                "timestamp_ms": receipt["timestamp_ms"],
+    let mut top_receipt_idx: Vec<usize> = Vec::with_capacity(selected.len().saturating_mul(2));
+    for node in &selected {
+        if let Some(list) = snapshot.receipts_by_memory.get(&node.id) {
+            top_receipt_idx.extend(list.iter().copied().take(8));
+        }
+    }
+    top_receipt_idx.sort_unstable_by(|a, b| b.cmp(a));
+    top_receipt_idx.dedup();
+    top_receipt_idx.truncate(8);
+    let receipts: Vec<Value> = top_receipt_idx
+        .into_iter()
+        .filter_map(|ri| {
+            snapshot.receipts.get(ri).map(|receipt| {
+                json!({
+                    "receipt_id": receipt["receipt_id"],
+                    "memory_id": receipt["memory_id"],
+                    "trigger_id": receipt["trigger_id"],
+                    "reason": receipt["reason"],
+                    "direction": raise_direction(receipt),
+                    "old_score": receipt["old_score"],
+                    "new_score": receipt["new_score"],
+                    "old_stability_q": receipt["old_stability_q"],
+                    "new_stability_q": receipt["new_stability_q"],
+                    "timestamp_ms": receipt["timestamp_ms"],
+                })
             })
         })
         .collect();

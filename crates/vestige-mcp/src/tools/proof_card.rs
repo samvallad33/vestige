@@ -113,7 +113,7 @@ pub fn collect_proof_card(data_dir: &Path, repo: Option<&Path>, since: &str) -> 
         .map_or(0, |a| a.len() as u64);
 
     let (strata_segments, strata_bytes) = dir_stats(&data_dir.join("log"));
-    let proof_notes_commits = repo.map(count_git_proof_notes).unwrap_or(0);
+    let proof_notes_commits = repo.map_or(0, count_git_proof_notes);
 
     let active_lease = lease::load_lease(data_dir).filter(|l| l.active);
     let (lease_active, lease_halted, lease_guards_count) = match active_lease {
@@ -168,11 +168,22 @@ fn ascii_bar(pct: u64, width: usize) -> String {
     s
 }
 
+fn format_scaled_tenths(bytes: u64, unit_size: u64, suffix: &str) -> String {
+    let whole = bytes / unit_size;
+    let rem = bytes % unit_size;
+    let tenths = (rem.saturating_mul(10) + unit_size / 2) / unit_size;
+    if tenths >= 10 {
+        format!("{}.0 {suffix}", whole.saturating_add(1))
+    } else {
+        format!("{whole}.{tenths} {suffix}")
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        format_scaled_tenths(bytes, 1024 * 1024, "MB")
     } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+        format_scaled_tenths(bytes, 1024, "KB")
     } else {
         format!("{bytes} B")
     }

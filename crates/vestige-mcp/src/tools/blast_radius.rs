@@ -90,19 +90,20 @@ fn default_true() -> bool {
 
 const RETIRE_NOTICE: &str = "Retire suppresses through the review-gated path (Memory PRs, not deletions): held ids stay live until their PR is approved with `forget`, kept with `promote`, or held suppressed with `quarantine`. Fast mode executes directly, matching `suppress`.";
 
+#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: Args = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
     match args.action {
-        Action::Report => report(storage, args).await,
-        Action::Retire => retire(storage, args).await,
+        Action::Report => report(storage, &args),
+        Action::Retire => retire(storage, &args),
     }
 }
 
-async fn report(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
+fn report(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
     let trimmed_root = args
         .root_id
         .as_deref()
@@ -119,7 +120,7 @@ async fn report(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
         (None, Some(sha)) => {
             let id = storage
                 .resolve_commit_sha_root(sha)
-                .map_err(|e| format!("commit_sha resolution failed: {}", e))?
+                .map_err(|e| format!("commit_sha resolution failed: {e}"))?
                 .ok_or_else(|| {
                     format!("no record has a 'commit <sha>' line starting with '{sha}'")
                 })?;
@@ -132,7 +133,7 @@ async fn report(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
 
     let blast = storage
         .blast_radius(&root_id, args.open_only)
-        .map_err(|e| format!("blast radius failed: {}", e))?;
+        .map_err(|e| format!("blast radius failed: {e}"))?;
 
     let commit_sha = storage
         .get_node(&root_id)
@@ -160,7 +161,7 @@ async fn report(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
     }))
 }
 
-async fn retire(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
+fn retire(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
     let ids = args.ids.clone().ok_or_else(|| {
         "action='retire' requires 'ids' (memory ids, e.g. from a prior blast report)".to_string()
     })?;
@@ -177,7 +178,7 @@ async fn retire(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
 
     for id in &ids {
         if uuid::Uuid::parse_str(id.trim()).is_err() {
-            return Err(format!("Invalid memory ID format: {}", id));
+            return Err(format!("Invalid memory ID format: {id}"));
         }
     }
 
@@ -198,7 +199,6 @@ async fn retire(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
     for id in ids
         .iter()
         .map(|id| id.trim().to_string())
-        .collect::<Vec<_>>()
     {
         let gate_args = Some(json!({"id": id, "reason": reason}));
         match crate::trace_recorder::gate_pending_memory_mutation(
@@ -206,8 +206,10 @@ async fn retire(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
         ) {
             Ok(None) => to_execute.push(id),
             Ok(Some(held)) => {
-                let pr_id = held["memoryPrsOpened"][0]["id"]
-                    .as_str()
+                let pr_id = held.get("memoryPrsOpened")
+                    .and_then(|v| v.get(0))
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str)
                     .map(str::to_string);
                 held_ids.push(id.clone());
                 results.push(json!({
@@ -215,7 +217,7 @@ async fn retire(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
                     "outcome": "pending_review",
                     "requiresReview": true,
                     "memoryPr": pr_id,
-                    "message": held["message"],
+                    "message": held.get("message").cloned().unwrap_or(Value::Null),
                 }));
             }
             Err(error) => {
@@ -267,7 +269,7 @@ async fn retire(storage: &Arc<Storage>, args: Args) -> Result<Value, String> {
         "tool": "blast_radius",
         "action": "retire",
         "reason": reason,
-        "reviewMode": format!("{:?}", mode).to_lowercase(),
+        "reviewMode": format!("{mode:?}").to_lowercase(),
         "executed": executed_count,
         "heldForReview": held_ids.len(),
         "results": results,

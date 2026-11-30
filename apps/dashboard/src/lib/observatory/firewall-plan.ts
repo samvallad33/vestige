@@ -50,6 +50,7 @@ export const FIREWALL_VERDICT_END = 620;
 export const LOOP_FRAMES = 720;
 /** Tags that mark a memory as suspicious (case-insensitive). */
 export const INTRUDER_TAGS: readonly string[] = ['failure', 'guardrail', 'confusion'];
+const INTRUDER_TAG_SET: ReadonlySet<string> = new Set(INTRUDER_TAGS);
 
 const TAU = Math.PI * 2;
 
@@ -107,7 +108,7 @@ export function pickIntruderIndex(graph: ObservatoryGraph): number {
 		degree[e.targetIndex]++;
 	}
 	const isTagged = (i: number): boolean =>
-		graph.nodes[i].tags.some((t) => INTRUDER_TAGS.includes(t.toLowerCase()));
+		graph.nodes[i].tags.some((t) => INTRUDER_TAG_SET.has(t.toLowerCase()));
 
 	const tiers: Array<(i: number) => boolean> = [
 		(i) => i !== graph.centerIndex && !graph.nodes[i].suppressed && isTagged(i),

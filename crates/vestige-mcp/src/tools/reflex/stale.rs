@@ -109,7 +109,7 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
                 }
             }
         }
-        ("smart_ingest", _) | ("remember", _) => {
+        ("smart_ingest" | "remember", _) => {
             let mut links: Vec<Value> = result
                 .get("links")
                 .and_then(Value::as_array)
@@ -192,8 +192,8 @@ pub fn record(conn: &ConnectionState, storage: &Arc<Storage>, tool: &str, result
     for mut r in found {
         g.p.retire_seq += 1;
         r.seq = g.p.retire_seq;
-        r.ts = ts.clone();
-        r.session = session.clone();
+        r.ts.clone_from(&ts);
+        r.session.clone_from(&session);
         let ripple = crate::cognitive_kernel::compute_correction_ripple(&r.old, &manifests);
         if !ripple.is_empty() {
             tracing::debug!(
@@ -224,6 +224,8 @@ pub(super) fn lines(
     agent: &str,
     ctx: &Context,
 ) -> Vec<(String, String)> {
+    use std::fmt::Write as _;
+
     retired
         .iter()
         .filter(|r| {
@@ -240,14 +242,14 @@ pub(super) fn lines(
                 r.old
             );
             if let Some(new) = &r.new {
-                line.push_str(&format!(" is now {new}"));
+                let _ = write!(line, " is now {new}");
             }
             if let Some(rc) = &r.receipt {
-                line.push_str(&format!(" (receipt {rc})"));
+                let _ = write!(line, " (receipt {rc})");
             }
             line.push('.');
             if !r.first.is_empty() {
-                line.push_str(&format!(" It now reads: {}", r.first));
+                let _ = write!(line, " It now reads: {}", r.first);
             }
             if r.new.is_some() {
                 line.push_str(" Read the new one before acting on the old.");

@@ -164,7 +164,7 @@ pub async fn execute(
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: MemoryArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -181,7 +181,7 @@ pub async fn execute(
             .iter()
             .map(|id| resolve_read_id(storage, id))
             .collect::<Result<Vec<_>, _>>()?;
-        return execute_get_batch(storage, &ids).await;
+        return Ok(execute_get_batch(storage, &ids));
     }
 
     // All other actions require 'id'
@@ -196,7 +196,7 @@ pub async fn execute(
     }
 
     match args.action.as_str() {
-        "get" => execute_get(storage, &id).await,
+        "get" => execute_get(storage, &id),
         "delete" => {
             execute_purge(
                 storage,
@@ -219,14 +219,10 @@ pub async fn execute(
             )
             .await
         }
-        "state" => execute_state(storage, &id).await,
-        "promote" => {
-            execute_promote(storage, cognitive, &id, args.reason, args.role.as_deref()).await
-        }
-        "demote" => {
-            execute_demote(storage, cognitive, &id, args.reason, args.role.as_deref()).await
-        }
-        "edit" => execute_edit(storage, &id, args.content).await,
+        "state" => execute_state(storage, &id),
+        "promote" => execute_promote(storage, cognitive, &id, args.reason.as_deref(), args.role.as_deref()),
+        "demote" => execute_demote(storage, cognitive, &id, args.reason.as_deref(), args.role.as_deref()),
+        "edit" => execute_edit(storage, &id, args.content),
         _ => Err(format!(
             "Invalid action '{}'. Must be one of: get, get_batch, delete, purge, state, promote, demote, edit",
             args.action
@@ -235,7 +231,7 @@ pub async fn execute(
 }
 
 /// Get full memory node with all metadata
-async fn execute_get(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
+fn execute_get(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
     let node = storage.get_node(id).map_err(|e| e.to_string())?;
 
     match node {
@@ -275,7 +271,7 @@ async fn execute_get(storage: &Arc<Storage>, id: &str) -> Result<Value, String> 
 }
 
 /// Get multiple full memory nodes by ID (batch retrieval for expandable IDs)
-async fn execute_get_batch(storage: &Arc<Storage>, ids: &[String]) -> Result<Value, String> {
+fn execute_get_batch(storage: &Arc<Storage>, ids: &[String]) -> Value {
     let mut results = Vec::with_capacity(ids.len());
     let mut found_count = 0;
 
@@ -310,19 +306,17 @@ async fn execute_get_batch(storage: &Arc<Storage>, ids: &[String]) -> Result<Val
         }
     }
 
-    Ok(serde_json::json!({
+    serde_json::json!({
         "action": "get_batch",
         "requested": ids.len(),
         "found": found_count,
         "results": results,
-    }))
+    })
 }
 
 fn absent_message(storage: &Arc<Storage>, id: &str) -> &'static str {
     if storage
-        .superseded_node_ids()
-        .ok()
-        .is_some_and(|ids| ids.contains(id))
+        .superseded_node_ids().is_ok_and(|ids| ids.contains(id))
     {
         "retired, can't be retrieved"
     } else {
@@ -372,11 +366,11 @@ async fn execute_purge(
 }
 
 /// Get accessibility state of a memory (Active/Dormant/Silent/Unavailable)
-async fn execute_state(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
+fn execute_state(storage: &Arc<Storage>, id: &str) -> Result<Value, String> {
     // Get the memory
     let memory = storage
         .get_node(id)
-        .map_err(|e| format!("Error: {}", e))?
+        .map_err(|e| format!("Error: {e}"))?
         .ok_or_else(|| absent_message(storage, id))?;
 
     // Calculate accessibility score
@@ -443,17 +437,17 @@ fn strata_receipt_id(storage: &Arc<Storage>, id: &str) -> Result<String, String>
 }
 
 /// Promote a memory (thumbs up) — increases retrieval strength with cognitive feedback pipeline
-async fn execute_promote(
+fn execute_promote(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     id: &str,
-    reason: Option<String>,
+    reason: Option<&str>,
     claimed_role: Option<&str>,
 ) -> Result<Value, String> {
     let before = storage
         .get_node(id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Node not found: {}", id))?;
+        .ok_or_else(|| format!("Node not found: {id}"))?;
 
     // #252 Phase A: with a bound process actor, the promote is an
     // actor-attributed endorsement — mutation, evidence, and receipt commit
@@ -528,34 +522,54 @@ async fn execute_promote(
             Some(outcome) => outcome.receipt.receipt_id.clone(),
             None => strata_receipt_id(storage, id)?,
         };
-        result["receiptId"] = serde_json::json!(receipt_id);
-        result["changes"]["reps"] = serde_json::json!({"before": before.reps, "after": node.reps});
-        result["changes"]["lapses"] =
-            serde_json::json!({"before": before.lapses, "after": node.lapses});
-        result["changes"]["difficulty"] = serde_json::json!({
-            "before": before.difficulty,
-            "after": node.difficulty
-        });
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("receiptId".to_string(), serde_json::json!(receipt_id));
+            if let Some(changes) = obj.get_mut("changes").and_then(Value::as_object_mut) {
+                changes.insert(
+                    "reps".to_string(),
+                    serde_json::json!({"before": before.reps, "after": node.reps}),
+                );
+                changes.insert(
+                    "lapses".to_string(),
+                    serde_json::json!({"before": before.lapses, "after": node.lapses}),
+                );
+                changes.insert(
+                    "difficulty".to_string(),
+                    serde_json::json!({
+                        "before": before.difficulty,
+                        "after": node.difficulty
+                    }),
+                );
+            }
+        }
     }
-    if let Some(outcome) = &endorsement {
-        result["actor"] = crate::actor_surface::actor_block(&outcome.endorsement);
-        result["endorsement"] = crate::actor_surface::endorsement_block(outcome);
+    if let Some(outcome) = &endorsement
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "actor".to_string(),
+            crate::actor_surface::actor_block(&outcome.endorsement),
+        );
+        obj.insert(
+            "endorsement".to_string(),
+            crate::actor_surface::endorsement_block(outcome),
+        );
     }
     Ok(result)
 }
 
 /// Demote a memory (thumbs down) — decreases retrieval strength with cognitive feedback pipeline
-async fn execute_demote(
+fn execute_demote(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     id: &str,
-    reason: Option<String>,
+    reason: Option<&str>,
     claimed_role: Option<&str>,
 ) -> Result<Value, String> {
     let before = storage
         .get_node(id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Node not found: {}", id))?;
+        .ok_or_else(|| format!("Node not found: {id}"))?;
 
     // #252 Phase A: negative feedback carries actor identity too (same
     // transactional and idempotence contract as promote).
@@ -636,24 +650,44 @@ async fn execute_demote(
             Some(outcome) => outcome.receipt.receipt_id.clone(),
             None => strata_receipt_id(storage, id)?,
         };
-        result["receiptId"] = serde_json::json!(receipt_id);
-        result["changes"]["reps"] = serde_json::json!({"before": before.reps, "after": node.reps});
-        result["changes"]["lapses"] =
-            serde_json::json!({"before": before.lapses, "after": node.lapses});
-        result["changes"]["difficulty"] = serde_json::json!({
-            "before": before.difficulty,
-            "after": node.difficulty
-        });
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("receiptId".to_string(), serde_json::json!(receipt_id));
+            if let Some(changes) = obj.get_mut("changes").and_then(Value::as_object_mut) {
+                changes.insert(
+                    "reps".to_string(),
+                    serde_json::json!({"before": before.reps, "after": node.reps}),
+                );
+                changes.insert(
+                    "lapses".to_string(),
+                    serde_json::json!({"before": before.lapses, "after": node.lapses}),
+                );
+                changes.insert(
+                    "difficulty".to_string(),
+                    serde_json::json!({
+                        "before": before.difficulty,
+                        "after": node.difficulty
+                    }),
+                );
+            }
+        }
     }
-    if let Some(outcome) = &endorsement {
-        result["actor"] = crate::actor_surface::actor_block(&outcome.endorsement);
-        result["endorsement"] = crate::actor_surface::endorsement_block(outcome);
+    if let Some(outcome) = &endorsement
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "actor".to_string(),
+            crate::actor_surface::actor_block(&outcome.endorsement),
+        );
+        obj.insert(
+            "endorsement".to_string(),
+            crate::actor_surface::endorsement_block(outcome),
+        );
     }
     Ok(result)
 }
 
 /// Edit content. Strata admits a new event; the SQLite path updates the row.
-async fn execute_edit(
+fn execute_edit(
     storage: &Arc<Storage>,
     id: &str,
     content: Option<String>,
@@ -668,7 +702,7 @@ async fn execute_edit(
     let old_node = storage
         .get_node(id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Memory not found: {}", id))?;
+        .ok_or_else(|| format!("Memory not found: {id}"))?;
 
     storage
         .update_node_content(id, &new_content)
@@ -677,15 +711,15 @@ async fn execute_edit(
     // Truncate previews for response (char-safe to avoid UTF-8 panics)
     let old_preview = if old_node.content.chars().count() > 200 {
         let truncated: String = old_node.content.chars().take(197).collect();
-        format!("{}...", truncated)
+        format!("{truncated}...")
     } else {
-        old_node.content.clone()
+        old_node.content
     };
     let new_preview = if new_content.chars().count() > 200 {
         let truncated: String = new_content.chars().take(197).collect();
-        format!("{}...", truncated)
+        format!("{truncated}...")
     } else {
-        new_content.clone()
+        new_content
     };
 
     let strata = crate::strata_memory::is_strata_backend(storage.as_ref());
@@ -725,9 +759,12 @@ async fn execute_edit(
         }
     });
     if strata {
-        result["supersedes"] = serde_json::json!(id);
-        result["rule"] = serde_json::json!("edit");
-        result["receiptId"] = serde_json::json!(strata_receipt_id(storage, &node_id)?);
+        let receipt_id = strata_receipt_id(storage, &node_id)?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("supersedes".to_string(), serde_json::json!(id));
+            obj.insert("rule".to_string(), serde_json::json!("edit"));
+            obj.insert("receiptId".to_string(), serde_json::json!(receipt_id));
+        }
     }
     Ok(result)
 }

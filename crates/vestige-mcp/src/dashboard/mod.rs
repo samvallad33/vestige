@@ -64,7 +64,7 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
     let origins: Vec<axum::http::HeaderValue> = guard
         .origins
         .iter()
-        .map(|origin| origin.parse().expect("valid origin"))
+        .filter_map(|origin| origin.parse().ok())
         .collect();
 
     let cors = CorsLayer::new()
@@ -94,7 +94,8 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
     );
     let csp = SetResponseHeaderLayer::overriding(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_str(&csp_value).expect("valid CSP header"),
+        axum::http::HeaderValue::from_str(&csp_value)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("default-src 'self'; frame-ancestors 'none';")),
     );
 
     // Additional security headers
@@ -378,24 +379,24 @@ impl AccessGuard {
             }
         }
 
+        let how = "a request that changes memory must come from the dashboard's own page or carry Authorization: Bearer <token> (VESTIGE_AUTH_TOKEN, else the auth_token file beside this process's data directory)";
         if safe || origin.is_some() {
             return Ok(());
         }
         // No Origin on a write: not the dashboard's page (a browser always
         // sends one), so a script, which needs the token.
-        const HOW: &str = "a request that changes memory must come from the dashboard's own page or carry Authorization: Bearer <token> (VESTIGE_AUTH_TOKEN, else the auth_token file beside this process's data directory)";
         if !headers.contains_key(header::AUTHORIZATION) {
             return Err(Refusal {
                 status: StatusCode::UNAUTHORIZED,
                 code: "auth_required",
-                message: HOW.to_string(),
+                message: how.to_string(),
             });
         }
         let Some(expected) = self.token() else {
             return Err(Refusal {
                 status: StatusCode::UNAUTHORIZED,
                 code: "auth_required",
-                message: format!("no token is configured: {HOW}"),
+                message: format!("no token is configured: {how}"),
             });
         };
         crate::protocol::http::validate_auth(headers, expected).map_err(|(status, why)| Refusal {
@@ -405,7 +406,7 @@ impl AccessGuard {
             } else {
                 "auth_invalid"
             },
-            message: format!("{why}: {HOW}"),
+            message: format!("{why}: {how}"),
         })
     }
 }
@@ -471,7 +472,7 @@ pub async fn start_dashboard(
     info!("Dashboard starting at http://127.0.0.1:{}", port);
 
     if open_browser {
-        let url = format!("http://127.0.0.1:{}", port);
+        let url = format!("http://127.0.0.1:{port}");
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let _ = open::that(&url);
@@ -561,10 +562,11 @@ impl DashboardOnDemand {
     /// already runs, the lease names its port, which may differ from `port`.
     pub async fn lease(&self, port: u16) -> Result<DashboardLease, String> {
         let mut running = self.running.lock().await;
-        if running.is_none() {
-            *running = Some(self.start(port, false).await?);
-        }
-        let serving = running.as_mut().expect("started above");
+        let serving = if let Some(serving) = running.as_mut() {
+            serving
+        } else {
+            running.insert(self.start(port, false).await?)
+        };
         serving.leases += 1;
         Ok(DashboardLease {
             owner: self.clone(),

@@ -179,7 +179,9 @@ pub fn pack<'a>(
         if out.len() >= max_items {
             break;
         }
-        let node = &nodes[hit.index];
+        let Some(node) = nodes.get(hit.index) else {
+            continue;
+        };
         let cost = node
             .content
             .len()

@@ -124,7 +124,15 @@ fn push_json_string(out: &mut String, value: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                const HEX: [u8; 16] = *b"0123456789abcdef";
+                let cp = c as u32;
+                out.push_str("\\u00");
+                out.push(char::from(
+                    HEX.get((cp >> 4) as usize & 0x0f).copied().unwrap_or(b'0'),
+                ));
+                out.push(char::from(
+                    HEX.get((cp & 0x0f) as usize).copied().unwrap_or(b'0'),
+                ));
             }
             c => out.push(c),
         }
@@ -137,8 +145,12 @@ fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+        out.push(char::from(
+            HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+        ));
+        out.push(char::from(
+            HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+        ));
     }
     out
 }

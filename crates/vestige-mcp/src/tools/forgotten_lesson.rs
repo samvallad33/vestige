@@ -62,9 +62,9 @@ pub struct ForgottenLesson {
 /// anchor with the failure's anchor set and (b) was below the retrievability
 /// threshold at `failure_at`? Exposed so tests and future callers share ONE
 /// detection rule (same discipline as `backfill::looks_like_failure`).
-pub fn detect_lesson(
+pub fn detect_lesson<S: std::hash::BuildHasher>(
     node: &KnowledgeNode,
-    failure_anchors: &HashSet<String>,
+    failure_anchors: &HashSet<String, S>,
     failure_at: chrono::DateTime<chrono::Utc>,
 ) -> Option<ForgottenLesson> {
     // Lesson-shaped: a recorded lesson tag. Content words are never scanned.
@@ -76,7 +76,8 @@ pub fn detect_lesson(
         .into_iter()
         .collect();
     let mut shared: Vec<String> = failure_anchors
-        .intersection(&node_anchors)
+        .iter()
+        .filter(|a| node_anchors.contains(a.as_str()))
         .cloned()
         .collect();
     if shared.is_empty() {
@@ -87,7 +88,8 @@ pub fn detect_lesson(
     // last_accessed, through the crate's own forgetting curve. The curve
     // returns 1.0 for non-positive elapsed (accessed at/after the failure),
     // which correctly reads as "was retrievable then" and never flags.
-    let elapsed_days = (failure_at - node.last_accessed).num_seconds() as f64 / 86_400.0;
+    let elapsed_secs = (failure_at - node.last_accessed).num_seconds();
+    let elapsed_days = f64::from(i32::try_from(elapsed_secs).unwrap_or(if elapsed_secs < 0 { i32::MIN } else { i32::MAX })) / 86_400.0;
     let retention = retrievability(node.stability, elapsed_days);
     if retention >= FORGOTTEN_THRESHOLD {
         return None;
@@ -96,7 +98,7 @@ pub fn detect_lesson(
         lesson_id: node.id.clone(),
         recorded_at: node.created_at,
         retention,
-        shared_anchor: shared[0].clone(),
+        shared_anchor: shared.first().cloned().unwrap_or_default(),
         shared_anchors: shared,
     })
 }
@@ -187,8 +189,9 @@ fn walk_recorded_causes(
                     return None;
                 }
                 let next = match edge.link_type.as_str() {
-                    "derived_from" if edge.source_id == frame.id => edge.target_id.clone(),
-                    "corrects" if edge.source_id == frame.id => edge.target_id.clone(),
+                    "derived_from" | "corrects" if edge.source_id == frame.id => {
+                        edge.target_id.clone()
+                    }
                     "corrects" if edge.target_id == frame.id => edge.source_id.clone(),
                     "closed_by" | "evidence_of" if edge.target_id == frame.id => {
                         edge.source_id.clone()
@@ -221,7 +224,7 @@ fn walk_recorded_causes(
             path.push(CausalStep {
                 source_id: edge.source_id.clone(),
                 target_id: edge.target_id.clone(),
-                link_type: edge.link_type.clone(),
+                link_type: edge.link_type,
             });
             path.extend(frame.path.iter().cloned());
             // A later node is not a cause. Keep walking: the record after the
@@ -343,6 +346,7 @@ struct Args {
     scan_limit: Option<i32>,
 }
 
+#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         return recorded_causes(storage, args);
@@ -400,7 +404,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 detected.push(lesson);
             }
         }
-        if page_len < 500 || scanned >= scan_limit as usize {
+        if page_len < 500 || scanned >= usize::try_from(scan_limit).unwrap_or(5000) {
             break 'scan;
         }
         offset += 500;
@@ -425,8 +429,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 "shared_anchor": l.shared_anchor,
                 "shared_anchors": l.shared_anchors,
                 "content_preview": node
-                    .map(|n| n.content.chars().take(140).collect::<String>())
-                    .unwrap_or_default(),
+                    .map_or_default(|n| n.content.chars().take(140).collect::<String>()),
             })
         })
         .collect();

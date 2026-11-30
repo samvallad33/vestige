@@ -386,7 +386,7 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
         }
         // Head anchor: the externally stored hash of the head checkpoint.
         if let Some(anchor) = kernel_head {
-            let recomputed = checkpoints.last().map(checkpoint_hash).unwrap_or([0; 32]);
+            let recomputed = checkpoints.last().map_or([0; 32], checkpoint_hash);
             if recomputed != anchor {
                 failures.push(VerifyFailure::KernelHeadAnchorMismatch);
                 checkpoint_chain_ok = false;
@@ -480,10 +480,9 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
                 state_root_matches = false;
             }
         }
-        if record_iter.peek().is_some() {
-            let seq = record_iter.peek().map(|r| r.seq).unwrap_or(0);
+        if let Some(extra) = record_iter.peek() {
             failures.push(VerifyFailure::Kernel(VerifyError::TrailingEvents {
-                first_extra_seq: seq,
+                first_extra_seq: extra.seq,
             }));
             state_root_matches = false;
         }
@@ -493,15 +492,15 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
         // whose root is the empty-state root.
         if let Some(cp) = checkpoints.first() {
             let empty_ok = cp.log_seq == 0 && cp.state_root == state_root(&State::default());
-            if !empty_ok {
+            if empty_ok {
+                state_root_matches = true;
+            } else {
                 failures.push(VerifyFailure::CheckpointChain {
                     index: 0,
                     log_seq: cp.log_seq,
                     what: "empty log but genesis checkpoint is not the empty-state root",
                 });
                 state_root_matches = false;
-            } else {
-                state_root_matches = true;
             }
         }
     }
@@ -520,11 +519,9 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
         Err(e) => {
             // Dedup: this pass may re-report what the independent passes
             // already recorded; keep one copy of each distinct failure.
-            if !failures
-                .iter()
-                .any(|f| f == &VerifyFailure::Kernel(e.clone()))
-            {
-                failures.push(VerifyFailure::Kernel(e.clone()));
+            let candidate = VerifyFailure::Kernel(e);
+            if !failures.contains(&candidate) {
+                failures.push(candidate);
             }
             false
         }
@@ -545,10 +542,10 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
             expected = frame.seq.saturating_add(1);
         }
         if let Some(anchor) = gate_head {
-            let recomputed = gate_frames
-                .last()
-                .map(|f| gate_frame_hash(f.seq, f.kind, &f.payload))
-                .unwrap_or(*blake3::hash(b"").as_bytes());
+            let recomputed = gate_frames.last().map_or_else(
+                || *blake3::hash(b"").as_bytes(),
+                |f| gate_frame_hash(f.seq, f.kind, &f.payload),
+            );
             if recomputed != anchor {
                 failures.push(VerifyFailure::GateHeadAnchorMismatch);
                 gate_tail_ok = false;
@@ -578,8 +575,8 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
         match rederive_verdicts(&view, &policy) {
             Ok(rederived) => {
                 if rederived != stored {
-                    let mut rd = rederived.clone();
-                    let mut st = stored.clone();
+                    let mut rd = rederived;
+                    let mut st = stored;
                     rd.sort_by_key(|(seq, _)| *seq);
                     st.sort_by_key(|(seq, _)| *seq);
                     for (r, s) in rd.iter().zip(st.iter()) {
@@ -640,7 +637,7 @@ pub fn verify_store(dir: &Path) -> VerifyReport {
         state_root_matches,
         gate_verdicts_rederived,
         gaps,
-        duration_ms: started.elapsed().as_millis() as u64,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         failures,
     }
 }
@@ -653,6 +650,10 @@ pub fn verify_decoded(
     records: &[(u64, [u8; 32], Vec<u8>)],
 ) -> Result<(), VerifyError> {
     let events = records.iter().map(|(seq, hash, payload)| {
+        #[expect(
+            clippy::expect_used,
+            reason = "differential harness passes valid borsh ReviewEvent frame payloads"
+        )]
         let event: ReviewEvent = borsh::from_slice(payload).expect("frame payload decodes");
         (*seq, *hash, event)
     });
@@ -719,8 +720,12 @@ pub fn verify_path(dir: &Path) -> PathReport {
                 if let Some(listed) = listed.as_array_mut() {
                     listed.extend(meta_failures.iter().cloned().map(serde_json::Value::String));
                 }
-                report.json =
-                    serde_json::to_string_pretty(&value).expect("verify report serializes");
+                #[expect(
+                    clippy::expect_used,
+                    reason = "serializing fixed VerifyReport JSON schema cannot fail"
+                )]
+                let json = serde_json::to_string_pretty(&value).expect("verify report serializes");
+                report.json = json;
             }
             report.failures.extend(meta_failures);
         }
@@ -733,7 +738,7 @@ pub fn verify_path(dir: &Path) -> PathReport {
         return verify_segment_dir(&nested_log);
     }
     let report = verify_store(dir);
-    let failures = report.failures.iter().map(|f| f.to_string()).collect();
+    let failures = report.failures.iter().map(ToString::to_string).collect();
     let key = pin::KeyUse {
         fingerprint: String::new(),
         pin: "none",
@@ -815,14 +820,19 @@ fn embedded_receipt_key(frames: &[readonly::ScannedFrame]) -> Option<[u8; 32]> {
 fn path_failure(err: String) -> PathReport {
     let body = serde_json::json!({
         "ok": false,
-        "failures": [err.clone()],
+        "failures": [&err],
         "key_fingerprint": "",
         "key_pin": "none",
         "key_pin_note": err,
     });
+    #[expect(
+        clippy::expect_used,
+        reason = "serializing fixed JSON value for PathReport cannot fail"
+    )]
+    let json = serde_json::to_string_pretty(&body).expect("failure report serializes");
     PathReport {
         ok: false,
-        json: serde_json::to_string_pretty(&body).expect("failure report serializes"),
+        json,
         failures: vec![err],
         key_fingerprint: String::new(),
     }
@@ -834,6 +844,10 @@ fn path_from(
     failures: Vec<String>,
     key: pin::KeyUse,
 ) -> PathReport {
+    #[expect(
+        clippy::expect_used,
+        reason = "serializing fixed report structs into JSON Value cannot fail"
+    )]
     let mut value = serde_json::to_value(body).expect("verify report serializes");
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
@@ -849,9 +863,14 @@ fn path_from(
             serde_json::Value::String(key.note),
         );
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "serializing fixed PathReport JSON value cannot fail"
+    )]
+    let json = serde_json::to_string_pretty(&value).expect("verify report serializes");
     PathReport {
         ok,
-        json: serde_json::to_string_pretty(&value).expect("verify report serializes"),
+        json,
         failures,
         key_fingerprint: key.fingerprint,
     }

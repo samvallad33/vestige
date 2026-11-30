@@ -2705,11 +2705,10 @@ pub(in crate::retrieval) fn eval_li_roth_turn(ix: &Index, spec: &QueryAt1Spec, t
         let hyper_hit = prose_toks.iter().any(|w| {
             w.len() >= 3
                 && !spec.q_entity_ids.contains(&ix.vocab.get(w).unwrap_or(u32::MAX))
-                && spec.enty_head_nouns.iter().any(|hn| {
-                    crate::wordnet::upward_hypernyms(w, 4)
-                        .iter()
-                        .any(|&anc| anc == hn.as_str())
-                })
+                && spec
+                    .enty_head_nouns
+                    .iter()
+                    .any(|hn| crate::wordnet::upward_hypernyms(w, 4).contains(&hn.as_str()))
         });
         if hyper_hit {
             return (2, dur_exact);

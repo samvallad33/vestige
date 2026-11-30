@@ -169,10 +169,10 @@ async fn restore_lines(
         }
         seen.push(cur.clone());
         if let Some((kind, opening)) = describe(ctx, &cur).await {
-            let note = if cur != *id {
-                format!(" (current version of {id})")
-            } else {
+            let note = if cur == *id {
                 String::new()
+            } else {
+                format!(" (current version of {id})")
             };
             back.push((rank(&kind), format!("- {cur} [{kind}]{note}: {opening}")));
         }
@@ -187,8 +187,7 @@ async fn restore_lines(
             if back.len() == 1 { "y" } else { "ies" },
             cp.audit
                 .as_deref()
-                .map(|a| format!(", audit {a}"))
-                .unwrap_or_default(),
+                .map_or_default(|a| format!(", audit {a}")),
         ));
         lines.extend(back.into_iter().map(|(_, l)| l));
     }
@@ -300,8 +299,8 @@ pub(super) async fn on_event(
                     return (wrote, tell);
                 };
                 let s = g.session(&inp.session);
-                let ids = s.contexts.get("").map(Context::ids).unwrap_or_default();
-                let prior_done = s.checkpoint.clone().map(|cp| cp.done).unwrap_or_default();
+                let ids = s.contexts.get("").map_or_default(Context::ids);
+                let prior_done = s.checkpoint.clone().map_or_default(|cp| cp.done);
                 (ids, s.turn, prior_done)
             };
             if ids.is_empty() {

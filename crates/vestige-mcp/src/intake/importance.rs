@@ -88,16 +88,18 @@ pub fn score(f: &ImportanceFactors) -> f64 {
 /// implementation of the published formula; [`score`] is an alias for it,
 /// so the two can never drift.
 fn recompute_from_factors(f: &ImportanceFactors) -> f64 {
-    let entity_density = (f.entity_count as f64 / 16.0).min(1.0);
+    let entity_count_f64 = f64::from(u32::try_from(f.entity_count).unwrap_or(u32::MAX));
+    let entity_density = (entity_count_f64 / 16.0).min(1.0);
     let entropy_norm = clamp01((f.entropy_bits_per_byte - 3.0) / 5.0);
-    let length_band =
-        1.0 - ((f.length_bytes.max(1) as f64 / 512.0).ln().abs() / 16f64.ln()).min(1.0);
+    let length_f64 = f64::from(u32::try_from(f.length_bytes.max(1)).unwrap_or(u32::MAX));
+    let length_band = 1.0 - ((length_f64 / 512.0).ln().abs() / 16f64.ln()).min(1.0);
     let type_token_norm = clamp01(f.type_token_ratio);
-    let tag_signal = (f.tag_count as f64 / 8.0).min(1.0);
+    let tag_f64 = f64::from(u32::try_from(f.tag_count).unwrap_or(u32::MAX));
+    let tag_signal = (tag_f64 / 8.0).min(1.0);
     let unique_entity_ratio = if f.entity_count == 0 {
         0.0
     } else {
-        f.unique_entity_count as f64 / f.entity_count as f64
+        f64::from(u32::try_from(f.unique_entity_count).unwrap_or(u32::MAX)) / entity_count_f64
     };
     let raw = W_ENTITY_DENSITY * entity_density
         + W_ENTROPY_NORM * entropy_norm
@@ -141,15 +143,17 @@ fn shannon_entropy_bits_per_byte(content: &str) -> f64 {
     }
     let mut histogram = [0u64; 256];
     for &b in bytes {
-        histogram[b as usize] += 1;
+        if let Some(slot) = histogram.get_mut(usize::from(b)) {
+            *slot += 1;
+        }
     }
-    let total = bytes.len() as f64;
+    let total = f64::from(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
     let mut bits = 0.0;
     for &count in &histogram {
         if count == 0 {
             continue;
         }
-        let p = count as f64 / total;
+        let p = f64::from(u32::try_from(count).unwrap_or(u32::MAX)) / total;
         bits -= p * p.log2();
     }
     bits
@@ -160,13 +164,14 @@ fn shannon_entropy_bits_per_byte(content: &str) -> f64 {
 fn type_token_ratio(content: &str) -> f64 {
     let words: Vec<String> = content
         .split_whitespace()
-        .map(|w| w.to_lowercase())
+        .map(str::to_lowercase)
         .collect();
     if words.is_empty() {
         return 0.0;
     }
-    let unique: BTreeSet<&str> = words.iter().map(|w| w.as_str()).collect();
-    unique.len() as f64 / words.len() as f64
+    let unique: BTreeSet<&str> = words.iter().map(std::string::String::as_str).collect();
+    f64::from(u32::try_from(unique.len()).unwrap_or(u32::MAX))
+        / f64::from(u32::try_from(words.len()).unwrap_or(u32::MAX))
 }
 
 fn clamp01(x: f64) -> f64 {

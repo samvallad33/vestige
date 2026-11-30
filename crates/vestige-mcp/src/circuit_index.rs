@@ -13,7 +13,7 @@
 //! - Open-Circuit Back-EMF epistemic abstention & missing-premise proof (`#855`, `strata_causal_math`)
 //! - Rissanen MDL marginal bit-gain packet sizing (`mdl_setup_turn_bits`)
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -29,13 +29,31 @@ use strata_simd::{active_simd_isa, dot_i32_postings, intersect_sorted_u32};
 use vestige_core::{KnowledgeNode, Storage};
 
 const Q16_ONE: i64 = 65_536;
-const STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "what", "when", "where", "which",
-    "who", "how", "why", "are", "was", "were", "have", "has", "had", "been", "will", "would",
-    "could", "should", "can", "did", "does", "not", "but", "into", "about", "over", "under",
-    "after", "before", "between", "our", "your", "their", "its", "all", "any", "some", "each",
-    "more", "most", "other", "than", "then", "also", "just", "only", "very", "now", "here",
-];
+const Q16_ONE_U32: u32 = 65_536;
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "clamped finite f64 in non-negative i32 range rounds safely to i64"
+)]
+fn round_clamped_i64(val: f64, lo: f64, hi: f64) -> i64 {
+    if !val.is_finite() {
+        return lo as i64;
+    }
+    val.clamp(lo, hi).round() as i64
+}
+
+fn is_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "what" | "when" | "where"
+            | "which" | "who" | "how" | "why" | "are" | "was" | "were" | "have" | "has" | "had"
+            | "been" | "will" | "would" | "could" | "should" | "can" | "did" | "does" | "not"
+            | "but" | "into" | "about" | "over" | "under" | "after" | "before" | "between"
+            | "our" | "your" | "their" | "its" | "all" | "any" | "some" | "each" | "more"
+            | "most" | "other" | "than" | "then" | "also" | "just" | "only" | "very" | "now"
+            | "here"
+    )
+}
 
 /// Proof receipt attached to every hit returned by the unified circuit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +109,7 @@ struct IndexedNode {
     id: String,
     idx: u32,
     node: KnowledgeNode,
-    tokens: BTreeMap<String, i32>,
+    tokens: HashMap<String, i32>,
     retired: bool,
     labile: bool,
     hebbian_delta_q: i64,
@@ -119,9 +137,8 @@ struct StoreCircuitCache {
     adj: Vec<Vec<CircuitEdge>>,
     scope_ids: HashMap<String, HashSet<String>>,
     receipts: Vec<Value>,
-    scores: BTreeMap<String, i128>,
+    scores: HashMap<String, i128>,
     links_by_id: std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>>,
-    entity_tags_lower: Vec<Vec<(String, String, Option<String>)>>,
     zset: ZSet<String>,
     generation: u64,
 }
@@ -183,7 +200,7 @@ pub fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':') {
         let tok = raw.trim_matches(|c: char| c == '-' || c == ':').to_ascii_lowercase();
-        if tok.len() < 2 || STOPWORDS.contains(&tok.as_str()) {
+        if tok.len() < 2 || is_stopword(&tok) {
             continue;
         }
         if seen.insert(tok.clone()) {
@@ -193,22 +210,23 @@ pub fn tokenize_query_terms(text: &str) -> Vec<String> {
     out
 }
 
-fn tokenize_counts(node: &KnowledgeNode) -> BTreeMap<String, i32> {
-    let mut counts: BTreeMap<String, i32> = BTreeMap::new();
-    let combined = format!("{} {}", node.content, node.tags.join(" "));
-    for raw in combined.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':') {
-        let tok = raw.trim_matches(|c: char| c == '-' || c == ':').to_ascii_lowercase();
-        if tok.len() < 2 || STOPWORDS.contains(&tok.as_str()) {
-            continue;
-        }
-        let entry = counts.entry(tok.clone()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        // Also index typed tag leaf (e.g. `file:src/auth.rs` -> `src/auth.rs`, `auth.rs`)
-        if let Some((_, leaf)) = tok.split_once(':')
-            && leaf.len() >= 2
-        {
-            let leaf_entry = counts.entry(leaf.to_string()).or_insert(0);
-            *leaf_entry = leaf_entry.saturating_add(2);
+fn tokenize_counts(node: &KnowledgeNode) -> HashMap<String, i32> {
+    let mut counts: HashMap<String, i32> = HashMap::new();
+    for segment in std::iter::once(node.content.as_str()).chain(node.tags.iter().map(String::as_str)) {
+        for raw in segment.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':') {
+            let tok = raw.trim_matches(|c: char| c == '-' || c == ':').to_ascii_lowercase();
+            if tok.len() < 2 || is_stopword(&tok) {
+                continue;
+            }
+            // Also index typed tag leaf (e.g. `file:src/auth.rs` -> `src/auth.rs`, `auth.rs`)
+            if let Some((_, leaf)) = tok.split_once(':')
+                && leaf.len() >= 2
+            {
+                let leaf_entry = counts.entry(leaf.to_string()).or_insert(0);
+                *leaf_entry = leaf_entry.saturating_add(2);
+            }
+            let entry = counts.entry(tok).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
     }
     counts
@@ -227,6 +245,25 @@ fn edge_base_conductance(kind: &str) -> (i64, bool) {
     }
 }
 
+fn scope_ids_fast(storage: &Storage, scope: &str) -> HashSet<String> {
+    crate::strata_memory::read_store(storage, |store| {
+        store
+            .node_map()
+            .values()
+            .filter(|rec| rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope)
+            .map(|rec| rec.id.clone())
+            .collect()
+    })
+    .unwrap_or_else(|| {
+        storage
+            .get_all_nodes_in_scope(scope, i32::MAX, 0)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| n.id)
+            .collect()
+    })
+}
+
 fn sync_cache<'a>(
     cache: &'a mut StoreCircuitCache,
     storage: &Storage,
@@ -235,9 +272,12 @@ fn sync_cache<'a>(
 ) -> &'a StoreCircuitCache {
     let mut labile_hash: u64 = labile_ids.len() as u64;
     for id in labile_ids {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in id.as_bytes() {
-            labile_hash = labile_hash.wrapping_mul(131).wrapping_add(*b as u64);
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100_0000_01b3);
         }
+        labile_hash ^= h.rotate_left((h & 63) as u32);
     }
     let live_head = crate::strata_memory::head_seq(storage);
     let (fast_nodes, fast_files, fast_bytes) = fast_store_stamp(storage);
@@ -258,13 +298,7 @@ fn sync_cache<'a>(
         if let Some(sc) = scope
             && !cache.scope_ids.contains_key(sc)
         {
-            let ids: HashSet<String> = storage
-                .get_all_nodes_in_scope(sc, i32::MAX, 0)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|n| n.id)
-                .collect();
-            cache.scope_ids.insert(sc.to_string(), ids);
+            cache.scope_ids.insert(sc.to_string(), scope_ids_fast(storage, sc));
         }
         return cache;
     }
@@ -289,13 +323,7 @@ fn sync_cache<'a>(
         if let Some(sc) = scope
             && !cache.scope_ids.contains_key(sc)
         {
-            let ids: HashSet<String> = storage
-                .get_all_nodes_in_scope(sc, i32::MAX, 0)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|n| n.id)
-                .collect();
-            cache.scope_ids.insert(sc.to_string(), ids);
+            cache.scope_ids.insert(sc.to_string(), scope_ids_fast(storage, sc));
         }
         return cache;
     }
@@ -307,13 +335,12 @@ fn sync_cache<'a>(
     cache.postings.clear();
     cache.scope_ids.clear();
     cache.links_by_id.clear();
-    cache.entity_tags_lower.clear();
     cache.zset.weights.clear();
     cache.scores = crate::tools::memory_packet::scores_from_receipts(&receipts);
 
     // Hebbian retroactive edge/node plasticity (#854) from signed salience receipts.
     let mut hebbian_node_q: HashMap<String, i64> = HashMap::new();
-    let mut hebbian_pair_q: HashMap<(String, String), i64> = HashMap::new();
+    let mut hebbian_pair_q: HashMap<String, HashMap<String, i64>> = HashMap::new();
     let undone: HashSet<String> = receipts
         .iter()
         .filter_map(|r| {
@@ -346,7 +373,9 @@ fn sync_cache<'a>(
             *hebbian_node_q.entry(mem.to_string()).or_default() += delta;
             if !trig.is_empty() && trig != mem {
                 *hebbian_pair_q
-                    .entry((trig.to_string(), mem.to_string()))
+                    .entry(trig.to_string())
+                    .or_default()
+                    .entry(mem.to_string())
                     .or_default() += delta;
             }
         }
@@ -355,9 +384,11 @@ fn sync_cache<'a>(
     let mut sorted_nodes = all_nodes;
     sorted_nodes.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
 
-    let mut tag_groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut tag_groups: HashMap<String, Vec<u32>> = HashMap::new();
     for (i, node) in sorted_nodes.into_iter().enumerate() {
-        let idx = i as u32;
+        let Ok(idx) = u32::try_from(i) else {
+            break;
+        };
         let tokens = tokenize_counts(&node);
         for tok in tokens.keys() {
             cache.postings.entry(tok.clone()).or_default().push(idx);
@@ -372,22 +403,6 @@ fn sync_cache<'a>(
         let heb = hebbian_node_q.get(&node.id).copied().unwrap_or(0);
         cache.zset.apply_delta(node.id.clone(), 1);
         cache.id_to_idx.insert(node.id.clone(), idx);
-        let mut ent_tags = Vec::new();
-        for tag in &node.tags {
-            if ["person:", "place:", "food:", "file:", "service:", "symbol:"]
-                .iter()
-                .any(|prefix| tag.starts_with(prefix))
-            {
-                let low = tag.to_lowercase();
-                let leaf = if low.starts_with("symbol:") {
-                    low.rsplit_once(':').map(|(_, l)| l.to_string())
-                } else {
-                    None
-                };
-                ent_tags.push((tag.clone(), low, leaf));
-            }
-        }
-        cache.entity_tags_lower.push(ent_tags);
         cache.nodes.push(IndexedNode {
             id: node.id.clone(),
             idx,
@@ -435,10 +450,19 @@ fn sync_cache<'a>(
             continue;
         }
         let (base_g, opposing) = edge_base_conductance(&e.link_type);
-        let strength_q = ((e.strength.clamp(0.1, 2.0)) * (Q16_ONE as f64)).round() as i64;
+        let strength_q = round_clamped_i64(
+            e.strength.clamp(0.1, 2.0) * f64::from(Q16_ONE_U32),
+            0.0,
+            f64::from(i32::MAX),
+        );
         let heb_pair = hebbian_pair_q
-            .get(&(e.source_id.clone(), e.target_id.clone()))
-            .or_else(|| hebbian_pair_q.get(&(e.target_id.clone(), e.source_id.clone())))
+            .get(e.source_id.as_str())
+            .and_then(|m| m.get(e.target_id.as_str()))
+            .or_else(|| {
+                hebbian_pair_q
+                    .get(e.target_id.as_str())
+                    .and_then(|m| m.get(e.source_id.as_str()))
+            })
             .copied()
             .unwrap_or(0);
         // Positive Hebbian reinforcement widens wire conductance; negative pinches it.
@@ -446,12 +470,17 @@ fn sync_cache<'a>(
         let g = (base_g * strength_q / Q16_ONE) * heb_mult / Q16_ONE;
         raw_edges.push((u, v, e.link_type.clone(), g.max(1024), opposing));
     }
-    for ((trig, mem), delta) in &hebbian_pair_q {
-        if let (Some(&u), Some(&v)) = (cache.id_to_idx.get(trig), cache.id_to_idx.get(mem))
-            && u != v
-        {
-            let boost = (Q16_ONE + (*delta).clamp(-Q16_ONE / 2, Q16_ONE)).max(Q16_ONE / 4);
-            raw_edges.push((u, v, "backfill".to_string(), boost, false));
+    for (trig, mems) in &hebbian_pair_q {
+        let Some(&u) = cache.id_to_idx.get(trig.as_str()) else {
+            continue;
+        };
+        for (mem, delta) in mems {
+            if let Some(&v) = cache.id_to_idx.get(mem.as_str())
+                && u != v
+            {
+                let boost = (Q16_ONE + (*delta).clamp(-Q16_ONE / 2, Q16_ONE)).max(Q16_ONE / 4);
+                raw_edges.push((u, v, "backfill".to_string(), boost, false));
+            }
         }
     }
     for (tag, members) in tag_groups {
@@ -464,7 +493,9 @@ fn sync_cache<'a>(
             "tag"
         };
         let (base_g, _) = edge_base_conductance(kind);
-        let hub = members[0];
+        let Some(&hub) = members.first() else {
+            continue;
+        };
         for &m in members.iter().skip(1) {
             raw_edges.push((hub, m, kind.to_string(), base_g, false));
         }
@@ -472,24 +503,40 @@ fn sync_cache<'a>(
 
     let mut degree = vec![1usize; n];
     for &(u, v, _, _, _) in &raw_edges {
-        degree[u as usize] += 1;
-        degree[v as usize] += 1;
+        if let Some(d) = degree.get_mut(u as usize) {
+            *d += 1;
+        }
+        if let Some(d) = degree.get_mut(v as usize) {
+            *d += 1;
+        }
     }
     for (u, v, kind, g, opposing) in raw_edges {
-        let deg_prod = ((degree[u as usize] * degree[v as usize]) as f64).sqrt().max(1.0);
-        let damped_g = ((g as f64) / deg_prod).round().max(512.0) as i64;
-        cache.adj[u as usize].push(CircuitEdge {
-            to: v,
-            kind: kind.clone(),
-            conductance_q16: damped_g,
-            opposing_polarity: opposing,
-        });
-        cache.adj[v as usize].push(CircuitEdge {
-            to: u,
-            kind,
-            conductance_q16: damped_g,
-            opposing_polarity: opposing,
-        });
+        let du = degree.get(u as usize).copied().unwrap_or(1);
+        let dv = degree.get(v as usize).copied().unwrap_or(1);
+        let deg_prod = f64::from(u32::try_from(du.saturating_mul(dv)).unwrap_or(u32::MAX))
+            .sqrt()
+            .max(1.0);
+        let damped_g = round_clamped_i64(
+            f64::from(i32::try_from(g).unwrap_or(i32::MAX)) / deg_prod,
+            512.0,
+            f64::from(i32::MAX),
+        );
+        if let Some(adj_u) = cache.adj.get_mut(u as usize) {
+            adj_u.push(CircuitEdge {
+                to: v,
+                kind: kind.clone(),
+                conductance_q16: damped_g,
+                opposing_polarity: opposing,
+            });
+        }
+        if let Some(adj_v) = cache.adj.get_mut(v as usize) {
+            adj_v.push(CircuitEdge {
+                to: u,
+                kind,
+                conductance_q16: damped_g,
+                opposing_polarity: opposing,
+            });
+        }
     }
 
     cache.fingerprint = fp;
@@ -498,13 +545,7 @@ fn sync_cache<'a>(
     cache.last_delta_seq = cache.delta_seq;
     cache.receipts = receipts;
     if let Some(sc) = scope {
-        let ids: HashSet<String> = storage
-            .get_all_nodes_in_scope(sc, i32::MAX, 0)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
-        cache.scope_ids.insert(sc.to_string(), ids);
+        cache.scope_ids.insert(sc.to_string(), scope_ids_fast(storage, sc));
     }
     cache
 }
@@ -513,88 +554,9 @@ fn sync_cache<'a>(
 pub fn prewarm(storage: &Storage, scope: &str) {
     let dir = storage.data_dir().to_path_buf();
     let empty_labile = HashSet::new();
-    let mut reg = cache_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = cache_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = reg.entry(dir).or_default();
     let _ = sync_cache(cache, storage, &empty_labile, Some(scope));
-}
-
-/// Cached snapshot returned cleanly for `memory_packet::packet` when Strata log is live.
-pub struct CachedPacketSnapshot {
-    pub nodes: Vec<KnowledgeNode>,
-    pub scores: BTreeMap<String, i128>,
-    pub receipts: Vec<Value>,
-    pub entities: BTreeSet<String>,
-}
-
-fn word_phrase_match(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    haystack.match_indices(needle).any(|(at, _)| {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        haystack[..at].chars().next_back().is_none_or(|c| !word(c))
-            && haystack[at + needle.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| !word(c))
-    })
-}
-
-/// Read the cached live scoped nodes, scores, receipts, and matched entity tags for
-/// `memory_packet::packet` in O(1) when `head_seq` has not advanced.
-pub fn cached_packet_snapshot(
-    storage: &Storage,
-    scope: &str,
-    labile_ids: &HashSet<String>,
-    prompt_lower: &str,
-    now: DateTime<Utc>,
-) -> CachedPacketSnapshot {
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = cache_registry().lock().unwrap_or_else(|e| e.into_inner());
-    let cache = reg.entry(dir).or_default();
-    let cache = sync_cache(cache, storage, labile_ids, Some(scope));
-    let scope_set = cache.scope_ids.get(scope);
-    let mut nodes = Vec::new();
-    let mut entities = BTreeSet::new();
-    for (idx, nd) in cache.nodes.iter().enumerate() {
-        let in_scope = scope_set.is_some_and(|set| set.contains(&nd.id));
-        if !in_scope
-            || nd.retired
-            || nd.node.valid_from.is_some_and(|t| t > now)
-            || nd.node.valid_until.is_some_and(|t| t <= now)
-        {
-            continue;
-        }
-        if !prompt_lower.is_empty()
-            && let Some(ent_tags) = cache.entity_tags_lower.get(idx)
-        {
-            for (orig, low, leaf_opt) in ent_tags {
-                if entities.contains(orig.as_str()) {
-                    continue;
-                }
-                let matched = word_phrase_match(prompt_lower, low)
-                    || low
-                        .split_once(':')
-                        .is_some_and(|(_, surf)| word_phrase_match(prompt_lower, surf))
-                    || leaf_opt.as_deref().is_some_and(|leaf| {
-                        !leaf.is_empty()
-                            && (word_phrase_match(prompt_lower, leaf)
-                                || (leaf.contains('~')
-                                    && word_phrase_match(prompt_lower, &leaf.replace('~', " "))))
-                    });
-                if matched {
-                    entities.insert(orig.clone());
-                }
-            }
-        }
-        nodes.push(nd.node.clone());
-    }
-    CachedPacketSnapshot {
-        nodes,
-        scores: cache.scores.clone(),
-        receipts: cache.receipts.clone(),
-        entities,
-    }
 }
 
 /// Query options for the unified GhostCurrent circuit.
@@ -629,7 +591,7 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     }
 
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = cache_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = cache_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = reg.entry(dir).or_default();
     let cache = sync_cache(cache, storage, req.labile_ids, req.scope);
     let n = cache.nodes.len();
@@ -671,7 +633,9 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         {
             continue;
         }
-        allowed[node.idx as usize] = true;
+        if let Some(slot) = allowed.get_mut(node.idx as usize) {
+            *slot = true;
+        }
     }
 
     // Step 2: Hardware-accelerated SIMD posting scoring (`strata_simd::dot_i32_postings`
@@ -679,19 +643,32 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     let mut idf_weights: Vec<i32> = Vec::with_capacity(terms.len());
     let mut term_postings: Vec<&[u32]> = Vec::with_capacity(terms.len());
     let mut matched_terms_global: BTreeSet<String> = BTreeSet::new();
-    let mut candidate_set: BTreeSet<u32> = BTreeSet::new();
+    let mut in_candidate = vec![false; n];
+    let mut candidates: Vec<u32> = Vec::new();
 
+    let n_f64 = f64::from(u32::try_from(n).unwrap_or(u32::MAX));
     for t in &terms {
         if let Some(list) = cache.postings.get(t) {
-            let df = list.len().max(1) as f64;
-            let idf = (((n as f64 + 1.0) / df).ln() + 1.0) * 1024.0;
-            idf_weights.push(idf.round().clamp(256.0, 16_384.0) as i32);
+            let df = f64::from(u32::try_from(list.len().max(1)).unwrap_or(u32::MAX));
+            let idf = (((n_f64 + 1.0) / df).ln() + 1.0) * 1024.0;
+            idf_weights.push(
+                i32::try_from(round_clamped_i64(idf, 256.0, 16_384.0)).unwrap_or(16_384),
+            );
             term_postings.push(list.as_slice());
-            if list.iter().any(|&idx| allowed[idx as usize]) {
+            if list
+                .iter()
+                .any(|&idx| allowed.get(idx as usize).copied().unwrap_or(false))
+            {
                 matched_terms_global.insert(t.clone());
             }
             for &idx in list {
-                candidate_set.insert(idx);
+                let u = idx as usize;
+                if let Some(slot) = in_candidate.get_mut(u)
+                    && !*slot
+                {
+                    *slot = true;
+                    candidates.push(idx);
+                }
             }
         } else {
             idf_weights.push(1024);
@@ -708,24 +685,32 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
             .filter(|p| !p.is_empty())
             .collect();
         non_empty.sort_by_key(|p| p.len());
-        if non_empty.len() >= 2 {
-            let inter = intersect_sorted_u32(non_empty[0], non_empty[1]);
+        if let (Some(p0), Some(p1)) = (non_empty.first(), non_empty.get(1)) {
+            let inter = intersect_sorted_u32(p0, p1);
             for idx in inter {
-                conjunctive_bonus[idx as usize] = Q16_ONE / 2;
+                if let Some(slot) = conjunctive_bonus.get_mut(idx as usize) {
+                    *slot = Q16_ONE / 2;
+                }
             }
         }
     }
 
     let mut source_current = vec![0i64; n];
     let mut tf_vec = vec![0i32; terms.len()];
-    for &idx in &candidate_set {
-        let node = &cache.nodes[idx as usize];
+    for &idx in &candidates {
+        let Some(node) = cache.nodes.get(idx as usize) else {
+            continue;
+        };
         for (ti, t) in terms.iter().enumerate() {
-            tf_vec[ti] = node.tokens.get(t).copied().unwrap_or(0).min(8);
+            if let Some(slot) = tf_vec.get_mut(ti) {
+                *slot = node.tokens.get(t).copied().unwrap_or(0).min(8);
+            }
         }
         let dot = dot_i32_postings(&idf_weights, &tf_vec);
-        let boost = conjunctive_bonus[idx as usize];
-        source_current[idx as usize] = (dot * 8).saturating_add(boost);
+        let boost = conjunctive_bonus.get(idx as usize).copied().unwrap_or(0);
+        if let Some(slot) = source_current.get_mut(idx as usize) {
+            *slot = (dot * 8).saturating_add(boost);
+        }
     }
 
     // Step 3: Blend with Stara (`vestige_core::retrieval::rank`) lexical/temporal anchors
@@ -735,36 +720,65 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         cache
             .nodes
             .iter()
-            .filter(|nd| allowed[nd.idx as usize])
+            .filter(|nd| allowed.get(nd.idx as usize).copied().unwrap_or(false))
             .map(|nd| nd.node.clone())
             .collect()
     } else {
-        let mut ranked_cands: Vec<(usize, i64)> = candidate_set
+        let mut ranked_cands: Vec<(usize, i64)> = candidates
             .iter()
-            .filter(|&&idx| allowed[idx as usize])
-            .map(|&idx| (idx as usize, source_current[idx as usize]))
+            .filter(|&&idx| allowed.get(idx as usize).copied().unwrap_or(false))
+            .map(|&idx| {
+                (
+                    idx as usize,
+                    source_current.get(idx as usize).copied().unwrap_or(0),
+                )
+            })
             .collect();
-        ranked_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked_cands.truncate(96);
-        let mut pool_idx: BTreeSet<usize> = BTreeSet::new();
+        let cand_cmp = |a: &(usize, i64), b: &(usize, i64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        if ranked_cands.len() > 96 {
+            ranked_cands.select_nth_unstable_by(96, cand_cmp);
+            if let Some(head) = ranked_cands.get_mut(..96) {
+                head.sort_by(cand_cmp);
+            }
+            ranked_cands.truncate(96);
+        } else {
+            ranked_cands.sort_by(cand_cmp);
+        }
+        let mut pool_seen = vec![false; n];
+        let mut pool_idx: Vec<usize> = Vec::with_capacity(160);
         for &(i, _) in &ranked_cands {
-            pool_idx.insert(i);
-            for e in cache.adj[i].iter().take(4) {
-                let nbr = e.to as usize;
-                if allowed[nbr] {
-                    pool_idx.insert(nbr);
-                }
+            if let Some(seen) = pool_seen.get_mut(i)
+                && !*seen
+            {
+                *seen = true;
+                pool_idx.push(i);
                 if pool_idx.len() >= 160 {
                     break;
+                }
+            }
+            if let Some(adj_i) = cache.adj.get(i) {
+                for e in adj_i.iter().take(4) {
+                    let nbr = e.to as usize;
+                    if allowed.get(nbr).copied().unwrap_or(false)
+                        && let Some(seen) = pool_seen.get_mut(nbr)
+                        && !*seen
+                    {
+                        *seen = true;
+                        pool_idx.push(nbr);
+                        if pool_idx.len() >= 160 {
+                            break;
+                        }
+                    }
                 }
             }
             if pool_idx.len() >= 160 {
                 break;
             }
         }
+        pool_idx.sort_unstable();
         pool_idx
             .into_iter()
-            .map(|i| cache.nodes[i].node.clone())
+            .filter_map(|i| cache.nodes.get(i).map(|nd| nd.node.clone()))
             .collect()
     };
     if !stara_pool.is_empty() {
@@ -778,11 +792,16 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         );
         for (rk, (id, sc)) in stara_hits.into_iter().enumerate() {
             if let Some(&idx) = cache.id_to_idx.get(&id) {
-                let rank_q = ((Q16_ONE * 2) / (1 + rk as i64)).max(4_096);
-                let sc_q = ((sc.clamp(0.0, 4.0) as f64) * (Q16_ONE as f64) * 0.25).round() as i64;
-                source_current[idx as usize] = source_current[idx as usize]
-                    .saturating_add(rank_q)
-                    .saturating_add(sc_q);
+                let rank_i64 = i64::try_from(rk).unwrap_or(i64::MAX - 1);
+                let rank_q = ((Q16_ONE * 2) / (1 + rank_i64)).max(4_096);
+                let sc_q = round_clamped_i64(
+                    f64::from(sc.clamp(0.0, 4.0)) * f64::from(Q16_ONE_U32) * 0.25,
+                    0.0,
+                    f64::from(i32::MAX),
+                );
+                if let Some(slot) = source_current.get_mut(idx as usize) {
+                    *slot = slot.saturating_add(rank_q).saturating_add(sc_q);
+                }
             }
         }
     }
@@ -792,52 +811,68 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     // electrical current passes *through* historical ancestors into their live successors!
     let mut voltage = vec![0i64; n];
     let mut sink_admittance = vec![0i64; n];
-    let mut parent_witness: Vec<Option<(u32, String)>> = vec![None; n];
+    let mut parent_witness: Vec<Option<(u32, usize)>> = vec![None; n];
 
     for node in &cache.nodes {
         let i = node.idx as usize;
         let currently_valid = node.node.valid_from.is_none_or(|t| t <= now)
             && node.node.valid_until.is_none_or(|t| t > now);
-        if !allowed[i] || node.retired || !currently_valid {
+        if !allowed.get(i).copied().unwrap_or(false) || node.retired || !currently_valid {
             // Historical relay node: zero sink absorption (passes current forward to live leaf!).
-            sink_admittance[i] = 0;
+            if let Some(slot) = sink_admittance.get_mut(i) {
+                *slot = 0;
+            }
         } else if node.labile {
             // Anchor Watch marked this memory drifted/labile: heavy shunt until re-verified!
-            sink_admittance[i] = Q16_ONE / 8;
+            if let Some(slot) = sink_admittance.get_mut(i) {
+                *slot = Q16_ONE / 8;
+            }
         } else {
-            let stab_q = ((node.node.retention_strength.clamp(0.25, 1.0)) * (Q16_ONE as f64))
-                .round() as i64;
+            let stab_q = round_clamped_i64(
+                node.node.retention_strength.clamp(0.25, 1.0) * f64::from(Q16_ONE_U32),
+                0.0,
+                f64::from(i32::MAX),
+            );
             let heb_q = (node.hebbian_delta_q.clamp(-Q16_ONE / 4, Q16_ONE / 2)) / 2;
-            sink_admittance[i] = (stab_q + heb_q).max(Q16_ONE / 4);
+            if let Some(slot) = sink_admittance.get_mut(i) {
+                *slot = (stab_q + heb_q).max(Q16_ONE / 4);
+            }
         }
     }
 
     // 10 Gauss-Seidel relaxation sweeps (provably converges on strictly diagonally dominant M-matrix).
     for _sweep in 0..10 {
         for i in 0..n {
-            let mut num = source_current[i];
-            let mut diag = sink_admittance[i].max(Q16_ONE / 16);
+            let mut num = source_current.get(i).copied().unwrap_or(0);
+            let mut diag = sink_admittance.get(i).copied().unwrap_or(0).max(Q16_ONE / 16);
             let mut best_edge_flow = 0i64;
-            let mut best_edge: Option<(u32, String)> = None;
+            let mut best_edge: Option<(u32, usize)> = None;
 
-            for e in &cache.adj[i] {
-                let nbr_v = voltage[e.to as usize];
-                let flow = (e.conductance_q16 * nbr_v) / Q16_ONE;
-                if flow > best_edge_flow {
-                    best_edge_flow = flow;
-                    best_edge = Some((e.to, e.kind.clone()));
+            if let Some(adj_i) = cache.adj.get(i) {
+                for (edge_idx, e) in adj_i.iter().enumerate() {
+                    let nbr_v = voltage.get(e.to as usize).copied().unwrap_or(0);
+                    let flow = (e.conductance_q16 * nbr_v) / Q16_ONE;
+                    if flow > best_edge_flow {
+                        best_edge_flow = flow;
+                        best_edge = Some((e.to, edge_idx));
+                    }
+                    num = num.saturating_add(flow);
+                    diag = diag.saturating_add(e.conductance_q16);
                 }
-                num = num.saturating_add(flow);
-                diag = diag.saturating_add(e.conductance_q16);
             }
             let next_v = if diag > 0 {
                 (num.saturating_mul(Q16_ONE)) / diag
             } else {
                 0
             };
-            voltage[i] = next_v.max(0);
-            if best_edge_flow > 0 && parent_witness[i].is_none() {
-                parent_witness[i] = best_edge;
+            if let Some(slot) = voltage.get_mut(i) {
+                *slot = next_v.max(0);
+            }
+            if best_edge_flow > 0
+                && let Some(slot) = parent_witness.get_mut(i)
+                && slot.is_none()
+            {
+                *slot = best_edge;
             }
         }
     }
@@ -845,15 +880,24 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     // Step 5: Compute absorbed sink current J_sink(i) = g_sink(i) * V(i) + AC Conflict Detection (#853).
     let mut scored: Vec<(usize, i64)> = Vec::new();
     for i in 0..n {
-        if !allowed[i] || sink_admittance[i] <= 0 || voltage[i] <= 0 {
+        let is_allowed = allowed.get(i).copied().unwrap_or(false);
+        let g_sink = sink_admittance.get(i).copied().unwrap_or(0);
+        let v_i = voltage.get(i).copied().unwrap_or(0);
+        if !is_allowed || g_sink <= 0 || v_i <= 0 {
             continue;
         }
-        let j_sink = (sink_admittance[i].saturating_mul(voltage[i])) / Q16_ONE;
+        let j_sink = (g_sink.saturating_mul(v_i)) / Q16_ONE;
         if j_sink > 0 {
             scored.push((i, j_sink));
         }
     }
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cache.nodes[a.0].id.cmp(&cache.nodes[b.0].id)));
+    scored.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            let id_a = cache.nodes.get(a.0).map_or("", |nd| nd.id.as_str());
+            let id_b = cache.nodes.get(b.0).map_or("", |nd| nd.id.as_str());
+            id_a.cmp(id_b)
+        })
+    });
 
     // Belnap destructive interference check (#853) over top candidate neighborhood.
     let top_indices: HashSet<usize> = scored.iter().take(req.top_k * 2).map(|&(i, _)| i).collect();
@@ -861,23 +905,31 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     let mut seen_conflicts: HashSet<(String, String)> = HashSet::new();
     let mut polarity_claims: Vec<(String, bool)> = Vec::new();
     for &i in &top_indices {
-        let src = &cache.nodes[i].id;
+        let Some(src_node) = cache.nodes.get(i) else {
+            continue;
+        };
+        let src = &src_node.id;
         polarity_claims.push((src.clone(), true));
-        for e in &cache.adj[i] {
-            if e.opposing_polarity && top_indices.contains(&(e.to as usize)) {
-                let dst = &cache.nodes[e.to as usize].id;
-                let pair = if src < dst {
-                    (src.clone(), dst.clone())
-                } else {
-                    (dst.clone(), src.clone())
-                };
-                if seen_conflicts.insert(pair.clone()) {
-                    conflicts.push(CircuitConflict {
-                        source_id: pair.0,
-                        target_id: pair.1,
-                        kind: e.kind.clone(),
-                    });
-                    polarity_claims.push((dst.clone(), false));
+        if let Some(adj_i) = cache.adj.get(i) {
+            for e in adj_i {
+                if e.opposing_polarity
+                    && top_indices.contains(&(e.to as usize))
+                    && let Some(dst_node) = cache.nodes.get(e.to as usize)
+                {
+                    let dst = &dst_node.id;
+                    let pair = if src < dst {
+                        (src.clone(), dst.clone())
+                    } else {
+                        (dst.clone(), src.clone())
+                    };
+                    if seen_conflicts.insert(pair.clone()) {
+                        conflicts.push(CircuitConflict {
+                            source_id: pair.0,
+                            target_id: pair.1,
+                            kind: e.kind.clone(),
+                        });
+                        polarity_claims.push((dst.clone(), false));
+                    }
                 }
             }
         }
@@ -888,29 +940,34 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     );
 
     // Step 6: Rissanen MDL packet sizing + Open-Circuit Back-EMF Epistemic Diagnostic (#855).
-    let max_j = scored.first().map(|&(_, j)| j).unwrap_or(0).max(1);
+    let max_j = scored.first().map_or(0, |&(_, j)| j).max(1);
     let mut hits = Vec::new();
     for (rank, (i, j_sink)) in scored.into_iter().take(req.top_k).enumerate() {
-        let node = &cache.nodes[i];
+        let Some(node) = cache.nodes.get(i) else {
+            continue;
+        };
         let mut witness = vec![node.id.clone()];
-        if let Some((nbr, kind)) = &parent_witness[i] {
-            witness.push(format!("{kind}:{}", cache.nodes[*nbr as usize].id));
+        if let Some(Some((nbr, edge_idx))) = parent_witness.get(i)
+            && let Some(edge) = cache.adj.get(i).and_then(|edges| edges.get(*edge_idx))
+            && let Some(nbr_node) = cache.nodes.get(*nbr as usize)
+        {
+            witness.push(format!("{}:{}", edge.kind, nbr_node.id));
         }
         // Marginal MDL bit gain using `mdl_setup_turn_bits` (smaller/negative = higher compression gain).
-        let overlap_terms = terms
+        let raw_overlap = terms
             .iter()
             .filter(|t| node.tokens.contains_key(*t))
-            .count()
-            .max(1);
+            .count();
+        // Stop admitting pure noise tails once current drops below 2% of peak after slot 3.
+        if rank >= 3 && j_sink * 50 < max_j && raw_overlap == 0 {
+            break;
+        }
+        let overlap_terms = raw_overlap.max(1);
         let mdl_bits = -mdl_setup_turn_bits(
             node.tokens.len().max(4),
             overlap_terms.saturating_mul(2),
             12,
         ) as i64;
-        // Stop admitting pure noise tails once current drops below 2% of peak after slot 3.
-        if rank >= 3 && j_sink * 50 < max_j && overlap_terms == 0 {
-            break;
-        }
         let phase = if conflicts
             .iter()
             .any(|c| c.source_id == node.id || c.target_id == node.id)
@@ -921,13 +978,18 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         } else {
             "coherent_live_leaf"
         };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "normalized circuit score ratio j_sink/max_j only requires f32 precision"
+        )]
         let norm_score = (j_sink as f32) / (max_j as f32);
+        let voltage_q16 = voltage.get(i).copied().unwrap_or(0);
         hits.push(CircuitHit {
             id: node.id.clone(),
             score: norm_score,
             proof: CircuitProof {
                 current_q16: j_sink,
-                voltage_q16: voltage[i],
+                voltage_q16,
                 hebbian_boost_q16: node.hebbian_delta_q,
                 mdl_gain_bits: mdl_bits,
                 polarity_phase: phase.to_string(),
@@ -941,8 +1003,9 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     let back_emf_q16 = if terms.is_empty() {
         0
     } else {
-        let missing_ratio = (premise_proof.missing_premises.len() as i64) * Q16_ONE
-            / (terms.len() as i64);
+        let missing_len = i64::try_from(premise_proof.missing_premises.len()).unwrap_or(i64::MAX);
+        let terms_len = i64::try_from(terms.len()).unwrap_or(i64::MAX).max(1);
+        let missing_ratio = missing_len.saturating_mul(Q16_ONE) / terms_len;
         if hits.is_empty() {
             Q16_ONE
         } else {

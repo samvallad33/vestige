@@ -37,18 +37,20 @@ pub fn schema() -> Value {
         "required": ["action"]
     });
     // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
-    schema["allOf"] = json!([
-        {"if":{"properties":{"action":{"const":"memory"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::memory_unified::schema(), "/allOf/0/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"graph"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::graph_unified::schema(), "/allOf/1/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"ghostlink"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::ghostlink::schema(), "/allOf/2/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"dream"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::dream::schema(), "/allOf/3/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"maintain"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::maintain::schema(), "/allOf/4/then/properties/params")},"required":["params"]}}
-    ]);
+    if let Some(obj) = schema.as_object_mut() {
+        let rules = [
+            ("memory", tools::memory_unified::schema()),
+            ("graph", tools::graph_unified::schema()),
+            ("ghostlink", tools::ghostlink::schema()),
+            ("dream", tools::dream::schema()),
+            ("maintain", tools::maintain::schema()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (action, sub))| tools::session_unified::action_param_rule(action, sub, idx))
+        .collect::<Vec<_>>();
+        obj.insert("allOf".to_string(), Value::Array(rules));
+    }
     schema
 }
 

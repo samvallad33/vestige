@@ -72,7 +72,7 @@ fn truncate(s: &str, limit: usize) -> String {
     if let Some(i) = cut.rfind(". ")
         && i > limit / 2
     {
-        return cut[..i + 1].to_string();
+        return cut[..=i].to_string();
     }
     match cut.rfind(' ') {
         Some(i) if i > 0 => cut[..i].to_string(),
@@ -147,9 +147,9 @@ fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Val
                 }
             }
         }
-        return match types.len() {
-            0 => json!({}),
-            1 => json!({ "type": types[0].clone() }),
+        return match types.as_slice() {
+            [] => json!({}),
+            [only] => json!({ "type": only }),
             _ => json!({ "type": types }),
         };
     }
@@ -190,13 +190,12 @@ fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Val
         );
     }
 
-    let props = out
-        .entry("properties")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .expect("properties is an object");
+    let mut props = match out.remove("properties") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
     for (name, values) in &discriminators {
-        let kind = values.first().map(json_type).unwrap_or("string");
+        let kind = values.first().map_or("string", json_type);
         props.insert(name.clone(), json!({ "type": kind, "enum": values }));
     }
     for (name, schema) in variant_fields {
@@ -214,15 +213,16 @@ fn compact_union(map: &Map<String, Value>, depth: usize, keep_desc: bool) -> Val
             .cloned()
             .collect();
         if !always.is_empty() {
-            let required = out
-                .entry("required")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .expect("required is an array");
+            let mut required = match out.remove("required") {
+                Some(Value::Array(a)) => a,
+                _ => Vec::new(),
+            };
             always.retain(|name| !required.contains(name));
             required.extend(always);
+            out.insert("required".into(), Value::Array(required));
         }
     }
+    out.insert("properties".into(), Value::Object(props));
 
     // The enum already lists the variants; the text only says where their
     // exact fields are.
@@ -284,7 +284,10 @@ fn compact(node: &Value, depth: usize, keep_desc: bool) -> Value {
                         out.insert(key.clone(), compact_root_properties(value));
                     }
                     "items" if depth >= ITEMS_FLATTEN_DEPTH => {
-                        let item_type = value.get("type").cloned().unwrap_or(json!("object"));
+                        let item_type = value
+                            .get("type")
+                            .cloned()
+                            .unwrap_or_else(|| json!("object"));
                         out.insert(key.clone(), json!({ "type": item_type }));
                     }
                     _ => {
@@ -322,7 +325,7 @@ fn compact_root_properties(properties: &Value) -> Value {
                 // Type only: a 60-character cut of the field's prose read as
                 // noise, and the full description is one call deeper.
                 let entry = json!({
-                    "type": schema.get("type").cloned().unwrap_or(json!("string")),
+                    "type": schema.get("type").cloned().unwrap_or_else(|| json!("string")),
                 });
                 groups
                     .entry((*group).to_string())
@@ -361,8 +364,7 @@ pub fn of(full: &Value) -> Value {
     let root_props: Vec<Value> = compacted
         .get("properties")
         .and_then(Value::as_object)
-        .map(|props| props.keys().map(|key| Value::String(key.clone())).collect())
-        .unwrap_or_default();
+        .map_or_default(|props| props.keys().map(|key| Value::String(key.clone())).collect());
     if let Some(required) = compacted.get_mut("required").and_then(Value::as_array_mut) {
         required.retain(|entry| root_props.iter().any(|prop| prop == entry));
     }
@@ -419,7 +421,7 @@ pub fn unfold_arguments(tool: &str, args: &mut Value) {
 /// call deeper. The parity guard test in `server.rs` fails the build if this
 /// registry and the catalog ever disagree on a name.
 pub fn full_schema(name: &str) -> Option<Value> {
-    use super::*;
+    use super::{session_unified, remember_unified, curate_unified, recall, receipt, memory_unified, codebase_unified, project, intention_graph, smart_ingest, memory_status, maintain, dedup, ghostlink, session_context, suppress, backfill, causal_walk, selftest, forgotten_lesson, precedent, gather};
     Some(match name {
         "session" => session_unified::schema(),
         "remember" => remember_unified::schema(),

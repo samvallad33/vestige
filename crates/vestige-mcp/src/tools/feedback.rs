@@ -72,13 +72,14 @@ struct FeedbackArgs {
 }
 
 /// Promote a memory (thumbs up) - it led to a good outcome
+#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
 pub async fn execute_promote(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: FeedbackArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -165,21 +166,24 @@ pub async fn execute_promote(
         "message": format!("Memory promoted. It will now surface more often in searches. Retrieval: {:.2} -> {:.2}",
             before.retrieval_strength, node.retrieval_strength),
     });
-    if let Some(outcome) = &endorsement {
-        response["actor"] = crate::actor_surface::actor_block(&outcome.endorsement);
-        response["endorsement"] = crate::actor_surface::endorsement_block(outcome);
+    if let Some(outcome) = &endorsement
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("actor".to_string(), crate::actor_surface::actor_block(&outcome.endorsement));
+        obj.insert("endorsement".to_string(), crate::actor_surface::endorsement_block(outcome));
     }
     Ok(response)
 }
 
 /// Demote a memory (thumbs down) - it led to a bad outcome
+#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
 pub async fn execute_demote(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: FeedbackArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -261,9 +265,11 @@ pub async fn execute_demote(
             before.retrieval_strength, node.retrieval_strength),
         "note": "Memory is NOT deleted - it remains searchable but ranks lower."
     });
-    if let Some(outcome) = &endorsement {
-        response["actor"] = crate::actor_surface::actor_block(&outcome.endorsement);
-        response["endorsement"] = crate::actor_surface::endorsement_block(outcome);
+    if let Some(outcome) = &endorsement
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("actor".to_string(), crate::actor_surface::actor_block(&outcome.endorsement));
+        obj.insert("endorsement".to_string(), crate::actor_surface::endorsement_block(outcome));
     }
     Ok(response)
 }
@@ -294,12 +300,16 @@ struct RequestFeedbackArgs {
 
 /// Request feedback from the user about a memory's usefulness
 /// Returns a structured prompt for Claude to ask the user
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_request_feedback(
     storage: &Arc<Storage>,
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: RequestFeedbackArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -316,7 +326,7 @@ pub async fn execute_request_feedback(
     // Truncate content for display
     let preview: String = node.content.chars().take(100).collect();
     let preview = if node.content.len() > 100 {
-        format!("{}...", preview)
+        format!("{preview}...")
     } else {
         preview
     };

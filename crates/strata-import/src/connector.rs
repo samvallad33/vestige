@@ -206,7 +206,7 @@ pub struct PullPage {
 pub trait SourceConnector {
     fn slug(&self) -> &str;
     fn family(&self) -> ConnectorFamily;
-    fn version(&self) -> &str {
+    fn version(&self) -> &'static str {
         "6.2.3"
     }
     fn list_collections(&self) -> Result<Vec<String>, ConnectorReadError>;

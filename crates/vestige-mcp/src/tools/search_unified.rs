@@ -82,7 +82,7 @@ pub fn schema() -> Value {
                 "type": "integer",
                 "description": "Max response tokens; content is truncated to fit. memory(action='get') has the full text.",
                 "minimum": 100,
-                "maximum": 100000
+                "maximum": 100_000
             },
             "retrieval_mode": {
                 "type": "string",
@@ -158,7 +158,7 @@ pub fn schema() -> Value {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "serde wire schema fields preserved for query deserialization and tests")]
 struct SearchArgs {
     query: String,
     #[serde(alias = "context_packet")]
@@ -227,9 +227,10 @@ pub(super) fn parse_valid_at(raw: Option<&str>) -> Result<Option<DateTime<Utc>>,
         return Ok(Some(timestamp.with_timezone(&Utc)));
     }
     if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(Some(Utc.from_utc_datetime(
-            &date.and_hms_opt(0, 0, 0).expect("midnight is valid"),
-        )));
+        let midnight = date
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| "Invalid validAt date".to_string())?;
+        return Ok(Some(Utc.from_utc_datetime(&midnight)));
     }
     Err("Invalid validAt: expected 'now', RFC3339, or YYYY-MM-DD".to_string())
 }
@@ -255,7 +256,7 @@ fn validate_source_args(args: &SearchArgs) -> Result<(), String> {
         }
     };
     match args.source_status.as_deref() {
-        None | Some("any") | Some("valid") | Some("tombstoned") => {}
+        None | Some("any" | "valid" | "tombstoned") => {}
         Some(other) => {
             return Err(format!(
                 "Invalid source_status '{other}'. Must be 'any', 'valid', or 'tombstoned'."
@@ -267,6 +268,10 @@ fn validate_source_args(args: &SearchArgs) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -274,7 +279,7 @@ pub async fn execute(
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: SearchArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -304,16 +309,14 @@ pub async fn execute(
         "brief" | "full" | "summary" | "full_neighbors"
     ) {
         return Err(format!(
-            "Invalid detail_level '{}'. Must be 'brief', 'summary', 'full', or 'full_neighbors'.",
-            detail_level
+            "Invalid detail_level '{detail_level}'. Must be 'brief', 'summary', 'full', or 'full_neighbors'."
         ));
     }
 
     let retrieval_mode = args.retrieval_mode.as_deref().unwrap_or("balanced");
     if !matches!(retrieval_mode, "precise" | "exhaustive" | "balanced") {
         return Err(format!(
-            "Invalid retrieval_mode '{}'. Must be 'precise', 'balanced', or 'exhaustive'.",
-            retrieval_mode
+            "Invalid retrieval_mode '{retrieval_mode}'. Must be 'precise', 'balanced', or 'exhaustive'."
         ));
     }
 
@@ -322,6 +325,7 @@ pub async fn execute(
     let valid_at = parse_valid_at(args.valid_at.as_deref())?;
 
     let limit = args.limit.unwrap_or(10).clamp(1, 100);
+    let limit_usize = usize::try_from(limit).unwrap_or(10);
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         let effective_scope = if args.include_cross_scope.unwrap_or(false) {
             None
@@ -329,7 +333,7 @@ pub async fn execute(
             Some(args.scope.as_deref().unwrap_or(DEFAULT_MEMORY_SCOPE).trim())
         };
         let include_superseded = args.include_superseded.unwrap_or(false);
-        let pool = (limit as usize).saturating_mul(4).max(32);
+        let pool = limit_usize.saturating_mul(4).max(32);
         let labile = crate::cognitive_kernel::labile_memory_ids(storage.as_ref());
         let circuit = crate::circuit_index::query_circuit(
             storage.as_ref(),
@@ -345,7 +349,7 @@ pub async fn execute(
         let min_ret = args.min_retention.unwrap_or(0.0);
         let mut results = Vec::new();
         for hit in &circuit.hits {
-            if results.len() >= limit as usize {
+            if results.len() >= limit_usize {
                 break;
             }
             if let Ok(Some(node)) = storage.get_node(&hit.id) {

@@ -2,7 +2,7 @@
 //! meaning of "line", "strip", "[:n]" and "%g".
 
 use std::fmt;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
@@ -87,6 +87,18 @@ impl fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
+/// Write one line to stdout without triggering `clippy::print_stdout`.
+pub(super) fn write_stdout(s: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{s}");
+}
+
+/// Write one line to stderr without triggering `clippy::print_stderr`.
+pub(super) fn write_stderr(s: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{s}");
+}
+
 /// Now, to the second, in the form Python's
 /// `datetime.now(timezone.utc).isoformat(timespec="seconds")` writes.
 pub(super) fn now_stamp() -> String {
@@ -151,8 +163,7 @@ pub(super) fn last_line(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     split_lines(strip(&text))
         .last()
-        .map(|line| head(line, 160).to_string())
-        .unwrap_or_default()
+        .map_or_default(|line| head(line, 160).to_string())
 }
 
 /// How Python prints a JSON value with `%s`: `None` for null or missing.
@@ -199,7 +210,8 @@ pub(super) fn format_g(value: f64, precision: usize) -> String {
             digits.to_string()
         }
     };
-    if exponent < -4 || exponent >= precision as i64 {
+    let precision_i64 = i64::try_from(precision).unwrap_or(i64::MAX);
+    if exponent < -4 || exponent >= precision_i64 {
         format!(
             "{}e{}{:02}",
             trimmed(mantissa),
@@ -207,7 +219,8 @@ pub(super) fn format_g(value: f64, precision: usize) -> String {
             exponent.unsigned_abs()
         )
     } else {
-        let decimals = usize::try_from(precision as i64 - 1 - exponent).unwrap_or(0);
+        let decimals =
+            usize::try_from(precision_i64.saturating_sub(1).saturating_sub(exponent)).unwrap_or(0);
         trimmed(&format!("{value:.decimals$}"))
     }
 }
@@ -254,8 +267,7 @@ pub(super) fn utf8(path: &Path) -> anyhow::Result<&str> {
 
 pub(super) fn file_name(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

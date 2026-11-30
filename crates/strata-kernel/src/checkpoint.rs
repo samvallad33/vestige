@@ -48,10 +48,14 @@ pub struct Checkpoint {
 /// more event to one card is an incremental append of one subhash — this is
 /// the "per-card subhash = incremental apply" property. The root of an empty
 /// state is `blake3("")`.
+#[allow(clippy::expect_used, reason = "borsh serialization of fixed State and Checkpoint structs to Vec<u8> is infallible")]
 pub fn state_root(state: &State) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
+    let mut entry = Vec::with_capacity(64);
     for (card_id, card) in &state.cards {
-        let entry = borsh::to_vec(&(*card_id, card))
+        entry.clear();
+        (*card_id, card)
+            .serialize(&mut entry)
             .expect("borsh serialize of canonical state is infallible");
         hasher.update(blake3::hash(&entry).as_bytes());
     }
@@ -59,7 +63,9 @@ pub fn state_root(state: &State) -> [u8; 32] {
     // Empty under `ALGO_V1`..=`ALGO_V3`, preserving all historical state roots bit-exact.
     if !state.short_stability_q.is_empty() {
         for (card_id, s_short_q) in &state.short_stability_q {
-            let entry = borsh::to_vec(&(b"FSRS7_SS", *card_id, *s_short_q))
+            entry.clear();
+            (b"FSRS7_SS", *card_id, *s_short_q)
+                .serialize(&mut entry)
                 .expect("borsh serialize of FSRS-7 short stability is infallible");
             hasher.update(blake3::hash(&entry).as_bytes());
         }
@@ -68,6 +74,7 @@ pub fn state_root(state: &State) -> [u8; 32] {
 }
 
 /// Hash of a checkpoint: `blake3(borsh(checkpoint))`.
+#[allow(clippy::expect_used, reason = "borsh serialization of Checkpoint to Vec<u8> is infallible")]
 pub fn checkpoint_hash(checkpoint: &Checkpoint) -> [u8; 32] {
     let bytes = borsh::to_vec(checkpoint).expect("borsh serialize of Checkpoint is infallible");
     *blake3::hash(&bytes).as_bytes()

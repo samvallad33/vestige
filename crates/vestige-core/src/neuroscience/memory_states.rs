@@ -181,10 +181,9 @@ impl MemoryState {
     pub fn parse_name(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "active" => MemoryState::Active,
-            "dormant" => MemoryState::Dormant,
             "silent" => MemoryState::Silent,
             "unavailable" => MemoryState::Unavailable,
-            _ => MemoryState::Dormant, // Safe default
+            _ => MemoryState::Dormant, // Safe default (covers "dormant")
         }
     }
 }
@@ -247,30 +246,24 @@ impl StateTransitionReason {
             StateTransitionReason::Access => "Memory was accessed or created".to_string(),
             StateTransitionReason::TimeDecay => "Natural decay over time".to_string(),
             StateTransitionReason::CueReactivation { cue_similarity } => {
-                format!(
-                    "Reactivated by strong cue (similarity: {:.2})",
-                    cue_similarity
-                )
+                format!("Reactivated by strong cue (similarity: {cue_similarity:.2})")
             }
             StateTransitionReason::CompetitionLoss {
                 winner_id,
                 similarity,
             } => {
-                format!(
-                    "Lost retrieval competition to {} (similarity: {:.2})",
-                    winner_id, similarity
-                )
+                format!("Lost retrieval competition to {winner_id} (similarity: {similarity:.2})")
             }
             StateTransitionReason::InterferenceResolved => {
                 "Interference from competing memories resolved".to_string()
             }
             StateTransitionReason::UserSuppression { reason } => match reason {
-                Some(r) => format!("User suppressed: {}", r),
+                Some(r) => format!("User suppressed: {r}"),
                 None => "User suppressed memory".to_string(),
             },
             StateTransitionReason::SuppressionExpired => "Suppression period expired".to_string(),
             StateTransitionReason::ManualOverride { actor } => match actor {
-                Some(a) => format!("Manual override by {}", a),
+                Some(a) => format!("Manual override by {a}"),
                 None => "Manual state override".to_string(),
             },
             StateTransitionReason::SystemInit => "System initialization".to_string(),
@@ -470,11 +463,11 @@ impl MemoryLifecycle {
             return false;
         }
 
-        if self.state != MemoryState::Active {
+        if self.state == MemoryState::Active {
+            false
+        } else {
             self.transition_to(MemoryState::Active, StateTransitionReason::Access);
             true
-        } else {
-            false
         }
     }
 
@@ -489,7 +482,8 @@ impl MemoryLifecycle {
         let time_in_current = now
             .signed_duration_since(self.state_entered_at)
             .num_seconds()
-            .max(0) as u64;
+            .max(0)
+            .cast_unsigned();
         self.time_in_states.add(self.state, time_in_current);
 
         // Record transition
@@ -552,8 +546,7 @@ impl MemoryLifecycle {
     /// Check if suppression has expired.
     pub fn is_suppression_expired(&self) -> bool {
         self.suppression_until
-            .map(|until| Utc::now() >= until)
-            .unwrap_or(true)
+            .is_none_or(|until| Utc::now() >= until)
     }
 
     /// Get the default decay configuration.
@@ -627,7 +620,8 @@ impl MemoryLifecycle {
             time_in_current_state: Utc::now()
                 .signed_duration_since(self.state_entered_at)
                 .num_seconds()
-                .max(0) as u64,
+                .max(0)
+                .cast_unsigned(),
             total_transitions: self.state_history.len(),
             is_suppressed: self.state == MemoryState::Unavailable && !self.is_suppression_expired(),
             suppression_expires: self.suppression_until,
@@ -672,6 +666,10 @@ impl StateTimeAccumulator {
     }
 
     /// Get percentage of time spent in each state.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "duration percentages convert u64 seconds to f64 display ratios"
+    )]
     pub fn percentages(&self) -> StatePercentages {
         let total = self.total_seconds().max(1) as f64;
         StatePercentages {
@@ -840,7 +838,7 @@ impl CompetitionManager {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let winner = &sorted[0];
+        let winner = sorted.first()?;
         let mut suppressed_ids = Vec::new();
         let mut suppressed_similarities = Vec::new();
 
@@ -848,7 +846,7 @@ impl CompetitionManager {
         for loser in sorted.iter().skip(1) {
             // Calculate similarity between winner and loser
             // Using the simpler of: both were similar to the same query
-            let similarity = (winner.similarity_to_query + loser.similarity_to_query) / 2.0;
+            let similarity = f64::midpoint(winner.similarity_to_query, loser.similarity_to_query);
 
             if similarity >= similarity_threshold {
                 suppressed_ids.push(loser.memory_id.clone());
@@ -1167,17 +1165,17 @@ impl AccessibilityCalculator {
         let state_multiplier = lifecycle.state.accessibility_multiplier();
 
         // Recency boost: exponential decay based on time since last access
-        let hours_since_access = Utc::now()
+        let minutes_since_access = Utc::now()
             .signed_duration_since(lifecycle.last_access)
-            .num_minutes() as f64
-            / 60.0;
+            .num_minutes()
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        let hours_since_access = f64::from(i32::try_from(minutes_since_access).unwrap_or(0)) / 60.0;
         let recency_factor = 0.5_f64.powf(hours_since_access / self.recency_half_life_hours);
         let recency_boost = recency_factor * self.recency_weight;
 
         // Frequency boost: logarithmic saturation
-        let frequency_factor = (lifecycle.access_count as f64)
-            .min(self.frequency_saturation_count as f64)
-            / self.frequency_saturation_count as f64;
+        let frequency_factor = f64::from(lifecycle.access_count.min(self.frequency_saturation_count))
+            / f64::from(self.frequency_saturation_count);
         let frequency_boost = frequency_factor * self.frequency_weight;
 
         // Combine: base * state_multiplier + boosts

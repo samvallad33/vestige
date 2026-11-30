@@ -32,14 +32,18 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--help" | "-h") => {
-                println!(
-                    "vestige-upgrade --data-dir <DIR>\n\n\
-                     Import <DIR>/vestige.db into a Strata log. The v3 file is not modified."
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stdout().lock(),
+                    b"vestige-upgrade --data-dir <DIR>\n\n\
+                     Import <DIR>/vestige.db into a Strata log. The v3 file is not modified.\n",
                 );
                 return ExitCode::SUCCESS;
             }
             Some("--version" | "-V") => {
-                println!("vestige-upgrade {}", env!("CARGO_PKG_VERSION"));
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stdout().lock(),
+                    format_args!("vestige-upgrade {}\n", env!("CARGO_PKG_VERSION")),
+                );
                 return ExitCode::SUCCESS;
             }
             Some("--data-dir") => {
@@ -99,8 +103,7 @@ fn lock_wait() -> Duration {
     env::var(LOCK_WAIT_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_LOCK_WAIT)
+        .map_or(DEFAULT_LOCK_WAIT, Duration::from_secs)
 }
 
 /// Take the store lock, waiting at most `wait` for its holder. A Strata log

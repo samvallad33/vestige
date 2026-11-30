@@ -83,7 +83,7 @@ impl EdgeKind {
         TYPED_EDGE_VOCABULARY
             .iter()
             .position(|candidate| *candidate == link_type)
-            .map(|index| EdgeKind::ALL[index])
+            .and_then(|index| EdgeKind::ALL.get(index).copied())
     }
 }
 
@@ -221,6 +221,10 @@ impl Default for ConnectionRecord {
 
 impl ConnectionRecord {
     /// Edge strength as a float (derived, never persisted).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "strength_milli fits well inside 52-bit IEEE-754 mantissa"
+    )]
     pub fn strength(&self) -> f64 {
         self.strength_milli as f64 / 1000.0
     }

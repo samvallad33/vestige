@@ -1,12 +1,12 @@
 [package]
 name = "vestige-core"
-version = "7.1.0"
-edition = "2024"
-rust-version = "1.91"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 authors = ["Vestige Team"]
 description = "Vestige core engine: FSRS-6 scheduling and temporal records for the Causal Proof Engine"
-license = "AGPL-3.0-only"
-repository = "https://github.com/samvallad33/vestige"
+license.workspace = true
+repository.workspace = true
 # crates.io already has this name under conorluddy/Vestige. Do not publish.
 publish = false
 keywords = ["memory", "spaced-repetition", "fsrs", "knowledge-graph"]
@@ -28,7 +28,7 @@ vestige-lexicons = { path = "../vestige-lexicons" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4"
-base64 = "0.23"
+base64.workspace = true
 ed25519-dalek = "3"
 
 # Date/Time with full timezone support
@@ -90,4 +90,5 @@ doctest = true
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-[lints.rust]
+[lints]
+workspace = true

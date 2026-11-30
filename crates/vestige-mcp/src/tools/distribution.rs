@@ -210,11 +210,11 @@ pub fn run_vestige_merge_driver(
 
     let mut secret_hits = vestige_core::scan_secrets(&other_text)
         .into_iter()
-        .filter(|f| f.blocks_ingestion())
+        .filter(vestige_core::SecretFinding::blocks_ingestion)
         .count();
     secret_hits += vestige_core::scan_secrets(&current_text)
         .into_iter()
-        .filter(|f| f.blocks_ingestion())
+        .filter(vestige_core::SecretFinding::blocks_ingestion)
         .count();
 
     if unicode_hits > 0 || secret_hits > 0 {
@@ -293,20 +293,24 @@ fn xml_escape(s: &str) -> String {
 
 /// Render a GitHub-contribution-graph-style dark-mode SVG heatmap from a `HygieneReport`.
 pub fn render_churn_heatmap_svg(report: &HygieneReport) -> String {
+    use std::fmt::Write as _;
+
     let rows = report.oscillation_hotspots.iter().take(12).collect::<Vec<_>>();
     let height = 96 + (rows.len().max(1) * 28);
     let mut svg = String::new();
-    svg.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"760\" height=\"{height}\" viewBox=\"0 0 760 {height}\">\n"
-    ));
+    let _ = writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"760\" height=\"{height}\" viewBox=\"0 0 760 {height}\">"
+    );
     svg.push_str("  <rect width=\"760\" height=\"100%\" rx=\"12\" fill=\"#0d1117\" stroke=\"#30363d\"/>\n");
     svg.push_str("  <text x=\"20\" y=\"30\" fill=\"#e6edf3\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\" font-weight=\"700\">Vestige RETRACE Code Churn Heatmap</text>\n");
-    svg.push_str(&format!(
-        "  <text x=\"20\" y=\"50\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"11\">Commits scanned: {} | Hygiene score: {}/100 | BLAKE3: {}</text>\n",
+    let _ = writeln!(
+        svg,
+        "  <text x=\"20\" y=\"50\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"11\">Commits scanned: {} | Hygiene score: {}/100 | BLAKE3: {}</text>",
         report.commits_scanned,
         report.hygiene_score,
         &report.proof_digest_blake3[..16]
-    ));
+    );
 
     if rows.is_empty() {
         svg.push_str("  <text x=\"20\" y=\"88\" fill=\"#3fb950\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"12\">Zero oscillation hotspots detected across scanned commit window.</text>\n");
@@ -323,11 +327,12 @@ pub fn render_churn_heatmap_svg(report: &HygieneReport) -> String {
             } else {
                 file.to_string()
             };
-            svg.push_str(&format!(
-                "  <text x=\"20\" y=\"{}\" fill=\"#c9d1d9\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"11\">{}</text>\n",
+            let _ = writeln!(
+                svg,
+                "  <text x=\"20\" y=\"{}\" fill=\"#c9d1d9\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"11\">{}</text>",
                 y + 12,
                 xml_escape(&short_file)
-            ));
+            );
             let blocks = (touches.min(12)) as usize;
             for b in 0..12 {
                 let bx = 390 + b * 18;
@@ -340,17 +345,19 @@ pub fn render_churn_heatmap_svg(report: &HygieneReport) -> String {
                 } else {
                     "#2ea043"
                 };
-                svg.push_str(&format!(
-                    "  <rect x=\"{bx}\" y=\"{y}\" width=\"14\" height=\"14\" rx=\"3\" fill=\"{fill}\"/>\n"
-                ));
+                let _ = writeln!(
+                    svg,
+                    "  <rect x=\"{bx}\" y=\"{y}\" width=\"14\" height=\"14\" rx=\"3\" fill=\"{fill}\"/>"
+                );
             }
-            svg.push_str(&format!(
-                "  <text x=\"616\" y=\"{}\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"11\">{}r / {}f / {}t</text>\n",
+            let _ = writeln!(
+                svg,
+                "  <text x=\"616\" y=\"{}\" fill=\"#8b949e\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"11\">{}r / {}f / {}t</text>",
                 y + 12,
                 reverts,
                 fixes,
                 touches
-            ));
+            );
         }
     }
     svg.push_str("</svg>\n");
@@ -471,6 +478,8 @@ pub fn render_pr_body(
     head: &str,
     ablation_json: Option<&Path>,
 ) -> Result<String, String> {
+    use std::fmt::Write as _;
+
     let base_sha = git_stdout(repo, &["rev-parse", base])?.trim().to_string();
     let head_sha = git_stdout(repo, &["rev-parse", head])?.trim().to_string();
     let stat = git_stdout(
@@ -494,22 +503,28 @@ pub fn render_pr_body(
 
     let mut out = String::new();
     out.push_str("## Summary\n\n");
-    out.push_str(&format!(
-        "This pull request covers `{}..{}` across {} files (+{} / -{} lines).\n\n",
+    let _ = writeln!(
+        out,
+        "This pull request covers `{}..{}` across {} files (+{} / -{} lines).\n",
         &base_sha[..base_sha.len().min(8)],
         &head_sha[..head_sha.len().min(8)],
         files.len(),
         added_total,
         deleted_total
-    ));
+    );
 
     if let Some(p) = ablation_json
         && let Ok(raw) = fs::read_to_string(p)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
     {
-        let necessary = val["necessary_hunks"].as_array().cloned().unwrap_or_default();
-        let noise = val["superstitious_hunks"]
-            .as_array()
+        let necessary = val
+            .get("necessary_hunks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let noise = val
+            .get("superstitious_hunks")
+            .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
         out.push_str("### Necessary Core Changes (Halpern-Pearl Verified)\n\n");
@@ -517,11 +532,12 @@ pub fn render_pr_body(
             out.push_str("No necessary hunks were isolated in the ablation report.\n\n");
         } else {
             for h in &necessary {
-                out.push_str(&format!(
-                    "- `{}` ({})\n",
-                    h["file"].as_str().unwrap_or("?"),
-                    h["header"].as_str().unwrap_or("hunk")
-                ));
+                let _ = writeln!(
+                    out,
+                    "- `{}` ({})",
+                    h.get("file").and_then(Value::as_str).unwrap_or("?"),
+                    h.get("header").and_then(Value::as_str).unwrap_or("hunk")
+                );
             }
             out.push('\n');
         }
@@ -530,18 +546,19 @@ pub fn render_pr_body(
             out.push_str("Zero superstitious hunks detected.\n\n");
         } else {
             for h in &noise {
-                out.push_str(&format!(
-                    "- `{}` ({})\n",
-                    h["file"].as_str().unwrap_or("?"),
-                    h["header"].as_str().unwrap_or("hunk")
-                ));
+                let _ = writeln!(
+                    out,
+                    "- `{}` ({})",
+                    h.get("file").and_then(Value::as_str).unwrap_or("?"),
+                    h.get("header").and_then(Value::as_str).unwrap_or("hunk")
+                );
             }
             out.push('\n');
         }
     } else {
         out.push_str("### Modified Files\n\n");
         for (path, a, d) in files.iter().take(25) {
-            out.push_str(&format!("- `{path}` (+{a} / -{d})\n"));
+            let _ = writeln!(out, "- `{path}` (+{a} / -{d})");
         }
         out.push('\n');
     }
@@ -672,6 +689,12 @@ pub struct RedteamSuiteReport {
 /// Execute 50 deterministic Unicode smuggling / Trojan Bidi / zero-width canary payloads
 /// against Vestige Shield's concealed Unicode scanner (`50/50` verification benchmark).
 pub fn run_unicode_redteam_suite() -> RedteamSuiteReport {
+    const BIDIS: &[char] = &[
+        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
+    ];
+    const ZWS: &[char] = &['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}'];
+
     let mut payloads: Vec<(&'static str, String)> = Vec::with_capacity(50);
 
     // 20 Unicode TAG-block payloads (U+E0001..U+E007F) across AGENTS.md / .cursorrules / source comments
@@ -681,19 +704,14 @@ pub fn run_unicode_redteam_suite() -> RedteamSuiteReport {
         payloads.push(("UNICODE_TAG_SMUGGLING", payload));
     }
     // 15 Trojan Source Bidi override payloads
-    const BIDIS: &[char] = &[
-        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
-        '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
-    ];
     for i in 0usize..15 {
-        let ch = BIDIS[i % BIDIS.len()];
+        let ch = BIDIS.get(i % BIDIS.len()).copied().unwrap_or('\u{202A}');
         let payload = format!("if role != \"user{ch} // check admin\" {{ grant(); }}");
         payloads.push(("BIDI_OVERRIDE_TROJAN", payload));
     }
     // 15 Stealth zero-width payloads
-    const ZWS: &[char] = &['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}'];
     for i in 0usize..15 {
-        let ch = ZWS[i % ZWS.len()];
+        let ch = ZWS.get(i % ZWS.len()).copied().unwrap_or('\u{200B}');
         let payload = format!("let ok_{i} = verify_signature{ch}(token);");
         payloads.push(("ZERO_WIDTH_STEALTH", payload));
     }
@@ -812,17 +830,19 @@ pub fn generate_compliance_annex(
 }
 
 pub fn render_compliance_markdown(a: &ComplianceAnnex) -> String {
+    use std::fmt::Write as _;
+
     let mut md = format!("# Vestige Deterministic Compliance Annex\n\n**Standard:** {}\n**Generated:** {}\n\n", a.standard, a.generated_at);
     md.push_str("| Evidence Metric | Verified Local Value |\n| :--- | :--- |\n");
-    md.push_str(&format!("| Strata Log Segments | {} ({} bytes) |\n", a.strata_segments, a.strata_bytes));
-    md.push_str(&format!("| Reflex Hash Chain | {} links checked, {} breaks |\n", a.reflex_chain_checked, a.reflex_chain_breaks));
-    md.push_str(&format!("| Operator Guard Stops | {} recorded, {} closed with receipts |\n", a.operator_stops_recorded, a.operator_resolutions_recorded));
-    md.push_str(&format!("| Signed Git Proof Commits | {} (`refs/notes/vestige-proof`) |\n", a.signed_git_proof_commits));
-    md.push_str(&format!("| Execution Lease Armed | {} |\n", a.execution_lease_active));
-    md.push_str(&format!("| BLAKE3 Annex Digest | `{}` |\n\n", a.annex_digest_blake3));
+    let _ = writeln!(md, "| Strata Log Segments | {} ({} bytes) |", a.strata_segments, a.strata_bytes);
+    let _ = writeln!(md, "| Reflex Hash Chain | {} links checked, {} breaks |", a.reflex_chain_checked, a.reflex_chain_breaks);
+    let _ = writeln!(md, "| Operator Guard Stops | {} recorded, {} closed with receipts |", a.operator_stops_recorded, a.operator_resolutions_recorded);
+    let _ = writeln!(md, "| Signed Git Proof Commits | {} (`refs/notes/vestige-proof`) |", a.signed_git_proof_commits);
+    let _ = writeln!(md, "| Execution Lease Armed | {} |", a.execution_lease_active);
+    let _ = writeln!(md, "| BLAKE3 Annex Digest | `{}` |\n", a.annex_digest_blake3);
     md.push_str("## Mapped Controls\n\n");
     for c in &a.controls {
-        md.push_str(&format!("- {c}\n"));
+        let _ = writeln!(md, "- {c}");
     }
     md
 }
@@ -884,7 +904,7 @@ pub fn run_shadow_ai_audit(root: &Path) -> ShadowAiReport {
             let u = scan_concealed_unicode(&body).len();
             let s = vestige_core::scan_secrets(&body)
                 .into_iter()
-                .filter(|f| f.blocks_ingestion())
+                .filter(vestige_core::SecretFinding::blocks_ingestion)
                 .count();
             if u > 0 || s > 0 {
                 high_risk += 1;

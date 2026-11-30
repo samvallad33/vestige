@@ -1659,7 +1659,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     }
                     (ov, hits)
                 };
-                let top4_pos_epochs: BTreeSet<i64> = final_session_indices
+                let top4_pos_epochs: DetHashSet<i64> = final_session_indices
                     .iter()
                     .take(4)
                     .filter(|&&si| !sess_has_strong_never_cr(si) && !is_rule_only_sess(si) && eff_ts[si] > 0)
@@ -1869,7 +1869,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     }
                 }
                 if existing_ku_pair.is_none() {
-                    let top5_set: BTreeSet<usize> = final_session_indices.iter().take(5).copied().collect();
+                    let top5_set: DetHashSet<usize> = final_session_indices.iter().take(5).copied().collect();
                     let top4_mask: u64 = final_session_indices
                         .iter()
                         .take(4)
@@ -2363,7 +2363,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .count() as u64;
                     q_seated_cnt.insert(qid, c);
                 }
-                let mut cluster_ent_cnt: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut cluster_ent_cnt: DetHashMap<u32, usize> = DetHashMap::default();
                 for &si in final_session_indices.iter().take(3) {
                     for &eid in &ix.session_entities[si] {
                         let df = ix.s_stats.df.get(&eid).copied().unwrap_or(0);
@@ -2372,12 +2372,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 }
-                let saturated_cluster: BTreeSet<u32> = cluster_ent_cnt
+                let saturated_cluster: DetHashSet<u32> = cluster_ent_cnt
                     .into_iter()
                     .filter(|&(_, c)| c >= 2)
                     .map(|(eid, _)| eid)
                     .collect();
-                let top5_days: BTreeSet<i64> = final_session_indices
+                let top5_days: DetHashSet<i64> = final_session_indices
                     .iter()
                     .take(5)
                     .filter(|&&s| eff_ts[s] > 0)
@@ -3640,7 +3640,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         // Use archival running-date epochs (`eff_ts`) when >= 2 distinct calendar days exist,
         // else 5 synthetic chronological strata.
-        let distinct_days: BTreeSet<i64> = (0..ns)
+        let distinct_days: DetHashSet<i64> = (0..ns)
             .filter(|&si| eff_ts[si] > 0)
             .map(|si| eff_ts[si].div_euclid(86_400))
             .collect();
@@ -3655,7 +3655,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let w_norm = (((whole_q16[si] as u128) << 16) / (max_whole as u128)).min(Q16_ONE as u128) as u64;
             let base_q16 = i_norm.saturating_mul(3).saturating_add(w_norm);
             let mut ents: Vec<(u32, u64)> = Vec::new();
-            let mut seen_e: BTreeSet<u32> = BTreeSet::new();
+            let mut seen_e: DetHashSet<u32> = DetHashSet::default();
             if let Some(ti) = incipit_turn[si] {
                 for &cid in &ix.turns[ti].content {
                     let df = ix.s_stats.df.get(&cid).copied().unwrap_or(0);
@@ -3752,7 +3752,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // Group sessions by running-date era (`day`), sorted descending by `eo_scores` within each era
         // (breaking near-ties within 95% of era peak in favor of the earlier chronological session!).
         let strict_min_era = (top_eo_sc * 2) / 5;
-        let strict_days: BTreeSet<i64> = by_eo
+        let strict_days: DetHashSet<i64> = by_eo
             .iter()
             .filter(|&&(sc, _, _)| sc >= strict_min_era && sc > 0)
             .map(|&(_, ts, _)| ts.div_euclid(86_400))

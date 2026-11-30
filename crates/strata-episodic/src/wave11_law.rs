@@ -142,8 +142,8 @@ pub fn resolve_race_notice(
         .filter(|(_, (had_notice, _))| !*had_notice)
         .map(|(id, (_, seq))| (id, *seq))
         .collect();
-    if clean.len() == 1 {
-        return SyncPriorityOutcome::Winner(clean[0].0.clone());
+    if let [only] = clean.as_slice() {
+        return SyncPriorityOutcome::Winner(only.0.clone());
     }
     let min_seq = clean.iter().map(|(_, s)| *s).min();
     let tied: Vec<String> = clean
@@ -151,8 +151,8 @@ pub fn resolve_race_notice(
         .filter(|(_, s)| Some(*s) == min_seq)
         .map(|(id, _)| (*id).clone())
         .collect();
-    if tied.len() == 1 {
-        SyncPriorityOutcome::Winner(tied[0].clone())
+    if let [only] = tied.as_slice() {
+        SyncPriorityOutcome::Winner(only.clone())
     } else {
         SyncPriorityOutcome::ConcurrentSplitPreserved(branches.keys().cloned().collect())
     }

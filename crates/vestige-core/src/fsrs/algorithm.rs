@@ -67,6 +67,10 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
 /// FSRS-6: factor = 0.9^(-1/w20) - 1
 #[inline]
 fn forgetting_factor(w20: f64) -> f64 {
+    if (w20 - DEFAULT_DECAY).abs() == 0.0 {
+        static DEFAULT_FACTOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        return *DEFAULT_FACTOR.get_or_init(|| 0.9_f64.powf(-1.0 / DEFAULT_DECAY) - 1.0);
+    }
     0.9_f64.powf(-1.0 / w20) - 1.0
 }
 
@@ -125,7 +129,7 @@ pub fn initial_difficulty(grade: Rating) -> f64 {
 pub fn initial_difficulty_with_weights(grade: Rating, weights: &[f64; 21]) -> f64 {
     let w4 = weights[4];
     let w5 = weights[5];
-    let g = grade.as_i32() as f64;
+    let g = f64::from(grade.as_i32());
     let d = w4 - (w5 * (g - 1.0)).exp() + 1.0;
     clamp(d, MIN_DIFFICULTY, MAX_DIFFICULTY)
 }
@@ -138,7 +142,11 @@ pub fn initial_stability(grade: Rating) -> f64 {
 
 /// Calculate initial stability with custom weights
 pub fn initial_stability_with_weights(grade: Rating, weights: &[f64; 21]) -> f64 {
-    weights[grade.as_index()].max(MIN_STABILITY)
+    weights
+        .get(grade.as_index())
+        .copied()
+        .unwrap_or(MIN_STABILITY)
+        .max(MIN_STABILITY)
 }
 
 // ============================================================================
@@ -158,7 +166,7 @@ pub fn next_difficulty(current_d: f64, grade: Rating) -> f64 {
 pub fn next_difficulty_with_weights(current_d: f64, grade: Rating, weights: &[f64; 21]) -> f64 {
     let w6 = weights[6];
     let w7 = weights[7];
-    let g = grade.as_i32() as f64;
+    let g = f64::from(grade.as_i32());
     // FSRS-6 spec: Mean reversion target is D0(4) = initial difficulty for Easy
     let d0 = initial_difficulty_with_weights(Rating::Easy, weights);
 
@@ -257,7 +265,7 @@ pub fn same_day_stability_with_weights(current_s: f64, grade: Rating, weights: &
     let w17 = weights[17];
     let w18 = weights[18];
     let w19 = weights[19];
-    let g = grade.as_i32() as f64;
+    let g = f64::from(grade.as_i32());
 
     let new_s = current_s * (w17 * (g - 3.0 + w18)).exp() * current_s.powf(-w19);
     clamp(new_s, MIN_STABILITY, MAX_STABILITY)
@@ -284,13 +292,16 @@ pub fn next_interval_with_decay(stability: f64, desired_retention: f64, w20: f64
         return 0;
     }
     if desired_retention <= 0.0 {
+        #[expect(clippy::cast_possible_truncation, reason = "MAX_STABILITY (36500.0) fits cleanly in i32")]
         return MAX_STABILITY as i32;
     }
 
     let factor = forgetting_factor(w20);
     let interval = stability / factor * (desired_retention.powf(-1.0 / w20) - 1.0);
 
-    interval.max(0.0).round() as i32
+    #[expect(clippy::cast_possible_truncation, reason = "clamped interval (0..=i32::MAX) fits safely in i32")]
+    let days = interval.clamp(0.0, f64::from(i32::MAX)).round() as i32;
+    days
 }
 
 // ============================================================================
@@ -306,8 +317,9 @@ pub fn fuzz_interval(interval: i32, seed: u64) -> i32 {
     }
 
     // Use simple LCG for deterministic fuzzing
-    let fuzz_range = (interval as f64 * 0.05).max(1.0) as i32;
-    let random = ((seed.wrapping_mul(1103515245).wrapping_add(12345)) % 32768) as i32;
+    #[expect(clippy::cast_possible_truncation, reason = "fuzz_range <= 0.05 * i32::MAX fits cleanly in i32")]
+    let fuzz_range = (f64::from(interval) * 0.05).clamp(1.0, f64::from(i32::MAX)) as i32;
+    let random = i32::try_from((seed.wrapping_mul(1_103_515_245).wrapping_add(12_345)) % 32_768).unwrap_or(0);
     let offset = (random % (2 * fuzz_range + 1)) - fuzz_range;
 
     (interval + offset).max(1)
@@ -344,7 +356,7 @@ pub fn apply_supersession_decay_floor(retrievability: f64, superseding_edges: u3
     if superseding_edges == 0 {
         return r;
     }
-    let discounted = r / (1.0 + 0.35 * (superseding_edges as f64));
+    let discounted = r / (1.0 + 0.35 * f64::from(superseding_edges));
     discounted.max(0.05_f64.min(r))
 }
 
@@ -361,8 +373,9 @@ pub fn lock_arousal_from_severity(explicit_severity: u8) -> f64 {
 /// #415: Modulate FSRS stability gain by retrieval effort (Bjork desirable difficulty).
 pub fn modulate_stability_by_effort(base_stability: f64, rank_position: usize, hops: u8) -> f64 {
     let s = clamp(base_stability, MIN_STABILITY, MAX_STABILITY);
-    let rank_term = 0.08 * (rank_position.min(10) as f64);
-    let hop_term = 0.12 * (hops.min(3) as f64);
+    let clamped_rank = u8::try_from(rank_position.min(10)).unwrap_or(10);
+    let rank_term = 0.08 * f64::from(clamped_rank);
+    let hop_term = 0.12 * f64::from(hops.min(3));
     clamp(s * (1.0 + rank_term + hop_term), MIN_STABILITY, MAX_STABILITY)
 }
 
@@ -377,7 +390,11 @@ pub fn apply_exposure_dividend(
     if cited_after_exposure {
         clamp(s * 1.15, MIN_STABILITY, MAX_STABILITY)
     } else if ignored_streak > 0 {
-        clamp(s * 0.90_f64.powi(ignored_streak.min(10) as i32), MIN_STABILITY, MAX_STABILITY)
+        clamp(
+            s * 0.90_f64.powi(ignored_streak.min(10).cast_signed()),
+            MIN_STABILITY,
+            MAX_STABILITY,
+        )
     } else {
         s
     }

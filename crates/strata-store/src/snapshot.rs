@@ -58,7 +58,12 @@ pub fn write_snapshot(dir: &Path, snapshot: &StoreSnapshotV1) -> Result<usize, S
     };
     let bytes = borsh::to_vec(&envelope).map_err(|e| StoreError::Encode(e.to_string()))?;
     let tmp = dir.join(format!("{SNAPSHOT_FILE}.{}.tmp", std::process::id()));
-    fs::write(&tmp, &bytes)?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, dir.join(SNAPSHOT_FILE))?;
     Ok(bytes.len())
 }

@@ -370,30 +370,32 @@ pub fn render_context(
     if by_id.is_empty() {
         return None;
     }
-    let mut rules: Vec<(RuleNode, Vec<String>)> = by_id.into_values().collect();
-    let priority = |node: &RuleNode, matched: &[String]| -> u8 {
-        if matched
-            .iter()
-            .any(|t| t == "owner-directive" || t.starts_with("forbid:"))
-        {
-            2
-        } else if node.node_type == "correction" {
-            1
-        } else {
-            0
-        }
-    };
-    rules.sort_by(|(a, a_tags), (b, b_tags)| {
-        let when = |node: &RuleNode| {
-            node.created_at
-                .as_deref()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        };
-        priority(b, b_tags)
-            .cmp(&priority(a, a_tags))
-            .then_with(|| when(b).cmp(&when(a)))
+    let mut keyed_rules: Vec<_> =
+        by_id
+            .into_values()
+            .map(|(node, matched)| {
+                let p = if matched
+                    .iter()
+                    .any(|t| t == "owner-directive" || t.starts_with("forbid:"))
+                {
+                    2
+                } else { i32::from(node.node_type == "correction") };
+                let ts = node
+                    .created_at
+                    .as_deref()
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+                (p, ts, node, matched)
+            })
+            .collect();
+    keyed_rules.sort_by(|(pa, ta, a, _), (pb, tb, b, _)| {
+        pb.cmp(pa)
+            .then_with(|| tb.cmp(ta))
             .then_with(|| b.id.cmp(&a.id))
     });
+    let rules: Vec<(RuleNode, Vec<String>)> = keyed_rules
+        .into_iter()
+        .map(|(_, _, node, matched)| (node, matched))
+        .collect();
 
     let tags: Vec<&str> = resolved.iter().map(|(tag, _)| tag.as_str()).collect();
     let total = rules.len();
@@ -441,13 +443,16 @@ pub fn render_context(
         return None;
     }
     if shown < total {
-        text.push_str(&format!(
-            "\n{} more under these tags left out (limit {} entries, {} bytes); \
-             recall(handle='<tag>') lists every one.",
-            total - shown,
-            limits.max_items,
-            limits.max_bytes
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!(
+                "\n{} more under these tags left out (limit {} entries, {} bytes); \
+                 recall(handle='<tag>') lists every one.",
+                total - shown,
+                limits.max_items,
+                limits.max_bytes
+            ),
+        );
     }
     Some(text)
 }
@@ -469,8 +474,7 @@ fn rule_line(node: &RuleNode, matched: &[String]) -> String {
         .created_at
         .as_deref()
         .and_then(|at| at.get(..10))
-        .map(|day| format!(", {day}"))
-        .unwrap_or_default();
+        .map_or_default(|day| format!(", {day}"));
     format!(
         "- {} [{}, tag {}{}] {}",
         node.id,
@@ -525,6 +529,13 @@ pub fn rules_file_flags(cwd: &Path, failed: &[(String, String)]) -> Vec<String> 
 }
 
 fn flags_in(name: &str, cwd: &Path, text: &str, failed: &[(String, String)]) -> Vec<String> {
+    let mut failed_map: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(failed.len());
+    for (command, receipt) in failed {
+        failed_map
+            .entry(command.as_str())
+            .or_insert(receipt.as_str());
+    }
     let mut out = Vec::new();
     let mut fenced = false;
     for (number, line) in text.lines().enumerate() {
@@ -537,7 +548,7 @@ fn flags_in(name: &str, cwd: &Path, text: &str, failed: &[(String, String)]) -> 
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if let Some((_, receipt)) = failed.iter().find(|(command, _)| command == trimmed) {
+            if let Some(receipt) = failed_map.get(trimmed) {
                 out.push(format!(
                     "{name}:{} command `{trimmed}` failed, receipt `{receipt}`",
                     number + 1

@@ -416,8 +416,10 @@ impl SpeakerNickIndex {
         for (p, mut names) in hits {
             names.sort();
             names.dedup();
-            if names.len() == 1 {
-                prefix_of.insert(p, names.pop().unwrap());
+            if names.len() == 1
+                && let Some(full) = names.pop()
+            {
+                prefix_of.insert(p, full);
             }
         }
         let mut witnessed: DetHashMap<String, DetHashSet<String>> = DetHashMap::default();

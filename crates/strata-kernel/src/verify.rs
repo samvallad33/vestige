@@ -228,7 +228,7 @@ pub fn verify_with_head<E: VersionedFold>(
             });
         }
         // Fail fast on unknown versions before touching the event stream.
-        kernel_for::<E>(cp.algo_version).map_err(|e| VerifyError::UnknownAlgoVersion {
+        let apply = kernel_for::<E>(cp.algo_version).map_err(|e| VerifyError::UnknownAlgoVersion {
             version: e.0,
             index,
             log_seq: cp.log_seq,
@@ -259,15 +259,14 @@ pub fn verify_with_head<E: VersionedFold>(
                     applied_seq: applied,
                 });
             }
+            #[allow(clippy::expect_used, reason = "borsh serialization of StrataEvent to Vec<u8> is infallible")]
             let bytes =
                 borsh::to_vec(&event).expect("borsh serialize of StrataEvent is infallible");
             let computed: [u8; 32] = *blake3::hash(&bytes).as_bytes();
             if computed != stored_hash {
                 return Err(VerifyError::EventHashMismatch { seq });
             }
-            kernel_for::<E>(cp.algo_version).expect("version was checked above")(
-                &mut state, &event,
-            );
+            apply(&mut state, &event);
             last_applied = Some(seq);
         }
 

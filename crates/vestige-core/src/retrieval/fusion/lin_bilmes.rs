@@ -687,7 +687,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
 
         // Build chronological era buckets (T02) from archival running-date epochs (`eff_ts`),
         // falling back to 5 equal stream strata if fewer than 2 dated epochs exist.
-        let distinct_days: BTreeSet<i64> = (0..ns)
+        let distinct_days: DetHashSet<i64> = (0..ns)
             .filter(|&si| eff_ts[si] > 0)
             .map(|si| eff_ts[si].div_euclid(86_400))
             .collect();
@@ -708,7 +708,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             .map(|si| (incipit_raw[si].saturating_add(combmnz_raw[si]), si))
             .collect();
         by_topic_focus.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut focus_era_mass: BTreeMap<i64, u64> = BTreeMap::new();
+        let mut focus_era_mass: DetHashMap<i64, u64> = DetHashMap::default();
         let mut focus_tot_mass: u64 = 0;
         for &(sc, si) in by_topic_focus.iter().take(6) {
             *focus_era_mass.entry(era_key_of(si)).or_insert(0) += sc;
@@ -725,10 +725,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
 
         let top0 = by_topic_focus.first().map(|&(_, si)| si).unwrap_or(s_ord_base[0]);
         // Collect top-6 topic-focused sessions to bound background aspect vocabulary strictly to on-topic concepts.
-        let top_focus_set: BTreeSet<usize> = by_topic_focus.iter().take(6).map(|&(_, si)| si).collect();
+        let top_focus_set: DetHashSet<usize> = by_topic_focus.iter().take(6).map(|&(_, si)| si).collect();
         let mut raw_asp: Vec<Vec<u32>> = vec![Vec::new(); ns];
-        let mut asp_df: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut anchored_asp: BTreeSet<u32> = BTreeSet::new();
+        let mut asp_df: DetHashMap<u32, u32> = DetHashMap::default();
+        let mut anchored_asp: DetHashSet<u32> = DetHashSet::default();
         for si in 0..ns {
             if fused_q16[si] == 0 {
                 continue;
@@ -755,7 +755,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             }
             raw_asp[si] = v;
         }
-        let top0_asp: BTreeSet<u32> = raw_asp[top0].iter().copied().collect();
+        let top0_asp: DetHashSet<u32> = raw_asp[top0].iter().copied().collect();
 
         // Synthetic aspect namespaces above 0x8000_0000 (query groups, enumeration facets, chronological eras).
         const QGRP_AID_BASE: u32 = 0x8000_0000;
@@ -784,7 +784,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 aspect_weights_q16.insert(aid, aspect_ic_q16(df, ns_u32) >> 1);
             }
         }
-        let mut era_ids: BTreeMap<i64, u32> = BTreeMap::new();
+        let mut era_ids: DetHashMap<i64, u32> = DetHashMap::default();
         if !single_era_summary {
             for si in 0..ns {
                 if fused_q16[si] == 0 {
@@ -852,14 +852,15 @@ pub(in crate::retrieval) fn select_submodular_sessions(
         // Only pre-seed slots ahead of Rank 1 for explicit multi-clause enumeration facets; for
         // implicit topic facets, let xQuAD anchor Slot 0 by pure max relevance and diversify Slots 1..k.
         let mut selected: Vec<usize> = Vec::with_capacity(pool_cap);
+        let mut selected_flag: Vec<bool> = vec![false; ns];
         if has_explicit_facets && n_facets >= 2 {
-            let mut era_counts: BTreeMap<i64, usize> = BTreeMap::new();
+            let mut era_counts: DetHashMap<i64, usize> = DetHashMap::default();
             for fi in 0..n_facets {
                 if selected.len() >= k.min(4) {
                     break;
                 }
                 let best_f = (0..ns)
-                    .filter(|&si| !selected.contains(&si) && facet_scores[fi][si] > 0)
+                    .filter(|&si| !selected_flag[si] && facet_scores[fi][si] > 0)
                     .max_by(|&a, &b| {
                         let fa = facet_scores[fi][a];
                         let fb = facet_scores[fi][b];
@@ -875,6 +876,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                     });
                 if let Some(bsi) = best_f {
                     selected.push(bsi);
+                    selected_flag[bsi] = true;
                     *era_counts.entry(era_key_of(bsi)).or_insert(0) += 1;
                 }
             }
@@ -885,10 +887,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             k.max(12),
             (Q16_ONE * 11) / 20,
         );
-        let mut used_episodes: BTreeSet<u32> = selected.iter().map(|&si| episode_of[si]).collect();
+        let mut used_episodes: DetHashSet<u32> = selected.iter().map(|&si| episode_of[si]).collect();
         let mut ep_pool: Vec<usize> = sub_picks
             .into_iter()
-            .filter(|si| !selected.contains(si))
+            .filter(|&si| !selected_flag[si])
             .collect();
         while selected.len() < k && !ep_pool.is_empty() {
             let has_strong_unrep = ep_pool.iter().any(|&si| {
@@ -913,10 +915,11 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             let chosen = ep_pool.remove(best_pos);
             used_episodes.insert(episode_of[chosen]);
             selected.push(chosen);
+            selected_flag[chosen] = true;
         }
         // Fill deep pool by fused summary quality (never re-admitting standing-rule sessions into top cut).
         let mut by_fused: Vec<(u64, usize)> = (0..ns)
-            .filter(|&si| !selected.contains(&si) && fused_q16[si] > 0)
+            .filter(|&si| !selected_flag[si] && fused_q16[si] > 0)
             .map(|si| (fused_q16[si], si))
             .collect();
         by_fused.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -931,35 +934,55 @@ pub(in crate::retrieval) fn select_submodular_sessions(
 
 if p.enable_submodular && ns > 1 {
         let mut selected: Vec<usize> = Vec::with_capacity(pool_cap);
+        let mut selected_flag: Vec<bool> = vec![false; ns];
+        let mut policy_slots: usize = 0;
+        let mut pref_slots: usize = 0;
+        let mut zero_slots: usize = 0;
         if let Some(&top0) = s_ord_base.first() {
             if s_score[top0] > 0.0 || bridge_boost[top0] > 0.0 {
                 selected.push(top0);
+                selected_flag[top0] = true;
+                if s_policy_floored[top0] {
+                    policy_slots += 1;
+                } else if s_pref_floored[top0] {
+                    pref_slots += 1;
+                }
+                if (s_policy_floored[top0] || s_pref_floored[top0]) && (s_mask[top0] & mask_limit) == 0 {
+                    zero_slots += 1;
+                }
                 let mut covered_mask = s_mask[top0];
                 let mut covered_ents: DetHashSet<u32> = ix.session_entities[top0].clone();
-                let mut mask_counts: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+                let mut mask_counts: DetHashMap<u64, usize> = DetHashMap::default();
                 *mask_counts.entry(s_mask[top0] & mask_limit).or_insert(0) += 1;
-                let mut remaining: Vec<usize> = (0..ns)
+                let remaining: Vec<usize> = (0..ns)
                     .filter(|&si| si != top0 && (s_score[si] > 0.0 || bridge_boost[si] > 0.0))
                     .collect();
+                let mut rem_taken: Vec<bool> = vec![false; remaining.len()];
                 // Detect batch-shared timestamps (e.g. multiple sub-sessions inside one batch epoch):
                 // when >= 4 sessions share an identical timestamp, `same_date_seen` must not slash
                 // sibling milestone sub-sessions by 75% (`topic_seen` Jaccard handles true duplicates).
                 let batch_shared_ts = {
-                    let mut ts_counts: std::collections::BTreeMap<i64, usize> =
-                        std::collections::BTreeMap::new();
+                    let mut ts_counts: DetHashMap<i64, usize> = DetHashMap::default();
                     for &ts in &ix.session_ts {
                         if ts > 0 {
-                            *ts_counts.entry(ts).or_insert(0) += 1;
+                            let c = ts_counts.entry(ts).or_insert(0);
+                            *c += 1;
+                            if *c >= 4 {
+                                break;
+                            }
                         }
                     }
                     ts_counts.values().any(|&c| c >= 4)
                 };
 
-                while selected.len() < pool_cap && !remaining.is_empty() {
+                while selected.len() < pool_cap {
                     let mut best_pos = 0usize;
                     let mut best_gain = -1.0f32;
                     let mut found = false;
                     for (idx, &si) in remaining.iter().enumerate() {
+                        if rem_taken[idx] {
+                            continue;
+                        }
                         let m_eff = s_mask[si] & mask_limit;
                         let uncovered = ((s_mask[si] & !covered_mask) & mask_limit).count_ones() as f32;
                         let uncovered_ratio = if total_q_groups > 0 {
@@ -971,11 +994,6 @@ if p.enable_submodular && ns > 1 {
                         let policy_prior = s_policy_floored[si];
                         let pref_prior = s_pref_floored[si] && !policy_prior;
                         let zero_prior = (policy_prior || pref_prior) && m_eff == 0;
-                        let policy_slots = selected.iter().filter(|&&s| s_policy_floored[s]).count();
-                        let pref_slots = selected.iter().filter(|&&s| s_pref_floored[s] && !s_policy_floored[s]).count();
-                        let zero_slots = selected.iter().filter(|&&s| {
-                            (s_policy_floored[s] || s_pref_floored[s]) && (s_mask[s] & mask_limit) == 0
-                        }).count();
                         if (policy_prior && policy_slots >= 1)
                             || (pref_prior && pref_slots >= 1)
                             || (zero_prior && zero_slots >= 1)
@@ -1026,8 +1044,18 @@ if p.enable_submodular && ns > 1 {
                     if !found {
                         break;
                     }
-                    let chosen = remaining.remove(best_pos);
+                    rem_taken[best_pos] = true;
+                    let chosen = remaining[best_pos];
                     selected.push(chosen);
+                    selected_flag[chosen] = true;
+                    if s_policy_floored[chosen] {
+                        policy_slots += 1;
+                    } else if s_pref_floored[chosen] {
+                        pref_slots += 1;
+                    }
+                    if (s_policy_floored[chosen] || s_pref_floored[chosen]) && (s_mask[chosen] & mask_limit) == 0 {
+                        zero_slots += 1;
+                    }
                     covered_mask |= s_mask[chosen];
                     covered_ents.extend(ix.session_entities[chosen].iter().copied());
                     *mask_counts.entry(s_mask[chosen] & mask_limit).or_insert(0) += 1;
@@ -1038,7 +1066,7 @@ if p.enable_submodular && ns > 1 {
             if selected.len() >= pool_cap {
                 break;
             }
-            if selected.contains(si) {
+            if selected_flag[*si] {
                 continue;
             }
             if s_score[*si] <= 0.0 && bridge_boost[*si] <= 0.0 {
@@ -1047,11 +1075,6 @@ if p.enable_submodular && ns > 1 {
             let policy_prior = s_policy_floored[*si];
             let pref_prior = s_pref_floored[*si] && !policy_prior;
             let zero_prior = (policy_prior || pref_prior) && (s_mask[*si] & mask_limit) == 0;
-            let policy_slots = selected.iter().filter(|&&s| s_policy_floored[s]).count();
-            let pref_slots = selected.iter().filter(|&&s| s_pref_floored[s] && !s_policy_floored[s]).count();
-            let zero_slots = selected.iter().filter(|&&s| {
-                (s_policy_floored[s] || s_pref_floored[s]) && (s_mask[s] & mask_limit) == 0
-            }).count();
             if (policy_prior && policy_slots >= 1)
                 || (pref_prior && pref_slots >= 1)
                 || (zero_prior && zero_slots >= 1)
@@ -1059,6 +1082,15 @@ if p.enable_submodular && ns > 1 {
                 continue;
             }
             selected.push(*si);
+            selected_flag[*si] = true;
+            if policy_prior {
+                policy_slots += 1;
+            } else if pref_prior {
+                pref_slots += 1;
+            }
+            if zero_prior {
+                zero_slots += 1;
+            }
         }
         selected
     } else {
@@ -1096,20 +1128,29 @@ pub(in crate::retrieval) fn select_submodular_turns(
 
 if p.enable_submodular {
         let mut selected_turns: Vec<usize> = Vec::with_capacity(k);
+        let mut selected_flag: Vec<bool> = vec![false; nt];
         let mut covered_query_terms: u64 = 0;
-        let mut session_counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let mut session_counts: DetHashMap<usize, usize> = DetHashMap::default();
+        let mut sess_decl_counts: DetHashMap<usize, usize> = DetHashMap::default();
+        let mut policy_slots: usize = 0;
+        let mut pref_slots: usize = 0;
+        let mut zero_slots: usize = 0;
         // Ingest order. Equal gains keep the earlier turn, then the higher recorded stability.
-        let mut remaining: Vec<usize> = (0..nt).filter(|&ti| t_scene[ti] > 0.0).collect();
+        let remaining: Vec<usize> = (0..nt).filter(|&ti| t_scene[ti] > 0.0).collect();
+        let mut rem_taken: Vec<bool> = vec![false; remaining.len()];
 
         let total_query_groups = plan.groups.len().min(64);
         let turn_mask_limit = if total_query_groups == 64 { u64::MAX } else { (1u64 << total_query_groups) - 1 };
 
-        while selected_turns.len() < k && !remaining.is_empty() {
+        while selected_turns.len() < k {
             let mut best_turn: Option<usize> = None;
             let mut best_pos = 0usize;
             let mut best_gain = -1.0f32;
 
             for (pos, &ti) in remaining.iter().enumerate() {
+                if rem_taken[pos] {
+                    continue;
+                }
                 let sc = t_scene[ti];
                 let t_sess = ix.turns[ti].session;
                 let count = session_counts.get(&t_sess).copied().unwrap_or(0);
@@ -1129,11 +1170,6 @@ if p.enable_submodular {
                 let policy_prior = t_policy_floored[ti];
                 let pref_prior = t_pref_floored[ti] && !policy_prior;
                 let zero_prior = (policy_prior || pref_prior) && (t_m & turn_mask_limit) == 0;
-                let policy_slots = selected_turns.iter().filter(|&&t| t_policy_floored[t]).count();
-                let pref_slots = selected_turns.iter().filter(|&&t| t_pref_floored[t] && !t_policy_floored[t]).count();
-                let zero_slots = selected_turns.iter().filter(|&&t| {
-                    (t_policy_floored[t] || t_pref_floored[t]) && (t_mask[t] & turn_mask_limit) == 0
-                }).count();
                 if (policy_prior && policy_slots >= 1)
                     || (pref_prior && pref_slots >= 1)
                     || (zero_prior && zero_slots >= 1)
@@ -1154,14 +1190,7 @@ if p.enable_submodular {
                 let bypass_cap = (short_reply && !eff_it.is_event_sequence && !eff_it.multi_hop && allow_short_reply_bypass)
                     || adj_exchange;
                 let count_for_cap = if has_named_speakers_top && !ix.turns[ti].is_question && !ix.turns[ti].is_backchannel {
-                    selected_turns
-                        .iter()
-                        .filter(|&&prev| {
-                            ix.turns[prev].session == t_sess
-                                && !ix.turns[prev].is_question
-                                && !ix.turns[prev].is_backchannel
-                        })
-                        .count()
+                    sess_decl_counts.get(&t_sess).copied().unwrap_or(0)
                 } else {
                     count
                 };
@@ -1222,10 +1251,23 @@ if p.enable_submodular {
             }
 
             if let Some(chosen) = best_turn {
+                rem_taken[best_pos] = true;
                 selected_turns.push(chosen);
-                remaining.remove(best_pos);
+                selected_flag[chosen] = true;
                 covered_query_terms |= t_exact_mask[chosen];
-                *session_counts.entry(ix.turns[chosen].session).or_insert(0) += 1;
+                let csess = ix.turns[chosen].session;
+                *session_counts.entry(csess).or_insert(0) += 1;
+                if !ix.turns[chosen].is_question && !ix.turns[chosen].is_backchannel {
+                    *sess_decl_counts.entry(csess).or_insert(0) += 1;
+                }
+                if t_policy_floored[chosen] {
+                    policy_slots += 1;
+                } else if t_pref_floored[chosen] {
+                    pref_slots += 1;
+                }
+                if (t_policy_floored[chosen] || t_pref_floored[chosen]) && (t_mask[chosen] & turn_mask_limit) == 0 {
+                    zero_slots += 1;
+                }
             } else {
                 break;
             }
@@ -1237,7 +1279,7 @@ if p.enable_submodular {
                 if selected_turns.len() >= k {
                     break;
                 }
-                if selected_turns.contains(&ti) {
+                if selected_flag[ti] {
                     continue;
                 }
                 if t_scene[ti] <= 0.0 {
@@ -1246,28 +1288,34 @@ if p.enable_submodular {
                 let policy_prior = t_policy_floored[ti];
                 let pref_prior = t_pref_floored[ti] && !policy_prior;
                 let zero_prior = (policy_prior || pref_prior) && (t_mask[ti] & turn_mask_limit) == 0;
-                let policy_slots = selected_turns.iter().filter(|&&t| t_policy_floored[t]).count();
-                let pref_slots = selected_turns.iter().filter(|&&t| t_pref_floored[t] && !t_policy_floored[t]).count();
-                let zero_slots = selected_turns.iter().filter(|&&t| {
-                    (t_policy_floored[t] || t_pref_floored[t]) && (t_mask[t] & turn_mask_limit) == 0
-                }).count();
                 if (policy_prior && policy_slots >= 1)
                     || (pref_prior && pref_slots >= 1)
                     || (zero_prior && zero_slots >= 1)
                 {
                     continue;
                 }
-                let count = selected_turns.iter().filter(|&&p| ix.turns[p].session == ix.turns[ti].session).count();
+                let t_sess = ix.turns[ti].session;
+                let count = session_counts.get(&t_sess).copied().unwrap_or(0);
                 let short_reply = (ix.turns[ti].is_short_reply
                     || (ix.turns[ti].answers_question && ix.turns[ti].content.len() <= 6))
                     && selected_turns.iter().any(|&prev| {
-                        ix.turns[prev].session == ix.turns[ti].session && (prev as isize - ti as isize).abs() == 1
+                        ix.turns[prev].session == t_sess && (prev as isize - ti as isize).abs() == 1
                     });
                 let bypass_cap = short_reply && !eff_it.is_event_sequence && !eff_it.multi_hop && allow_short_reply_bypass;
                 if selected_turns.len() < 5 && count >= max_per_session_top5 && !bypass_cap {
                     continue;
                 }
                 selected_turns.push(ti);
+                selected_flag[ti] = true;
+                *session_counts.entry(t_sess).or_insert(0) += 1;
+                if policy_prior {
+                    policy_slots += 1;
+                } else if pref_prior {
+                    pref_slots += 1;
+                }
+                if zero_prior {
+                    zero_slots += 1;
+                }
             }
         }
         selected_turns

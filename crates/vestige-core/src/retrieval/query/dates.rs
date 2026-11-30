@@ -51,7 +51,7 @@ pub fn parse_date(s: &str) -> i64 {
             if let Ok(n) = t.parse::<u32>() {
                 nums.push(n);
             }
-        } else if t.len() >= 3 {
+        } else if t.is_ascii() && t.len() >= 3 {
             if let Some(m) = MONTHS.iter().position(|mn| mn.starts_with(&t[..3]) && mn.starts_with(t.get(..t.len().min(mn.len())).unwrap_or(""))) {
                 month = Some(m as u32 + 1);
             }

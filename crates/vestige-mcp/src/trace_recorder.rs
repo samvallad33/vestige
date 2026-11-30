@@ -243,10 +243,9 @@ pub fn gate_writes(
             source: Some(WriteSource::Agent),
             node_type: node
                 .as_ref()
-                .map(|n| n.node_type.clone())
-                .unwrap_or_default(),
-            content: node.as_ref().map(|n| n.content.clone()).unwrap_or_default(),
-            tags: node.as_ref().map(|n| n.tags.clone()).unwrap_or_default(),
+                .map_or_default(|n| n.node_type.clone()),
+            content: node.as_ref().map_or_default(|n| n.content.clone()),
+            tags: node.as_ref().map_or_default(|n| n.tags.clone()),
             contradicts_trust,
             supersedes,
             merges,
@@ -292,7 +291,7 @@ pub fn gate_writes(
         // secret, and the PR row is read by the dashboard and may be exported).
         // Store a short, redacted preview + a content hash instead. The preview
         // is dropped entirely when the write was gated for a sensitive topic.
-        let raw_content = node.as_ref().map(|n| n.content.as_str()).unwrap_or("");
+        let raw_content = node.as_ref().map_or("", |n| n.content.as_str());
         let sensitive = is_sensitive_pr_content(raw_content, &signals);
         let preview = content_preview(raw_content, sensitive);
         let content_hash = hash_content(raw_content);
@@ -307,12 +306,12 @@ pub fn gate_writes(
                 "decision": decision,
                 "node": {
                     "id": id,
-                    "nodeType": node.as_ref().map(|n| n.node_type.clone()).unwrap_or_default(),
+                    "nodeType": node.as_ref().map_or_default(|n| n.node_type.clone()),
                     // Redacted: preview (or "[redacted — sensitive]") + hash,
                     // never the full content.
                     "contentPreview": preview,
                     "contentHash": content_hash,
-                    "tags": node.as_ref().map(|n| n.tags.clone()).unwrap_or_default(),
+                    "tags": node.as_ref().map_or_default(|n| n.tags.clone()),
                     "deleted": node.is_none(),
                 },
             }),
@@ -387,7 +386,7 @@ pub fn gate_pending_memory_mutation(
         return Ok(None);
     }
 
-    let Some(pending) = pending_memory_mutation(tool, args) else {
+    let Some(pending) = pending_memory_mutation(tool, args.as_ref()) else {
         return Ok(None);
     };
     let node = match storage.get_node(&pending.id) {
@@ -452,7 +451,7 @@ pub fn gate_pending_memory_mutation(
         let _ = tx.send(VestigeEvent::MemoryPrOpened {
             id: pr.id.clone(),
             kind: kind.as_str().to_string(),
-            title: title.clone(),
+            title,
             signal_count: signals.len(),
             run_id: Some(run_id.to_string()),
             timestamp: Utc::now(),
@@ -480,11 +479,11 @@ pub fn gate_pending_memory_mutation(
 
 fn pending_memory_mutation(
     tool: &str,
-    args: &Option<serde_json::Value>,
+    args: Option<&serde_json::Value>,
 ) -> Option<PendingMemoryMutation> {
-    let args = args.as_ref()?;
-    if tool == "curate" && args["action"] == "suppress" {
-        return pending_memory_mutation("suppress", &Some(args.clone()));
+    let args = args?;
+    if tool == "curate" && args.get("action").and_then(Value::as_str) == Some("suppress") {
+        return pending_memory_mutation("suppress", Some(args));
     }
     match tool {
         "memory" => {
@@ -494,7 +493,7 @@ fn pending_memory_mutation(
             }
             if !args
                 .get("confirm")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 return None;
@@ -514,7 +513,7 @@ fn pending_memory_mutation(
         "purge" => {
             if !args
                 .get("confirm")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 return None;
@@ -531,7 +530,7 @@ fn pending_memory_mutation(
         "delete_knowledge" => {
             if !args
                 .get("confirm")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 return None;
@@ -548,7 +547,7 @@ fn pending_memory_mutation(
         "suppress" => {
             if args
                 .get("reverse")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
             {
                 return None;
@@ -627,11 +626,11 @@ fn hash_content(content: &str) -> String {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    format!("{:016x}", hash)
+    format!("{hash:016x}")
 }
 
 fn pr_kind_phrase(kind: vestige_core::MemoryPrKind) -> &'static str {
-    use vestige_core::MemoryPrKind::*;
+    use vestige_core::MemoryPrKind::{NewFact, StrengthenedFact, ContradictionDetected, MemorySuperseded, EdgeAdded, NodeDecayed, DreamConsolidation};
     match kind {
         NewFact => "New fact pending review",
         StrengthenedFact => "Strengthened fact",
@@ -685,10 +684,11 @@ fn parse_replay_digest_key(encoded: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut key = [0_u8; 32];
+    let bytes = encoded.as_bytes();
     for (index, byte) in key.iter_mut().enumerate() {
         let offset = index * 2;
-        let high = decode_hex_nibble(encoded.as_bytes()[offset])?;
-        let low = decode_hex_nibble(encoded.as_bytes()[offset + 1])?;
+        let high = decode_hex_nibble(*bytes.get(offset)?)?;
+        let low = decode_hex_nibble(*bytes.get(offset + 1)?)?;
         *byte = (high << 4) | low;
     }
     Some(key)
@@ -938,12 +938,21 @@ fn configured_receipt_signer(storage: &Arc<Storage>) -> Result<Option<ReceiptSig
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped [0.0, 1.0] * 10_000.0 fits exactly in 0..=10_000 (u16)"
+)]
+fn basis_points_u16(value: f64) -> u16 {
+    (value.clamp(0.0, 1.0) * 10_000.0).round() as u16
+}
+
 fn retrieval_projection(receipt: &Receipt) -> Result<RedactionSafeDecisionProjectionV1, String> {
     let count = |name: &str, value: usize| {
         u32::try_from(value).map_err(|_| format!("receipt {name} exceeds the attestation bound"))
     };
     let trust_floor_basis_points = if receipt.trust_floor.is_finite() {
-        (receipt.trust_floor.clamp(0.0, 1.0) * 10_000.0).round() as u16
+        basis_points_u16(receipt.trust_floor)
     } else {
         return Err("receipt trust floor is not finite".into());
     };
@@ -980,8 +989,7 @@ fn sign_retrieval_receipt(
         .map_err(|error| format!("receipt chain lookup failed: {error}"))?;
     let chain_position = predecessor
         .as_ref()
-        .map(AttestationChainPosition::Successor)
-        .unwrap_or(AttestationChainPosition::Genesis);
+        .map_or(AttestationChainPosition::Genesis, AttestationChainPosition::Successor);
     let prepared = ReceiptAttestationV1::build(
         Utc::now(),
         ProducerIdentity::new(
@@ -1054,15 +1062,13 @@ pub fn build_and_save_receipt(
     // best-first chain of the retrieved ids.
     let activation_path = result
         .get("reasoning")
-        .and_then(|v| v.as_str())
-        .map(|s| vec![s.to_string()])
-        .unwrap_or_else(|| {
+        .and_then(|v| v.as_str()).map_or_else(|| {
             if retrieved.len() > 1 {
                 vec![retrieved.join(" -> ")]
             } else {
                 Vec::new()
             }
-        });
+        }, |s| vec![s.to_string()]);
 
     let mut receipt = Receipt::build(
         Utc::now(),
@@ -1171,32 +1177,31 @@ fn build_and_save_backfill_receipt(
                 shared_entities: cause
                     .get("shared_entities")
                     .and_then(|v| v.as_array())
-                    .map(|items| {
+                    .map_or_default(|items| {
                         items
                             .iter()
                             .filter_map(|item| item.as_str().map(ToString::to_string))
                             .collect()
-                    })
-                    .unwrap_or_default(),
+                    }),
                 age_days_before_failure: cause
                     .get("age_days_before_failure")
-                    .and_then(|v| v.as_f64())
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0),
                 similarity_rank: cause
                     .get("similarity_rank")
-                    .and_then(|v| v.as_u64())
-                    .map(|rank| rank as usize),
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|rank| usize::try_from(rank).ok()),
                 backfill_score: cause
                     .get("backfill_score")
-                    .and_then(|v| v.as_f64())
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0),
                 promoted: cause
                     .get("promoted")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
                 candidate_edge_persisted: cause
                     .get("candidate_edge_persisted")
-                    .and_then(|v| v.as_bool())
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
             })
         })
@@ -1224,12 +1229,11 @@ fn build_and_save_backfill_receipt(
     let path_ids: Vec<String> = result
         .get("path_ids")
         .and_then(|value| value.as_array())
-        .map(|ids| {
+        .map_or_default(|ids| {
             ids.iter()
                 .filter_map(|id| id.as_str().map(ToString::to_string))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let receipt = Receipt::build(
         Utc::now(),
         run_id,
@@ -1244,10 +1248,16 @@ fn build_and_save_backfill_receipt(
         schema_version: 1,
         failure_id,
         failure_preview,
-        scanned: result.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        scanned: usize::try_from(
+            result
+                .get("scanned")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        )
+        .unwrap_or(usize::MAX),
         lookback_days: result
             .get("lookback_days")
-            .and_then(|v| v.as_i64())
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or(30),
         baseline: "embedding cosine rank within the scanned candidate set".to_string(),
         path_ids,
@@ -1281,19 +1291,23 @@ pub fn run_id_for(args: &Option<Value>) -> String {
 /// stable, collision-resistant-enough identifier for "same args → same hash"
 /// in the trace, not a cryptographic digest, so a dependency-free FNV-1a keeps
 /// the crate lean.
-pub fn hash_args(args: &Option<Value>) -> String {
+fn hash_args_ref(args: Option<&Value>) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let bytes = match args {
         Some(v) => serde_json::to_vec(v).unwrap_or_default(),
         None => Vec::new(),
     };
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = FNV_OFFSET;
     for b in &bytes {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    format!("{:016x}", hash)
+    format!("{hash:016x}")
+}
+
+pub fn hash_args(args: &Option<Value>) -> String {
+    hash_args_ref(args.as_ref())
 }
 
 /// Fixed trace marker used when `smart_ingest` rejects credential-shaped
@@ -1303,7 +1317,7 @@ pub fn hash_args(args: &Option<Value>) -> String {
 /// happened; it is intentionally independent of every argument byte.
 const REDACTED_SMART_INGEST_SECRET_ARGS_HASH: &str = "redacted_secret_input";
 
-fn trace_args_hash(tool: &str, args: &Option<Value>) -> String {
+fn trace_args_hash(tool: &str, args: Option<&Value>) -> String {
     if matches!(
         tool,
         "smart_ingest" | "remember" | "ingest" | "session_checkpoint"
@@ -1311,14 +1325,14 @@ fn trace_args_hash(tool: &str, args: &Option<Value>) -> String {
     {
         return REDACTED_SMART_INGEST_SECRET_ARGS_HASH.to_string();
     }
-    hash_args(args)
+    hash_args_ref(args)
 }
 
 /// Detect the fields `smart_ingest` passes to the credential-aware storage
 /// boundary. This mirrors its single and batch request shapes, so a rejected
 /// item cannot leave a raw-derived fingerprint behind in the opening trace.
-fn smart_ingest_has_blocking_secret(args: &Option<Value>) -> bool {
-    let Some(args) = args.as_ref() else {
+fn smart_ingest_has_blocking_secret(args: Option<&Value>) -> bool {
+    let Some(args) = args else {
         return false;
     };
 
@@ -1389,7 +1403,7 @@ pub fn record_call(
         MemoryTraceEvent::McpCall {
             run_id: run_id.to_string(),
             tool: tool.to_string(),
-            args_hash: trace_args_hash(tool, args),
+            args_hash: trace_args_hash(tool, args.as_ref()),
             at: 0,
         },
     );
@@ -1545,7 +1559,7 @@ fn extract_retrieved(result: &Value) -> (Vec<String>, BTreeMap<String, f64>) {
                 let act = item
                     .get("activation")
                     .or_else(|| item.get("score"))
-                    .and_then(|v| v.as_f64());
+                    .and_then(serde_json::Value::as_f64);
                 if let Some(a) = act {
                     activation.insert(id.to_string(), a);
                 }
@@ -1560,7 +1574,7 @@ fn extract_retrieved(result: &Value) -> (Vec<String>, BTreeMap<String, f64>) {
         for item in arr {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                 ids.push(id.to_string());
-                if let Some(t) = item.get("trust").and_then(|v| v.as_f64()) {
+                if let Some(t) = item.get("trust").and_then(serde_json::Value::as_f64) {
                     activation.insert(id.to_string(), t);
                 }
             }
@@ -1586,8 +1600,7 @@ fn extract_suppressed(result: &Value) -> Vec<(String, SuppressReason)> {
                 let reason = item
                     .get("reason")
                     .and_then(|v| v.as_str())
-                    .map(parse_suppress_reason)
-                    .unwrap_or(SuppressReason::LowTrust);
+                    .map_or(SuppressReason::LowTrust, parse_suppress_reason);
                 out.push((id.to_string(), reason));
             }
         }
@@ -1611,7 +1624,7 @@ fn extract_suppressed(result: &Value) -> Vec<(String, SuppressReason)> {
 
 fn parse_suppress_reason(s: &str) -> SuppressReason {
     match s {
-        "low_trust" => SuppressReason::LowTrust,
+        // "low_trust" handled by `_ => SuppressReason::LowTrust` below
         "decayed" => SuppressReason::Decayed,
         "contradicted" => SuppressReason::Contradicted,
         "privacy" => SuppressReason::Privacy,
@@ -1674,9 +1687,8 @@ fn extract_contradictions(result: &Value) -> Vec<(Vec<String>, Option<String>, S
         let detail = format!(
             "Contradiction: kept {s} over {w}{}",
             item.get("topic_overlap")
-                .and_then(|v| v.as_f64())
-                .map(|o| format!(" (topic overlap {:.0}%)", o * 100.0))
-                .unwrap_or_default()
+                .and_then(serde_json::Value::as_f64)
+                .map_or_default(|o| format!(" (topic overlap {:.0}%)", o * 100.0))
         );
         out.push((
             vec![s.to_string(), w.to_string()],
@@ -1702,15 +1714,14 @@ fn extract_veto(result: &Value) -> Option<(String, Vec<String>, f64)> {
         .get("evidenceIds")
         .or_else(|| veto.get("evidence_ids"))
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str().map(String::from))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let confidence = veto
         .get("confidence")
-        .and_then(|v| v.as_f64())
+        .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.0);
     Some((claim, evidence_ids, confidence))
 }

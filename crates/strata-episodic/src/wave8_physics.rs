@@ -92,8 +92,11 @@ pub fn cherenkov_mutation_burst(timestamps_ms: &[u64], window_ms: u64, max_norma
     let mut sorted = timestamps_ms.to_vec();
     sorted.sort_unstable();
     let mut left = 0usize;
-    for right in 0..sorted.len() {
-        while sorted[right].saturating_sub(sorted[left]) > window_ms {
+    for (right, &right_ts) in sorted.iter().enumerate() {
+        while sorted
+            .get(left)
+            .is_some_and(|&left_ts| right_ts.saturating_sub(left_ts) > window_ms)
+        {
             left += 1;
         }
         if right - left + 1 > max_normal_rate {

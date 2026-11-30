@@ -372,7 +372,7 @@ fn range_gap_is_denied_as_a_whole() {
             payload: vec![4],
         },
     ];
-    let failures = check_peer_range(&events, &default_policy(), "did:key:ztest", &Default::default());
+    let failures = check_peer_range::<std::collections::hash_map::RandomState>(&events, &default_policy(), "did:key:ztest", &Default::default());
     assert!(!failures.is_empty());
     let dir = temp_dir("deny");
     let mut store = StrataStore::open(&dir).unwrap();

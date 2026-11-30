@@ -31,9 +31,9 @@ use vestige_core::{
 
 pub mod ghostlink;
 
-const Q32_SCALE: f64 = 4294967296.0;
+const Q32_SCALE: f64 = 4_294_967_296.0;
 
-fn salience_receipt_json(receipt: strata_store::BackfillReceipt) -> Value {
+fn salience_receipt_json(receipt: &strata_store::BackfillReceipt) -> Value {
     json!({
         "receipt_id": receipt.receipt_id,
         "memory_id": receipt.memory_id,
@@ -113,7 +113,7 @@ pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Storage>, StorageError> {
 static OPEN_LOGS: Mutex<Vec<(PathBuf, Weak<StrataMemory>)>> = Mutex::new(Vec::new());
 
 pub(crate) fn register_open(memory: &Arc<StrataMemory>) {
-    let mut open = OPEN_LOGS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut open = OPEN_LOGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     open.retain(|(_, weak)| weak.strong_count() > 0);
     open.push((memory.log_dir.clone(), Arc::downgrade(memory)));
 }
@@ -167,7 +167,7 @@ fn live_memory(storage: &Storage) -> Option<Arc<StrataMemory>> {
         return None;
     }
     let path = storage.db_path().to_path_buf();
-    let mut open = OPEN_LOGS.lock().unwrap_or_else(|err| err.into_inner());
+    let mut open = OPEN_LOGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     open.retain(|(_, weak)| weak.strong_count() > 0);
     open.iter()
         .find(|(log_dir, _)| log_dir == &path)
@@ -324,8 +324,12 @@ fn hex32(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(hi as char);
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(lo as char);
+        }
     }
     out
 }
@@ -495,7 +499,9 @@ impl StrataMemory {
         {
             return Ok(());
         }
-        stamps[key] = json!(at_ms);
+        if let Some(obj) = stamps.as_object_mut() {
+            obj.insert(key.to_string(), json!(at_ms));
+        }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&stamps)?)?;
         std::fs::rename(&tmp, &path)
@@ -540,7 +546,7 @@ impl StrataMemory {
         let guard = self
             .store
             .lock()
-            .unwrap_or_else(|err| panic!("strata memory lock poisoned: {err}"));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         StoreGuard {
             guard,
             _foreground: foreground,
@@ -579,7 +585,7 @@ impl StrataMemory {
         self.lock()
             .nodes()
             .into_iter()
-            .filter(|record| record.is_live())
+            .filter(strata_store::NodeRecord::is_live)
             .collect()
     }
 }
@@ -675,7 +681,7 @@ impl StrataMemory {
 }
 
 fn map_store(err: strata_store::StoreError) -> StorageError {
-    use strata_store::StoreError::*;
+    use strata_store::StoreError::{Denied, Held, NotFound, InvalidInput, Io};
     match err {
         Denied { propose_seq } => {
             StorageError::Init(format!("gate_denied: propose_seq {propose_seq}"))
@@ -890,7 +896,7 @@ fn retire_live(
     if !record.is_live() {
         return Err(StorageError::NotFound(format!("{id} is already retired")));
     }
-    let scope = record.scope.clone();
+    let scope = record.scope;
     // SupersedeNode needs a successor. This anchor is retired in the same call.
     let anchor = store
         .ingest_in_scope(
@@ -949,8 +955,40 @@ fn ms_to_dt(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::UNIX_EPOCH)
 }
 
+fn i64_to_f64(v: i64) -> f64 {
+    let hi = i32::try_from(v >> 32).unwrap_or(0);
+    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(hi) * Q32_SCALE + f64::from(lo)
+}
+
+fn u64_to_f64(v: u64) -> f64 {
+    let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
+    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(hi) * Q32_SCALE + f64::from(lo)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "value is finite and clamped inside representable i64 bounds"
+)]
+fn f64_to_i64_clamped(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let rounded = v.round();
+    if rounded >= 9_223_372_036_854_774_784.0 {
+        i64::MAX
+    } else if rounded <= -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        rounded as i64
+    }
+}
+
 fn q32(q: i64) -> f64 {
-    q as f64 / Q32_SCALE
+    let hi = i32::try_from(q >> 32).unwrap_or(0);
+    let lo = u32::try_from(q & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(hi) + f64::from(lo) / Q32_SCALE
 }
 
 /// A link a caller declares when it saves a memory, named from the new
@@ -1214,13 +1252,13 @@ fn receipt_from_proof(proof: &strata_store::EffectProof, trust: f64) -> Receipt 
         proof.effect_seq
     );
     if let Some(rating) = proof.rating {
-        note.push_str(&format!(" rating={rating}"));
+        let _ = std::fmt::Write::write_fmt(&mut note, format_args!(" rating={rating}"));
     }
     if proof.action == strata_store::EffectAction::Edit {
         note.push_str(" rule=edit");
     }
     if let Some((target, kind)) = &proof.edge {
-        note.push_str(&format!(" edge={kind} target={target}"));
+        let _ = std::fmt::Write::write_fmt(&mut note, format_args!(" edge={kind} target={target}"));
     }
     Receipt {
         receipt_id: receipt_id_for(proof.effect_seq),
@@ -1429,7 +1467,7 @@ fn tally_runs<'a>(
         .collect())
 }
 
-fn run_summary(tally: RunTally<'_>) -> vestige_core::AgentRunSummary {
+fn run_summary(tally: &RunTally<'_>) -> vestige_core::AgentRunSummary {
     vestige_core::AgentRunSummary {
         run_id: tally.run_id.to_string(),
         first_tool: Some(tally.first_kind.to_string()),
@@ -1461,11 +1499,16 @@ fn run_event(
         "dataSeq": proof.data_seq,
         "digest": hex32(&proof.payload_digest),
     });
-    if let Some(rating) = proof.rating {
-        diff["rating"] = json!(rating);
-    }
-    if let Some((target, link_type)) = &proof.edge {
-        diff["edge"] = json!({ "target": target, "linkType": link_type });
+    if let Some(obj) = diff.as_object_mut() {
+        if let Some(rating) = proof.rating {
+            obj.insert("rating".to_string(), json!(rating));
+        }
+        if let Some((target, link_type)) = &proof.edge {
+            obj.insert(
+                "edge".to_string(),
+                json!({ "target": target, "linkType": link_type }),
+            );
+        }
     }
     // A connector envelope is recorded as a full source key; any other write
     // came in through the agent surface.
@@ -1489,7 +1532,7 @@ fn run_event(
 fn blocking_secrets(text: &str) -> Vec<String> {
     scan_secrets(text)
         .into_iter()
-        .filter(|finding| finding.blocks_ingestion())
+        .filter(vestige_core::SecretFinding::blocks_ingestion)
         .map(|finding| finding.kind.to_string())
         .collect()
 }
@@ -1646,9 +1689,9 @@ fn project_node(
         .unwrap_or(0.0);
     let created = ms_to_dt(record.created_at_ms);
     let mut node = KnowledgeNode::default();
-    node.id = record.id.clone();
-    node.content = record.content.clone();
-    node.node_type = record.node_type.clone();
+    node.id.clone_from(&record.id);
+    node.content.clone_from(&record.content);
+    node.node_type.clone_from(&record.node_type);
     // `KnowledgeNode::default` stamps `Utc::now()`. Those stamps must not
     // survive: `updated_at` and `last_accessed` are a pure function of the
     // record and the folded review clock, so two reads of one log agree.
@@ -1667,16 +1710,20 @@ fn project_node(
         node.updated_at = reviewed;
         node.last_accessed = reviewed;
     }
-    node.tags = record.tags.clone();
+    node.tags.clone_from(&record.tags);
     node.valid_from = Some(ms_to_dt(record.valid_from_ms));
     node.valid_until =
         (record.valid_until_ms != VALID_FOREVER_MS).then(|| ms_to_dt(record.valid_until_ms));
-    let stability = card.as_ref().map(|c| q32(c.stability_q)).unwrap_or(0.0);
-    let reps = card.as_ref().map(|c| c.review_count as i32).unwrap_or(0);
+    let stability = card.as_ref().map_or(0.0, |c| q32(c.stability_q));
+    let reps = card
+        .as_ref()
+        .map_or(0, |c| i32::try_from(c.review_count).unwrap_or(i32::MAX));
     node.stability = stability;
-    node.difficulty = card.as_ref().map(|c| q32(c.difficulty_q)).unwrap_or(0.0);
+    node.difficulty = card.as_ref().map_or(0.0, |c| q32(c.difficulty_q));
     node.reps = reps;
-    node.lapses = card.as_ref().map(|c| c.lapse_count as i32).unwrap_or(0);
+    node.lapses = card
+        .as_ref()
+        .map_or(0, |c| i32::try_from(c.lapse_count).unwrap_or(i32::MAX));
     node.retrieval_strength = retrieval;
     node.retention_strength = retrieval;
     node.storage_strength = bjork_storage_strength(stability, reps, retrieval);
@@ -1756,7 +1803,7 @@ fn anchor_coverage_pct(anchored: u64, total: u64) -> f64 {
     if total == 0 {
         return 0.0;
     }
-    let raw = (anchored as f64 / total as f64) * 100.0;
+    let raw = (u64_to_f64(anchored) / u64_to_f64(total)) * 100.0;
     (raw * 100.0).round() / 100.0
 }
 
@@ -1830,7 +1877,7 @@ fn project_edge(edge: &strata_store::ConnectionRecord) -> VestigeEdge {
     VestigeEdge {
         source_id: edge.source_id.clone(),
         target_id: edge.target_id.clone(),
-        strength: edge.strength_milli as f64 / 1000.0,
+        strength: i64_to_f64(edge.strength_milli) / 1000.0,
         link_type: edge.link_type.clone(),
         created_at: created,
         last_activated: created,
@@ -1842,7 +1889,7 @@ fn to_strata_edge(edge: &VestigeEdge) -> strata_store::ConnectionRecord {
     strata_store::ConnectionRecord {
         source_id: edge.source_id.clone(),
         target_id: edge.target_id.clone(),
-        strength_milli: (edge.strength * 1000.0).round() as i64,
+        strength_milli: f64_to_i64_clamped(edge.strength * 1000.0),
         link_type: edge.link_type.clone(),
         meta_sha: None,
         created_at_ms: edge.created_at.timestamp_millis(),
@@ -1890,6 +1937,10 @@ fn in_scope<'a>(
         .collect()
 }
 
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "MemoryStoreSend trait requires async fn"
+)]
 impl MemoryStoreSend for StrataMemory {
     async fn init(&self) -> MemoryStoreResult<()> {
         Ok(())
@@ -2072,18 +2123,21 @@ impl MemoryStoreSend for StrataMemory {
     fn count_memories_since(&self, since: DateTime<Utc>) -> Result<i64, StorageError> {
         let since_ms = since.timestamp_millis();
         let store = self.lock();
-        Ok(store
-            .nodes()
-            .into_iter()
-            .filter(retrievable)
-            .filter(|record| record.created_at_ms > since_ms)
-            .count() as i64)
+        Ok(i64::try_from(
+            store
+                .nodes()
+                .into_iter()
+                .filter(retrievable)
+                .filter(|record| record.created_at_ms > since_ms)
+                .count(),
+        )
+        .unwrap_or(i64::MAX))
     }
 
     fn process_actor_did(&self) -> Option<String> {
         self.actor
             .lock()
-            .unwrap_or_else(|err| panic!("strata actor lock poisoned: {err}"))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -2091,7 +2145,7 @@ impl MemoryStoreSend for StrataMemory {
         *self
             .actor
             .lock()
-            .unwrap_or_else(|err| panic!("strata actor lock poisoned: {err}")) =
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(did.to_string());
         Ok(())
     }
@@ -2100,7 +2154,7 @@ impl MemoryStoreSend for StrataMemory {
         let mut slot = self
             .merge_policy
             .lock()
-            .unwrap_or_else(|err| panic!("strata merge policy lock poisoned: {err}"));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(policy) = *slot {
             return Ok(policy);
         }
@@ -2121,7 +2175,7 @@ impl MemoryStoreSend for StrataMemory {
         *self
             .merge_policy
             .lock()
-            .unwrap_or_else(|err| panic!("strata merge policy lock poisoned: {err}")) =
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(policy);
         Ok(())
     }
@@ -2250,14 +2304,14 @@ impl MemoryStoreSend for StrataMemory {
         }
         let started = Instant::now();
         // Drop the lock before autofire: that path locks the store again.
-        let receipts_before = self.lock().backfill_receipts().len() as i64;
+        let receipts_before = i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
         let mut nodes = self.get_all_nodes(i32::MAX, 0)?;
         nodes.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let nodes_processed = nodes.len() as i64;
+        let nodes_processed = i64::try_from(nodes.len()).unwrap_or(i64::MAX);
         for node in &nodes {
             let scope = self.lock().get_node(&node.id).map(|r| r.scope);
             if let Some(scope) = scope {
@@ -2265,7 +2319,7 @@ impl MemoryStoreSend for StrataMemory {
                     .map_err(StorageError::Refused)?;
             }
         }
-        let receipts_after = self.lock().backfill_receipts().len() as i64;
+        let receipts_after = i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
         Ok(ConsolidationResult {
             nodes_processed,
             activations_computed: receipts_after.saturating_sub(receipts_before),
@@ -2282,6 +2336,7 @@ impl MemoryStoreSend for StrataMemory {
             return Err(StorageError::Refused("invalid salience stability".into()));
         }
         let mut store = self.lock();
+        #[allow(clippy::cast_possible_truncation, reason = "Q32 fixed-point stability fits within i64")]
         let expected = (change.old_stability * Q32_SCALE).round() as i64;
         if store
             .card_state(&change.memory_id)
@@ -2297,10 +2352,11 @@ impl MemoryStoreSend for StrataMemory {
                 trigger_id: change.trigger_id.clone(),
                 shared_entity: change.shared_entity.clone(),
                 reason: change.reason.clone(),
+                #[allow(clippy::cast_possible_truncation, reason = "Q32 fixed-point stability fits within i64")]
                 new_stability_q: (change.new_stability * Q32_SCALE).round() as i64,
                 timestamp_ms: Utc::now().timestamp_millis(),
             })
-            .map(|receipt| receipt.map(salience_receipt_json))
+            .map(|receipt| receipt.map(|r| salience_receipt_json(&r)))
             .map_err(map_store)
     }
 
@@ -2309,14 +2365,14 @@ impl MemoryStoreSend for StrataMemory {
             .lock()
             .backfill_receipts()
             .into_iter()
-            .map(salience_receipt_json)
+            .map(|r| salience_receipt_json(&r))
             .collect())
     }
 
     fn undo_salience_change(&self, receipt_id: &str) -> Result<Value, StorageError> {
         self.lock()
             .undo_backfill(receipt_id, Utc::now().timestamp_millis())
-            .map(salience_receipt_json)
+            .map(|r| salience_receipt_json(&r))
             .map_err(map_store)
     }
 
@@ -2607,15 +2663,12 @@ impl MemoryStoreSend for StrataMemory {
     /// always a center that walk can open. `None` when no memory has a link.
     /// Ties go to the newest memory, then to the smallest id.
     fn get_most_connected_memory(&self) -> Result<Option<String>, StorageError> {
-        let store = self.lock();
-        let superseded: HashSet<String> = store
-            .supersession_pairs()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        // id -> (links, created_at_ms); `None` marks an end that is not live.
-        let mut seen: BTreeMap<String, Option<(usize, i64)>> = BTreeMap::new();
-        let mut live = |id: &str| -> bool {
+        fn is_live_node<'a>(
+            store: &strata_store::StrataStore,
+            superseded: &HashSet<String>,
+            seen: &mut std::collections::HashMap<&'a str, Option<(usize, i64)>>,
+            id: &'a str,
+        ) -> bool {
             if let Some(entry) = seen.get(id) {
                 return entry.is_some();
             }
@@ -2624,18 +2677,27 @@ impl MemoryStoreSend for StrataMemory {
                 .filter(|record| record.is_live() && !superseded.contains(id))
                 .map(|record| (0, record.created_at_ms));
             let is_live = entry.is_some();
-            seen.insert(id.to_string(), entry);
+            seen.insert(id, entry);
             is_live
-        };
-        let mut linked = Vec::new();
-        for edge in store.edge_list().iter() {
-            if edge.source_id != edge.target_id && live(&edge.source_id) && live(&edge.target_id) {
-                linked.push((edge.source_id.clone(), edge.target_id.clone()));
-            }
         }
-        for (source, target) in linked {
-            for id in [source, target] {
-                if let Some(Some((links, _))) = seen.get_mut(&id) {
+        let store = self.lock();
+        let superseded: HashSet<String> = store
+            .supersession_pairs()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        // id -> (links, created_at_ms); `None` marks an end that is not live.
+        let mut seen: std::collections::HashMap<&str, Option<(usize, i64)>> =
+            std::collections::HashMap::new();
+        for edge in store.edge_list() {
+            if edge.source_id != edge.target_id
+                && is_live_node(&store, &superseded, &mut seen, edge.source_id.as_str())
+                && is_live_node(&store, &superseded, &mut seen, edge.target_id.as_str())
+            {
+                if let Some(Some((links, _))) = seen.get_mut(edge.source_id.as_str()) {
+                    *links += 1;
+                }
+                if let Some(Some((links, _))) = seen.get_mut(edge.target_id.as_str()) {
                     *links += 1;
                 }
             }
@@ -2651,7 +2713,7 @@ impl MemoryStoreSend for StrataMemory {
                         .then_with(|| b_id.cmp(a_id))
                 },
             )
-            .map(|(id, _)| id))
+            .map(|(id, _)| id.to_string()))
     }
 
     fn get_memory_subgraph(
@@ -2724,7 +2786,7 @@ impl MemoryStoreSend for StrataMemory {
             .filter_map(|id| {
                 store
                     .get_node(id)
-                    .filter(|record| record.is_live())
+                    .filter(strata_store::NodeRecord::is_live)
                     .map(|record| project_node(&store, &record))
             })
             .collect();
@@ -2753,6 +2815,7 @@ impl MemoryStoreSend for StrataMemory {
             oldest_ms = Some(oldest_ms.map_or(record.created_at_ms, |m| m.min(record.created_at_ms)));
             newest_ms = Some(newest_ms.map_or(record.created_at_ms, |m| m.max(record.created_at_ms)));
         }
+        #[allow(clippy::cast_precision_loss, reason = "node count fits within f64 52-bit mantissa")]
         let average = if total == 0 { 0.0 } else { sum / total as f64 };
         let mut stats = MemoryStats::default();
         stats.total_nodes = total;
@@ -2783,7 +2846,9 @@ impl MemoryStoreSend for StrataMemory {
             } else {
                 3
             };
-            bands[idx] += 1;
+            if let Some(slot) = bands.get_mut(idx) {
+                *slot += 1;
+            }
         }
         Ok((bands[0], bands[1], bands[2], bands[3]))
     }
@@ -2830,7 +2895,7 @@ impl MemoryStoreSend for StrataMemory {
                     < threshold
             })
             .count();
-        Ok(count as i64)
+        Ok(i64::try_from(count).unwrap_or(i64::MAX))
     }
 
     fn get_receipt(&self, receipt_id: &str) -> Result<Option<Receipt>, StorageError> {
@@ -2907,7 +2972,7 @@ impl MemoryStoreSend for StrataMemory {
         let store = self.lock();
         Ok(tally_runs(&store, RunSelection::Newest(limit))?
             .into_iter()
-            .map(run_summary)
+            .map(|t| run_summary(&t))
             .collect())
     }
 
@@ -2919,7 +2984,7 @@ impl MemoryStoreSend for StrataMemory {
         Ok(tally_runs(&store, RunSelection::One(run_id))?
             .into_iter()
             .next()
-            .map(run_summary))
+            .map(|t| run_summary(&t)))
     }
 
     /// One Strata run's timeline, oldest first: a `memory.write` per admitted
@@ -3322,13 +3387,15 @@ impl MemoryStoreSend for StrataMemory {
                 }
                 affected.push(vestige_core::BlastAffected {
                     id: target.clone(),
-                    via: edge.link_type.clone(),
+                    via: edge.link_type,
                     depth: depth + 1,
                 });
                 queue.push_back((target, depth + 1));
             }
         }
-        affected[1..].sort_by(|a, b| (a.depth, &a.id).cmp(&(b.depth, &b.id)));
+        if let Some(rest) = affected.get_mut(1..) {
+            rest.sort_by(|a, b| (a.depth, &a.id).cmp(&(b.depth, &b.id)));
+        }
         let total = affected.len();
         Ok(vestige_core::BlastReport {
             root_id: root_node.id,
@@ -3532,8 +3599,8 @@ impl MemoryStoreSend for StrataMemory {
             .map(|record| project_node(&store, record))
             .collect();
         nodes.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-        if limit >= 0 {
-            nodes.truncate(limit as usize);
+        if let Ok(limit_usize) = usize::try_from(limit) {
+            nodes.truncate(limit_usize);
         }
         Ok(nodes)
     }
@@ -3621,15 +3688,14 @@ impl MemoryStoreSend for StrataMemory {
             .node_writes()
             .into_iter()
             .find(|write| write.frame_seq == frame)
-            .map(|write| {
+            .map_or_default(|write| {
                 store
                     .supersession_pairs()
                     .into_iter()
                     .filter(|(_, successor)| *successor == write.record.id)
                     .map(|(old, _)| old)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let new_seq = store.undo_node_write(frame).map_err(map_store)?;
         let mut op = store
             .node_writes()
@@ -3772,8 +3838,7 @@ impl MemoryStoreSend for StrataMemory {
             let ts = row
                 .get("timestamp_ms")
                 .and_then(Value::as_i64)
-                .map(ms_to_dt)
-                .unwrap_or(now);
+                .map_or(now, ms_to_dt);
             captured_by.insert(mem_id.to_string(), (trig_id.to_string(), ts));
         }
 
@@ -3783,6 +3848,7 @@ impl MemoryStoreSend for StrataMemory {
             if retired.contains(&n.id) || n.created_at < cutoff {
                 continue;
             }
+            #[allow(clippy::cast_precision_loss, reason = "elapsed ms fits within f64 52-bit mantissa")]
             let elapsed_hours =
                 ((now - n.created_at).num_milliseconds().max(0) as f64) / 3_600_000.0;
             let strength = decay_fn.apply(1.0, elapsed_hours, 9.0);
@@ -4036,7 +4102,7 @@ impl MemoryStoreSend for StrataMemory {
         let compositions: Vec<String> = store
             .nodes()
             .into_iter()
-            .filter(|record| record.is_live())
+            .filter(strata_store::NodeRecord::is_live)
             .filter(|record| {
                 strata_store::composition_pair(record).is_some_and(|(a, b)| a == id || b == id)
             })
@@ -4187,6 +4253,7 @@ impl StrataMemory {
         })
     }
 
+    #[allow(clippy::unnecessary_wraps, reason = "matches Storage/StrataMemory fallible query contract")]
     fn page_nodes(
         &self,
         scope: Option<&str>,
@@ -4199,13 +4266,24 @@ impl StrataMemory {
             .values()
             .filter(|record| retrievable(record) && scope.is_none_or(|scope| record.scope == scope))
             .collect();
-        records.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then(a.id.cmp(&b.id)));
         let offset = usize::try_from(offset).unwrap_or(0);
         if offset >= records.len() || limit <= 0 {
             return Ok(Vec::new());
         }
-        let end = offset.saturating_add(limit as usize).min(records.len());
-        Ok(records[offset..end]
+        let end = offset.saturating_add(usize::try_from(limit).unwrap_or(0)).min(records.len());
+        let cmp = |a: &&strata_store::NodeRecord, b: &&strata_store::NodeRecord| {
+            b.created_at_ms.cmp(&a.created_at_ms).then(a.id.cmp(&b.id))
+        };
+        if end < records.len() {
+            records.select_nth_unstable_by(end, cmp);
+            if let Some(prefix) = records.get_mut(..end) {
+                prefix.sort_by(cmp);
+            }
+        } else {
+            records.sort_by(cmp);
+        }
+        Ok(records.get(offset..end)
+            .unwrap_or_default()
             .iter()
             .map(|record| project_node(&store, record))
             .collect())
@@ -4253,8 +4331,7 @@ fn merge_policy_from_env() -> vestige_core::MergePolicy {
     };
     let auto_apply = std::env::var("VESTIGE_MERGE_AUTO_APPLY")
         .ok()
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(default.auto_apply);
+        .map_or(default.auto_apply, |value| value == "1" || value.eq_ignore_ascii_case("true"));
     vestige_core::MergePolicy::new(
         env_f32("VESTIGE_MERGE_MATCH_THRESHOLD", default.match_threshold),
         env_f32(

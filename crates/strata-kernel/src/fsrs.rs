@@ -262,9 +262,10 @@ impl FsrsFold {
     pub fn retrievability_v4(card: &CardState, s_short_q: Option<i64>, current_seq: u64) -> f64 {
         let elapsed = current_seq.saturating_sub(card.last_seq);
         let s_long = Self::dequantized_stability(card);
-        let s_short = s_short_q
-            .map(|q| from_q32_32(q).max(S_MIN))
-            .unwrap_or_else(|| (0.8 * s_long).max(S_MIN));
+        let s_short = s_short_q.map_or_else(
+            || (0.8 * s_long).max(S_MIN),
+            |q| from_q32_32(q).max(S_MIN),
+        );
         let d = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
         Self::r_v4_mixture(s_long, s_short, d, elapsed).0
     }
@@ -279,7 +280,7 @@ impl FsrsFold {
         if delta <= 0 {
             0
         } else {
-            delta as u64 / 86_400_000
+            delta.cast_unsigned() / 86_400_000
         }
     }
 
@@ -312,6 +313,7 @@ impl FsrsFold {
     /// result to `[S_MIN, S_MAX]`. `target <= 0` (or NaN) gives `S_MIN`.
     /// `target >= 1`, or `elapsed_days == 0` (where every `S` recalls with
     /// certainty), gives `S_MAX`.
+    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed day counts stay well below 2^52")]
     pub fn stability_for_retrievability(
         target: f64,
         elapsed_days: u64,
@@ -351,7 +353,7 @@ impl FsrsFold {
                 let mut lo = S_MIN;
                 let mut hi = S_MAX;
                 for _ in 0..64 {
-                    let mid = 0.5 * (lo + hi);
+                    let mid = f64::midpoint(lo, hi);
                     let r_mid = Self::r_v4_mixture(mid, (0.8 * mid).max(S_MIN), 5.0, elapsed_days).0;
                     if r_mid < target {
                         lo = mid;
@@ -359,7 +361,7 @@ impl FsrsFold {
                         hi = mid;
                     }
                 }
-                Ok((0.5 * (lo + hi)).clamp(S_MIN, S_MAX))
+                Ok(f64::midpoint(lo, hi).clamp(S_MIN, S_MAX))
             }
             other => Err(UnknownAlgoVersion(other)),
         }
@@ -370,6 +372,7 @@ impl FsrsFold {
     }
 
     /// Power-law forgetting curve for `ALGO_V3` (exact official FSRS-6).
+    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed sequence counts stay well below 2^52")]
     fn r_v3(s: f64, elapsed: u64) -> f64 {
         if elapsed == 0 {
             return 1.0;
@@ -387,17 +390,18 @@ impl FsrsFold {
 
     /// Official FSRS-6 (`ALGO_V3`) fold step using [`FSRS6_OFFICIAL_WEIGHTS`] and `libm`.
     pub fn fold_v3(state: &mut State, event: &ReviewEvent) {
-        let w = &FSRS6_OFFICIAL_WEIGHTS;
-        let g: f64 = match event.rating {
-            0 => 1.0,
-            1..=4 => f64::from(event.rating),
-            _ => 4.0,
-        };
+        let weights = &FSRS6_OFFICIAL_WEIGHTS;
+        let grade = event.rating.clamp(1, 4);
+        let grade_f = f64::from(grade);
         state.applied_seq = state.applied_seq.max(event.event_seq);
         match state.cards.get_mut(&event.card_id) {
             None => {
-                let s0 = w[g as usize - 1].clamp(S_MIN, S_MAX);
-                let d0 = Self::d0_v3(g);
+                let s0 = weights
+                    .get(usize::from(grade - 1))
+                    .copied()
+                    .unwrap_or(S_MIN)
+                    .clamp(S_MIN, S_MAX);
+                let d0 = Self::d0_v3(grade_f);
                 state.cards.insert(
                     event.card_id,
                     CardState {
@@ -405,8 +409,8 @@ impl FsrsFold {
                         difficulty_q: to_q32_32(d0),
                         last_seq: event.event_seq,
                         review_count: 1,
-                        lapse_count: u32::from(g <= 1.0),
-                        phase: if g <= 2.0 {
+                        lapse_count: u32::from(grade <= 1),
+                        phase: if grade <= 2 {
                             CardPhase::Learning
                         } else {
                             CardPhase::Review
@@ -415,44 +419,46 @@ impl FsrsFold {
                 );
             }
             Some(card) => {
-                let s = Self::dequantized_stability(card);
-                let d = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
+                let stability = Self::dequantized_stability(card);
+                let difficulty = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
                 let elapsed = event.event_seq.saturating_sub(card.last_seq);
                 let s_next = if elapsed == 0 {
-                    let s_inc = libm::exp(w[17] * (g - 3.0 + w[18])) * libm::pow(s, -w[19]);
-                    let raw = s * s_inc;
-                    if g >= 3.0 { raw.max(s) } else { raw }
+                    let s_inc = libm::exp(weights[17] * (grade_f - 3.0 + weights[18]))
+                        * libm::pow(stability, -weights[19]);
+                    let raw = stability * s_inc;
+                    if grade >= 3 { raw.max(stability) } else { raw }
                 } else {
-                    let r = Self::r_v3(s, elapsed);
-                    if g <= 1.0 {
-                        let sf = w[11]
-                            * libm::pow(d, -w[12])
-                            * (libm::pow(s + 1.0, w[13]) - 1.0)
-                            * libm::exp(w[14] * (1.0 - r));
-                        sf.clamp(S_MIN, s)
+                    let ret = Self::r_v3(stability, elapsed);
+                    if grade <= 1 {
+                        let sf = weights[11]
+                            * libm::pow(difficulty, -weights[12])
+                            * (libm::pow(stability + 1.0, weights[13]) - 1.0)
+                            * libm::exp(weights[14] * (1.0 - ret));
+                        sf.clamp(S_MIN, stability)
                     } else {
-                        let hard = if g == 2.0 { w[15] } else { 1.0 };
-                        let easy = if g == 4.0 { w[16] } else { 1.0 };
-                        let inc = libm::exp(w[8])
-                            * (11.0 - d)
-                            * libm::pow(s, -w[9])
-                            * (libm::exp(w[10] * (1.0 - r)) - 1.0)
+                        let hard = if grade == 2 { weights[15] } else { 1.0 };
+                        let easy = if grade == 4 { weights[16] } else { 1.0 };
+                        let inc = libm::exp(weights[8])
+                            * (11.0 - difficulty)
+                            * libm::pow(stability, -weights[9])
+                            * (libm::exp(weights[10] * (1.0 - ret)) - 1.0)
                             * hard
                             * easy;
-                        s * (1.0 + inc)
+                        stability * (1.0 + inc)
                     }
                 };
-                let delta_d = -w[6] * (g - 3.0) * ((10.0 - d) / 9.0);
-                let d_next = (w[7] * Self::d0_v3(4.0) + (1.0 - w[7]) * (d + delta_d))
+                let delta_d = -weights[6] * (grade_f - 3.0) * ((10.0 - difficulty) / 9.0);
+                let d_next = (weights[7] * Self::d0_v3(4.0)
+                    + (1.0 - weights[7]) * (difficulty + delta_d))
                     .clamp(D_MIN, D_MAX);
                 card.stability_q = to_q32_32(s_next.clamp(S_MIN, S_MAX));
                 card.difficulty_q = to_q32_32(d_next);
                 card.last_seq = event.event_seq;
                 card.review_count = card.review_count.saturating_add(1);
-                if g <= 1.0 {
+                if grade <= 1 {
                     card.lapse_count = card.lapse_count.saturating_add(1);
                     card.phase = CardPhase::Relearning;
-                } else if g >= 3.0 {
+                } else if grade >= 3 {
                     card.phase = CardPhase::Review;
                 }
             }
@@ -461,6 +467,7 @@ impl FsrsFold {
 
     /// Official FSRS-7 (`ALGO_V4`) 11-parameter two-component mixture forgetting curve.
     /// Returns `(R_mix, R_short, R_long)` using `libm` transcendental math only.
+    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed sequence counts stay well below 2^52")]
     pub fn r_v4_mixture(s_long: f64, s_short: f64, d: f64, elapsed: u64) -> (f64, f64, f64) {
         if elapsed == 0 {
             return (1.0, 1.0, 1.0);
@@ -495,24 +502,30 @@ impl FsrsFold {
     }
 
     /// FSRS-7 (`ALGO_V4`) single stability-component update (`a = 7` for `S_long`, `a = 15` for `S_short`).
-    fn update_v4_component(s: f64, d: f64, r_comp: f64, g: f64, a: usize) -> f64 {
-        let w = &FSRS7_WEIGHTS;
-        if g <= 1.0 {
-            let s_fail = w[a + 3]
-                * (libm::pow(s + 1.0, w[a + 4]) - 1.0)
-                * libm::exp((1.0 - r_comp) * w[a + 5]);
-            s.min(s_fail).clamp(S_MIN, S_MAX)
+    fn update_v4_component(
+        stability: f64,
+        difficulty: f64,
+        r_comp: f64,
+        grade: u8,
+        offset: usize,
+    ) -> f64 {
+        let wt = |k: usize| FSRS7_WEIGHTS.get(offset + k).copied().unwrap_or(0.0);
+        if grade <= 1 {
+            let s_fail = wt(3)
+                * (libm::pow(stability + 1.0, wt(4)) - 1.0)
+                * libm::exp((1.0 - r_comp) * wt(5));
+            stability.min(s_fail).clamp(S_MIN, S_MAX)
         } else {
-            let hard = if g == 2.0 { w[a + 6] } else { 1.0 };
-            let easy = if g == 4.0 { w[a + 7] } else { 1.0 };
+            let hard = if grade == 2 { wt(6) } else { 1.0 };
+            let easy = if grade == 4 { wt(7) } else { 1.0 };
             let s_inc = 1.0
-                + libm::exp(w[a] - 1.5)
-                    * (11.0 - d)
-                    * libm::pow(s, -w[a + 1])
-                    * (libm::exp((1.0 - r_comp) * w[a + 2]) - 1.0)
+                + libm::exp(wt(0) - 1.5)
+                    * (11.0 - difficulty)
+                    * libm::pow(stability, -wt(1))
+                    * (libm::exp((1.0 - r_comp) * wt(2)) - 1.0)
                     * hard
                     * easy;
-            (s * s_inc).clamp(S_MIN, S_MAX)
+            (stability * s_inc).clamp(S_MIN, S_MAX)
         }
     }
 
@@ -520,18 +533,19 @@ impl FsrsFold {
     /// Stores `S_long` in `card.stability_q`, `D` in `card.difficulty_q`, and `S_short` in
     /// `state.short_stability_q[&card_id]` (all Q32.32 `i64`, hashed into `state_root`).
     pub fn fold_v4(state: &mut State, event: &ReviewEvent) {
-        let w = &FSRS7_WEIGHTS;
-        let g: f64 = match event.rating {
-            0 => 1.0,
-            1..=4 => f64::from(event.rating),
-            _ => 4.0,
-        };
+        let weights = &FSRS7_WEIGHTS;
+        let grade = event.rating.clamp(1, 4);
+        let grade_f = f64::from(grade);
         state.applied_seq = state.applied_seq.max(event.event_seq);
         match state.cards.get_mut(&event.card_id) {
             None => {
-                let s_long_0 = w[g as usize - 1].clamp(S_MIN, S_MAX);
+                let s_long_0 = weights
+                    .get(usize::from(grade - 1))
+                    .copied()
+                    .unwrap_or(S_MIN)
+                    .clamp(S_MIN, S_MAX);
                 let s_short_0 = (0.8 * s_long_0).clamp(S_MIN, S_MAX);
-                let d0 = Self::d0_v4(g);
+                let d0 = Self::d0_v4(grade_f);
                 state.cards.insert(
                     event.card_id,
                     CardState {
@@ -539,8 +553,8 @@ impl FsrsFold {
                         difficulty_q: to_q32_32(d0),
                         last_seq: event.event_seq,
                         review_count: 1,
-                        lapse_count: u32::from(g <= 1.0),
-                        phase: if g <= 2.0 {
+                        lapse_count: u32::from(grade <= 1),
+                        phase: if grade <= 2 {
                             CardPhase::Learning
                         } else {
                             CardPhase::Review
@@ -556,28 +570,32 @@ impl FsrsFold {
                 let s_short = state
                     .short_stability_q
                     .get(&event.card_id)
-                    .map(|&q| from_q32_32(q).max(S_MIN))
-                    .unwrap_or_else(|| (0.8 * s_long).max(S_MIN));
-                let d = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
+                    .map_or_else(
+                        || (0.8 * s_long).max(S_MIN),
+                        |&q| from_q32_32(q).max(S_MIN),
+                    );
+                let difficulty = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
                 let elapsed = event.event_seq.saturating_sub(card.last_seq);
 
-                let (r_mix, r_short, _) = Self::r_v4_mixture(s_long, s_short, d, elapsed);
-                let s_long_next = Self::update_v4_component(s_long, d, r_mix, g, 7);
-                let s_short_raw = Self::update_v4_component(s_short, d, r_short, g, 15);
+                let (r_mix, r_short, _) = Self::r_v4_mixture(s_long, s_short, difficulty, elapsed);
+                let s_long_next = Self::update_v4_component(s_long, difficulty, r_mix, grade, 7);
+                let s_short_raw =
+                    Self::update_v4_component(s_short, difficulty, r_short, grade, 15);
                 let s_short_next = s_short_raw.min(0.8 * s_long_next).clamp(S_MIN, S_MAX);
 
-                let l_factor = if g <= 1.0 { r_mix + 0.1 } else { 1.0 };
-                let delta_d = -w[6] * (g - 3.0) * ((10.0 - d) / 9.0) * l_factor;
-                let d_next = (0.01 * Self::d0_v4(4.0) + 0.99 * (d + delta_d)).clamp(D_MIN, D_MAX);
+                let l_factor = if grade <= 1 { r_mix + 0.1 } else { 1.0 };
+                let delta_d = -weights[6] * (grade_f - 3.0) * ((10.0 - difficulty) / 9.0) * l_factor;
+                let d_next = (0.01 * Self::d0_v4(4.0) + 0.99 * (difficulty + delta_d))
+                    .clamp(D_MIN, D_MAX);
 
                 card.stability_q = to_q32_32(s_long_next);
                 card.difficulty_q = to_q32_32(d_next);
                 card.last_seq = event.event_seq;
                 card.review_count = card.review_count.saturating_add(1);
-                if g <= 1.0 {
+                if grade <= 1 {
                     card.lapse_count = card.lapse_count.saturating_add(1);
                     card.phase = CardPhase::Relearning;
-                } else if g >= 3.0 {
+                } else if grade >= 3 {
                     card.phase = CardPhase::Review;
                 }
                 state
@@ -589,6 +607,7 @@ impl FsrsFold {
 
     /// Power-law forgetting curve. `base >= 1` always, `decay < 0` always,
     /// so the result lies in `[0, 1]`.
+    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed sequence counts stay well below 2^52")]
     fn r(s: f64, elapsed: u64, w: &[u32; 21]) -> f64 {
         let factor = milli(w, 19);
         let decay = -(0.5 + milli(w, 20));
@@ -597,7 +616,9 @@ impl FsrsFold {
     }
 
     fn initial(g: f64, seq: u64, w: &[u32; 21]) -> CardState {
-        let s0 = milli(w, g as usize - 1).max(S_MIN);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rating g is clamped to 1.0..=4.0")]
+        let s0_idx = (g as usize).saturating_sub(1);
+        let s0 = milli(w, s0_idx).max(S_MIN);
         let d0 = Self::d0(g, w).clamp(D_MIN, D_MAX);
         CardState {
             stability_q: to_q32_32(s0),
@@ -618,45 +639,47 @@ impl FsrsFold {
         milli(w, 4) - libm::exp(milli(w, 5) * (g - 1.0)) + milli(w, 6)
     }
 
-    fn update(card: &mut CardState, g: f64, seq: u64, w: &[u32; 21]) {
-        let s = Self::dequantized_stability(card);
-        let d = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
+    fn update(card: &mut CardState, g: f64, seq: u64, weights: &[u32; 21]) {
+        let stability = Self::dequantized_stability(card);
+        let difficulty = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
         let elapsed = seq.saturating_sub(card.last_seq);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rating g is integer in 1.0..=4.0")]
+        let grade = g as u8;
 
         let s_next = if elapsed == 0 {
             // Short-term (same-seq) update, FSRS-5 same-day shape:
             // S' = S * exp(w18 * (G - 3)).
-            s * libm::exp(milli(w, 18) * (g - 3.0))
+            stability * libm::exp(milli(weights, 18) * (g - 3.0))
         } else {
-            let r = Self::r(s, elapsed, w);
-            if g <= 1.0 {
+            let ret = Self::r(stability, elapsed, weights);
+            if grade <= 1 {
                 // Forget: w14 * D^-w15 * ((S+1)^w16 - 1) * e^(w17*(1-R)),
                 // never allowed to increase stability.
-                let sf = milli(w, 14)
-                    * libm::pow(d, -milli(w, 15))
-                    * (libm::pow(s + 1.0, milli(w, 16)) - 1.0)
-                    * libm::exp(milli(w, 17) * (1.0 - r));
-                sf.clamp(S_MIN, s)
+                let sf = milli(weights, 14)
+                    * libm::pow(difficulty, -milli(weights, 15))
+                    * (libm::pow(stability + 1.0, milli(weights, 16)) - 1.0)
+                    * libm::exp(milli(weights, 17) * (1.0 - ret));
+                sf.clamp(S_MIN, stability)
             } else {
                 // Recall with difficulty decay:
                 // S' = S * (1 + e^w9 * (11-D) * S^-w10 * (e^(w11*(1-R))-1) * hard * easy)
-                let hard = if g == 2.0 { milli(w, 12) } else { 1.0 };
-                let easy = if g == 4.0 { milli(w, 13) } else { 1.0 };
-                let inc = libm::exp(milli(w, 9))
-                    * (11.0 - d)
-                    * libm::pow(s, -milli(w, 10))
-                    * (libm::exp(milli(w, 11) * (1.0 - r)) - 1.0)
+                let hard = if grade == 2 { milli(weights, 12) } else { 1.0 };
+                let easy = if grade == 4 { milli(weights, 13) } else { 1.0 };
+                let inc = libm::exp(milli(weights, 9))
+                    * (11.0 - difficulty)
+                    * libm::pow(stability, -milli(weights, 10))
+                    * (libm::exp(milli(weights, 11) * (1.0 - ret)) - 1.0)
                     * hard
                     * easy;
-                s * (1.0 + inc)
+                stability * (1.0 + inc)
             }
         };
 
         // Difficulty: linear delta + FSRS-5 mean reversion toward D0(4).
-        let d_lin = d + milli(w, 7) * (3.0 - g);
+        let d_lin = difficulty + milli(weights, 7) * (3.0 - g);
         let d_next = {
-            let revert = milli(w, 8).clamp(0.0, 1.0);
-            let target = Self::d0(4.0, w).clamp(D_MIN, D_MAX);
+            let revert = milli(weights, 8).clamp(0.0, 1.0);
+            let target = Self::d0(4.0, weights).clamp(D_MIN, D_MAX);
             revert * target + (1.0 - revert) * d_lin
         };
 
@@ -664,10 +687,10 @@ impl FsrsFold {
         card.difficulty_q = to_q32_32(d_next.clamp(D_MIN, D_MAX));
         card.last_seq = seq;
         card.review_count = card.review_count.saturating_add(1);
-        if g <= 1.0 {
+        if grade <= 1 {
             card.lapse_count = card.lapse_count.saturating_add(1);
             card.phase = CardPhase::Relearning;
-        } else if g >= 3.0 {
+        } else if grade >= 3 {
             card.phase = CardPhase::Review;
         }
     }
@@ -676,7 +699,7 @@ impl FsrsFold {
 /// Decode milli-unit weight `w[i]` to `f64`.
 #[inline]
 fn milli(w: &[u32; 21], i: usize) -> f64 {
-    f64::from(w[i]) / 1000.0
+    f64::from(w.get(i).copied().unwrap_or(0)) / 1000.0
 }
 
 /// v1 kernel entry (function pointer target for dispatch).

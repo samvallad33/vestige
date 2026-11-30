@@ -16,7 +16,7 @@ pub fn schema() -> serde_json::Value {
         "properties": {
             "scope":{"type":"string","default":"user"},
             "after":{"type":"string","description":"ID cursor from previous dream page. Cross-page pairs are outside this page's analysis."},
-            "max_pairs":{"type":"integer","minimum":10,"maximum":124750,"default":1225,"description":"Upper bound for within-page memory pairs; reduces selected memory count."},
+            "max_pairs":{"type":"integer","minimum":10,"maximum":124_750,"default":1225,"description":"Upper bound for within-page memory pairs; reduces selected memory count."},
             "memory_count": {
                 "type": "integer",
                 "description": "Maximum memories in a scoped ID page (default: 50)",
@@ -33,6 +33,10 @@ pub fn schema() -> serde_json::Value {
     })
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -51,7 +55,7 @@ pub async fn execute(
     let requested = parsed.memory_count.unwrap_or(50);
     let max_pairs = parsed.max_pairs.unwrap_or(1225);
     if !(5..=500).contains(&requested)
-        || !(10..=124750).contains(&max_pairs)
+        || !(10..=124_750).contains(&max_pairs)
         || parsed
             .min_similarity
             .is_some_and(|n| !n.is_finite() || !(0.0..=1.0).contains(&n))
@@ -68,7 +72,7 @@ pub async fn execute(
     }
     execute_strata(
         storage,
-        StrataDreamArgs {
+        &StrataDreamArgs {
             scope,
             memory_count,
             max_pairs,
@@ -76,7 +80,6 @@ pub async fn execute(
             edge_strength_floor: parsed.min_similarity.unwrap_or(0.5),
         },
     )
-    .await
 }
 
 struct StrataDreamArgs {
@@ -88,9 +91,9 @@ struct StrataDreamArgs {
 }
 
 /// Replay recorded edges and fold FSRS. Content, tags, and names are not read.
-async fn execute_strata(
+fn execute_strata(
     storage: &Arc<Storage>,
-    args: StrataDreamArgs,
+    args: &StrataDreamArgs,
 ) -> Result<serde_json::Value, String> {
     let started = std::time::Instant::now();
     let (page, has_more) = storage
@@ -172,13 +175,14 @@ async fn execute_strata(
             .map_err(|e| e.to_string())?;
     }
 
+    let elapsed_ms = started.elapsed().as_millis();
     let dream_record = vestige_core::DreamHistoryRecord {
         dreamed_at: chrono::Utc::now(),
-        duration_ms: started.elapsed().as_millis() as i64,
-        memories_replayed: live.len() as i32,
-        connections_found: pairs.len() as i32,
+        duration_ms: i64::try_from(elapsed_ms).unwrap_or(i64::MAX),
+        memories_replayed: i32::try_from(live.len()).unwrap_or(i32::MAX),
+        connections_found: i32::try_from(pairs.len()).unwrap_or(i32::MAX),
         insights_generated: 0,
-        memories_strengthened: reviews.len() as i32,
+        memories_strengthened: i32::try_from(reviews.len()).unwrap_or(i32::MAX),
         memories_compressed: 0,
         phase_nrem1_ms: None,
         phase_nrem3_ms: None,
@@ -189,6 +193,7 @@ async fn execute_strata(
         creative_connections_found: None,
     };
     let dream_recorded = storage.save_dream_history(&dream_record).is_ok();
+    let duration_ms_u64 = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
 
     Ok(serde_json::json!({
         "hasMore": has_more,
@@ -224,7 +229,7 @@ async fn execute_strata(
         "wakingTagsProcessed": 0,
         "wakingTagsCleared": 0,
         "reviews": reviews,
-        "durationMs": started.elapsed().as_millis() as u64,
+        "durationMs": duration_ms_u64,
         "stats": {
             "new_connections_found": 0,
             "connections_persisted": 0,
@@ -232,24 +237,23 @@ async fn execute_strata(
             "memories_strengthened": memories_strengthened,
             "memories_compressed": 0,
             "insights_generated": 0,
-            "duration_ms": started.elapsed().as_millis() as u64,
+            "duration_ms": duration_ms_u64,
         }
     }))
 }
 
 fn fsrs_replay_rating(node: &vestige_core::KnowledgeNode) -> vestige_core::Rating {
-    let score = if node.lapses > node.reps {
-        1
+    if node.lapses > node.reps {
+        vestige_core::Rating::Again
     } else if node.retention_strength >= 0.9 && node.stability >= 1.0 {
-        4
+        vestige_core::Rating::Easy
     } else if node.retention_strength >= 0.5 {
-        3
+        vestige_core::Rating::Good
     } else if node.retention_strength >= 0.2 {
-        2
+        vestige_core::Rating::Hard
     } else {
-        1
-    };
-    vestige_core::Rating::from_i32(score).expect("replay rating is 1..=4")
+        vestige_core::Rating::Again
+    }
 }
 
 #[cfg(test)]

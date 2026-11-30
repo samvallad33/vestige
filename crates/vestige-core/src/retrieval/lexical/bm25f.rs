@@ -164,19 +164,24 @@ pub(in crate::retrieval) fn rank_standing_rules(
     // Precompute query words (combining `plan.groups` AND raw query content tokens so high-DF
     // conversation-domain nouns stripped by `corpus_frame` still activate their conditioned
     // standing rules!) + human-knowledge lexicon (WordNet 3.1 + Roget + ConceptNet) once per query.
-    let mut q_words_owned: Vec<String> = plan
-        .groups
-        .iter()
-        .filter(|w| !w.starts_with('\u{1}') && is_content(w))
-        .cloned()
-        .collect();
+    let mut q_words_owned: Vec<String> = Vec::with_capacity(plan.groups.len() + 8);
+    let mut q_seen: DetHashSet<String> = DetHashSet::default();
+    for w in &plan.groups {
+        if !w.starts_with('\u{1}') && is_content(w) && q_seen.insert(w.clone()) {
+            q_words_owned.push(w.clone());
+        }
+    }
     for rw in raw_tokens(q_text) {
-        if is_content(&rw) && !q_words_owned.iter().any(|existing| existing == &rw) {
+        if is_content(&rw) && q_seen.insert(rw.clone()) {
             q_words_owned.push(rw);
         }
     }
+    let q_words_stems: Vec<(&str, String)> = q_words_owned
+        .iter()
+        .map(|qw| (qw.as_str(), stem(qw)))
+        .collect();
     let q_words: Vec<&str> = q_words_owned.iter().map(String::as_str).collect();
-    let mut q_lex_words: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut q_lex_words: DetHashSet<String> = DetHashSet::default();
     for &qw in &q_words {
         for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw).into_iter().take(24) {
             q_lex_words.insert(lem.to_string());
@@ -203,9 +208,9 @@ pub(in crate::retrieval) fn rank_standing_rules(
     }
     let morph_word_hit = |rw: &str| -> bool {
         let rst = stem(rw);
-        q_words.iter().any(|&qw| {
+        q_words_stems.iter().any(|&(qw, ref qst)| {
             qw == rw
-                || (rst.len() >= 4 && stem(qw) == rst)
+                || (rst.len() >= 4 && qst == &rst)
                 || damerau_levenshtein_le_1(rw, qw)
                 || (rw.len() >= 4 && qw.len() >= 4 && (rw.starts_with(qw) || qw.starts_with(rw)) && rw.len().abs_diff(qw.len()) <= 2)
                 || (rw.len() >= 5

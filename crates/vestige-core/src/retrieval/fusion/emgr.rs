@@ -26,8 +26,8 @@ use crate::retrieval::fusion::kemeny_mrf::{ieee754_bits_to_q16, log2_u64_q16};
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
 use crate::retrieval::seating::revealed_preference_cone_q16::is_recommendation_request_query;
 use crate::retrieval::{
-    Index, QueryIntent, QueryPlan, c2_query_mentions_speaker, c2_speaker_conjoined,
-    eff_summary_request, raw_tokens, stopwords, turn_is_superseded,
+    DetHashMap, DetHashSet, Index, QueryIntent, QueryPlan, c2_query_mentions_speaker,
+    c2_speaker_conjoined, eff_summary_request, raw_tokens, stopwords, turn_is_superseded,
 };
 
 /// Unit `1.0` in signed `Q16.16` fixed-point arithmetic (`2^16`).
@@ -253,7 +253,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
     }
 
     // Deduplicate candidate sessions deterministically while preserving input order.
-    let mut seen_sessions: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_sessions: DetHashSet<usize> = DetHashSet::default();
     let mut ordered_sessions: Vec<usize> = Vec::new();
     for &si in cand_sessions {
         if si < ix.session_turns.len() && seen_sessions.insert(si) {
@@ -262,7 +262,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
     }
 
     let mut cand_turns: Vec<usize> = Vec::new();
-    let mut turn_to_local: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut turn_to_local: DetHashMap<usize, usize> = DetHashMap::default();
     for &si in &ordered_sessions {
         for &ti in &ix.session_turns[si] {
             if ti < ix.turns.len() && !turn_to_local.contains_key(&ti) {
@@ -277,8 +277,8 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
     }
 
     // Discover named speakers present in candidate sessions and identify queried speakers.
-    let mut all_named_speakers: BTreeSet<String> = BTreeSet::new();
-    let mut speaker_turn_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_named_speakers: DetHashSet<String> = DetHashSet::default();
+    let mut speaker_turn_counts: DetHashMap<String, u64> = DetHashMap::default();
     for &ti in &cand_turns {
         let sp = ix.turns[ti].speaker.trim();
         if is_named_speaker(sp) {
@@ -288,7 +288,7 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
         }
     }
 
-    let mut queried_speakers: BTreeSet<String> = BTreeSet::new();
+    let mut queried_speakers: DetHashSet<String> = DetHashSet::default();
     let mut conjoined_speaker = false;
     for sp in &all_named_speakers {
         if c2_query_mentions_speaker(query, sp) {
@@ -306,8 +306,8 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
         };
 
     // Collect vocab IDs for all named speakers so vocative address does not spoof content.
-    let mut all_speaker_term_ids: BTreeSet<u32> = BTreeSet::new();
-    let mut speaker_id_map: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut all_speaker_term_ids: DetHashSet<u32> = DetHashSet::default();
+    let mut speaker_id_map: DetHashMap<String, Vec<u32>> = DetHashMap::default();
     for sp in &all_named_speakers {
         let ids = speaker_vocab_ids(ix, sp);
         for &id in &ids {
@@ -884,7 +884,7 @@ fn extract_quest_steiner_turns(
 
     let n_turns_local = scored_turns.len();
     let turn_ids: Vec<usize> = scored_turns.iter().map(|&(ti, _)| ti).collect();
-    let mut turn_to_node: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut turn_to_node: DetHashMap<usize, usize> = DetHashMap::default();
     for (idx, &ti) in turn_ids.iter().enumerate() {
         turn_to_node.insert(ti, idx);
     }
@@ -894,15 +894,15 @@ fn extract_quest_steiner_turns(
     let max_bridge_df = (n_corpus_turns / 3).max(2);
     let stop = stopwords();
 
-    let mut q_term_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut q_term_ids: DetHashSet<u32> = DetHashSet::default();
     for qt in &plan.terms {
         if !plan.excluded_ids.contains(&qt.id) {
             q_term_ids.insert(qt.id);
         }
     }
 
-    let mut turn_ent_sets: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_turns_local];
-    let mut ent_postings: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut turn_ent_sets: Vec<DetHashSet<u32>> = vec![DetHashSet::default(); n_turns_local];
+    let mut ent_postings: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
     for (local, &ti) in turn_ids.iter().enumerate() {
         let tr = &ix.turns[ti];
         for &eid in tr
@@ -950,11 +950,11 @@ fn extract_quest_steiner_turns(
     let n_sess = sess_list.len();
     let n_total = sess_offset + n_sess;
 
-    let mut ent_to_node: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut ent_to_node: DetHashMap<u32, usize> = DetHashMap::default();
     for (idx, &(eid, _)) in cand_ents.iter().enumerate() {
         ent_to_node.insert(eid, ent_offset + idx);
     }
-    let mut sess_to_node: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut sess_to_node: DetHashMap<usize, usize> = DetHashMap::default();
     for (idx, &si) in sess_list.iter().enumerate() {
         sess_to_node.insert(si, sess_offset + idx);
     }
@@ -1210,10 +1210,10 @@ fn extract_quest_steiner_turns(
     }
 
     // 6. Iteratively unwind parent pointers to extract V* intersect V_T.
-    let mut extracted_turns: BTreeSet<usize> = BTreeSet::new();
+    let mut extracted_turns: DetHashSet<usize> = DetHashSet::default();
     for root in solution_roots {
         let mut stack: Vec<(usize, u8)> = vec![(root, full_mask)];
-        let mut visited_states: BTreeSet<(usize, u8)> = BTreeSet::new();
+        let mut visited_states: DetHashSet<(usize, u8)> = DetHashSet::default();
         while let Some((node, mask)) = stack.pop() {
             if !visited_states.insert((node, mask)) {
                 continue;
@@ -1603,7 +1603,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     // Check whether calibrated Top-3 already covers every query group; only fill Slots 3..=4
     // when there is an uncovered query aspect or a counting distinct-session deficit.
     let mut top3_cov_mask = 0u64;
-    let mut top3_sessions: BTreeSet<usize> = BTreeSet::new();
+    let mut top3_sessions: DetHashSet<usize> = DetHashSet::default();
     for &ti in ctx.final_turn_indices.iter().take(3) {
         top3_cov_mask |= ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & ctx.q_group_mask;
         top3_sessions.insert(ctx.ix.turns[ti].session);
@@ -1615,7 +1615,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
 
     // Collect Top-10 candidate sessions from session head and Top-10 turn seats.
     let mut cand_sessions: Vec<usize> = Vec::with_capacity(MAX_CAND_SESSIONS);
-    let mut seen_s: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_s: DetHashSet<usize> = DetHashSet::default();
     for &si in ctx.final_session_indices.iter().take(MAX_CAND_SESSIONS) {
         if seen_s.insert(si) {
             cand_sessions.push(si);
@@ -1656,7 +1656,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
         let steiner_turns =
             extract_quest_steiner_turns(ctx.ix, &ctx.plan, &emgr_scored, &cand_sessions);
         if !steiner_turns.is_empty() {
-            let steiner_set: BTreeSet<usize> = steiner_turns.into_iter().collect();
+            let steiner_set: DetHashSet<usize> = steiner_turns.into_iter().collect();
             for (ti, sc) in &mut emgr_scored {
                 if steiner_set.contains(ti) {
                     *sc = sc.saturating_add(STEINER_BOOST_Q16);
@@ -1669,7 +1669,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     let lock_slot0 = if h0_declarative { Some(h0) } else { None };
     let ranked_pool = if counting {
         let dpp_filtered = select_cholesky_dpp(ctx.ix, &emgr_scored, top_n.saturating_mul(3));
-        let score_lookup: BTreeMap<usize, i64> = emgr_scored.iter().copied().collect();
+        let score_lookup: DetHashMap<usize, i64> = emgr_scored.iter().copied().collect();
         let mut by_sess: BTreeMap<usize, Vec<(usize, i64)>> = BTreeMap::new();
         for ti in dpp_filtered {
             let si = ctx.ix.turns[ti].session;
@@ -1683,7 +1683,7 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     } else if !h0_full_cov {
         let xquad_pool =
             select_xquad_turns_q16(ctx.ix, &ctx.plan, &emgr_scored, top_n.saturating_mul(2), lock_slot0);
-        let score_lookup: BTreeMap<usize, i64> = emgr_scored.iter().copied().collect();
+        let score_lookup: DetHashMap<usize, i64> = emgr_scored.iter().copied().collect();
         let dpp_in: Vec<(usize, i64)> = xquad_pool
             .into_iter()
             .map(|ti| (ti, score_lookup.get(&ti).copied().unwrap_or(0)))

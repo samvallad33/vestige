@@ -207,7 +207,7 @@ fn parse(data: &str) -> Tables {
             raw_def_text.push((own, def_only.to_ascii_lowercase()));
             let gtoks: Vec<String> = def_only
                 .split(|c: char| !c.is_ascii_alphabetic())
-                .map(|w| w.to_ascii_lowercase())
+                .map(str::to_ascii_lowercase)
                 .filter(|w| w.len() >= 3)
                 .collect();
             if !gtoks.is_empty() {
@@ -226,14 +226,14 @@ fn parse(data: &str) -> Tables {
     // Pass 2: Link unambiguous WordNet-indexed rare nouns from glosses (`| ...`) and `_` compounds.
     for (syn, parts) in raw_compounds {
         let mut partners: Vec<String> = out.lemmas.get(&syn).cloned().unwrap_or_default();
-        for &h in out.parents.get(&syn).map(Vec::as_slice).unwrap_or(&[]) {
+        for &h in out.parents.get(&syn).map_or([].as_slice(), Vec::as_slice) {
             if let Some(hl) = out.lemmas.get(&h) {
                 for x in hl {
                     push_unique(&mut partners, x.clone());
                 }
             }
         }
-        for &h in out.holonyms.get(&syn).map(Vec::as_slice).unwrap_or(&[]) {
+        for &h in out.holonyms.get(&syn).map_or([].as_slice(), Vec::as_slice) {
             if let Some(hl) = out.lemmas.get(&h) {
                 for x in hl {
                     push_unique(&mut partners, x.clone());
@@ -305,7 +305,7 @@ fn parse(data: &str) -> Tables {
         if !kept.is_empty() {
             // Inverse gloss link for monosemous (1-sense) synset lemmas and narrow 1-sense children
             let mut mono_targets: Vec<String> = Vec::new();
-            for l in out.lemmas.get(&syn).map(Vec::as_slice).unwrap_or(&[]) {
+            for l in out.lemmas.get(&syn).map_or([].as_slice(), Vec::as_slice) {
                 if out.senses.get(l).is_some_and(|s| s.len() == 1) {
                     push_unique(&mut mono_targets, l.clone());
                 }
@@ -314,7 +314,7 @@ fn parse(data: &str) -> Tables {
                 && kids.len() <= 4
             {
                 for &ch in kids {
-                    for cl in out.lemmas.get(&ch).map(Vec::as_slice).unwrap_or(&[]) {
+                    for cl in out.lemmas.get(&ch).map_or([].as_slice(), Vec::as_slice) {
                         if out.senses.get(cl).is_some_and(|s| s.len() == 1) {
                             push_unique(&mut mono_targets, cl.clone());
                         }
@@ -376,10 +376,10 @@ fn parse(data: &str) -> Tables {
         // 1. Meronym pointers (`%p`, `%m`) -> `has_part`
         if let Some(meros) = out.meronyms.get(&syn) {
             for &m in meros {
-                for ml in out.lemmas.get(&m).map(Vec::as_slice).unwrap_or(&[]) {
+                for ml in out.lemmas.get(&m).map_or([].as_slice(), Vec::as_slice) {
                     push_unique(syn_has_part.entry(syn).or_default(), ml.clone());
                 }
-                for mp in out.phrases.get(&m).map(Vec::as_slice).unwrap_or(&[]) {
+                for mp in out.phrases.get(&m).map_or([].as_slice(), Vec::as_slice) {
                     push_unique(syn_has_part.entry(syn).or_default(), mp.clone());
                 }
             }
@@ -404,9 +404,12 @@ fn parse(data: &str) -> Tables {
 
             // 2. Closed-class negation scopes: `"no <NP>"`, `"without <NP>"`, `"inability/unable to <verb> <NP>"`
             for idx in 0..words.len() {
-                let neg_start = if words[idx] == "no" || words[idx] == "without" {
+                let Some(&tok) = words.get(idx) else {
+                    continue;
+                };
+                let neg_start = if tok == "no" || tok == "without" {
                     Some(idx + 1)
-                } else if (words[idx] == "inability" || words[idx] == "unable")
+                } else if (tok == "inability" || tok == "unable")
                     && words.get(idx + 1) == Some(&"to")
                     && idx + 3 < words.len()
                 {
@@ -428,7 +431,8 @@ fn parse(data: &str) -> Tables {
                                 if out.phrase_senses.contains_key(&ph) {
                                     push_unique(syn_excludes.entry(syn).or_default(), ph);
                                 } else if let Some(s_last) = seg.last().and_then(|t| norm_noun(t, &out.senses)) {
-                                    let ph_sing = format!("{} {s_last}", seg[..seg.len() - 1].join(" "));
+                                    let prefix = seg.get(..seg.len().saturating_sub(1)).unwrap_or(&[]);
+                                    let ph_sing = format!("{} {s_last}", prefix.join(" "));
                                     if out.phrase_senses.contains_key(&ph_sing) {
                                         push_unique(syn_excludes.entry(syn).or_default(), ph_sing);
                                     }
@@ -456,7 +460,8 @@ fn parse(data: &str) -> Tables {
                             if out.phrase_senses.contains_key(&ph) {
                                 push_unique(syn_excludes.entry(syn).or_default(), ph);
                             } else if let Some(s_last) = seg.last().and_then(|t| norm_noun(t, &out.senses)) {
-                                let ph_sing = format!("{} {s_last}", seg[..seg.len() - 1].join(" "));
+                                let prefix = seg.get(..seg.len().saturating_sub(1)).unwrap_or(&[]);
+                                let ph_sing = format!("{} {s_last}", prefix.join(" "));
                                 if out.phrase_senses.contains_key(&ph_sing) {
                                     push_unique(syn_excludes.entry(syn).or_default(), ph_sing);
                                 }
@@ -470,9 +475,12 @@ fn parse(data: &str) -> Tables {
             //    `"parts of <A> and <B>"`, `"made of/from/with <NP>"`, `"consisting of <NP>"`,
             //    or leading participial modifier (`"<verb>-ed/-en <noun>"` at start of definition).
             for idx in 0..words.len() {
-                let comp_start = if ((words[idx] == "parts" || words[idx] == "consisting" || words[idx] == "composed")
+                let Some(&tok) = words.get(idx) else {
+                    continue;
+                };
+                let comp_start = if ((tok == "parts" || tok == "consisting" || tok == "composed")
                     && words.get(idx + 1) == Some(&"of"))
-                    || (words[idx] == "made"
+                    || (tok == "made"
                         && words.get(idx + 1).is_some_and(|w| matches!(*w, "of" | "from" | "with")))
                 {
                     Some(idx + 2)
@@ -504,9 +512,7 @@ fn parse(data: &str) -> Tables {
             }
             // Participial opening (`"<past-participle> <noun>"` e.g. `"beaten eggs"`) or
             // biological origin modifier (`"<noun> reproductive body"` -> `<noun>`):
-            if words.len() >= 2 {
-                let w0 = words[0];
-                let w1 = words[1];
+            if let (Some(&w0), Some(&w1)) = (words.first(), words.get(1)) {
                 if (w0.ends_with("en") || w0.ends_with("ed"))
                     && w0.len() >= 5
                     && let Some(n1) = norm_noun(w1, &out.senses)
@@ -527,7 +533,7 @@ fn parse(data: &str) -> Tables {
     for syn in all_syns {
         let mut ex_all: Vec<String> = syn_excludes.get(&syn).cloned().unwrap_or_default();
         if out.lemmas.get(&syn).is_some_and(|ls| ls.iter().any(|l| out.senses.get(l).is_some_and(|s| s.len() == 1))) {
-            for &p in out.parents.get(&syn).map(Vec::as_slice).unwrap_or(&[]) {
+            for &p in out.parents.get(&syn).map_or([].as_slice(), Vec::as_slice) {
                 if let Some(pex) = syn_excludes.get(&p) {
                     for item in pex {
                         push_unique(&mut ex_all, item.clone());
@@ -584,7 +590,9 @@ fn parse(data: &str) -> Tables {
         vis_buf.push(syn);
         let mut cursor = 0usize;
         while cursor < vis_buf.len() && vis_buf.len() < 64 {
-            let cur = vis_buf[cursor];
+            let Some(&cur) = vis_buf.get(cursor) else {
+                break;
+            };
             cursor += 1;
             *out.desc_count.entry(cur).or_insert(0) += 1;
             if let Some(ps) = out.parents.get(&cur) {
@@ -653,10 +661,9 @@ pub fn specific_ancestor_synsets(word: &str, max_hops: usize, max_desc: u32) -> 
             for &p in t
                 .parents
                 .get(&s)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
+                .map_or([].as_slice(), Vec::as_slice)
                 .iter()
-                .chain(t.holonyms.get(&s).map(Vec::as_slice).unwrap_or(&[]))
+                .chain(t.holonyms.get(&s).map_or([].as_slice(), Vec::as_slice))
             {
                 if !visited.contains(&p) {
                     visited.push(p);
@@ -717,8 +724,7 @@ pub fn synsets_with_gloss(word: &str) -> &'static [u32] {
     table()
         .gloss_to_synsets
         .get(word)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+        .map_or([].as_slice(), Vec::as_slice)
 }
 
 fn table() -> &'static Tables {
@@ -792,16 +798,16 @@ pub fn expansion_lemmas(word: &str) -> Vec<&'static str> {
     let mut synsets: Vec<u32> = Vec::new();
     for &s in senses(word) {
         push_unique(&mut synsets, s);
-        for &p in t.parents.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+        for &p in t.parents.get(&s).map_or([].as_slice(), Vec::as_slice) {
             push_unique(&mut synsets, p);
         }
-        for &c in t.children.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+        for &c in t.children.get(&s).map_or([].as_slice(), Vec::as_slice) {
             push_unique(&mut synsets, c);
         }
     }
     let mut out: Vec<&'static str> = synsets
         .iter()
-        .flat_map(|s| t.lemmas.get(s).map(Vec::as_slice).unwrap_or(&[]))
+        .flat_map(|s| t.lemmas.get(s).map_or([].as_slice(), Vec::as_slice))
         .map(String::as_str)
         .filter(|l| *l != word)
         .collect();
@@ -823,7 +829,7 @@ pub fn upward_hypernyms(word: &str, max_hops: usize) -> Vec<&'static str> {
     for _ in 0..max_hops {
         let mut next = Vec::new();
         for s in frontier {
-            for &p in t.parents.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+            for &p in t.parents.get(&s).map_or([].as_slice(), Vec::as_slice) {
                 if !visited.contains(&p) {
                     visited.push(p);
                     next.push(p);
@@ -837,7 +843,7 @@ pub fn upward_hypernyms(word: &str, max_hops: usize) -> Vec<&'static str> {
     }
     let mut out: Vec<&'static str> = visited
         .iter()
-        .flat_map(|s| t.lemmas.get(s).map(Vec::as_slice).unwrap_or(&[]))
+        .flat_map(|s| t.lemmas.get(s).map_or([].as_slice(), Vec::as_slice))
         .map(String::as_str)
         .filter(|l| *l != word)
         .collect();
@@ -872,10 +878,9 @@ pub fn holonyms_and_upward(word: &str, max_hops: usize) -> Vec<&'static str> {
             for &p in t
                 .parents
                 .get(&s)
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
+                .map_or([].as_slice(), Vec::as_slice)
                 .iter()
-                .chain(t.holonyms.get(&s).map(Vec::as_slice).unwrap_or(&[]).iter())
+                .chain(t.holonyms.get(&s).map_or([].as_slice(), Vec::as_slice).iter())
             {
                 if !visited.contains(&p) {
                     visited.push(p);
@@ -890,7 +895,7 @@ pub fn holonyms_and_upward(word: &str, max_hops: usize) -> Vec<&'static str> {
     }
     let mut out: Vec<&'static str> = visited
         .iter()
-        .flat_map(|s| t.lemmas.get(s).map(Vec::as_slice).unwrap_or(&[]))
+        .flat_map(|s| t.lemmas.get(s).map_or([].as_slice(), Vec::as_slice))
         .map(String::as_str)
         .filter(|l| *l != word)
         .collect();
@@ -930,8 +935,8 @@ pub fn gloss_and_compound_concepts(word: &str) -> Vec<&'static str> {
                 }
             }
         }
-        for &m in t.meronyms.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
-            for ml in t.lemmas.get(&m).map(Vec::as_slice).unwrap_or(&[]) {
+        for &m in t.meronyms.get(&s).map_or([].as_slice(), Vec::as_slice) {
+            for ml in t.lemmas.get(&m).map_or([].as_slice(), Vec::as_slice) {
                 if ml != word {
                     hop1.push(ml.as_str());
                 }
@@ -992,7 +997,7 @@ pub fn direct_mono_gloss_concepts(word: &str) -> Vec<&'static str> {
     let t = table();
     let ss = senses(word);
     let mut out: Vec<&'static str> = Vec::new();
-    let use_ss: &[u32] = if ss.len() <= 2 { ss } else { &ss[..1] };
+    let use_ss: &[u32] = if ss.len() <= 2 { ss } else { ss.get(..1).unwrap_or(&[]) };
     for &s in use_ss {
         if let Some(gl) = t.gloss_lemmas.get(&s) {
             for g in gl {
@@ -1001,26 +1006,26 @@ pub fn direct_mono_gloss_concepts(word: &str) -> Vec<&'static str> {
                 }
             }
         }
-        for &h in t.holonyms.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
-            for hl in t.lemmas.get(&h).map(Vec::as_slice).unwrap_or(&[]) {
+        for &h in t.holonyms.get(&s).map_or([].as_slice(), Vec::as_slice) {
+            for hl in t.lemmas.get(&h).map_or([].as_slice(), Vec::as_slice) {
                 if hl != word {
                     out.push(hl.as_str());
                 }
             }
-            for hp in t.phrases.get(&h).map(Vec::as_slice).unwrap_or(&[]) {
+            for hp in t.phrases.get(&h).map_or([].as_slice(), Vec::as_slice) {
                 if hp != word {
                     out.push(hp.as_str());
                 }
             }
         }
         if ss.len() == 1 {
-            for &p in t.parents.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
-                for pl in t.lemmas.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+            for &p in t.parents.get(&s).map_or([].as_slice(), Vec::as_slice) {
+                for pl in t.lemmas.get(&p).map_or([].as_slice(), Vec::as_slice) {
                     if pl != word {
                         out.push(pl.as_str());
                     }
                 }
-                for pp in t.phrases.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+                for pp in t.phrases.get(&p).map_or([].as_slice(), Vec::as_slice) {
                     if pp != word {
                         out.push(pp.as_str());
                     }
@@ -1056,13 +1061,13 @@ pub fn phrase_and_lemma_closure(term: &str, max_depth: usize) -> Vec<&'static st
     for _ in 0..max_depth {
         let mut next = Vec::new();
         for &s in &frontier {
-            for &p in t.parents.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+            for &p in t.parents.get(&s).map_or([].as_slice(), Vec::as_slice) {
                 if !visited.contains(&p) {
                     visited.push(p);
                     next.push(p);
                 }
             }
-            for &h in t.holonyms.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+            for &h in t.holonyms.get(&s).map_or([].as_slice(), Vec::as_slice) {
                 if !visited.contains(&h) {
                     visited.push(h);
                     next.push(h);
@@ -1076,12 +1081,12 @@ pub fn phrase_and_lemma_closure(term: &str, max_depth: usize) -> Vec<&'static st
     }
     let mut out: Vec<&'static str> = Vec::new();
     for &s in &visited {
-        for l in t.lemmas.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+        for l in t.lemmas.get(&s).map_or([].as_slice(), Vec::as_slice) {
             if l != term {
                 out.push(l.as_str());
             }
         }
-        for ph in t.phrases.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+        for ph in t.phrases.get(&s).map_or([].as_slice(), Vec::as_slice) {
             if ph != term {
                 out.push(ph.as_str());
             }
@@ -1121,7 +1126,8 @@ fn normalize_nominal_phrase(term: &str) -> Option<String> {
                 if let Some(stem_b) = last.strip_suffix(suf)
                     && stem_b.len() >= 3
                 {
-                    let mut rebuilt = parts[..parts.len() - 1].join(" ");
+                    let prefix = parts.get(..parts.len().saturating_sub(1)).unwrap_or(&[]);
+                    let mut rebuilt = prefix.join(" ");
                     rebuilt.push(' ');
                     rebuilt.push_str(stem_b);
                     rebuilt.push_str(rep);
@@ -1176,15 +1182,15 @@ pub fn typed_part_and_isa_parents(term: &str) -> Vec<&'static str> {
         }
     }
     let ss = senses(term);
-    let primary_ss = &ss[..ss.len().min(2)];
+    let primary_ss = ss.get(..ss.len().min(2)).unwrap_or(ss);
     for &s in primary_ss {
-        for &p in tbl.parents.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
-            for pl in tbl.lemmas.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+        for &p in tbl.parents.get(&s).map_or([].as_slice(), Vec::as_slice) {
+            for pl in tbl.lemmas.get(&p).map_or([].as_slice(), Vec::as_slice) {
                 if pl != term {
                     out.push(pl.as_str());
                 }
             }
-            for pp in tbl.phrases.get(&p).map(Vec::as_slice).unwrap_or(&[]) {
+            for pp in tbl.phrases.get(&p).map_or([].as_slice(), Vec::as_slice) {
                 if pp != term {
                     out.push(pp.as_str());
                 }
@@ -1393,9 +1399,10 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
     let direct_ss = full_senses_of(lex, &key);
     let ss: &[u32] = if !direct_ss.is_empty() {
         direct_ss
-    } else if key.len() >= 6 {
+    } else if let Some(&first) = key.as_bytes().first()
+        && key.len() >= 6
+    {
         let wb = key.as_bytes();
-        let first = wb[0];
         let mut best_fix: Option<&'static str> = None;
         for k in lex.senses.keys() {
             let kb = k.as_bytes();
@@ -1403,29 +1410,34 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
                 continue;
             }
             let ok = if kb.len() == wb.len() {
-                let mut diffs = [0usize; 3];
+                let mut prev_mismatch: Option<(usize, u8, u8)> = None;
+                let mut transposed = false;
                 let mut dc = 0usize;
-                for i in 0..wb.len() {
-                    if wb[i] != kb[i] {
-                        if dc >= 2 {
+                for (i, (&w_byte, &k_byte)) in wb.iter().zip(kb.iter()).enumerate() {
+                    if w_byte != k_byte {
+                        dc += 1;
+                        if dc == 1 {
+                            prev_mismatch = Some((i, w_byte, k_byte));
+                        } else if dc == 2
+                            && let Some((pi, pw, pk)) = prev_mismatch
+                            && pi + 1 == i
+                            && pw == k_byte
+                            && pk == w_byte
+                        {
+                            transposed = true;
+                        } else {
                             dc = 3;
                             break;
                         }
-                        diffs[dc] = i;
-                        dc += 1;
                     }
                 }
-                dc == 1
-                    || (dc == 2
-                        && diffs[0] + 1 == diffs[1]
-                        && wb[diffs[0]] == kb[diffs[1]]
-                        && wb[diffs[1]] == kb[diffs[0]])
+                dc == 1 || (dc == 2 && transposed)
             } else {
                 let (s, l) = if wb.len() < kb.len() { (wb, kb) } else { (kb, wb) };
                 let (mut i, mut j, mut skip) = (0usize, 0usize, false);
                 let mut good = true;
-                while i < s.len() && j < l.len() {
-                    if s[i] == l[j] {
+                while let (Some(&sb), Some(&lb)) = (s.get(i), l.get(j)) {
+                    if sb == lb {
                         i += 1;
                         j += 1;
                     } else if !skip {
@@ -1486,8 +1498,8 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
                     }
                 }
             }
-            for &par in noun_tbl.parents.get(&isyn).map(Vec::as_slice).unwrap_or(&[]) {
-                for pl in noun_tbl.lemmas.get(&par).map(Vec::as_slice).unwrap_or(&[]) {
+            for &par in noun_tbl.parents.get(&isyn).map_or([].as_slice(), Vec::as_slice) {
+                for pl in noun_tbl.lemmas.get(&par).map_or([].as_slice(), Vec::as_slice) {
                     if pl != &key {
                         let e = scores.entry(pl.as_str()).or_insert(0);
                         *e = (*e).max(95);
@@ -1501,14 +1513,14 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
                         }
                     }
                 }
-                for &sib in noun_tbl.children.get(&par).map(Vec::as_slice).unwrap_or(&[]).iter().take(40) {
-                    for sl in noun_tbl.lemmas.get(&sib).map(Vec::as_slice).unwrap_or(&[]) {
+                for &sib in noun_tbl.children.get(&par).map_or([].as_slice(), Vec::as_slice).iter().take(40) {
+                    for sl in noun_tbl.lemmas.get(&sib).map_or([].as_slice(), Vec::as_slice) {
                         if sl != &key {
                             let e = scores.entry(sl.as_str()).or_insert(0);
                             *e = (*e).max(78);
                         }
                     }
-                    for ph in noun_tbl.phrases.get(&sib).map(Vec::as_slice).unwrap_or(&[]) {
+                    for ph in noun_tbl.phrases.get(&sib).map_or([].as_slice(), Vec::as_slice) {
                         if let Some(last) = ph.split_ascii_whitespace().last()
                             && last.len() >= 4
                             && last != key.as_str()
@@ -1554,7 +1566,7 @@ pub fn class_to_instances(class_word: &str, max_depth: usize) -> Vec<&'static st
     for _ in 0..max_depth.min(2) {
         let mut next: Vec<u32> = Vec::new();
         for s in frontier {
-            for &ch in lex.down_children.get(&s).map(Vec::as_slice).unwrap_or(&[]) {
+            for &ch in lex.down_children.get(&s).map_or([].as_slice(), Vec::as_slice) {
                 if !visited.contains(&ch) && visited.len() < 1500 {
                     visited.push(ch);
                     next.push(ch);

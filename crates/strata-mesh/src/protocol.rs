@@ -174,9 +174,13 @@ fn pace() {
 fn hex32(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0xf) as usize] as char);
+    for &byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0xf)) {
+            out.push(char::from(lo));
+        }
     }
     out
 }
@@ -198,7 +202,11 @@ fn pack_dir(dir: &Path) -> Result<Vec<u8>, MeshError> {
         if name == KEY_FILE {
             return Err(MeshError::SigningSeed);
         }
-        if name.ends_with(".seg") || name == "chain.manifest" || name == "writer.pub" || name == "head.state" {
+        if Path::new(&name).extension().is_some_and(|ext| ext == "seg")
+            || name == "chain.manifest"
+            || name == "writer.pub"
+            || name == "head.state"
+        {
             files.push((name, fs::read(&path)?));
         }
     }
@@ -227,8 +235,7 @@ fn tempfile_dir(label: &str) -> Result<PathBuf, MeshError> {
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_nanos())
     ));
     fs::create_dir_all(&dir)?;
     Ok(dir)

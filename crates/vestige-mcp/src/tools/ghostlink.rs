@@ -35,6 +35,7 @@
 //! BM25/FTS, keyword or shared-term overlap, tag-name overlap, or free-text
 //! retrieval. `graph` stays a hidden, deprecated alias of this tool.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -120,12 +121,17 @@ pub fn schema() -> Value {
         "limit": { "type": "integer", "description": "Max results (per-mode defaults, clamped).", "minimum": 1, "maximum": 100 },
         "max_per_memory": { "type": "integer", "minimum": 1, "default": 1, "description": "[propose/bounty] Most pairs one memory may take on a page, so a single memory cannot fill it." }
     });
-    properties["evidence"] = json!({
-        "type": "array",
-        "maxItems": 8,
-        "description": "[weave] External findings: url, sha256 of the fetched content, retrievedAt (RFC 3339), optional note and byte span. Tagged evidence:<sha256>. Vestige never fetches the URL.",
-        "items": evidence_item
-    });
+    if let Some(obj) = properties.as_object_mut() {
+        obj.insert(
+            "evidence".to_string(),
+            json!({
+                "type": "array",
+                "maxItems": 8,
+                "description": "[weave] External findings: url, sha256 of the fetched content, retrievedAt (RFC 3339), optional note and byte span. Tagged evidence:<sha256>. Vestige never fetches the URL.",
+                "items": evidence_item
+            }),
+        );
+    }
     json!({
         "type": "object",
         "properties": properties,
@@ -219,7 +225,7 @@ fn law(id: &str, name: &str, text: &str, signals: &[&str]) -> InvariantLaw {
         id: id.to_string(),
         name: name.to_string(),
         law: text.to_string(),
-        signals: signals.iter().map(|s| s.to_string()).collect(),
+        signals: signals.iter().map(std::string::ToString::to_string).collect(),
         severity_if_absent: default_severity(),
     }
 }
@@ -384,7 +390,7 @@ fn harden_via_storage(storage: &Arc<Storage>, seeds: &[HardenSeed]) -> Result<Ve
                     .or_insert_with(|| node.id.clone());
             }
         }
-        offset += page.len() as i32;
+        offset += i32::try_from(page.len()).unwrap_or(i32::MAX);
     }
     let mut out = Vec::new();
     for seed in seeds {
@@ -417,6 +423,7 @@ fn harden_via_storage(storage: &Arc<Storage>, seeds: &[HardenSeed]) -> Result<Ve
     Ok(out)
 }
 
+#[allow(clippy::unused_async, reason = "async tool dispatch signature")]
 async fn harden(storage: &Arc<Storage>, strata: bool) -> Result<Value, String> {
     let (laws, source) = load_laws(storage.data_dir(), home_dir().as_deref())?;
     let seeds: Vec<HardenSeed> = laws.iter().map(seed_for).collect();
@@ -533,7 +540,7 @@ fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String)
         Ok(out) => {
             let mut bytes = out.stdout.clone();
             bytes.extend_from_slice(&out.stderr);
-            let code = if out.status.success() { 0u8 } else { 1u8 };
+            let code = u8::from(!out.status.success());
             ((code, bytes), format!("{program} {}", run_args.join(" ")))
         }
         Err(err) => (
@@ -549,7 +556,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
@@ -557,15 +568,18 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         str_arg(args, "repoPath").ok_or("heal source=poc requires repoPath (the target repo)")?,
     );
     if !repo_path.is_dir() {
-        return Err(format!("repoPath {:?} is not a directory", repo_path));
+        return Err(format!("repoPath {} is not a directory", repo_path.display()));
     }
     // Scope is optional: named scope pulls that scope's leads; omit it (or
     // includeCrossScope) to pull leads across every scope. The weave itself
     // always lands in the pair's own scope, so cross-scope proving cannot
     // smuggle a record into the wrong namespace.
     let mut heal_args = args.clone();
-    if args.get("scope").is_none() && args.get("includeCrossScope").is_none() {
-        heal_args["includeCrossScope"] = json!(true);
+    if args.get("scope").is_none()
+        && args.get("includeCrossScope").is_none()
+        && let Some(obj) = heal_args.as_object_mut()
+    {
+        obj.insert("includeCrossScope".to_string(), json!(true));
     }
     let scope = scope_arg(&heal_args)?;
     let limit = limit_arg(args, 3);
@@ -578,7 +592,7 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     let mut request = propose_request(&heal_args)?;
     request.lens = engine::Lens::Bridge;
     request.cursor = None;
-    request.scope = scope.clone();
+    request.scope = scope;
     let bounty_before = engine::bounty(storage.as_ref(), &request)?;
 
     // Lead pairs: needsPocLanes first (they literally ask for a proof), then
@@ -594,7 +608,7 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         "neverComposedLanes",
         "alreadyComposedLanes",
     ] {
-        if let Some(list) = bounty_before[lane].as_array() {
+        if let Some(list) = bounty_before.get(lane).and_then(Value::as_array) {
             for entry in list {
                 if let Some(pair) = pair_of(entry)
                     && !leads.contains(&pair)
@@ -613,9 +627,7 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
 
     // 2. Run the suite once, save the log under ~/Downloads (never /tmp).
     let ((classification, output), command_line) = run_suite(&repo_path, test_command.as_deref());
-    let runs_dir = home_dir()
-        .map(|h| h.join("Downloads/vestige-heal-runs"))
-        .unwrap_or_else(|| PathBuf::from("vestige-heal-runs"));
+    let runs_dir = home_dir().map_or_else(|| PathBuf::from("vestige-heal-runs"), |h| h.join("Downloads/vestige-heal-runs"));
     std::fs::create_dir_all(&runs_dir)
         .map_err(|e| format!("could not create {}: {e}", runs_dir.display()))?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -701,10 +713,11 @@ fn heal_github(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         _ => return Err("issueUrl must be a GitHub issue or pull URL".into()),
     };
     let issue_json = gh_json(&["api", &format!("repos/{owner}/{name}/issues/{number}")])?;
-    let state = issue_json["state"].as_str().unwrap_or("open").to_string();
-    let state_reason = issue_json["state_reason"].as_str().map(str::to_string);
-    let html_url = issue_json["html_url"]
-        .as_str()
+    let state = issue_json.get("state").and_then(Value::as_str).unwrap_or("open").to_string();
+    let state_reason = issue_json.get("state_reason").and_then(Value::as_str).map(str::to_string);
+    let html_url = issue_json
+        .get("html_url")
+        .and_then(Value::as_str)
         .unwrap_or(&issue_url)
         .to_string();
 
@@ -715,7 +728,7 @@ fn heal_github(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     if kind_is_pull
         && let Ok(pr) = gh_json(&["api", &format!("repos/{owner}/{name}/pulls/{number}")])
     {
-        merged = pr["merged"].as_bool().unwrap_or(false);
+        merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
     }
 
     // Triage reply: the newest comment on an open issue by an OWNER, MEMBER
@@ -732,7 +745,7 @@ fn heal_github(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         triaged = list.iter().any(|c| {
             matches!(
                 c["author_association"].as_str(),
-                Some("OWNER") | Some("MEMBER") | Some("COLLABORATOR")
+                Some("OWNER" | "MEMBER" | "COLLABORATOR")
             )
         });
     }
@@ -769,7 +782,7 @@ fn heal_github(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         "url": html_url,
         "sha256": sha256_hex(&body_bytes),
         "retrievedAt": chrono::Utc::now().to_rfc3339(),
-        "note": format!("GitHub state: {state}{}; verdict mapped from recorded repository facts", state_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
+        "note": format!("GitHub state: {state}{}; verdict mapped from recorded repository facts", state_reason.as_deref().map_or_default(|r| format!(" ({r})"))),
     }])))?;
 
     let record = engine::weave_with_evidence(
@@ -810,14 +823,13 @@ fn str_arg<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
 fn limit_arg(args: &Value, default: usize) -> usize {
     args.get("limit")
         .and_then(Value::as_u64)
-        .map(|limit| limit.clamp(1, 100) as usize)
-        .unwrap_or(default)
+        .map_or(default, |limit| limit.clamp(1, 100) as usize)
 }
 
 fn tags_arg(args: &Value) -> Vec<String> {
     args.get("tags")
         .and_then(Value::as_array)
-        .map(|tags| {
+        .map_or_default(|tags| {
             tags.iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
@@ -825,7 +837,6 @@ fn tags_arg(args: &Value) -> Vec<String> {
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Exact scope from `scope` / `includeCrossScope` (default `user`).

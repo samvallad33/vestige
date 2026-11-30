@@ -1288,15 +1288,16 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     if df == 0 || df > max_rare_df {
                         continue;
                     }
-                    if !doc_syn_cache.contains_key(&cid) {
-                        let matched: Vec<(String, u64)> = ix
-                            .vocab
+                    let ms = doc_syn_cache.entry(cid).or_insert_with(|| {
+                        ix.vocab
                             .names
                             .get(cid as usize)
                             .filter(|raw| !raw.starts_with('\u{1}') && raw.len() >= 3)
                             .map(|raw| {
                                 let mut out: Vec<(String, u64)> = Vec::new();
-                                for (syn, dc) in crate::wordnet::specific_ancestor_synsets(raw.as_str(), 3, 220) {
+                                for (syn, dc) in
+                                    crate::wordnet::specific_ancestor_synsets(raw.as_str(), 3, 220)
+                                {
                                     if let Some(&qw) = q_syn_ic.get(&syn) {
                                         let dw = (240u64 / (u64::from(dc) + 10)).clamp(3, 18);
                                         let w = qw.min(dw.saturating_mul(2)).clamp(4, 24);
@@ -1308,13 +1309,10 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                 }
                                 out
                             })
-                            .unwrap_or_default();
-                        doc_syn_cache.insert(cid, matched);
-                    }
-                    if let Some(ms) = doc_syn_cache.get(&cid) {
-                        for (k_syn, w) in ms {
-                            hits.push((k_syn.clone(), *w));
-                        }
+                            .unwrap_or_default()
+                    });
+                    for (k_syn, w) in ms {
+                        hits.push((k_syn.clone(), *w));
                     }
                 }
             }
@@ -1356,9 +1354,8 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 if df == 0 || df > 2 {
                     continue;
                 }
-                if !mono_gloss_cache.contains_key(&cid) {
-                    let matched: Vec<(String, u64)> = ix
-                        .vocab
+                let ms = mono_gloss_cache.entry(cid).or_insert_with(|| {
+                    ix.vocab
                         .names
                         .get(cid as usize)
                         .filter(|raw| {
@@ -1387,13 +1384,10 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                             }
                             out
                         })
-                        .unwrap_or_default();
-                    mono_gloss_cache.insert(cid, matched);
-                }
-                if let Some(ms) = mono_gloss_cache.get(&cid) {
-                    for (c, w) in ms {
-                        hits.push((c.clone(), *w));
-                    }
+                        .unwrap_or_default()
+                });
+                for (c, w) in ms {
+                    hits.push((c.clone(), *w));
                 }
             }
         }

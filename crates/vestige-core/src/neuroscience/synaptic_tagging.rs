@@ -249,6 +249,10 @@ impl SynapticTag {
     /// Calculate current tag strength with decay
     pub fn current_strength(&self, decay_fn: DecayFunction, lifetime_hours: f64) -> f64 {
         // Use milliseconds for precise timing (important for tests with short lifetimes)
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "elapsed milliseconds converted to f64 hours for decay curve"
+        )]
         let hours_elapsed = (Utc::now() - self.created_at).num_milliseconds() as f64 / 3_600_000.0;
         decay_fn.apply(self.initial_strength, hours_elapsed, lifetime_hours)
     }
@@ -272,7 +276,12 @@ impl SynapticTag {
 
     /// Get the age of this tag in hours
     pub fn age_hours(&self) -> f64 {
-        (Utc::now() - self.created_at).num_milliseconds() as f64 / 3_600_000.0
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "elapsed milliseconds converted to f64 hours"
+        )]
+        let ms = (Utc::now() - self.created_at).num_milliseconds() as f64;
+        ms / 3_600_000.0
     }
 }
 
@@ -348,6 +357,10 @@ impl CaptureWindow {
         memory_time: DateTime<Utc>,
         event_time: DateTime<Utc>,
     ) -> Option<f64> {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "elapsed minutes converted to f64 hours for capture decay"
+        )]
         let diff_hours = (event_time - memory_time).num_minutes() as f64 / 60.0;
 
         if diff_hours > 0.0 {
@@ -377,7 +390,16 @@ impl CaptureWindow {
     /// `trigger_importance` MCP tool) would otherwise abort the server. On
     /// overflow we saturate to the minimum representable time.
     pub fn window_start(&self, event_time: DateTime<Utc>) -> DateTime<Utc> {
-        Duration::try_minutes((self.backward_hours * 60.0) as i64)
+        let mins = self.backward_hours * 60.0;
+        if !mins.is_finite() || mins.abs() > 1e13 {
+            return DateTime::<Utc>::MIN_UTC;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "finite minutes bounded by 1e13 fits safely inside i64"
+        )]
+        let mins_i64 = mins as i64;
+        Duration::try_minutes(mins_i64)
             .and_then(|d| event_time.checked_sub_signed(d))
             .unwrap_or(DateTime::<Utc>::MIN_UTC)
     }
@@ -385,7 +407,16 @@ impl CaptureWindow {
     /// Get the end of the capture window. See `window_start` for the overflow
     /// rationale; on overflow we saturate to the maximum representable time.
     pub fn window_end(&self, event_time: DateTime<Utc>) -> DateTime<Utc> {
-        Duration::try_minutes((self.forward_hours * 60.0) as i64)
+        let mins = self.forward_hours * 60.0;
+        if !mins.is_finite() || mins.abs() > 1e13 {
+            return DateTime::<Utc>::MAX_UTC;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "finite minutes bounded by 1e13 fits safely inside i64"
+        )]
+        let mins_i64 = mins as i64;
+        Duration::try_minutes(mins_i64)
             .and_then(|d| event_time.checked_add_signed(d))
             .unwrap_or(DateTime::<Utc>::MAX_UTC)
     }
@@ -454,9 +485,8 @@ impl ImportanceEventType {
     pub fn capture_radius_multiplier(&self) -> f64 {
         match self {
             ImportanceEventType::EmotionalContent => 1.5,
-            ImportanceEventType::UserFlag => 1.0,
+            ImportanceEventType::UserFlag | ImportanceEventType::CrossReference => 1.0,
             ImportanceEventType::RepeatedAccess => 1.2,
-            ImportanceEventType::CrossReference => 1.0,
             ImportanceEventType::TemporalProximity => 0.8,
             ImportanceEventType::NoveltySpike => 0.7,
         }
@@ -537,7 +567,7 @@ impl ImportanceEvent {
             memory_id: Some(memory_id.to_string()),
             timestamp: Utc::now(),
             strength: 1.0,
-            context: context.map(|s| s.to_string()),
+            context: context.map(ToString::to_string),
         }
     }
 
@@ -566,13 +596,13 @@ impl ImportanceEvent {
     /// Create a repeated access event
     pub fn repeated_access(memory_id: &str, access_count: u32) -> Self {
         // Strength scales with access count but caps at 1.0
-        let strength = (access_count as f64 / 5.0).min(1.0);
+        let strength = (f64::from(access_count) / 5.0).min(1.0);
         Self {
             event_type: ImportanceEventType::RepeatedAccess,
             memory_id: Some(memory_id.to_string()),
             timestamp: Utc::now(),
             strength,
-            context: Some(format!("{} accesses", access_count)),
+            context: Some(format!("{access_count} accesses")),
         }
     }
 
@@ -673,7 +703,7 @@ impl ImportanceCluster {
                 .iter()
                 .map(|c| c.consolidated_importance)
                 .sum::<f64>()
-                / captured.len() as f64
+                / f64::from(u32::try_from(captured.len()).unwrap_or(u32::MAX))
         };
 
         let temporal_span = if captured.len() < 2 {
@@ -685,7 +715,12 @@ impl ImportanceCluster {
                 captured.iter().map(|c| c.encoded_at).max(),
             ) {
                 (Some(min_time), Some(max_time)) => {
-                    (max_time - min_time).num_minutes() as f64 / 60.0
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "elapsed minutes converted to f64 hours for cluster span"
+                    )]
+                    let mins = (max_time - min_time).num_minutes() as f64;
+                    mins / 60.0
                 }
                 _ => 0.0,
             }
@@ -750,7 +785,8 @@ impl CaptureResult {
         if self.considered_count == 0 {
             return 0.0;
         }
-        self.captured_memories.len() as f64 / self.considered_count as f64
+        f64::from(u32::try_from(self.captured_memories.len()).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(self.considered_count).unwrap_or(u32::MAX))
     }
 }
 
@@ -916,7 +952,7 @@ impl SynapticTaggingSystem {
 
         if let Ok(mut stats) = self.stats.write() {
             stats.total_tags_created += 1;
-            stats.active_tags = self.tags.read().map(|t| t.len()).unwrap_or(0);
+            stats.active_tags = self.tags.read().map_or(0, |t| t.len());
         }
 
         tag
@@ -935,7 +971,7 @@ impl SynapticTaggingSystem {
 
         if let Ok(mut stats) = self.stats.write() {
             stats.total_tags_created += 1;
-            stats.active_tags = self.tags.read().map(|t| t.len()).unwrap_or(0);
+            stats.active_tags = self.tags.read().map_or(0, |t| t.len());
         }
 
         tag
@@ -951,7 +987,7 @@ impl SynapticTaggingSystem {
 
         if let Ok(mut stats) = self.stats.write() {
             stats.total_tags_created += 1;
-            stats.active_tags = self.tags.read().map(|t| t.len()).unwrap_or(0);
+            stats.active_tags = self.tags.read().map_or(0, |t| t.len());
         }
 
         tag
@@ -967,7 +1003,7 @@ impl SynapticTaggingSystem {
         }
 
         if let Ok(mut stats) = self.stats.write() {
-            stats.active_tags = self.tags.read().map(|tags| tags.len()).unwrap_or(0);
+            stats.active_tags = self.tags.read().map_or(0, |tags| tags.len());
         }
     }
 
@@ -980,7 +1016,7 @@ impl SynapticTaggingSystem {
             .ok()
             .and_then(|mut tags| tags.remove(memory_id));
         if let Ok(mut stats) = self.stats.write() {
-            stats.active_tags = self.tags.read().map(|tags| tags.len()).unwrap_or(0);
+            stats.active_tags = self.tags.read().map_or(0, |tags| tags.len());
         }
         removed
     }
@@ -1008,7 +1044,7 @@ impl SynapticTaggingSystem {
                 captured_memories: vec![],
                 considered_count: 0,
                 cluster: None,
-                processing_time_us: start.elapsed().as_micros() as u64,
+                processing_time_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
             };
         }
 
@@ -1018,15 +1054,21 @@ impl SynapticTaggingSystem {
         // Update stats
         if let Ok(mut stats) = self.stats.write() {
             stats.total_events += 1;
-            stats.total_captures += captured.len() as u64;
+            stats.total_captures += u64::try_from(captured.len()).unwrap_or(u64::MAX);
 
             // Update rolling average
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "total_events u64 rolling average denominator"
+            )]
             let total = stats.total_events as f64;
+            let cap_f = f64::from(u32::try_from(captured.len()).unwrap_or(u32::MAX));
             stats.average_captures_per_event =
-                (stats.average_captures_per_event * (total - 1.0) + captured.len() as f64) / total;
+                (stats.average_captures_per_event * (total - 1.0) + cap_f) / total;
 
             if considered_count > 0 {
-                let rate = captured.len() as f64 / considered_count as f64;
+                let con_f = f64::from(u32::try_from(considered_count).unwrap_or(u32::MAX));
+                let rate = cap_f / con_f;
                 stats.average_capture_rate =
                     (stats.average_capture_rate * (total - 1.0) + rate) / total;
             }
@@ -1054,7 +1096,7 @@ impl SynapticTaggingSystem {
             captured_memories: captured,
             considered_count,
             cluster,
-            processing_time_us: start.elapsed().as_micros() as u64,
+            processing_time_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
         }
     }
 
@@ -1110,6 +1152,10 @@ impl SynapticTaggingSystem {
 
                 if capture_score >= self.config.min_tag_strength {
                     // Calculate temporal distance
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "temporal distance minutes converted to f64 hours"
+                    )]
                     let temporal_distance =
                         (event.timestamp - tag.created_at).num_minutes() as f64 / 60.0;
 
@@ -1223,7 +1269,7 @@ impl SynapticTaggingSystem {
 
         if let Ok(mut stats) = self.stats.write() {
             stats.tags_expired += expired_count;
-            stats.active_tags = self.tags.read().map(|t| t.len()).unwrap_or(0);
+            stats.active_tags = self.tags.read().map_or(0, |t| t.len());
             stats.last_cleanup = Some(Utc::now());
         }
     }
@@ -1239,14 +1285,13 @@ impl SynapticTaggingSystem {
             .read()
             .ok()
             .and_then(|tags| tags.get(memory_id).cloned())
-            .map(|tag| {
+            .is_some_and(|tag| {
                 tag.is_active(
                     self.config.capture_window.decay_function,
                     self.config.tag_lifetime_hours,
                     self.config.min_tag_strength,
                 )
             })
-            .unwrap_or(false)
     }
 
     /// Check if a memory was captured
@@ -1260,31 +1305,25 @@ impl SynapticTaggingSystem {
 
     /// Get all active tags
     pub fn get_active_tags(&self) -> Vec<SynapticTag> {
-        self.tags
-            .read()
-            .ok()
-            .map(|tags| {
-                tags.values()
-                    .filter(|tag| {
-                        tag.is_active(
-                            self.config.capture_window.decay_function,
-                            self.config.tag_lifetime_hours,
-                            self.config.min_tag_strength,
-                        )
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.tags.read().ok().map_or_else(Vec::new, |tags| {
+            tags.values()
+                .filter(|tag| {
+                    tag.is_active(
+                        self.config.capture_window.decay_function,
+                        self.config.tag_lifetime_hours,
+                        self.config.min_tag_strength,
+                    )
+                })
+                .cloned()
+                .collect()
+        })
     }
 
     /// Get all captured tags
     pub fn get_captured_tags(&self) -> Vec<SynapticTag> {
-        self.tags
-            .read()
-            .ok()
-            .map(|tags| tags.values().filter(|tag| tag.captured).cloned().collect())
-            .unwrap_or_default()
+        self.tags.read().ok().map_or_else(Vec::new, |tags| {
+            tags.values().filter(|tag| tag.captured).cloned().collect()
+        })
     }
 
     /// Get clusters containing a memory
@@ -1292,14 +1331,13 @@ impl SynapticTaggingSystem {
         self.clusters
             .read()
             .ok()
-            .map(|clusters| {
+            .map_or_else(Vec::new, |clusters| {
                 clusters
                     .iter()
                     .filter(|c| c.contains(memory_id))
                     .cloned()
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Get all clusters
@@ -1307,8 +1345,7 @@ impl SynapticTaggingSystem {
         self.clusters
             .read()
             .ok()
-            .map(|clusters| clusters.clone())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |clusters| clusters.clone())
     }
 
     /// Get statistics
@@ -1316,8 +1353,7 @@ impl SynapticTaggingSystem {
         self.stats
             .read()
             .ok()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+            .map_or_else(TaggingStats::default, |s| s.clone())
     }
 
     /// Clear all state (for testing)
@@ -1338,16 +1374,13 @@ impl SynapticTaggingSystem {
     /// This is useful for batch processing - you can get candidates first,
     /// then process importance events for them.
     pub fn get_capture_candidates(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<String> {
-        self.tags
-            .read()
-            .ok()
-            .map(|tags| {
-                tags.values()
-                    .filter(|tag| {
-                        !tag.captured
-                            && tag.created_at >= start
-                            && tag.created_at <= end
-                            && tag.is_active(
+        self.tags.read().ok().map_or_else(Vec::new, |tags| {
+            tags.values()
+                .filter(|tag| {
+                    !tag.captured
+                        && tag.created_at >= start
+                        && tag.created_at <= end
+                        && tag.is_active(
                                 self.config.capture_window.decay_function,
                                 self.config.tag_lifetime_hours,
                                 self.config.min_tag_strength,
@@ -1356,7 +1389,6 @@ impl SynapticTaggingSystem {
                     .map(|tag| tag.memory_id.clone())
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Bulk tag multiple memories

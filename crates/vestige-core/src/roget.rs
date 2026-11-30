@@ -101,7 +101,9 @@ fn parse_roget() -> RogetTable {
         if buf.is_empty() {
             return;
         }
-        let head_idx = heads.len() as u16;
+        let Ok(head_idx) = u16::try_from(heads.len()) else {
+            return;
+        };
         let mut head_words: Vec<String> = Vec::new();
         // Split body into sentences/paragraphs and then semicolon clusters.
         for semi_seg in buf.split([';', '.']) {
@@ -109,7 +111,9 @@ fn parse_roget() -> RogetTable {
             if toks.len() < 2 || toks.len() > 48 {
                 continue;
             }
-            let sg_idx = semi_groups.len() as u32;
+            let Ok(sg_idx) = u32::try_from(semi_groups.len()) else {
+                continue;
+            };
             for w in &toks {
                 if !head_words.contains(w) && head_words.len() < 160 {
                     head_words.push(w.clone());

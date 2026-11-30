@@ -78,14 +78,15 @@ pub fn outcome_conductance_delta_q16(outcome: &str) -> i64 {
 /// derived strictly from exact recorded outcome types, clamped to
 /// `[OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_MULTIPLIER_MAX_Q16]`.
 pub fn outcome_conductance_multiplier_q16<S: AsRef<str>>(prior_outcomes: &[S]) -> u64 {
-    let mut acc: i64 = CONDUCTANCE_Q16_ONE as i64;
+    let mut acc: i64 = CONDUCTANCE_Q16_ONE.cast_signed();
     for outcome in prior_outcomes {
         acc = acc.saturating_add(outcome_conductance_delta_q16(outcome.as_ref()));
     }
     acc.clamp(
-        OUTCOME_MULTIPLIER_MIN_Q16 as i64,
-        OUTCOME_MULTIPLIER_MAX_Q16 as i64,
-    ) as u64
+        OUTCOME_MULTIPLIER_MIN_Q16.cast_signed(),
+        OUTCOME_MULTIPLIER_MAX_Q16.cast_signed(),
+    )
+    .cast_unsigned()
 }
 
 /// Apply `M_outcome` in `Q16.16` to a base wire conductance:
@@ -95,8 +96,10 @@ pub fn apply_outcome_conductance_q16(base_conductance_q16: u64, multiplier_q16: 
     if base_conductance_q16 == 0 {
         return 0;
     }
-    let scaled = ((u128::from(base_conductance_q16).saturating_mul(u128::from(multiplier_q16)))
-        >> 16) as u64;
+    let scaled = u64::try_from(
+        (u128::from(base_conductance_q16).saturating_mul(u128::from(multiplier_q16))) >> 16,
+    )
+    .unwrap_or(u64::MAX);
     scaled.max(1)
 }
 
@@ -109,7 +112,7 @@ pub fn apply_outcome_conductance_q16(base_conductance_q16: u64, multiplier_q16: 
 pub fn series_resistance_from_conductance_q16(effective_conductance_q16: u64) -> u64 {
     let denom = u128::from(effective_conductance_q16.max(1));
     let raw = (1u128 << 32) / denom;
-    raw.min(u128::from(u64::MAX)) as u64
+    u64::try_from(raw).unwrap_or(u64::MAX)
 }
 
 /// Score adjustment from the outcome types earlier compositions of either
@@ -176,12 +179,14 @@ pub fn outcome_signal(prior_outcomes: &[String]) -> String {
 
 /// Novelty from composition degrees: `mean(1 / (1 + degree))`.
 pub fn composition_novelty(first_degree: usize, second_degree: usize) -> f64 {
-    ((1.0 / (1.0 + first_degree as f64)) + (1.0 / (1.0 + second_degree as f64))) / 2.0
+    let d1 = f64::from(u32::try_from(first_degree).unwrap_or(u32::MAX));
+    let d2 = f64::from(u32::try_from(second_degree).unwrap_or(u32::MAX));
+    f64::midpoint(1.0 / (1.0 + d1), 1.0 / (1.0 + d2))
 }
 
 /// Trust from the two members' retention: the mean, clamped to `0..=1`.
 pub fn composition_trust(first_retention: f64, second_retention: f64) -> f64 {
-    ((first_retention + second_retention) / 2.0).clamp(0.0, 1.0)
+    f64::midpoint(first_retention, second_retention).clamp(0.0, 1.0)
 }
 
 /// One bridge candidate's score parts.

@@ -153,14 +153,20 @@ struct SystemStatusArgs {
 /// additionally carries a `schema` block with the live SQLite schema version,
 /// per-table row counts + column lists, and embedding-coverage convenience
 /// fields. Default off; response shape unchanged when omitted.
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_system_status(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: Option<Value>,
 ) -> Result<Value, String> {
+    const DIAGNOSTIC_ID_LIMIT: usize = 10;
+
     // Parse arguments (all optional, including the args envelope itself).
     let parsed: SystemStatusArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => SystemStatusArgs::default(),
     };
     let include_schema = parsed.schema_introspection.unwrap_or(false);
@@ -178,8 +184,13 @@ pub async fn execute_system_status(
         "healthy"
     };
 
+    let i64_to_f64 = |v: i64| -> f64 {
+        let hi = i32::try_from(v >> 32).unwrap_or(0);
+        let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+        f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+    };
     let embedding_coverage = if stats.total_nodes > 0 {
-        (stats.nodes_with_active_embeddings as f64 / stats.total_nodes as f64) * 100.0
+        (i64_to_f64(stats.nodes_with_active_embeddings) / i64_to_f64(stats.total_nodes)) * 100.0
     } else {
         0.0
     };
@@ -230,7 +241,6 @@ pub async fn execute_system_status(
     // detected problem, the affected count, up to 10 example entity IDs, and
     // a concrete next action referencing an existing tool. Reads are
     // failure-tolerant: a diagnostic source failing must never fail health.
-    const DIAGNOSTIC_ID_LIMIT: usize = 10;
     let mut diagnostics: Vec<Value> = Vec::new();
     // `consolidate` is withheld on a Strata log, so a diagnostic must not point
     // there. `dream` replays recorded edges and folds one FSRS review per
@@ -257,7 +267,7 @@ pub async fn execute_system_status(
             ),
             "count": below_30,
             "memoryIds": worst.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-            "memoryIdsTruncated": below_30 > DIAGNOSTIC_ID_LIMIT as i64,
+            "memoryIdsTruncated": usize::try_from(below_30).is_ok_and(|c| c > DIAGNOSTIC_ID_LIMIT),
             "nextAction": { "tool": "maintain", "args": { "action": upkeep_action } },
         }));
     }
@@ -276,7 +286,7 @@ pub async fn execute_system_status(
             ),
             "count": stats.nodes_due_for_review,
             "memoryIds": due_ids,
-            "memoryIdsTruncated": stats.nodes_due_for_review > DIAGNOSTIC_ID_LIMIT as i64,
+            "memoryIdsTruncated": usize::try_from(stats.nodes_due_for_review).is_ok_and(|c| c > DIAGNOSTIC_ID_LIMIT),
             "nextAction": { "tool": "maintain", "args": { "action": upkeep_action } },
         }));
     }
@@ -521,7 +531,7 @@ pub async fn execute_system_status(
                 }
             }
         }
-        if let Some(warnings) = response["warnings"].as_array_mut() {
+        if let Some(warnings) = response.get_mut("warnings").and_then(Value::as_array_mut) {
             warnings.retain(|warning| {
                 !warning
                     .as_str()
@@ -530,8 +540,13 @@ pub async fn execute_system_status(
                     .contains("embedding")
             });
         }
-        if let Some(diagnostics) = response["diagnostics"].as_array_mut() {
-            diagnostics.retain(|row| !row["code"].as_str().unwrap_or("").starts_with("embedding_"));
+        if let Some(diagnostics) = response.get_mut("diagnostics").and_then(Value::as_array_mut) {
+            diagnostics.retain(|row| {
+                !row.get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .starts_with("embedding_")
+            });
         }
     }
 
@@ -550,14 +565,19 @@ pub async fn execute_system_status(
                 })
             })
             .collect();
-        response["schema"] = serde_json::json!({
-            "schemaVersion": intro.schema_version,
-            "schemaVersionAppliedAt": intro.schema_version_applied_at.map(|dt| dt.to_rfc3339()),
-            "tables": tables_json,
-            "embeddingNullCount": intro.embedding_null_count,
-            "activeEmbeddingModel": intro.active_embedding_model,
-            "activeEmbeddingDimensions": intro.active_embedding_dimensions,
-        });
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert(
+                "schema".to_string(),
+                serde_json::json!({
+                    "schemaVersion": intro.schema_version,
+                    "schemaVersionAppliedAt": intro.schema_version_applied_at.map(|dt| dt.to_rfc3339()),
+                    "tables": tables_json,
+                    "embeddingNullCount": intro.embedding_null_count,
+                    "activeEmbeddingModel": intro.active_embedding_model,
+                    "activeEmbeddingDimensions": intro.active_embedding_dimensions,
+                }),
+            );
+        }
     }
 
     Ok(response)
@@ -662,21 +682,24 @@ fn path_size(path: &std::path::Path) -> u64 {
         return meta.len();
     }
     std::fs::read_dir(path)
-        .map(|entries| {
+        .map_or(0, |entries| {
             entries
                 .flatten()
                 .map(|entry| path_size(&entry.path()))
                 .sum()
         })
-        .unwrap_or(0)
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_backup(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Value, String> {
     // Determine backup path
     let backup_dir = storage.sidecar_dir("backups");
 
     std::fs::create_dir_all(&backup_dir)
-        .map_err(|e| format!("Failed to create backup directory: {}", e))?;
+        .map_err(|e| format!("Failed to create backup directory: {e}"))?;
 
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
     // A SQLite backup is one file; a Strata backup is a copy of the log
@@ -693,7 +716,7 @@ pub async fn execute_backup(storage: &Arc<Storage>, _args: Option<Value>) -> Res
     {
         storage
             .backup_to(&backup_path)
-            .map_err(|e| format!("Failed to create backup: {}", e))?;
+            .map_err(|e| format!("Failed to create backup: {e}"))?;
     }
 
     let file_size = path_size(&backup_path);
@@ -716,9 +739,15 @@ struct ExportArgs {
 }
 
 /// Export tool
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
+    use std::io::Write;
+
     let args: ExportArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => ExportArgs {
             format: None,
             tags: None,
@@ -730,8 +759,7 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
     let format = args.format.unwrap_or_else(|| "json".to_string());
     if format != "json" && format != "jsonl" && format != "portable" {
         return Err(format!(
-            "Invalid format '{}'. Must be 'json', 'jsonl', or 'portable'.",
-            format
+            "Invalid format '{format}'. Must be 'json', 'jsonl', or 'portable'."
         ));
     }
 
@@ -744,31 +772,27 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
 
         let export_dir = storage.sidecar_dir("exports");
         std::fs::create_dir_all(&export_dir)
-            .map_err(|e| format!("Failed to create export directory: {}", e))?;
+            .map_err(|e| format!("Failed to create export directory: {e}"))?;
 
-        let export_path = match args.path {
-            Some(ref p) => {
-                let filename = std::path::Path::new(p)
-                    .file_name()
-                    .ok_or("Invalid export filename: must be a simple filename, not a path")?;
-                let name_str = filename.to_str().ok_or("Invalid filename encoding")?;
-                if name_str.contains("..") {
-                    return Err("Invalid export filename: '..' not allowed".to_string());
-                }
-                export_dir.join(filename)
+        let export_path = if let Some(ref p) = args.path {
+            let filename = std::path::Path::new(p)
+                .file_name()
+                .ok_or("Invalid export filename: must be a simple filename, not a path")?;
+            let name_str = filename.to_str().ok_or("Invalid filename encoding")?;
+            if name_str.contains("..") {
+                return Err("Invalid export filename: '..' not allowed".to_string());
             }
-            None => {
-                let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
-                export_dir.join(format!("vestige-portable-{}.json", timestamp))
-            }
+            export_dir.join(filename)
+        } else {
+            let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
+            export_dir.join(format!("vestige-portable-{timestamp}.json"))
         };
 
         let archive = storage
             .export_portable_archive_to_path(&export_path)
             .map_err(|e| e.to_string())?;
         let file_size = std::fs::metadata(&export_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+            .map_or(0, |m| m.len());
 
         return Ok(serde_json::json!({
             "tool": "export",
@@ -786,8 +810,11 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
     let since_date = match &args.since {
         Some(date_str) => {
             let naive = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-                .map_err(|e| format!("Invalid date '{}': {}. Use YYYY-MM-DD.", date_str, e))?;
-            Some(naive.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                .map_err(|e| format!("Invalid date '{date_str}': {e}. Use YYYY-MM-DD."))?;
+            let dt = naive
+                .and_hms_opt(0, 0, 0)
+                .ok_or_else(|| format!("Invalid date '{date_str}': midnight out of range"))?;
+            Some(dt.and_utc())
         }
         None => None,
     };
@@ -797,6 +824,7 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
     // Fetch all nodes (capped at 100K to prevent OOM)
     let mut all_nodes = Vec::new();
     let page_size = 500;
+    let page_size_usize = usize::try_from(page_size).unwrap_or(500);
     let max_nodes = 100_000;
     let mut offset = 0;
     loop {
@@ -805,7 +833,7 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
             .map_err(|e| e.to_string())?;
         let batch_len = batch.len();
         all_nodes.extend(batch);
-        if batch_len < page_size as usize || all_nodes.len() >= max_nodes {
+        if batch_len < page_size_usize || all_nodes.len() >= max_nodes {
             break;
         }
         offset += page_size;
@@ -835,42 +863,38 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
     // Determine export path — always constrained to vestige exports directory
     let export_dir = storage.sidecar_dir("exports");
     std::fs::create_dir_all(&export_dir)
-        .map_err(|e| format!("Failed to create export directory: {}", e))?;
+        .map_err(|e| format!("Failed to create export directory: {e}"))?;
 
-    let export_path = match args.path {
-        Some(ref p) => {
-            // Only allow a filename, not a path — prevent path traversal
-            let filename = std::path::Path::new(p)
-                .file_name()
-                .ok_or("Invalid export filename: must be a simple filename, not a path")?;
-            let name_str = filename.to_str().ok_or("Invalid filename encoding")?;
-            if name_str.contains("..") {
-                return Err("Invalid export filename: '..' not allowed".to_string());
-            }
-            export_dir.join(filename)
+    let export_path = if let Some(ref p) = args.path {
+        // Only allow a filename, not a path — prevent path traversal
+        let filename = std::path::Path::new(p)
+            .file_name()
+            .ok_or("Invalid export filename: must be a simple filename, not a path")?;
+        let name_str = filename.to_str().ok_or("Invalid filename encoding")?;
+        if name_str.contains("..") {
+            return Err("Invalid export filename: '..' not allowed".to_string());
         }
-        None => {
-            let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
-            export_dir.join(format!("memories-{}.{}", timestamp, format))
-        }
+        export_dir.join(filename)
+    } else {
+        let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
+        export_dir.join(format!("memories-{timestamp}.{format}"))
     };
 
     // Write export
     let file = create_private_file(&export_path)
-        .map_err(|e| format!("Failed to create export file: {}", e))?;
+        .map_err(|e| format!("Failed to create export file: {e}"))?;
     let mut writer = std::io::BufWriter::new(file);
 
-    use std::io::Write;
     match format.as_str() {
         "json" => {
             serde_json::to_writer_pretty(&mut writer, &filtered)
-                .map_err(|e| format!("Failed to write JSON: {}", e))?;
+                .map_err(|e| format!("Failed to write JSON: {e}"))?;
             writer.write_all(b"\n").map_err(|e| e.to_string())?;
         }
         "jsonl" => {
             for node in &filtered {
                 serde_json::to_writer(&mut writer, node)
-                    .map_err(|e| format!("Failed to write JSONL: {}", e))?;
+                    .map_err(|e| format!("Failed to write JSONL: {e}"))?;
                 writer.write_all(b"\n").map_err(|e| e.to_string())?;
             }
         }
@@ -882,16 +906,14 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
         // dispatcher.
         other => {
             return Err(format!(
-                "unsupported export format: {:?}. Expected 'json' or 'jsonl'.",
-                other
+                "unsupported export format: {other:?}. Expected 'json' or 'jsonl'."
             ));
         }
     }
     writer.flush().map_err(|e| e.to_string())?;
 
     let file_size = std::fs::metadata(&export_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
+        .map_or(0, |m| m.len());
 
     Ok(serde_json::json!({
         "tool": "export",

@@ -31,7 +31,7 @@ pub struct Fsrs7State {
 
 /// FSRS-7 initial difficulty `D0(G) = clamp(w4 - exp(w5*(G-1)) + 1, 1, 10)`.
 pub fn initial_difficulty_fsrs7(grade: Rating, w: &[f64; 34]) -> f64 {
-    let g = grade.as_i32() as f64;
+    let g = f64::from(grade.as_i32());
     (w[4] - (w[5] * (g - 1.0)).exp() + 1.0).clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
 }
 
@@ -42,7 +42,11 @@ pub fn initial_state_fsrs7(grade: Rating) -> Fsrs7State {
 
 /// Compute initial FSRS-7 state with custom 34-parameter weights.
 pub fn initial_state_fsrs7_with_weights(grade: Rating, w: &[f64; 34]) -> Fsrs7State {
-    let s_long = w[grade.as_index()].clamp(MIN_STABILITY, MAX_STABILITY);
+    let s_long = w
+        .get(grade.as_index())
+        .copied()
+        .unwrap_or(MIN_STABILITY)
+        .clamp(MIN_STABILITY, MAX_STABILITY);
     let s_short = (0.8 * s_long).clamp(MIN_STABILITY, MAX_STABILITY);
     let difficulty = initial_difficulty_fsrs7(grade, w);
     Fsrs7State {
@@ -91,17 +95,23 @@ pub fn retrievability_fsrs7(state: Fsrs7State, elapsed_days: f64) -> f64 {
 }
 
 fn update_component(s: f64, d: f64, r_comp: f64, grade: Rating, w: &[f64; 34], a: usize) -> f64 {
+    let Some(win) = w.get(a..a + 8) else {
+        return s.clamp(MIN_STABILITY, MAX_STABILITY);
+    };
+    let Ok(&[w0, w1, w2, w3, w4, w5, w6, w7]): Result<&[f64; 8], _> = win.try_into() else {
+        return s.clamp(MIN_STABILITY, MAX_STABILITY);
+    };
     if grade == Rating::Again {
-        let s_fail = w[a + 3] * ((s + 1.0).powf(w[a + 4]) - 1.0) * ((1.0 - r_comp) * w[a + 5]).exp();
+        let s_fail = w3 * ((s + 1.0).powf(w4) - 1.0) * ((1.0 - r_comp) * w5).exp();
         s.min(s_fail).clamp(MIN_STABILITY, MAX_STABILITY)
     } else {
-        let hard = if grade == Rating::Hard { w[a + 6] } else { 1.0 };
-        let easy = if grade == Rating::Easy { w[a + 7] } else { 1.0 };
+        let hard = if grade == Rating::Hard { w6 } else { 1.0 };
+        let easy = if grade == Rating::Easy { w7 } else { 1.0 };
         let s_inc = 1.0
-            + (w[a] - 1.5).exp()
+            + (w0 - 1.5).exp()
                 * (11.0 - d)
-                * s.powf(-w[a + 1])
-                * (((1.0 - r_comp) * w[a + 2]).exp() - 1.0)
+                * s.powf(-w1)
+                * (((1.0 - r_comp) * w2).exp() - 1.0)
                 * hard
                 * easy;
         (s * s_inc).clamp(MIN_STABILITY, MAX_STABILITY)
@@ -130,7 +140,7 @@ pub fn next_state_fsrs7_with_weights(
         .min(0.8 * s_long)
         .clamp(MIN_STABILITY, MAX_STABILITY);
 
-    let g = grade.as_i32() as f64;
+    let g = f64::from(grade.as_i32());
     let l_factor = if grade == Rating::Again { r_mix + 0.1 } else { 1.0 };
     let delta_d = -w[6] * (g - 3.0) * ((10.0 - d) / 9.0) * l_factor;
     let d_init_4 = initial_difficulty_fsrs7(Rating::Easy, w);
@@ -150,14 +160,14 @@ pub fn next_interval_fsrs7(state: Fsrs7State, desired_retention: f64) -> f64 {
     let mut lo = 0.0_f64;
     let mut hi = MAX_STABILITY;
     for _ in 0..64 {
-        let mid = 0.5 * (lo + hi);
+        let mid = f64::midpoint(lo, hi);
         if retrievability_fsrs7(state, mid) > target {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    (0.5 * (lo + hi)).clamp(0.0, MAX_STABILITY)
+    f64::midpoint(lo, hi).clamp(0.0, MAX_STABILITY)
 }
 
 #[cfg(test)]

@@ -437,9 +437,7 @@ pub(in crate::retrieval) fn reverse_dict_headwords(
             if q_set.contains(cand) || cand.len() < 3 {
                 continue;
             }
-            let direct_def = crate::wordnet::gloss_tokens_of(cand)
-                .iter()
-                .any(|&g| g == qw.as_str());
+            let direct_def = crate::wordnet::gloss_tokens_of(cand).contains(&qw.as_str());
             let w = if direct_def {
                 ic
             } else {

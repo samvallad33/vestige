@@ -150,13 +150,13 @@ pub fn score_unified_benchmark(
             h.update(id.as_bytes());
         }
     }
-    let qn = retrieval_queries.len().max(1) as f64;
+    let qn = f64::from(u32::try_from(retrieval_queries.len().max(1)).unwrap_or(u32::MAX));
     let sec_ok = unauthorized_attempts_blocked.iter().filter(|&&b| b).count();
-    let sn = unauthorized_attempts_blocked.len().max(1) as f64;
+    let sn = f64::from(u32::try_from(unauthorized_attempts_blocked.len().max(1)).unwrap_or(u32::MAX));
     OfficialEvalSummary {
-        any_at_5: any_hits as f64 / qn,
-        all_at_5: all_hits as f64 / qn,
-        authority_block_rate: sec_ok as f64 / sn,
+        any_at_5: f64::from(u32::try_from(any_hits).unwrap_or(u32::MAX)) / qn,
+        all_at_5: f64::from(u32::try_from(all_hits).unwrap_or(u32::MAX)) / qn,
+        authority_block_rate: f64::from(u32::try_from(sec_ok).unwrap_or(u32::MAX)) / sn,
         packet_blake3: h.finalize().to_hex().to_string(),
     }
 }

@@ -12,6 +12,10 @@ use vestige_core::Storage;
 
 /// Dispatch a mesh command. `action` is `status`, `sync`, `pair`, `join`,
 /// `unpair`, `fork`, `export`, `import`, or `pull`.
+#[allow(
+    clippy::unused_async,
+    reason = "public async API; awaits enabled::dispatch when mesh feature is enabled"
+)]
 pub async fn dispatch(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     #[cfg(feature = "mesh")]
     {

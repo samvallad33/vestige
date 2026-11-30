@@ -68,15 +68,21 @@ pub fn schema() -> Value {
     if let Some(properties) = tools::smart_ingest::schema()
         .get("properties")
         .and_then(Value::as_object)
+        && let Some(target_props) = schema.pointer_mut("/properties").and_then(Value::as_object_mut)
     {
         for (name, value) in properties {
-            schema["properties"][name] = value.clone();
+            target_props.insert(name.clone(), value.clone());
         }
     }
-    schema["allOf"] = json!([{
-        "if":{"properties":{"action":{"const":"backfill"}},"required":["action"]},
-        "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::backfill::schema(), "/allOf/0/then/properties/params")},"required":["params"]}
-    }]);
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "allOf".to_string(),
+            json!([{
+                "if":{"properties":{"action":{"const":"backfill"}},"required":["action"]},
+                "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::backfill::schema(), "/allOf/0/then/properties/params")},"required":["params"]}
+            }]),
+        );
+    }
     schema
 }
 
@@ -226,7 +232,7 @@ pub async fn execute(
         .get("links")
         .or_else(|| raw_args.get("links"))
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|v| {
                     v.as_str()
@@ -234,8 +240,7 @@ pub async fn execute(
                         .map(str::to_owned)
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     // Step 1: Execute Smart Ingest
     let ingest_res = tools::smart_ingest::execute(storage, cognitive, Some(ingest_payload)).await?;
@@ -350,16 +355,18 @@ pub async fn execute(
             "path": path,
             "confirm": true,
         });
-        if let Some(root) = root {
-            request["root"] = json!(root);
-        }
-        if let Some(scope) = parsed
-            .scope
-            .as_deref()
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-        {
-            request["scope"] = json!(scope);
+        if let Some(obj) = request.as_object_mut() {
+            if let Some(root) = root {
+                obj.insert("root".to_string(), json!(root));
+            }
+            if let Some(scope) = parsed
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|scope| !scope.is_empty())
+            {
+                obj.insert("scope".to_string(), json!(scope));
+            }
         }
         match tools::project::execute(storage, Some(request)).await {
             Ok(_) => recompiled_fence = true,
@@ -387,7 +394,7 @@ pub async fn execute(
         passport_digest: None,
         session_id: scope.to_string(),
         prev_session_ts: None,
-        session_ts: Utc::now().timestamp_millis().max(0) as u64,
+        session_ts: Utc::now().timestamp_millis().max(0).cast_unsigned(),
         explicit_links,
         explicit_files,
         active_tool_receipt: active_receipt_hash,
@@ -496,8 +503,7 @@ fn token_is_source_file(raw: &str) -> bool {
     }
     let candidate = cleaned
         .rsplit_once(':')
-        .map(|(left, _)| left)
-        .unwrap_or(cleaned)
+        .map_or(cleaned, |(left, _)| left)
         .split('#')
         .next()
         .unwrap_or(cleaned);
@@ -644,7 +650,7 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
             .iter()
             .filter(|f| {
                 let is_abs = Path::new(f).is_absolute()
-                    || (f.len() >= 2 && f.as_bytes()[1] == b':');
+                    || f.as_bytes().get(1).copied() == Some(b':');
                 let has_structure = f.contains('/') || token_is_source_file(f);
                 is_abs || !has_structure
             })
@@ -882,12 +888,12 @@ fn policy_utterances(raw: &Value) -> Vec<String> {
 }
 
 fn policy_description(text: &str) -> String {
+    const MAX_BYTES: usize = 8_192;
     let mut desc: String = text
         .trim()
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    const MAX_BYTES: usize = 8_192;
     if desc.len() > MAX_BYTES {
         desc.truncate(MAX_BYTES);
         while !desc.is_char_boundary(desc.len()) {

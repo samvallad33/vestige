@@ -349,14 +349,19 @@ pub(crate) fn rank_loaded_nodes_preloaded(
     let penalty_by_id: std::collections::HashMap<&str, f32> = nodes
         .iter()
         .filter(|n| n.suppression_count > 0)
-        .map(|n| (n.id.as_str(), forgetting.retrieval_penalty(n.suppression_count) as f32))
+        .map(|n| {
+            #[allow(clippy::cast_possible_truncation, reason = "retrieval penalty is bounded in [0, 1]")]
+            let p = forgetting.retrieval_penalty(n.suppression_count) as f32;
+            (n.id.as_str(), p)
+        })
         .collect();
 
     // Exact edges the ranker can follow: recorded graph links, backfill receipts,
     // and typed tags (`person:`, `place:`). Built from ids, not from words.
     let mut links_of: std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>> =
         std::collections::HashMap::new();
-    let mut tag_members: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let mut tag_members: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
     for node in &nodes {
         if let Some(pre) = preloaded_links {
             if let Some(conns) = pre.get(&node.id)
@@ -389,7 +394,7 @@ pub(crate) fn rank_loaded_nodes_preloaded(
         }
         for tag in &node.tags {
             if tag.contains(':') {
-                tag_members.entry(tag.clone()).or_default().push(node.id.clone());
+                tag_members.entry(tag.as_str()).or_default().push(node.id.as_str());
             }
         }
     }
@@ -428,18 +433,20 @@ pub(crate) fn rank_loaded_nodes_preloaded(
         }
     }
     for ids in tag_members.values_mut() {
-        ids.sort();
+        ids.sort_unstable();
         ids.dedup();
         if ids.len() < 2 {
             continue;
         }
-        let degree = ids.len() as u32;
-        let canonical = ids[0].clone();
-        for id in ids.iter().skip(1) {
-            links_of.entry(id.clone()).or_default().push(
+        let degree = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let Some(&canonical) = ids.first() else {
+            continue;
+        };
+        for &id in ids.iter().skip(1) {
+            links_of.entry(id.to_string()).or_default().push(
                 vestige_core::retrieval::TurnLink {
                     kind: "tag".into(),
-                    to: canonical.clone(),
+                    to: canonical.to_string(),
                     degree,
                 },
             );
@@ -477,6 +484,7 @@ pub(crate) fn rank_loaded_nodes_preloaded(
             role,
             content: format!("{} {}", node.content, node.tags.join(" ")),
             links,
+            #[allow(clippy::cast_possible_truncation, reason = "FSRS stability fits in f32")]
             stability: node.stability as f32,
         });
     }
@@ -507,7 +515,7 @@ pub(crate) fn rank_loaded_nodes_preloaded(
         .results
         .into_iter()
         .next()
-        .map(|q_res| {
+        .map_or_default(|q_res| {
             let top_raw = q_res
                 .turns
                 .iter()
@@ -522,14 +530,14 @@ pub(crate) fn rank_loaded_nodes_preloaded(
                     if hit.score <= 0.0 {
                         return None;
                     }
+                    #[allow(clippy::cast_precision_loss, reason = "rank index fits in f32")]
                     let rank_preserving = top_raw / (1.0 + 0.05 * (rk as f32));
                     let mult = 1.0 - penalty_by_id.get(hit.id.as_str()).copied().unwrap_or(0.0);
                     let adj = rank_preserving * mult;
                     (adj > 0.0).then_some((hit.id, adj))
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     if has_penalties {
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     }
@@ -566,20 +574,21 @@ struct ResolutionOptions<'a> {
     valid_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+#[allow(clippy::ref_option, reason = "callers hold Option<Value> from execute()")]
 fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Value, String>> {
     let object = args.as_ref()?.as_object()?;
     let limit = object
         .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).max(1));
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(1));
     let detail_level = object
         .get("detail_level")
         .or_else(|| object.get("detailLevel"))
         .and_then(|v| v.as_str());
     let offset = object
         .get("offset")
-        .and_then(|v| v.as_u64())
-        .map_or(0, |n| n as usize);
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let include_cross_scope = object
         .get("includeCrossScope")
         .or_else(|| object.get("include_cross_scope"))
@@ -632,8 +641,7 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
         let query = object
             .get("query")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
+            .map_or("", str::trim);
         if query.is_empty() || !crate::strata_memory::is_strata_backend(storage.as_ref()) {
             return None;
         }
@@ -647,8 +655,7 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
     let handle = object
         .get("handle")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     if !handle.is_empty() {
         let mut resolved_handle = handle.to_string();
         let mut resolution = filter_resolution_scope(
@@ -709,7 +716,7 @@ fn handle_resolution_payload(
     let detail_level = opts
         .detail_level
         .unwrap_or(if single { "full" } else { "summary" });
-    let limit = opts.limit.or((!single).then_some(DEFAULT_TAG_LIMIT));
+    let limit = opts.limit.or_else(|| (!single).then_some(DEFAULT_TAG_LIMIT));
     let offset = opts.offset;
     let scope = opts.scope;
     let valid_at = opts.valid_at;
@@ -750,7 +757,7 @@ fn handle_resolution_payload(
         let active_ids: Vec<String> = indexed_nodes.iter().map(|(_, id, _)| id.clone()).collect();
         let nodes: Vec<Value> = indexed_nodes
             .into_iter()
-            .map(|(_, _, n)| node_payload_with_detail(n, detail_level))
+            .map(|(_, _, n)| node_payload_with_detail(&n, detail_level))
             .collect();
         let neighbors = one_hop_neighbors(storage, &active_ids, detail_level, scope);
         let mut out = serde_json::json!({
@@ -760,20 +767,25 @@ fn handle_resolution_payload(
             "nodes": nodes,
             "neighbors": neighbors,
         });
-        if nodes.len() < total_nodes {
-            out["totalNodes"] = serde_json::json!(total_nodes);
-            let shown_through = offset + nodes.len();
-            if shown_through < total_nodes {
-                out["next"] = serde_json::json!({
-                    "handle": handle,
-                    "offset": shown_through,
-                    "limit": limit,
-                    "detail_level": detail_level,
-                });
+        if let Some(obj) = out.as_object_mut() {
+            if nodes.len() < total_nodes {
+                obj.insert("totalNodes".to_string(), serde_json::json!(total_nodes));
+                let shown_through = offset + nodes.len();
+                if shown_through < total_nodes {
+                    obj.insert(
+                        "next".to_string(),
+                        serde_json::json!({
+                            "handle": handle,
+                            "offset": shown_through,
+                            "limit": limit,
+                            "detail_level": detail_level,
+                        }),
+                    );
+                }
             }
-        }
-        if !single && detail_level == "summary" {
-            out["detailLevel"] = serde_json::json!("summary");
+            if !single && detail_level == "summary" {
+                obj.insert("detailLevel".to_string(), serde_json::json!("summary"));
+            }
         }
         return out;
     }
@@ -888,7 +900,7 @@ fn truncate_content(text: &str, max_chars: usize) -> String {
 
 /// Lean node payload for handle responses. `createdAt` lets a caller order
 /// what one tag returns (the SessionStart rules hook lists newest first).
-fn node_payload_with_detail(node: KnowledgeNode, detail_level: &str) -> Value {
+fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
     let currently_valid = node.is_currently_valid();
     let mut v = match detail_level {
         "brief" => serde_json::json!({
@@ -956,9 +968,8 @@ fn one_hop_neighbors(
     let mut seen_nodes: std::collections::HashSet<String> = ids.iter().cloned().collect();
     let full_neighbors = detail_level == "full_neighbors";
     for id in ids {
-        let connections = match storage.get_connections_for_memory(id) {
-            Ok(conns) => conns,
-            Err(_) => continue,
+        let Ok(connections) = storage.get_connections_for_memory(id) else {
+            continue;
         };
         for edge in connections {
             if out.len() >= MAX_NEIGHBOR_EDGES {

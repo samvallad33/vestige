@@ -73,7 +73,8 @@ pub fn score_commit_prior_q16(signals: &CommitRiskSignals) -> u64 {
     prior_outcomes.extend(std::iter::repeat_n("causal_walk_proved", bad_n));
     prior_outcomes.extend(std::iter::repeat_n("dead_end", good_n));
     let outcome_mult_q16 = outcome_conductance_multiplier_q16(&prior_outcomes);
-    let adjusted = ((weight as u128 * outcome_mult_q16 as u128) >> 16) as u64;
+    let adjusted = u64::try_from((u128::from(weight) * u128::from(outcome_mult_q16)) >> 16)
+        .unwrap_or(u64::MAX);
     adjusted.max(1)
 }
 
@@ -116,7 +117,9 @@ pub fn simulate_weighted_probes(weights: &[u64], first_bad_idx: usize) -> usize 
     let mut hi = weights.len() - 1;
     let mut probes = 0usize;
     while lo < hi {
-        let slice = &weights[lo..=hi];
+        let Some(slice) = weights.get(lo..=hi) else {
+            break;
+        };
         // Pick an interior pivot strictly inside [lo, hi - 1] so the interval
         // always strictly shrinks on both good and bad verdicts.
         let mut rel = weighted_median_pivot(slice).unwrap_or(slice.len() / 2);

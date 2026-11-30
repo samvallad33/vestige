@@ -765,12 +765,18 @@ impl DisclosureMapping {
         &self.evidence_slot
     }
 
-    #[allow(dead_code)] // consumer sits in the legacy-sqlite-gated surface; dead only in the no-embeddings profile
+    #[allow(
+        dead_code,
+        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
+    )]
     pub(crate) fn memory_id(&self) -> &str {
         &self.memory_id
     }
 
-    #[allow(dead_code)] // consumer sits in the legacy-sqlite-gated surface; dead only in the no-embeddings profile
+    #[allow(
+        dead_code,
+        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
+    )]
     pub(crate) fn nonce(&self) -> &[u8; 32] {
         &self.nonce
     }
@@ -1338,15 +1344,12 @@ pub fn verify_envelope_with_keys(
                 continue;
             }
         };
-        let signature = match Signature::from_slice(&signature_bytes) {
-            Ok(signature) => signature,
-            Err(_) => {
-                saw_malformed_signature = true;
-                continue;
-            }
+        let Ok(signature) = Signature::from_slice(&signature_bytes) else {
+            saw_malformed_signature = true;
+            continue;
         };
-        let matching_keys: Vec<&TrustedSigningKey> = match signature_record.keyid.as_deref() {
-            Some(key_id) => {
+        let matching_keys: Vec<&TrustedSigningKey> =
+            if let Some(key_id) = signature_record.keyid.as_deref() {
                 let matches: Vec<_> = trusted_keys
                     .iter()
                     .filter(|key| key.key_id == key_id)
@@ -1358,8 +1361,7 @@ pub fn verify_envelope_with_keys(
                     continue;
                 }
                 matches
-            }
-            None => {
+            } else {
                 if trusted_keys.is_empty() {
                     if first_unknown_key.is_none() {
                         first_unknown_key = Some(None);
@@ -1367,15 +1369,11 @@ pub fn verify_envelope_with_keys(
                     continue;
                 }
                 trusted_keys.iter().collect()
-            }
-        };
+            };
         for trusted_key in matching_keys {
-            let verifying_key = match VerifyingKey::from_bytes(&trusted_key.public_key) {
-                Ok(key) => key,
-                Err(_) => {
-                    saw_malformed_public_key = true;
-                    continue;
-                }
+            let Ok(verifying_key) = VerifyingKey::from_bytes(&trusted_key.public_key) else {
+                saw_malformed_public_key = true;
+                continue;
             };
             if verifying_key.verify_strict(&pae, &signature).is_err() {
                 saw_invalid_signature = true;
@@ -1479,10 +1477,12 @@ pub fn verify_envelope_with_keys(
             )
         });
     }
-    let candidate = candidates
+    let Some(candidate) = candidates
         .into_iter()
         .min_by_key(|candidate| candidate.signature_index)
-        .expect("non-empty verified signature candidates");
+    else {
+        return finish_unanchored(report, context);
+    };
     let actual_entry_digest = candidate.entry_digest.clone();
     let actual_key_fingerprint = candidate.key_fingerprint.clone();
     report.entry_digest = Some(actual_entry_digest.clone());
@@ -1744,7 +1744,10 @@ impl ChainEntry {
     /// This is crate-visible so the durable store can reconstruct the exact
     /// predecessor selected from its append-only chain state; callers outside
     /// Vestige cannot mint arbitrary predecessor metadata.
-    #[allow(dead_code)] // consumer sits in the legacy-sqlite-gated surface; dead only in the no-embeddings profile
+    #[allow(
+        dead_code,
+        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
+    )]
     pub(crate) fn from_verified_parts(
         receipt_id: String,
         chain_id: String,
@@ -1915,8 +1918,9 @@ pub fn verify_chain_segment(
     }
 
     for pair in entries.windows(2) {
-        let previous = &pair[0];
-        let current = &pair[1];
+        let (Some(previous), Some(current)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
         if current.chain_id != previous.chain_id {
             report.failures.push(ChainFailure::ChainIdMismatch {
                 expected: previous.chain_id.as_str().to_string(),
@@ -1946,8 +1950,7 @@ pub fn verify_chain_segment(
         }
     }
 
-    if let Some(head) = expected_terminal_head {
-        let terminal = entries.last().expect("non-empty chain");
+    if let (Some(head), Some(terminal)) = (expected_terminal_head, entries.last()) {
         let matched = head.chain_id == terminal.chain_id.as_str()
             && head.sequence == terminal.sequence
             && head.entry_digest == terminal.entry_digest
@@ -2160,8 +2163,7 @@ fn receipt_memory_ids(receipt: &Receipt) -> HashSet<&str> {
                     .map(|candidate| candidate.memory_id.as_str()),
             );
         }
-        None => {}
-        Some(ReceiptEvidence::CounterfactualReplay { .. }) => {}
+        None | Some(ReceiptEvidence::CounterfactualReplay { .. }) => {}
     }
     ids
 }
@@ -2341,7 +2343,9 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
     where
         E: de::Error,
     {
-        if value.abs() > MAX_SAFE_CHAIN_SEQUENCE as f64 {
+        #[expect(clippy::cast_precision_loss, reason = "MAX_SAFE_CHAIN_SEQUENCE (2^53-1) is exact in f64")]
+        let max_safe = MAX_SAFE_CHAIN_SEQUENCE as f64;
+        if value.abs() > max_safe {
             return Err(E::custom("number exceeds the I-JSON safe range"));
         }
         let number = Number::from_f64(value)
@@ -2416,7 +2420,7 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
 }
 
 mod normalized_utc {
-    use super::*;
+    use super::{DateTime, Deserialize, Deserializer, SecondsFormat, Utc, de};
 
     pub fn serialize<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -2444,8 +2448,9 @@ mod normalized_utc {
 }
 
 mod decimal_u64 {
-    use super::*;
+    use super::{Deserialize, Deserializer, de};
 
+    #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde(with = decimal_u64) serialize signature requires &u64")]
     pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,

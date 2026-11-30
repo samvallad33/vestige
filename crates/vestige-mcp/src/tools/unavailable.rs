@@ -37,8 +37,10 @@ pub fn synaptic_capture_on_strata() -> Value {
         SYNAPTIC_CAPTURE_UNAVAILABLE,
         "A Strata log records no synaptic tags or capture events in 4.x, so no capture is claimed. The write was admitted and has its own receipt.",
     );
-    out["durable"] = Value::Bool(false);
-    out["tagPersisted"] = Value::Bool(false);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("durable".to_string(), Value::Bool(false));
+        obj.insert("tagPersisted".to_string(), Value::Bool(false));
+    }
     out
 }
 

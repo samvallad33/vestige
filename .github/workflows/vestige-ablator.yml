@@ -43,7 +43,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2

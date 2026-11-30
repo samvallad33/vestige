@@ -52,7 +52,8 @@ pub(crate) fn bounded_stability(old: i64, requested: i64) -> i64 {
         .saturating_add(old / 2)
         .min(old.saturating_add(year))
         .min(to_q32_32(S_MAX));
-    let reciprocal_floor = ((i128::from(old) * 2 + 2) / 3) as i64;
+    let reciprocal_floor = i64::try_from((i128::from(old) * 2 + 2) / 3)
+        .unwrap_or(if old >= 0 { i64::MAX } else { i64::MIN });
     let lower = reciprocal_floor
         .max(old.saturating_sub(year))
         .max(to_q32_32(S_MIN));

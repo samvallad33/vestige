@@ -77,9 +77,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache cargo (registry only)
         uses: actions/cache@v4
@@ -95,6 +95,9 @@ jobs:
             ~/.cargo/git/db/
           key: ${{ runner.os }}-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-v2-
+
+      - name: Format check
+        run: cargo fmt --all -- --check
 
       - name: Check
         run: cargo check --workspace
@@ -146,9 +149,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache cargo (registry only)
         uses: actions/cache@v4
@@ -203,7 +206,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
 
@@ -292,7 +295,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 
@@ -366,7 +369,7 @@ jobs:
           pnpm --filter @vestige/dashboard build
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -428,7 +431,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-unknown-linux-gnu
 
@@ -544,7 +547,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-unknown-linux-gnu
 

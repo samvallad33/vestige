@@ -17,7 +17,9 @@ pub fn poincare_distance(u: &[f64], v: &[f64]) -> f64 {
 pub fn ising_spin_energy(spins: &[i8], couplings: &[(usize, usize, f64)]) -> f64 {
     let mut e = 0.0;
     for &(i, j, j_val) in couplings {
-        e -= j_val * (spins[i] as f64) * (spins[j] as f64);
+        let si = spins.get(i).copied().map_or(0.0, f64::from);
+        let sj = spins.get(j).copied().map_or(0.0, f64::from);
+        e -= j_val * si * sj;
     }
     e
 }
@@ -30,7 +32,11 @@ pub fn cellular_sheaf_residual(
 ) -> f64 {
     restriction_edges
         .iter()
-        .map(|&(u, r_u, v, r_v)| (r_u * stalks[u] - r_v * stalks[v]).powi(2))
+        .map(|&(u, r_u, v, r_v)| {
+            let su = stalks.get(u).copied().unwrap_or(0.0);
+            let sv = stalks.get(v).copied().unwrap_or(0.0);
+            (r_u * su - r_v * sv).powi(2)
+        })
         .sum()
 }
 
@@ -38,25 +44,21 @@ pub fn cellular_sheaf_residual(
 pub fn hrr_circular_bind(a: &[f64], b: &[f64]) -> Vec<f64> {
     let n = a.len();
     assert_eq!(n, b.len());
-    let mut out = vec![0.0; n];
-    for k in 0..n {
-        let mut s = 0.0;
-        for j in 0..n {
-            s += a[j] * b[(k + n - j) % n];
-        }
-        out[k] = s;
-    }
-    out
+    (0..n)
+        .map(|k| {
+            a.iter()
+                .enumerate()
+                .map(|(j, &aj)| aj * b.get((k + n - j) % n).copied().unwrap_or(0.0))
+                .sum()
+        })
+        .collect()
 }
 
 pub fn hrr_circular_unbind(key: &[f64], trace: &[f64]) -> Vec<f64> {
-    let n = key.len();
-    let mut inv = vec![0.0; n];
-    if n > 0 {
-        inv[0] = key[0];
-        for i in 1..n {
-            inv[i] = key[n - i];
-        }
+    let mut inv = Vec::with_capacity(key.len());
+    if let Some((&first, rest)) = key.split_first() {
+        inv.push(first);
+        inv.extend(rest.iter().rev().copied());
     }
     hrr_circular_bind(&inv, trace)
 }

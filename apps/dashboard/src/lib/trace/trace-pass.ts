@@ -101,6 +101,7 @@ export function edgeColor(linkType: string): [number, number, number] {
 
 /** The islands, in reading order, when a memory's type names its group. */
 const TYPE_ORDER = ['decision', 'correction', 'fact', 'event', 'pattern', 'note', 'intention', 'stop', 'permit', 'pass', 'shadow'];
+const TYPE_INDEX = new Map(TYPE_ORDER.map((t, i) => [t, i]));
 const MAX_ISLANDS = 12;
 /** Islands the backdrop and the halo particles know (8 floats each in the island buffer). */
 const ISLAND_SLOTS = 24;
@@ -534,6 +535,9 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 	const ZOOM_IN = 1.65;
 	let perMem = BASE_PER_MEM;
 	let placedList: PlacedMemory[] = [];
+	let placedById = new Map<string, PlacedMemory>();
+	let placedIndexById = new Map<string, number>();
+	let placedIndexByPtr = new Map<PlacedMemory, number>();
 	// A memory folded into a column's cluster pill: the pill that holds it.
 	let clusterHost = new Map<string, PlacedMemory>();
 	let laneKeys: string[] = [];
@@ -679,6 +683,9 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 		lastAspect = A;
 		const { y: RIVER_Y, halfH: RIVER_HALF_H } = riverFor(A);
 		placedList = [];
+		placedById.clear();
+		placedIndexById.clear();
+		placedIndexByPtr.clear();
 		memArr.fill(0);
 		edgeArr.fill(0);
 		densArr.fill(0);
@@ -708,10 +715,17 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 
 		const keyOf = (m: TraceMemory) => m.laneLabel ?? m.type;
 		const laneSort = new Map<string, number>();
+		const laneKindSets = new Map<string, Set<string>>();
 		for (const m of shown) {
 			const k = keyOf(m);
+			let kindSet = laneKindSets.get(k);
+			if (!kindSet) {
+				kindSet = new Set();
+				laneKindSets.set(k, kindSet);
+			}
+			kindSet.add(m.type);
 			if (laneSort.has(k)) continue;
-			const ti = TYPE_ORDER.indexOf(m.type);
+			const ti = TYPE_INDEX.get(m.type) ?? -1;
 			laneSort.set(k, m.lane !== undefined ? -m.lane : 10 + (ti >= 0 ? ti : 20));
 		}
 		laneKeys = [...laneSort.entries()]
@@ -743,8 +757,8 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 		// An island of one kind wears that kind's colour; one of many kinds (a
 		// day, an agent) wears one quiet colour, so colour always means kind.
 		laneColors = laneKeys.map((k) => {
-			const kinds = new Set(shown.filter((m) => keyOf(m) === k).map((m) => m.type));
-			return kinds.size === 1 ? typeColor([...kinds][0]) : [0.5, 0.82, 0.84];
+			const kinds = laneKindSets.get(k);
+			return kinds && kinds.size === 1 ? typeColor([...kinds][0]) : [0.5, 0.82, 0.84];
 		});
 		laneCounts = laneKeys.map(() => 0);
 		for (const m of shown) {
@@ -754,7 +768,17 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 		clusterHost = new Map();
 		// Oldest first.
 		const byTime = [...shown.keys()].sort((a, b) => (times[a] || 0) - (times[b] || 0));
-		const membersOf = (key: string) => byTime.filter((i) => keyOf(shown[i]) === key);
+		const laneGroups = new Map<string, number[]>();
+		for (const i of byTime) {
+			const k = keyOf(shown[i]);
+			let grp = laneGroups.get(k);
+			if (!grp) {
+				grp = [];
+				laneGroups.set(k, grp);
+			}
+			grp.push(i);
+		}
+		const membersOf = (key: string) => laneGroups.get(key) ?? [];
 		dialMode = axis === 'day' || axis === 'week';
 		const fracOf = (i: number) =>
 			!Number.isFinite(times[i]) ? hash01(shown[i].id) : axis === 'week' ? inWeek(times[i]) : inDay(times[i]);
@@ -803,9 +827,10 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 				const to = known.length ? Math.max(...known) : 0;
 				const span = to - from;
 				const SWEEP = 0.94;
+				const chunkPos = new Map(chunk.map((idx, pos) => [idx, pos]));
 				const winFrac = (i: number) => {
 					const t = times[i];
-					if (!Number.isFinite(t) || span <= 0) return (chunk.indexOf(i) / Math.max(1, chunk.length)) * SWEEP;
+					if (!Number.isFinite(t) || span <= 0) return ((chunkPos.get(i) ?? -1) / Math.max(1, chunk.length)) * SWEEP;
 					return ((t - from) / span) * SWEEP;
 				};
 				for (const pl of onDial(chunk, rings, cx, cy, winFrac)) place(pl.i, pl.x, pl.y, orb, focusLane);
@@ -999,7 +1024,13 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 		// Galaxies grow when there are few of them and shrink when there are many.
 		perMem = Math.max(1, Math.floor(MEM_POOL / (shown.length + SKY_RESERVE)));
 
-		// Upload memory slots.
+		// Upload memory slots + build O(1) lookup tables for 60Hz/120Hz frame uniforms & NDC queries.
+		for (let i = 0; i < placedList.length; i++) {
+			const p = placedList[i];
+			placedById.set(p.id, p);
+			placedIndexById.set(p.id, i);
+			placedIndexByPtr.set(p, i);
+		}
 		const memById = new Map(answer.map((m) => [m.id, m]));
 		placedList.slice(0, MAX_MEMS).forEach((p, i) => {
 			const mem = memById.get(p.id);
@@ -1009,7 +1040,7 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 			const flags =
 				(p.kind === 'answer' ? FLAG_ANSWER : FLAG_WALK) |
 				(mem?.future ? FLAG_FUTURE : 0) |
-				(p.id === selectedId || p.cluster?.includes(selectedId ?? '') ? FLAG_PICKED : 0) |
+				(p.id === selectedId || (selectedId !== null && clusterHost.get(selectedId) === p) ? FLAG_PICKED : 0) |
 				(p.kind === 'answer' && causeIds.has(p.id) ? FLAG_CAUSE : 0) |
 				(p.cluster ? FLAG_CLUSTER : 0) |
 				(shape << 8);
@@ -1043,10 +1074,10 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 		const t = now();
 		const at = (id: string | null) => {
 			if (!id) return -1;
-			const i = placedList.findIndex((p) => p.id === id);
-			if (i >= 0) return i;
+			const i = placedIndexById.get(id);
+			if (i !== undefined) return i;
 			const host = clusterHost.get(id);
-			return host ? placedList.indexOf(host) : -1;
+			return host ? (placedIndexByPtr.get(host) ?? -1) : -1;
 		};
 		const sel = at(selectedId);
 		const hov = at(hoverId);
@@ -1228,7 +1259,7 @@ export function createTracePass(engine: ObservatoryEngine): TracePass {
 			return best;
 		},
 		ndcOf(id) {
-			const p = placedList.find((q) => q.id === id) ?? clusterHost.get(id);
+			const p = placedById.get(id) ?? clusterHost.get(id);
 			if (!p) return null;
 			return { x: ((p.x - cam.x) * cam.z) / aspectNow(), y: (p.y - cam.y) * cam.z };
 		},

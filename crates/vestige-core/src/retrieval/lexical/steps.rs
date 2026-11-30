@@ -865,12 +865,11 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
     for &(_sc, _sess, ti) in &hop1 {
         let t = &ix.turns[ti];
         for &id in t.entities.iter().chain(t.content.iter()) {
-            if !hop1_cands.contains_key(&id) {
-                if let Some(is_ent) =
+            if let std::collections::btree_map::Entry::Vacant(entry) = hop1_cands.entry(id)
+                && let Some(is_ent) =
                     step17_is_rare_bridge_term(ix, id, &q_lower, &query_words, &query_stems)
-                {
-                    hop1_cands.insert(id, is_ent);
-                }
+            {
+                entry.insert(is_ent);
             }
         }
     }

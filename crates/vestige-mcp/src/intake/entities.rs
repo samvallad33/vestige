@@ -165,8 +165,9 @@ fn kind_rank(k: &EntityKind) -> u8 {
 
 /// Byte offset just past the char at index `idx - 1` (i.e. `idx` chars in).
 fn char_end(chars: &[(usize, char)], idx: usize) -> usize {
-    let (offset, c) = chars[idx - 1];
-    offset + c.len_utf8()
+    idx.checked_sub(1)
+        .and_then(|k| chars.get(k))
+        .map_or(0, |&(offset, c)| offset + c.len_utf8())
 }
 
 fn push_span(
@@ -219,8 +220,7 @@ fn is_slash_class_char(c: char) -> bool {
 /// inside a Url can start another Url.
 fn scan_urls(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) {
     let mut i = 0;
-    while i < chars.len() {
-        let (start, c) = chars[i];
+    while let Some(&(start, c)) = chars.get(i) {
         if c == 'h' {
             let rest = &content[start..];
             let scheme_chars = if rest.starts_with("https://") {
@@ -233,12 +233,17 @@ fn scan_urls(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) 
             };
             // Non-whitespace run (over char boundaries).
             let mut j = i + scheme_chars;
-            while j < chars.len() && !chars[j].1.is_whitespace() {
+            while chars.get(j).is_some_and(|&(_, ch)| !ch.is_whitespace()) {
                 j += 1;
             }
             // Trim trailing punctuation, never below the scheme itself.
             let mut end_idx = j;
-            while end_idx > i + scheme_chars && URL_TRAILING_PUNCT.contains(&chars[end_idx - 1].1) {
+            while end_idx > i + scheme_chars
+                && end_idx
+                    .checked_sub(1)
+                    .and_then(|k| chars.get(k))
+                    .is_some_and(|&(_, ch)| URL_TRAILING_PUNCT.contains(&ch))
+            {
                 end_idx -= 1;
             }
             let byte_end = char_end(chars, end_idx);
@@ -253,13 +258,17 @@ fn scan_urls(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) 
 /// Email scanner, anchored on each `@`: maximal local run to the left,
 /// maximal domain run to the right, then RFC-lite validation of the domain.
 fn scan_emails(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) {
-    for i in 0..chars.len() {
-        if chars[i].1 != '@' {
+    for (i, &(_, ch)) in chars.iter().enumerate() {
+        if ch != '@' {
             continue;
         }
         // Local part: maximal run of local-class chars to the left.
         let mut s = i;
-        while s > 0 && is_local_char(chars[s - 1].1) {
+        while s > 0
+            && s.checked_sub(1)
+                .and_then(|k| chars.get(k))
+                .is_some_and(|&(_, c)| is_local_char(c))
+        {
             s -= 1;
         }
         if s == i {
@@ -267,17 +276,23 @@ fn scan_emails(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>
         }
         // Domain: maximal run of domain-class chars to the right.
         let mut e = i + 1;
-        while e < chars.len() && is_domain_char(chars[e].1) {
+        while chars.get(e).is_some_and(|&(_, c)| is_domain_char(c)) {
             e += 1;
         }
         // A domain cannot end with '.'; trim trailing dots before validating.
-        while e > i + 1 && chars[e - 1].1 == '.' {
+        while e > i + 1
+            && e.checked_sub(1)
+                .and_then(|k| chars.get(k))
+                .is_some_and(|&(_, c)| c == '.')
+        {
             e -= 1;
         }
         if e == i + 1 {
             continue; // empty domain
         }
-        let dom_start = chars[i + 1].0;
+        let Some(&(dom_start, _)) = chars.get(i + 1) else {
+            continue;
+        };
         let dom_end = char_end(chars, e);
         let domain = &content[dom_start..dom_end];
         let valid_tld = match domain.rfind('.') {
@@ -290,7 +305,9 @@ fn scan_emails(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>
         if !valid_tld {
             continue;
         }
-        push_span(out, EntityKind::Email, content, chars[s].0, dom_end);
+        if let Some(&(email_start, _)) = chars.get(s) {
+            push_span(out, EntityKind::Email, content, email_start, dom_end);
+        }
     }
 }
 
@@ -299,25 +316,29 @@ fn scan_emails(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>
 /// Vestige handle suffix, a UUID group or a named session id.
 fn scan_commit_shas(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) {
     let mut i = 0;
-    while i < chars.len() {
-        if !is_ascii_hex(chars[i].1) {
+    while let Some(&(start_byte, ch)) = chars.get(i) {
+        if !is_ascii_hex(ch) {
             i += 1;
             continue;
         }
         let mut j = i + 1;
-        while j < chars.len() && is_ascii_hex(chars[j].1) {
+        while chars.get(j).is_some_and(|&(_, c)| is_ascii_hex(c)) {
             j += 1;
         }
         // Maximal hex run occupies char indices [i, j).
         let len = j - i;
-        let prev_is_hash = i > 0 && chars[i - 1].1 == '#';
-        let has_hex_letter = chars[i..j].iter().any(|&(_, c)| c.is_ascii_alphabetic());
-        let has_digit = chars[i..j].iter().any(|&(_, c)| c.is_ascii_digit());
+        let prev_is_hash = i > 0
+            && i.checked_sub(1)
+                .and_then(|k| chars.get(k))
+                .is_some_and(|&(_, c)| c == '#');
+        let slice = chars.get(i..j).unwrap_or(&[]);
+        let has_hex_letter = slice.iter().any(|&(_, c)| c.is_ascii_alphabetic());
+        let has_digit = slice.iter().any(|&(_, c)| c.is_ascii_digit());
         if (7..=40).contains(&len)
             && has_hex_letter
             && has_digit
             && !prev_is_hash
-            && !is_handle_suffix(content, chars[i].0)
+            && !is_handle_suffix(content, start_byte)
             && !in_uuid(chars, i, j)
             && !named_as_session(chars, i)
         {
@@ -325,7 +346,7 @@ fn scan_commit_shas(content: &str, chars: &[(usize, char)], out: &mut Vec<Entity
                 out,
                 EntityKind::CommitSha,
                 content,
-                chars[i].0,
+                start_byte,
                 char_end(chars, j),
             );
         }
@@ -350,29 +371,50 @@ fn in_uuid(chars: &[(usize, char)], i: usize, j: usize) -> bool {
     const UUID_LEN: usize = 36;
     let joined = |c: char| is_ascii_hex(c) || c == '-';
     let mut s = i;
-    while s > 0 && i - s < UUID_LEN && joined(chars[s - 1].1) {
+    while s > 0
+        && i - s < UUID_LEN
+        && s.checked_sub(1)
+            .and_then(|k| chars.get(k))
+            .is_some_and(|&(_, c)| joined(c))
+    {
         s -= 1;
     }
     let mut e = j;
-    while e < chars.len() && e - j < UUID_LEN && joined(chars[e].1) {
+    while e - j < UUID_LEN && chars.get(e).is_some_and(|&(_, c)| joined(c)) {
         e += 1;
     }
     // A group the window cut off is not a whole group.
-    let cut_left = s > 0 && joined(chars[s - 1].1);
-    let cut_right = e < chars.len() && joined(chars[e].1);
-    let run: String = chars[s..e].iter().map(|&(_, c)| c).collect();
+    let cut_left = s > 0
+        && s.checked_sub(1)
+            .and_then(|k| chars.get(k))
+            .is_some_and(|&(_, c)| joined(c));
+    let cut_right = chars.get(e).is_some_and(|&(_, c)| joined(c));
+    let run: String = chars
+        .get(s..e)
+        .unwrap_or(&[])
+        .iter()
+        .map(|&(_, c)| c)
+        .collect();
     let groups: Vec<&str> = run.split('-').collect();
     let first = usize::from(cut_left);
-    let last = groups.len() - usize::from(cut_right);
+    let last = groups.len().saturating_sub(usize::from(cut_right));
     // The group [i, j) is the one after this many hyphens of the window.
-    let at = chars[s..i].iter().filter(|&&(_, c)| c == '-').count();
+    let at = chars
+        .get(s..i)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|&&(_, c)| c == '-')
+        .count();
     (at.saturating_sub(4)..=at).any(|w| {
         w >= first
             && w + 5 <= last
-            && groups[w..w + 5]
-                .iter()
-                .zip([8, 4, 4, 4, 12])
-                .all(|(group, len)| group.len() == len)
+            && groups
+                .get(w..w + 5)
+                .is_some_and(|win| {
+                    win.iter()
+                        .zip([8, 4, 4, 4, 12])
+                        .all(|(group, len)| group.len() == len)
+                })
     })
 }
 
@@ -381,7 +423,12 @@ fn in_uuid(chars: &[(usize, char)], i: usize, j: usize) -> bool {
 fn named_as_session(chars: &[(usize, char)], i: usize) -> bool {
     let mut k = i;
     let mut skipped = 0;
-    while k > 0 && skipped < 3 && matches!(chars[k - 1].1, ' ' | '\t' | ':' | '=') {
+    while k > 0
+        && skipped < 3
+        && k.checked_sub(1)
+            .and_then(|p| chars.get(p))
+            .is_some_and(|&(_, c)| matches!(c, ' ' | '\t' | ':' | '='))
+    {
         k -= 1;
         skipped += 1;
     }
@@ -391,14 +438,18 @@ fn named_as_session(chars: &[(usize, char)], i: usize) -> bool {
     let longest = SESSION_WORDS.iter().map(|w| w.len()).max().unwrap_or(0);
     while k > 0
         && end - k <= longest
-        && (chars[k - 1].1.is_ascii_alphanumeric() || matches!(chars[k - 1].1, '_' | '-'))
+        && k.checked_sub(1)
+            .and_then(|p| chars.get(p))
+            .is_some_and(|&(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
         k -= 1;
     }
     if k == end || end - k > longest {
         return false;
     }
-    let word: String = chars[k..end]
+    let word: String = chars
+        .get(k..end)
+        .unwrap_or(&[])
         .iter()
         .map(|&(_, c)| c.to_ascii_lowercase())
         .collect();
@@ -409,13 +460,17 @@ fn named_as_session(chars: &[(usize, char)], i: usize) -> bool {
 /// forms 2+3 (`#\d+` and `owner/repo#\d+`, anchored on `#`).
 fn scan_issue_refs(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) {
     // Form 1: uppercase-key + '-' + digits.
-    for i in 0..chars.len() {
-        if chars[i].1 != '-' {
+    for (i, &(dash_byte, ch)) in chars.iter().enumerate() {
+        if ch != '-' {
             continue;
         }
         // Maximal [A-Z0-9] run ending just before the '-'.
         let mut s = i;
-        while s > 0 && is_issue_key_char(chars[s - 1].1) {
+        while s > 0
+            && s.checked_sub(1)
+                .and_then(|p| chars.get(p))
+                .is_some_and(|&(_, c)| is_issue_key_char(c))
+        {
             s -= 1;
         }
         if s == i {
@@ -424,35 +479,38 @@ fn scan_issue_refs(content: &str, chars: &[(usize, char)], out: &mut Vec<EntityS
         // The pattern starts at the first uppercase letter of the run (a
         // leading digit run like "12PROJ" still yields "PROJ-...").
         let mut k = s;
-        while k < i && !chars[k].1.is_ascii_uppercase() {
+        while k < i && chars.get(k).is_some_and(|&(_, c)| !c.is_ascii_uppercase()) {
             k += 1;
         }
         if k == i || i - k < 2 {
             continue; // no leading [A-Z], or key shorter than [A-Z][A-Z0-9]{1,}
         }
         let mut d = i + 1;
-        while d < chars.len() && chars[d].1.is_ascii_digit() {
+        while chars.get(d).is_some_and(|&(_, c)| c.is_ascii_digit()) {
             d += 1;
         }
         if d == i + 1 {
             continue; // no digits
         }
-        push_span(
-            out,
-            EntityKind::IssueRef,
-            content,
-            chars[k].0,
-            char_end(chars, d),
-        );
+        let _ = dash_byte;
+        if let Some(&(k_byte, _)) = chars.get(k) {
+            push_span(
+                out,
+                EntityKind::IssueRef,
+                content,
+                k_byte,
+                char_end(chars, d),
+            );
+        }
     }
 
     // Forms 2 and 3, anchored on '#'.
-    for i in 0..chars.len() {
-        if chars[i].1 != '#' {
+    for (i, &(hash_byte, ch)) in chars.iter().enumerate() {
+        if ch != '#' {
             continue;
         }
         let mut d = i + 1;
-        while d < chars.len() && chars[d].1.is_ascii_digit() {
+        while chars.get(d).is_some_and(|&(_, c)| c.is_ascii_digit()) {
             d += 1;
         }
         if d == i + 1 {
@@ -460,14 +518,21 @@ fn scan_issue_refs(content: &str, chars: &[(usize, char)], out: &mut Vec<EntityS
         }
         // Maximal [A-Za-z0-9_.-] run immediately before the '#'.
         let mut s = i;
-        while s > 0 && is_slash_class_char(chars[s - 1].1) {
+        while s > 0
+            && s.checked_sub(1)
+                .and_then(|p| chars.get(p))
+                .is_some_and(|&(_, c)| is_slash_class_char(c))
+        {
             s -= 1;
         }
-        let left = &content[chars[s].0..chars[i].0];
+        let Some(&(s_byte, _)) = chars.get(s) else {
+            continue;
+        };
+        let left = &content[s_byte..hash_byte];
         let trimmed = left.trim_start_matches('/');
         if trimmed.contains('/') && !trimmed.ends_with('/') {
             // Form 3: owner/repo#123 — span starts after leading '/' chars.
-            let byte_start = chars[i].0 - trimmed.len();
+            let byte_start = hash_byte - trimmed.len();
             push_span(
                 out,
                 EntityKind::IssueRef,
@@ -477,16 +542,16 @@ fn scan_issue_refs(content: &str, chars: &[(usize, char)], out: &mut Vec<EntityS
             );
         } else {
             // Form 2: bare #123 — '#' must not be preceded by '#' or alnum.
-            let prev_ok = match if i > 0 { Some(chars[i - 1].1) } else { None } {
-                Some(c) => c != '#' && !c.is_ascii_alphanumeric(),
-                None => true,
-            };
+            let prev_ok = i
+                .checked_sub(1)
+                .and_then(|p| chars.get(p))
+                .is_none_or(|&(_, c)| c != '#' && !c.is_ascii_alphanumeric());
             if prev_ok {
                 push_span(
                     out,
                     EntityKind::IssueRef,
                     content,
-                    chars[i].0,
+                    hash_byte,
                     char_end(chars, d),
                 );
             }
@@ -497,31 +562,34 @@ fn scan_issue_refs(content: &str, chars: &[(usize, char)], out: &mut Vec<EntityS
 /// Version scanner: `v?\d+\.\d+(\.\d+)*` with ASCII word boundaries on both
 /// ends. Bare only (no leading `@` form).
 fn scan_versions(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) {
-    for i in 0..chars.len() {
-        let c = chars[i].1;
+    for (i, &(start_byte, c)) in chars.iter().enumerate() {
         let v_start = c == 'v';
         if !(v_start || c.is_ascii_digit()) {
             continue;
         }
-        if v_start && (i + 1 >= chars.len() || !chars[i + 1].1.is_ascii_digit()) {
+        if v_start && chars.get(i + 1).is_none_or(|&(_, ch)| !ch.is_ascii_digit()) {
             continue; // a leading 'v' must be followed by a digit
         }
-        if i > 0 && is_word_char(chars[i - 1].1) {
+        if i > 0
+            && i.checked_sub(1)
+                .and_then(|p| chars.get(p))
+                .is_some_and(|&(_, ch)| is_word_char(ch))
+        {
             continue; // leading word boundary
         }
         let mut j = i;
-        if chars[j].1 == 'v' {
+        if chars.get(j).is_some_and(|&(_, ch)| ch == 'v') {
             j += 1;
         }
-        while j < chars.len() && chars[j].1.is_ascii_digit() {
+        while chars.get(j).is_some_and(|&(_, ch)| ch.is_ascii_digit()) {
             j += 1;
         }
-        if j >= chars.len() || chars[j].1 != '.' {
+        if chars.get(j).is_none_or(|&(_, ch)| ch != '.') {
             continue;
         }
         j += 1;
         let second = j;
-        while j < chars.len() && chars[j].1.is_ascii_digit() {
+        while chars.get(j).is_some_and(|&(_, ch)| ch.is_ascii_digit()) {
             j += 1;
         }
         if j == second {
@@ -529,25 +597,26 @@ fn scan_versions(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpa
         }
         // Optional further '.' digits groups; a trailing '.' without digits
         // is left outside the span and still satisfies the boundary.
-        loop {
-            if j < chars.len() && chars[j].1 == '.' {
-                let mut k = j + 1;
-                while k < chars.len() && chars[k].1.is_ascii_digit() {
-                    k += 1;
-                }
-                if k > j + 1 {
-                    j = k;
-                } else {
-                    break;
-                }
+        while chars.get(j).is_some_and(|&(_, ch)| ch == '.') {
+            let mut k = j + 1;
+            while chars.get(k).is_some_and(|&(_, ch)| ch.is_ascii_digit()) {
+                k += 1;
+            }
+            if k > j + 1 {
+                j = k;
             } else {
                 break;
             }
         }
-        if j < chars.len() && is_word_char(chars[j].1) {
+        if chars.get(j).is_some_and(|&(_, ch)| is_word_char(ch)) {
             continue; // trailing word boundary
         }
-        let dots = chars[i..j].iter().filter(|&&(_, c)| c == '.').count();
+        let dots = chars
+            .get(i..j)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|&&(_, ch)| ch == '.')
+            .count();
         if !v_start && dots == 1 && followed_by_measure(chars, j) {
             continue; // `2.3 s`, `12.5%`: a measurement, not a version
         }
@@ -555,7 +624,7 @@ fn scan_versions(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpa
             out,
             EntityKind::Version,
             content,
-            chars[i].0,
+            start_byte,
             char_end(chars, j),
         );
     }
@@ -565,20 +634,22 @@ fn scan_versions(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpa
 /// ends at a non-word char (or the end).
 fn followed_by_measure(chars: &[(usize, char)], j: usize) -> bool {
     let mut k = j;
-    if k < chars.len() && chars[k].1 == ' ' {
+    if chars.get(k).is_some_and(|&(_, ch)| ch == ' ') {
         k += 1;
     }
-    if k < chars.len() && chars[k].1 == '%' {
+    if chars.get(k).is_some_and(|&(_, ch)| ch == '%') {
         return true;
     }
     let start = k;
-    while k < chars.len() && chars[k].1.is_alphabetic() {
+    while chars.get(k).is_some_and(|&(_, ch)| ch.is_alphabetic()) {
         k += 1;
     }
-    if k == start || (k < chars.len() && is_word_char(chars[k].1)) {
+    if k == start || chars.get(k).is_some_and(|&(_, ch)| is_word_char(ch)) {
         return false;
     }
-    let unit: String = chars[start..k]
+    let unit: String = chars
+        .get(start..k)
+        .unwrap_or(&[])
         .iter()
         .flat_map(|&(_, c)| c.to_lowercase())
         .collect();
@@ -588,16 +659,15 @@ fn followed_by_measure(chars: &[(usize, char)], j: usize) -> bool {
 /// FilePath scanner: whitespace-delimited tokens passing the path rules.
 fn scan_file_paths(content: &str, chars: &[(usize, char)], out: &mut Vec<EntitySpan>) {
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i].1.is_whitespace() {
+    while let Some(&(byte_start, ch)) = chars.get(i) {
+        if ch.is_whitespace() {
             i += 1;
             continue;
         }
         let mut j = i;
-        while j < chars.len() && !chars[j].1.is_whitespace() {
+        while chars.get(j).is_some_and(|&(_, c)| !c.is_whitespace()) {
             j += 1;
         }
-        let byte_start = chars[i].0;
         let byte_end = char_end(chars, j);
         let token = &content[byte_start..byte_end];
         if is_file_path_token(token) {
@@ -616,9 +686,8 @@ fn is_file_path_token(token: &str) -> bool {
     if token.len() < 3 {
         return false;
     }
-    let first = match token.chars().next() {
-        Some(c) => c,
-        None => return false,
+    let Some(first) = token.chars().next() else {
+        return false;
     };
     if !(first.is_ascii_alphanumeric() || first == '.' || first == '~' || first == '/') {
         return false;

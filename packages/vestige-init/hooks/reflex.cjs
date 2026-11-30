@@ -81,9 +81,8 @@ function saveLearnedCoachRule(configFile, rule) {
     const p = coachRulesPath(configFile);
     fs.mkdirSync(path.dirname(p), { recursive: true });
     const existing = loadLearnedCoachRules(configFile);
-    if (existing.some(r => r.leaf === rule.leaf && r.badKey === rule.badKey && r.goodKey === rule.goodKey)) {
-      return existing.find(r => r.leaf === rule.leaf && r.badKey === rule.badKey && r.goodKey === rule.goodKey);
-    }
+    const dup = existing.find(r => r.leaf === rule.leaf && r.badKey === rule.badKey && r.goodKey === rule.goodKey);
+    if (dup) return dup;
     const assigned = { id: `CC-L${String(existing.length + 1).padStart(3, '0')}`, ...rule };
     existing.push(assigned);
     fs.writeFileSync(p, JSON.stringify({ rules: existing }, null, 2) + '\n');

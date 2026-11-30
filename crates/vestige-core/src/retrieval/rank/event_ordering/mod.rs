@@ -169,7 +169,10 @@ fn search_exact(
 /// Applies Vilain-Kautz / Verhagen transitive closure on high-confidence precedence arcs,
 /// strips any directed cycles via Eades-Lin-Smyth (1993) `GreedyFAS`, and solves exact
 /// `m! <= 120` Kendall `tau-b` minimum-violation ranking with deterministic ID tie-breaking.
-#[allow(clippy::needless_range_loop)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "indexed 2D preference matrix closure loops cleanly over k_mid, i, j"
+)]
 pub(in crate::retrieval) fn solve_fabula_fas_kendall_order(
     cands: &[usize],
     session_ids: &[String],

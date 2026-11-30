@@ -74,7 +74,7 @@ pub async fn execute(
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: ImportanceArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -227,10 +227,10 @@ async fn legacy_text_score(
             "attention": score.weights_used.attention
         },
         "explanations": {
-            "novelty": score.novelty_explanation.as_ref().map(|e| format!("{:?}", e)),
-            "arousal": score.arousal_explanation.as_ref().map(|e| format!("{:?}", e)),
-            "reward": score.reward_explanation.as_ref().map(|e| format!("{:?}", e)),
-            "attention": score.attention_explanation.as_ref().map(|e| format!("{:?}", e))
+            "novelty": score.novelty_explanation.as_ref().map(|e| format!("{e:?}")),
+            "arousal": score.arousal_explanation.as_ref().map(|e| format!("{e:?}")),
+            "reward": score.reward_explanation.as_ref().map(|e| format!("{e:?}")),
+            "attention": score.attention_explanation.as_ref().map(|e| format!("{e:?}"))
         },
         "emotionalMarkers": markers_json,
         "summary": score.summary(),

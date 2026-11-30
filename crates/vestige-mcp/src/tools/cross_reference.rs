@@ -40,7 +40,7 @@ pub fn schema() -> Value {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "serde wire schema fields preserved for argument deserialization")]
 struct DeepRefArgs {
     query: String,
     depth: Option<i32>,
@@ -201,7 +201,7 @@ fn validate_source_args(args: &DeepRefArgs) -> Result<(), String> {
         }
     };
     match args.source_status.as_deref() {
-        None | Some("any") | Some("valid") | Some("tombstoned") => {}
+        None | Some("any" | "valid" | "tombstoned") => {}
         Some(other) => {
             return Err(format!(
                 "Invalid source_status '{other}'. Must be 'any', 'valid', or 'tombstoned'."
@@ -227,10 +227,10 @@ fn parse_valid_at(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(raw) {
         return Ok(Some(timestamp.with_timezone(&Utc)));
     }
-    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(Some(Utc.from_utc_datetime(
-            &date.and_hms_opt(0, 0, 0).expect("midnight is valid"),
-        )));
+    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        && let Some(dt) = date.and_hms_opt(0, 0, 0)
+    {
+        return Ok(Some(Utc.from_utc_datetime(&dt)));
     }
     Err("Invalid validAt: expected 'now', RFC3339, or YYYY-MM-DD".to_string())
 }
@@ -239,8 +239,8 @@ fn parse_valid_at(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
 pub(crate) fn compute_trust(retention: f64, stability: f64, reps: i32, lapses: i32) -> f64 {
     let retention_factor = retention * 0.4;
     let stability_factor = (stability / 30.0).min(1.0) * 0.2;
-    let reps_factor = (reps as f64 / 10.0).min(1.0) * 0.2;
-    let lapses_penalty = (1.0 - (lapses as f64 / 5.0)).max(0.0) * 0.2;
+    let reps_factor = (f64::from(reps) / 10.0).min(1.0) * 0.2;
+    let lapses_penalty = (1.0 - (f64::from(lapses) / 5.0)).max(0.0) * 0.2;
     (retention_factor + stability_factor + reps_factor + lapses_penalty).clamp(0.0, 1.0)
 }
 
@@ -252,25 +252,9 @@ pub(crate) fn appears_contradictory(a: &str, b: &str) -> bool {
     )
 }
 
-pub(crate) fn topic_overlap(a: &str, b: &str) -> f32 {
-    let a_lower = a.to_lowercase();
-    let b_lower = b.to_lowercase();
-    let a_words: std::collections::HashSet<&str> =
-        a_lower.split_whitespace().filter(|w| w.len() > 3).collect();
-    let b_words: std::collections::HashSet<&str> =
-        b_lower.split_whitespace().filter(|w| w.len() > 3).collect();
-    if a_words.is_empty() || b_words.is_empty() {
-        return 0.0;
-    }
-    let intersection = a_words.intersection(&b_words).count();
-    let union = a_words.union(&b_words).count();
-    if union == 0 {
-        0.0
-    } else {
-        intersection as f32 / union as f32
-    }
-}
+const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
 
+#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -279,14 +263,14 @@ pub async fn execute(
     let raw_args = args.ok_or_else(|| "Missing arguments".to_string())?;
     validate_reason_envelope(&raw_args)?;
     let args: DeepRefArgs =
-        serde_json::from_value(raw_args).map_err(|e| format!("Invalid arguments: {}", e))?;
+        serde_json::from_value(raw_args).map_err(|e| format!("Invalid arguments: {e}"))?;
 
     if args.query.trim().is_empty() {
         return Err("Query cannot be empty".to_string());
     }
 
-    let depth = args.depth.unwrap_or(20).clamp(5, 50) as usize;
-    let limit = args.limit.unwrap_or(10).clamp(1, 50) as usize;
+    let depth = usize::try_from(args.depth.unwrap_or(20).clamp(5, 50)).unwrap_or(20);
+    let limit = usize::try_from(args.limit.unwrap_or(10).clamp(1, 50)).unwrap_or(10);
     validate_scope(args.scope.as_deref())?;
     validate_source_args(&args)?;
     let valid_at = parse_valid_at(args.valid_at.as_deref())?;
@@ -389,7 +373,6 @@ pub async fn execute(
         }
 
         let seed_ids: Vec<String> = evidence_nodes.iter().map(|(n, _, _)| n.id.clone()).collect();
-        const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
         for sid in &seed_ids {
             if let Ok(conns) = storage.get_connections_for_memory(sid) {
                 for edge in conns {
@@ -481,10 +464,11 @@ pub async fn execute(
                 "content": n.content,
             })
         });
+        let evidence_count_f64 = f64::from(u32::try_from(evidence_nodes.len()).unwrap_or(u32::MAX));
         let avg_conf = if evidence_nodes.is_empty() {
             0.0
         } else {
-            evidence_nodes.iter().map(|(_, _, t)| *t).sum::<f64>() / (evidence_nodes.len() as f64)
+            evidence_nodes.iter().map(|(_, _, t)| *t).sum::<f64>() / evidence_count_f64
         };
         let evidence_json: Vec<Value> = evidence_nodes
             .into_iter()
@@ -520,7 +504,7 @@ pub async fn execute(
     storage
         .hybrid_search_filtered(
             &args.query,
-            depth as i32,
+            i32::try_from(depth).unwrap_or(20),
             0.3,
             0.7,
             args.include_types.as_deref(),

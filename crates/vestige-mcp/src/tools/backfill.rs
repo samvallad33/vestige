@@ -49,9 +49,7 @@ pub fn looks_like_failure(node: &KnowledgeNode) -> bool {
 }
 
 pub(crate) fn autofire_enabled() -> bool {
-    !std::env::var("VESTIGE_BACKFILL_AUTOFIRE")
-        .ok()
-        .is_some_and(|value| {
+    !std::env::var("VESTIGE_BACKFILL_AUTOFIRE").is_ok_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off" | "no"
@@ -120,6 +118,24 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
             "reason":"trigger exceeds native salience bounds","causality_verified":false}),
         );
     }
+    let identities: HashSet<&str> = trigger
+        .tags
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| {
+            ["person:", "place:", "food:", "file:", "service:", "symbol:"]
+                .iter()
+                .any(|prefix| tag.starts_with(prefix))
+        })
+        .collect();
+    if identities.is_empty() {
+        return Ok(
+            json!({"trigger_id":trigger_id,"scope":scope,"dry_run":dry_run,
+            "changes":[],"changed":0,"would_change":0,"scanned":0,"truncated":false,
+            "change_budget_reached":false,"causality_verified":false,
+            "ranking_signal":"bounded_salience_from_exact_shared_entities"}),
+        );
+    }
     let receipts = storage.salience_receipts().map_err(|e| e.to_string())?;
     let used: HashSet<String> = receipts
         .iter()
@@ -131,30 +147,58 @@ fn run(storage: &Storage, args: &Args, trigger_id: &str, scope: &str) -> Result<
         super::causal_walk::salience_candidate_ids(storage, scope, trigger_id, limit)?
             .into_iter()
             .collect();
-    let mut predecessors = storage
-        .get_all_nodes_in_scope(scope, i32::MAX, 0)
-        .map_err(|e| e.to_string())?;
-    let identities: HashSet<&str> = trigger
-        .tags
-        .iter()
-        .map(String::as_str)
-        .filter(|tag| {
-            ["person:", "place:", "food:", "file:", "service:", "symbol:"]
-                .iter()
-                .any(|prefix| tag.starts_with(prefix))
-        })
-        .collect();
-    predecessors.retain(|node| {
-        let age = trigger.created_at.signed_duration_since(node.created_at);
-        node.id != trigger_id
-            && !used.contains(&node.id)
-            && age.num_milliseconds() > 0
-            && age.num_days() <= lookback
-            && node
-                .tags
-                .iter()
-                .any(|tag| identities.contains(tag.as_str()))
-    });
+    let mut predecessors = if let Some(candidate_ids) =
+        crate::strata_memory::read_store(storage, |store| {
+            let trigger_ms = trigger.created_at.timestamp_millis();
+            let lookback_ms = lookback.saturating_mul(86_400_000);
+            let mut seen = HashSet::new();
+            let mut matched = Vec::new();
+            for &tag in &identities {
+                for id in store.live_node_ids_with_tag(tag) {
+                    if id == trigger_id || used.contains(&id) || !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    let Some(rec) = store.node_map().get(&id) else {
+                        continue;
+                    };
+                    if rec.scope != scope {
+                        continue;
+                    }
+                    let age_ms = trigger_ms - rec.created_at_ms;
+                    if age_ms > 0 && age_ms / 86_400_000 <= lookback && lookback_ms >= 0 {
+                        matched.push(id);
+                    }
+                }
+            }
+            matched
+        }) {
+        let mut nodes = Vec::with_capacity(candidate_ids.len());
+        for id in candidate_ids {
+            if let Some(node) = storage.get_node(&id).map_err(|e| e.to_string())? {
+                let age = trigger.created_at.signed_duration_since(node.created_at);
+                if age.num_milliseconds() > 0 && age.num_days() <= lookback {
+                    nodes.push(node);
+                }
+            }
+        }
+        nodes
+    } else {
+        let mut all = storage
+            .get_all_nodes_in_scope(scope, i32::MAX, 0)
+            .map_err(|e| e.to_string())?;
+        all.retain(|node| {
+            let age = trigger.created_at.signed_duration_since(node.created_at);
+            node.id != trigger_id
+                && !used.contains(&node.id)
+                && age.num_milliseconds() > 0
+                && age.num_days() <= lookback
+                && node
+                    .tags
+                    .iter()
+                    .any(|tag| identities.contains(tag.as_str()))
+        });
+        all
+    };
     predecessors.sort_by(|a, b| {
         walked
             .contains(&b.id)
@@ -209,6 +253,10 @@ pub(crate) fn autofire(storage: &Storage, trigger_id: &str, scope: &str) -> Resu
     run(storage, &Args::default(), trigger_id, scope).map(|_| ())
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: Args = serde_json::from_value(args.unwrap_or_else(|| json!({})))
         .map_err(|e| format!("invalid backfill arguments: {e}"))?;

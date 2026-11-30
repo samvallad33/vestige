@@ -8,6 +8,7 @@
 //! previews ride along as reading material only. Every write goes through
 //! the store's PROPOSE -> GATE -> EFFECT path and reports its receipt.
 
+use std::fmt::Write as _;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -130,9 +131,7 @@ fn preview(content: &str) -> String {
 
 fn node_type_of(store: &StrataStore, id: &str) -> String {
     store
-        .get_node(id)
-        .map(|record| record.node_type)
-        .unwrap_or_else(|| "artifact".to_string())
+        .get_node(id).map_or_else(|| "artifact".to_string(), |record| record.node_type)
 }
 
 fn path_json(path: &[PathStep]) -> Vec<Value> {
@@ -249,12 +248,12 @@ fn rank_bridges(
                     retention.insert(id.to_string(), retention_of(id));
                     outcomes.insert(id.to_string(), snapshot.prior_outcomes(id, id));
                 }
-                retention[id]
+                retention.get(id).copied().unwrap_or(0.0)
             };
             let trust = composition_trust(member(first), member(second));
             let novelty =
                 composition_novelty(snapshot.weave_degree(first), snapshot.weave_degree(second));
-            let adjustment = if outcomes[first].is_empty() && outcomes[second].is_empty() {
+            let adjustment = if outcomes.get(first).is_none_or(Vec::is_empty) && outcomes.get(second).is_none_or(Vec::is_empty) {
                 0.0
             } else {
                 outcome_score_adjustment(&snapshot.prior_outcomes(first, second))
@@ -312,8 +311,7 @@ fn bridge_reason(hops: u32) -> String {
 fn content_preview(store: &StrataStore, id: &str) -> String {
     store
         .get_node(id)
-        .map(|record| preview(&record.content))
-        .unwrap_or_default()
+        .map_or_default(|record| preview(&record.content))
 }
 
 /// Bridge candidates as the `MemoryStore` trait returns them (no proof).
@@ -326,7 +324,7 @@ pub(super) fn bridge_trait_candidates(
     let store = memory.lock();
     let snapshot = store.ghost_snapshot(PoolFilter {
         scope: scope.map(str::to_string),
-        tags: tags.map(<[String]>::to_vec).unwrap_or_default(),
+        tags: tags.map_or_default(<[String]>::to_vec),
     });
     let (_, _, scored) = rank_bridges(&store, &snapshot, limit, usize::MAX);
     scored
@@ -349,20 +347,16 @@ pub(super) fn bridge_trait_candidates(
                 prior_outcomes: item.prior_outcomes,
                 first_node_type: first
                     .as_ref()
-                    .map(|r| r.node_type.clone())
-                    .unwrap_or_default(),
+                    .map_or_default(|r| r.node_type.clone()),
                 second_node_type: second
                     .as_ref()
-                    .map(|r| r.node_type.clone())
-                    .unwrap_or_default(),
+                    .map_or_default(|r| r.node_type.clone()),
                 first_preview: first
                     .as_ref()
-                    .map(|r| preview(&r.content))
-                    .unwrap_or_default(),
+                    .map_or_default(|r| preview(&r.content)),
                 second_preview: second
                     .as_ref()
-                    .map(|r| preview(&r.content))
-                    .unwrap_or_default(),
+                    .map_or_default(|r| preview(&r.content)),
                 reason: bridge_reason(item.candidate.hops),
                 composition_question: bridge_question(&store, &item.candidate),
             }
@@ -455,16 +449,21 @@ fn propose_bridge(memory: &StrataMemory, request: &ProposeRequest) -> Value {
         "headSeq": head,
         "neverUses": NEVER_USES,
     });
-    if candidates.is_empty() {
-        admission["emptyBecause"] = json!(if pool_size < 2 {
-            "the pool has fewer than two live memories for this scope and tag filter"
-        } else if with_edges == 0 {
-            "no pool memory has a recorded touched, derived_from or closed_by edge; record typed edges or weave compositions, or ask lens='divergent' for pairs no recorded edge joins"
-        } else if woven > 0 && admitted == 0 {
-            "every pair within 3 typed hops is already woven"
-        } else {
-            "no two pool memories are within 3 recorded typed-edge hops"
-        });
+    if candidates.is_empty()
+        && let Some(obj) = admission.as_object_mut()
+    {
+        obj.insert(
+            "emptyBecause".to_string(),
+            json!(if pool_size < 2 {
+                "the pool has fewer than two live memories for this scope and tag filter"
+            } else if with_edges == 0 {
+                "no pool memory has a recorded touched, derived_from or closed_by edge; record typed edges or weave compositions, or ask lens='divergent' for pairs no recorded edge joins"
+            } else if woven > 0 && admitted == 0 {
+                "every pair within 3 typed hops is already woven"
+            } else {
+                "no two pool memories are within 3 recorded typed-edge hops"
+            }),
+        );
     }
     json!({
         "mode": "propose",
@@ -507,7 +506,7 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
     let first_record = store.get_node(first);
     let second_record = store.get_node(second);
     let scope_of = |record: &Option<strata_store::NodeRecord>| {
-        record.as_ref().map(|r| r.scope.clone()).unwrap_or_default()
+        record.as_ref().map_or_default(|r| r.scope.clone())
     };
     let retention = |id: &str| {
         store
@@ -520,9 +519,7 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
     let reason = match (eval.lane, eval.divergence) {
         (Lane::Measured, Some(divergence)) => format!(
             "No recorded relation joins them; Path_min {} over every recorded edge, typed divergence {divergence:.2}",
-            eval.path_min
-                .map(|hops| hops.to_string())
-                .unwrap_or_else(|| "beyond 6".to_string())
+            eval.path_min.map_or_else(|| "beyond 6".to_string(), |hops| hops.to_string())
         ),
         _ => "No recorded relation joins them and a member has no typed profile: a forced juxtaposition, not a finding".to_string(),
     };
@@ -543,8 +540,10 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
         "typedNeighborCounts": eval.typed_neighbor_counts,
         "sharedTypedNeighbors": eval.shared_typed_neighbors,
     });
-    if eval.path_min.is_some() {
-        proof["path"] = json!(path_json(&eval.path));
+    if eval.path_min.is_some()
+        && let Some(obj) = proof.as_object_mut()
+    {
+        obj.insert("path".to_string(), json!(path_json(&eval.path)));
     }
     json!({
         "firstId": first,
@@ -561,8 +560,8 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
         "secondScope": scope_of(&second_record),
         "firstRetention": retention(first),
         "secondRetention": retention(second),
-        "firstPreview": first_record.as_ref().map(|r| preview(&r.content)).unwrap_or_default(),
-        "secondPreview": second_record.as_ref().map(|r| preview(&r.content)).unwrap_or_default(),
+        "firstPreview": first_record.as_ref().map_or_default(|r| preview(&r.content)),
+        "secondPreview": second_record.as_ref().map_or_default(|r| preview(&r.content)),
         "sharedTags": [],
         "boundaryTags": [],
         "sharedTerms": [],
@@ -610,14 +609,19 @@ fn propose_divergent(memory: &StrataMemory, request: &ProposeRequest) -> Result<
         "headSeq": head,
         "neverUses": NEVER_USES,
     });
-    if candidates.is_empty() {
-        admission["emptyBecause"] = json!(if s.pool_size < 2 {
-            "the pool has fewer than two live memories for this scope and tag filter"
-        } else if s.eligible_pairs == 0 {
-            "every pool pair is already joined by a recorded edge or woven"
-        } else {
-            "this cursor has walked the whole schedule; omit it to start again"
-        });
+    if candidates.is_empty()
+        && let Some(obj) = admission.as_object_mut()
+    {
+        obj.insert(
+            "emptyBecause".to_string(),
+            json!(if s.pool_size < 2 {
+                "the pool has fewer than two live memories for this scope and tag filter"
+            } else if s.eligible_pairs == 0 {
+                "every pool pair is already joined by a recorded edge or woven"
+            } else {
+                "this cursor has walked the whole schedule; omit it to start again"
+            }),
+        );
     }
     Ok(json!({
         "mode": "propose",
@@ -679,12 +683,12 @@ pub fn propose_with(memory: &StrataMemory, request: &ProposeRequest) -> Result<V
 /// store that is not a Strata log, yields nothing. Errors yield nothing: the
 /// hook must not fail.
 pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
+    type ReflexLineCacheMap = HashMap<(PathBuf, String), (u64, Option<String>)>;
+    static REFLEX_LINE_CACHE: OnceLock<Mutex<ReflexLineCacheMap>> = OnceLock::new();
     live_memory(storage)?;
     if !matches!(event, "UserPromptSubmit" | "SessionStart" | "Stop" | "SubagentStop") {
         return None;
     }
-    type ReflexLineCacheMap = HashMap<(PathBuf, String), (u64, Option<String>)>;
-    static REFLEX_LINE_CACHE: OnceLock<Mutex<ReflexLineCacheMap>> = OnceLock::new();
     let dir = storage.data_dir().to_path_buf();
     let head = crate::strata_memory::head_seq(storage);
     if let Some(h) = head {
@@ -724,7 +728,7 @@ fn propose_reflex_line(storage: &Storage) -> Option<String> {
     if page
         .get("candidates")
         .and_then(Value::as_array)
-        .is_none_or(|rows| rows.is_empty())
+        .is_none_or(std::vec::Vec::is_empty)
     {
         request.lens = Lens::Divergent;
         let page = propose(storage, &request).ok()?;
@@ -794,7 +798,7 @@ fn card_field(name: &str, value: &str) -> Result<String, String> {
     if chars == 0 || chars > CARD_MAX_CHARS {
         return Err(format!("{name} must be 1 to {CARD_MAX_CHARS} characters"));
     }
-    if value.chars().any(|c| c.is_control()) {
+    if value.chars().any(char::is_control) {
         return Err(format!("{name} must not contain control characters"));
     }
     Ok(value.to_string())
@@ -828,10 +832,11 @@ fn commitment_hash(
         Some(steps) => {
             body.push_str("witness:path\n");
             for step in steps {
-                body.push_str(&format!(
-                    "{}\t{}\t{}\t{}\n",
-                    step.from, step.kind, step.to, step.reversed as u8
-                ));
+                let _ = writeln!(
+                    body,
+                    "{}\t{}\t{}\t{}",
+                    step.from, step.kind, step.to, u8::from(step.reversed)
+                );
             }
         }
     }
@@ -840,10 +845,12 @@ fn commitment_hash(
 
 fn hex_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn path_json_steps(path: &[strata_store::PathStep]) -> Value {
@@ -922,9 +929,7 @@ pub fn open(
     let hash = commitment_hash(a, b, &card, path.as_deref());
     let commit_tag = format!("commit:{hash}");
     let scope = store
-        .get_node(a)
-        .map(|record| record.scope)
-        .unwrap_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string());
+        .get_node(a).map_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string(), |record| record.scope);
     if let Some(existing) = store
         .get_all_nodes_in_scope(&scope)
         .into_iter()
@@ -942,7 +947,7 @@ pub fn open(
             "firstId": a,
             "secondId": b,
             "witness": if path.is_some() { "admitting_path" } else { "no_admitting_path" },
-            "hops": path.as_ref().map(|steps| steps.len()),
+            "hops": path.as_ref().map(std::vec::Vec::len),
             "path": path.as_ref().map(|steps| path_json_steps(steps)).unwrap_or(json!([])),
             "pairStillProposed": true,
             "note": "This card was already sealed at this log. The pair stays never-composed until weave closes it.",
@@ -991,7 +996,7 @@ pub fn open(
         "firstId": a,
         "secondId": b,
         "witness": if path.is_some() { "admitting_path" } else { "no_admitting_path" },
-        "hops": path.as_ref().map(|steps| steps.len()),
+        "hops": path.as_ref().map(std::vec::Vec::len),
         "path": path.as_ref().map(|steps| path_json_steps(steps)).unwrap_or(json!([])),
         "receipts": [{
             "write": "hypothesis",
@@ -1205,18 +1210,18 @@ fn composition_content(
         content.push_str("\nEvidence:");
         for e in evidence {
             let when = chrono::DateTime::from_timestamp_millis(e.retrieved_at_ms)
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-                .unwrap_or_default();
-            content.push_str(&format!(
+                .map_or_default(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let _ = write!(
+                content,
                 "\n- {} sha256:{} retrieved {when}",
                 e.url, e.sha256
-            ));
+            );
             if let (Some(span), Some(start), Some(end)) = (&e.span_sha256, e.span_start, e.span_end)
             {
-                content.push_str(&format!(" span:{span} [{start},{end})"));
+                let _ = write!(content, " span:{span} [{start},{end})");
             }
             if let Some(note) = &e.note {
-                content.push_str(&format!(" ({note})"));
+                let _ = write!(content, " ({note})");
             }
         }
     }
@@ -1291,9 +1296,7 @@ pub fn weave_with(
         }
     }
     let scope = store
-        .get_node(a)
-        .map(|record| record.scope)
-        .unwrap_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string());
+        .get_node(a).map_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string(), |record| record.scope);
     let hypothesis_id = hypothesis_id.map(str::trim).filter(|id| !id.is_empty());
     if let Some(id) = hypothesis_id {
         let record = store
@@ -1654,7 +1657,7 @@ pub fn bounty(storage: &Storage, request: &ProposeRequest) -> Result<Value, Stri
             ..request.clone()
         },
     );
-    let never_lanes = never["candidates"].as_array().cloned().unwrap_or_default();
+    let never_lanes = never.get("candidates").and_then(Value::as_array).cloned().unwrap_or_default();
     let top: Vec<Value> = never_lanes.iter().take(3).cloned().collect();
     let (already, closed, duplicate, needs_poc) = lanes;
     Ok(json!({
@@ -1665,7 +1668,7 @@ pub fn bounty(storage: &Storage, request: &ProposeRequest) -> Result<Value, Stri
         "duplicateRiskLanes": duplicate,
         "needsPocLanes": needs_poc,
         "topWeirdCombinations": top,
-        "admission": never["admission"],
+        "admission": never.get("admission").cloned().unwrap_or(Value::Null),
         "headSeq": head,
         "guardrails": [
             "never-composed lane is not a finding",
@@ -1721,88 +1724,95 @@ pub fn explore(
             } else {
                 None
             };
-            match path {
-                Some(path) => {
-                    // `steps` lists every memory on the chain, origin first,
-                    // as the legacy chain contract does. The origin arrives
-                    // by no edge; each later step names the recorded edge it
-                    // arrived by. `path` carries the edges themselves.
-                    // connection_strength is the recorded edge's own strength
-                    // and confidence their geometric mean (the legacy
-                    // formula), read as written: no score is derived.
-                    let strengths: Vec<f64> = path
+            if let Some(path) = path {
+                // `steps` lists every memory on the chain, origin first,
+                // as the legacy chain contract does. The origin arrives
+                // by no edge; each later step names the recorded edge it
+                // arrived by. `path` carries the edges themselves.
+                // connection_strength is the recorded edge's own strength
+                // and confidence their geometric mean (the legacy
+                // formula), read as written: no score is derived.
+                let strengths: Vec<f64> = path
+                    .iter()
+                    .map(|step| {
+                        let milli = snapshot
+                            .recorded_strengths(&step.from)
+                            .get(&(step.to.clone(), step.kind.clone()))
+                            .copied()
+                            .unwrap_or(1000);
+                        let hi = i32::try_from(milli >> 32).unwrap_or(0);
+                        let lo = u32::try_from(milli & 0xFFFF_FFFF).unwrap_or(0);
+                        (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1000.0
+                    })
+                    .collect();
+                let confidence = if strengths.is_empty() {
+                    1.0
+                } else {
+                    let count = u32::try_from(strengths.len()).unwrap_or(u32::MAX);
+                    strengths
                         .iter()
-                        .map(|step| {
-                            let milli = snapshot
-                                .recorded_strengths(&step.from)
-                                .get(&(step.to.clone(), step.kind.clone()))
-                                .copied()
-                                .unwrap_or(1000);
-                            milli as f64 / 1000.0
-                        })
-                        .collect();
-                    let confidence = if strengths.is_empty() {
-                        1.0
-                    } else {
-                        strengths
-                            .iter()
-                            .product::<f64>()
-                            .powf(1.0 / strengths.len() as f64)
-                    };
-                    let mut origin = describe(from);
-                    origin["connection_type"] = json!("origin");
-                    origin["reversed"] = json!(false);
-                    origin["connection_strength"] = json!(1.0);
-                    origin["reasoning"] = json!("origin of the chain");
-                    let steps: Vec<Value> = std::iter::once(origin)
-                        .chain(path.iter().zip(&strengths).map(|(step, strength)| {
-                            let mut item = describe(&step.to);
-                            item["connection_type"] = json!(step.kind);
-                            item["reversed"] = json!(step.reversed);
-                            item["connection_strength"] = json!(strength);
-                            item["reasoning"] = json!(if step.reversed {
-                                format!("recorded {} edge, walked from its target", step.kind)
-                            } else {
-                                format!("recorded {} edge", step.kind)
-                            });
-                            item
-                        }))
-                        .collect();
-                    Ok(json!({
-                        "action": "chain",
-                        "from": from,
-                        "to": to,
-                        "steps": steps,
-                        "path": path_json(&path),
-                        "total_hops": path.len(),
-                        "confidence": confidence,
-                        "basis": basis,
-                        "headSeq": snapshot.head_seq(),
-                    }))
+                        .product::<f64>()
+                        .powf(1.0 / f64::from(count))
+                };
+                let mut origin = describe(from);
+                if let Some(obj) = origin.as_object_mut() {
+                    obj.insert("connection_type".to_string(), json!("origin"));
+                    obj.insert("reversed".to_string(), json!(false));
+                    obj.insert("connection_strength".to_string(), json!(1.0));
+                    obj.insert("reasoning".to_string(), json!("origin of the chain"));
                 }
-                None => {
-                    // `message` is the stable no-chain contract; `reason`
-                    // says which way the walk ended.
-                    let reason = if !live(from) {
-                        format!("'from' {from} is not a live memory")
-                    } else if !live(to) {
-                        format!("'to' {to} is not a live memory")
-                    } else {
-                        format!(
-                            "no recorded typed path within {EXPLORE_MAX_HOPS} hops between these memories"
-                        )
-                    };
-                    Ok(json!({
-                        "action": "chain",
-                        "from": from,
-                        "to": to,
-                        "steps": [],
-                        "message": "No chain found between these memories",
-                        "reason": reason,
-                        "basis": basis,
-                        "headSeq": snapshot.head_seq(),
+                let steps: Vec<Value> = std::iter::once(origin)
+                    .chain(path.iter().zip(&strengths).map(|(step, strength)| {
+                        let mut item = describe(&step.to);
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("connection_type".to_string(), json!(step.kind));
+                            obj.insert("reversed".to_string(), json!(step.reversed));
+                            obj.insert("connection_strength".to_string(), json!(strength));
+                            obj.insert(
+                                "reasoning".to_string(),
+                                json!(if step.reversed {
+                                    format!("recorded {} edge, walked from its target", step.kind)
+                                } else {
+                                    format!("recorded {} edge", step.kind)
+                                }),
+                            );
+                        }
+                        item
                     }))
-                }
+                    .collect();
+                Ok(json!({
+                    "action": "chain",
+                    "from": from,
+                    "to": to,
+                    "steps": steps,
+                    "path": path_json(&path),
+                    "total_hops": path.len(),
+                    "confidence": confidence,
+                    "basis": basis,
+                    "headSeq": snapshot.head_seq(),
+                }))
+            } else {
+                // `message` is the stable no-chain contract; `reason`
+                // says which way the walk ended.
+                let reason = if !live(from) {
+                    format!("'from' {from} is not a live memory")
+                } else if !live(to) {
+                    format!("'to' {to} is not a live memory")
+                } else {
+                    format!(
+                        "no recorded typed path within {EXPLORE_MAX_HOPS} hops between these memories"
+                    )
+                };
+                Ok(json!({
+                    "action": "chain",
+                    "from": from,
+                    "to": to,
+                    "steps": [],
+                    "message": "No chain found between these memories",
+                    "reason": reason,
+                    "basis": basis,
+                    "headSeq": snapshot.head_seq(),
+                }))
             }
         }
         "associations" => {
@@ -1826,10 +1836,22 @@ pub fn explore(
                         .get(&(neighbor.clone(), kind.clone()))
                         .copied()
                         .unwrap_or(1000);
-                    item["strength"] = json!(milli as f64 / 1000.0);
-                    item["link_type"] = json!(kind);
-                    item["direction"] = json!(if *forward { "outgoing" } else { "incoming" });
-                    item["source"] = json!("recorded_edge");
+                    let hi = i32::try_from(milli >> 32).unwrap_or(0);
+                    let lo = u32::try_from(milli & 0xFFFF_FFFF).unwrap_or(0);
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert(
+                            "strength".to_string(),
+                            json!((f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1000.0),
+                        );
+                    }
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("link_type".to_string(), json!(kind));
+                        obj.insert(
+                            "direction".to_string(),
+                            json!(if *forward { "outgoing" } else { "incoming" }),
+                        );
+                        obj.insert("source".to_string(), json!("recorded_edge"));
+                    }
                     item
                 })
                 .collect();
@@ -1860,7 +1882,9 @@ pub fn explore(
                 .take(limit)
                 .map(|(id, hops)| {
                     let mut item = describe(id);
-                    item["hopsFromSource"] = json!(hops);
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("hopsFromSource".to_string(), json!(hops));
+                    }
                     item
                 })
                 .collect();
@@ -1984,7 +2008,7 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
         {
             present
                 .entry(key.system.clone())
-                .or_insert(record.id.clone());
+                .or_insert_with(|| record.id.clone());
         }
     }
     let mut out = Vec::with_capacity(seeds.len());
@@ -2014,7 +2038,7 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
             strata_store::IngestInput {
                 content: seed.content.clone(),
                 source: Some(strata_store::SourceKey {
-                    system: source.clone(),
+                    system: source,
                     project: String::new(),
                     id: String::new(),
                 }),

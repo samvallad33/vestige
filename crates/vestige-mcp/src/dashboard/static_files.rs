@@ -13,6 +13,9 @@ use rust_embed::RustEmbed;
 /// files are streamed directly from disk for instant UI iteration.
 #[derive(RustEmbed)]
 #[folder = "../../apps/dashboard/build"]
+#[exclude = "*.br"]
+#[exclude = "*.gz"]
+#[exclude = "*.map"]
 struct DashboardAssets;
 
 fn format_etag(hash: &[u8; 32]) -> String {

@@ -19,6 +19,10 @@ const FADED_PCT: f64 = 50.0;
 
 /// A fix reflex recorded for a failure signature.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "persisted Fix record serializes field name 'fix'"
+)]
 pub(super) struct Fix {
     pub failure: String,
     pub fix: String,
@@ -76,7 +80,7 @@ fn segment(command: &str) -> Vec<String> {
             .map(str::to_string)
             .collect();
         match words.first().map(String::as_str) {
-            None | Some("cd" | "pushd" | "export" | "set" | "source" | ".") => continue,
+            None | Some("cd" | "pushd" | "export" | "set" | "source" | ".") => {}
             Some(_) => return words,
         }
     }
@@ -163,15 +167,15 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
     let words = words_of(tool, command);
     if is_shell(tool) {
         let seg = segment(command);
-        let prog = seg.first().map(|w| program(w)).unwrap_or_default();
+        let prog = seg.first().map_or_default(|w| program(w));
         let missing = lower.contains("no such file") || lower.contains("not found");
         let probe = match prog.as_str() {
             "ls" | "test" | "[" | "stat" | "which" | "type" | "command" | "file" | "readlink"
             | "realpath" => missing || exit == Some(1),
-            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "pgrep" | "pidof" => exit == Some(1),
-            "diff" | "cmp" => exit == Some(1),
+            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "pgrep" | "pidof" | "diff"
+            | "cmp" => exit == Some(1),
             "git" => {
-                let sub = seg.get(1).map(String::as_str).unwrap_or("");
+                let sub = seg.get(1).map_or("", String::as_str);
                 exit == Some(1)
                     && (sub == "grep"
                         || (sub == "diff"
@@ -186,9 +190,7 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
         return None;
     }
     if line.is_empty() {
-        line = exit
-            .map(|e| format!("exit {e}"))
-            .unwrap_or_else(|| "failed".into());
+        line = exit.map_or_else(|| "failed".into(), |e| format!("exit {e}"));
     }
     let sig = sha256_hex(&format!("{tool}\n{words}\n{}", mask(&line)))[..16].to_string();
     Some(Failure {
@@ -294,9 +296,7 @@ fn head_in(gitdir: &Path) -> Option<String> {
         Some(r) => {
             let r = r.trim();
             let common = std::fs::read_to_string(gitdir.join("commondir"))
-                .ok()
-                .map(|c| gitdir.join(c.trim()))
-                .unwrap_or_else(|| gitdir.to_path_buf());
+                .ok().map_or_else(|| gitdir.to_path_buf(), |c| gitdir.join(c.trim()));
             std::fs::read_to_string(gitdir.join(r))
                 .or_else(|_| std::fs::read_to_string(common.join(r)))
                 .map(|s| s.trim().to_string())
@@ -339,6 +339,8 @@ fn failure_item(
     last_write: Option<&str>,
     reopen_of: Option<&str>,
 ) -> Value {
+    use std::fmt::Write as _;
+
     let mut content = format!(
         "TOOL FAILURE, recorded by Reflex. When: {} UTC. Session {}{}. Tool: {}. Ran: {}. \
          Error: {}. Exit code: {}. Working directory: {}. Git HEAD: {}. Call {}. Signature fail-{}: \
@@ -366,16 +368,18 @@ fn failure_item(
     );
     let mut links = Vec::new();
     if let Some(w) = last_write {
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             " Derived from {w}, the last memory this session wrote."
-        ));
+        );
         links.push(json!({"kind": "derived_from", "to": w}));
     }
     if let Some(fix) = reopen_of {
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             " Reopened the fix {fix} on the same exact handle fail-{} after a later failure.",
             f.sig
-        ));
+        );
         links.push(json!({"kind": "reopened", "to": fix}));
     }
     json!({
@@ -588,7 +592,7 @@ pub(super) async fn on_event(
 pub(super) fn faded_lessons(walk: &Value) -> Vec<(String, f64, String)> {
     walk.get("forgotten_lessons")
         .and_then(Value::as_array)
-        .map(|rows| {
+        .map_or_default(|rows| {
             rows.iter()
                 .filter_map(|r| {
                     let id = r.get("lesson_id").and_then(Value::as_str)?.to_string();
@@ -604,7 +608,6 @@ pub(super) fn faded_lessons(walk: &Value) -> Vec<(String, f64, String)> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Walk back from a new failure off the hook's path. A faded lesson becomes
@@ -635,13 +638,12 @@ fn spawn_lessons(
         let causes: Vec<String> = walk
             .get("causes")
             .and_then(Value::as_array)
-            .map(|c| {
+            .map_or_default(|c| {
                 c.iter()
                     .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_string))
                     .take(5)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let lessons = super::super::forgotten_lesson::execute(
             &storage,
             Some(json!({"failure_id": failure, "scan_limit": 20})),
@@ -946,7 +948,7 @@ pub mod save_gate {
         ) {
             let kind = kind.into();
             let git_head_sha = git_head_sha.into();
-            self.git_head_sha = git_head_sha.clone();
+            self.git_head_sha.clone_from(&git_head_sha);
             self.last_frame_digest = frame_digest;
 
             if kind != "git_commit" {
@@ -967,7 +969,10 @@ pub mod save_gate {
             });
         }
 
-        #[allow(clippy::too_many_arguments)]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "records full command outcome provenance frame fields"
+        )]
         pub fn record_command_outcome(
             &mut self,
             command: impl Into<String>,
@@ -980,7 +985,7 @@ pub mod save_gate {
         ) {
             let command = command.into();
             let git_head_sha = git_head_sha.into();
-            self.git_head_sha = git_head_sha.clone();
+            self.git_head_sha.clone_from(&git_head_sha);
             self.last_frame_digest = frame_digest;
 
             if exit_code != 0 {

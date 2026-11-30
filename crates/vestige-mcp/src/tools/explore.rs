@@ -35,6 +35,10 @@ pub fn schema() -> serde_json::Value {
     })
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -50,7 +54,13 @@ pub async fn execute(
         .and_then(|v| v.as_str())
         .ok_or("Missing 'from'")?;
     let to = args.get("to").and_then(|v| v.as_str());
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+    let limit = usize::try_from(
+        args.get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 100),
+    )
+    .unwrap_or(10);
 
     crate::strata_memory::ghostlink::explore(
         storage.as_ref(),

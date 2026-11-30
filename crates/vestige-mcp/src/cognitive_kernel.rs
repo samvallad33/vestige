@@ -194,10 +194,9 @@ fn store_root_secret(storage: &Storage) -> [u8; 32] {
 /// sink conductance immediately.
 pub fn labile_memory_ids(storage: &Storage) -> HashSet<String> {
     let dir = storage.data_dir().to_path_buf();
-    let reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.get(&dir)
-        .map(|k| k.labile_anchors.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|k| k.labile_anchors.keys().cloned().collect())
 }
 
 /// Extract canonical `(subject, slot_key, value)` + `ChiralRoleBinding` from a memory text
@@ -227,15 +226,16 @@ pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, Ch
                 && !rhs_clean.is_empty()
                 && rhs_clean.len() <= 120
             {
-                let (subj, attr) = match lhs_clean.split_once('.') {
-                    Some((s, a)) => (s.to_string(), a.to_string()),
-                    None => {
-                        let parts: Vec<&str> = lhs_clean.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            (parts[0].to_string(), parts[1..].join("_"))
-                        } else {
-                            ("config".to_string(), lhs_clean.clone())
-                        }
+                let (subj, attr) = if let Some((s, a)) = lhs_clean.split_once('.') {
+                    (s.to_string(), a.to_string())
+                } else {
+                    let parts: Vec<&str> = lhs_clean.split_whitespace().collect();
+                    if let [first, rest @ ..] = parts.as_slice()
+                        && !rest.is_empty()
+                    {
+                        ((*first).to_string(), rest.join("_"))
+                    } else {
+                        ("config".to_string(), lhs_clean.clone())
                     }
                 };
                 let key = format!("{subj}:{attr}");
@@ -268,12 +268,14 @@ pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, Ch
                         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
                         .filter(|w| w.len() >= 2)
                         .collect();
-                    if !words.is_empty() && !new_val.is_empty() {
-                        let subj = words[0].to_ascii_lowercase();
-                        let attr = if words.len() >= 2 {
-                            words[1..].join("_").to_ascii_lowercase()
-                        } else {
+                    if let [first, rest @ ..] = words.as_slice()
+                        && !new_val.is_empty()
+                    {
+                        let subj = first.to_ascii_lowercase();
+                        let attr = if rest.is_empty() {
                             "value".to_string()
+                        } else {
+                            rest.join("_").to_ascii_lowercase()
                         };
                         let key = format!("{subj}:{attr}");
                         if seen.insert(key) {
@@ -324,7 +326,7 @@ pub fn compile_ingest_write(storage: &Storage, req: &IntakeWriteRequest<'_>) -> 
         files,
     } = *req;
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     k.seq += 1;
 
@@ -493,7 +495,7 @@ pub fn compile_ingest_write(storage: &Storage, req: &IntakeWriteRequest<'_>) -> 
 /// and emit a crisp Reflex ledger line once.
 pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<StaleAnchorAlert> {
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     k.seq += 1;
     let seq_now = k.seq;
@@ -585,7 +587,7 @@ pub fn issue_subagent_passport(
     );
     let mut passport = SubagentPassport::issue(
         &secret,
-        passport_id.clone(),
+        passport_id,
         parent_session,
         child_agent,
         injected_handles,
@@ -629,14 +631,14 @@ pub fn issue_subagent_passport(
         passport = passport.attenuate(Caveat::ReadOnly);
     }
     if let Some(ttl_secs) = tool_input.get("ttl_secs").and_then(Value::as_u64) {
-        let exp = (Utc::now().timestamp_millis().max(0) as u64)
+        let exp = Utc::now().timestamp_millis().max(0).cast_unsigned()
             .saturating_add(ttl_secs.saturating_mul(1000));
         passport = passport.attenuate(Caveat::ExpiresAtMs(exp));
     }
 
     let branch_name = format!("branch:{child_agent}");
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     k.passports.insert(child_agent.to_string(), passport.clone());
     k.subagent_produced.entry(child_agent.to_string()).or_default();
@@ -659,7 +661,7 @@ pub fn verify_subagent_tool(
         return Ok(());
     }
     let dir = storage.data_dir().to_path_buf();
-    let reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(passport) = reg.get(&dir).and_then(|k| k.passports.get(child_agent)) else {
         return Ok(());
     };
@@ -668,7 +670,7 @@ pub fn verify_subagent_tool(
         tool_name: tool_name.to_string(),
         target_path: target_path.map(|s| s.replace('\\', "/")),
         p2p_namespace: namespace.map(str::to_string),
-        now_ms: Utc::now().timestamp_millis().max(0) as u64,
+        now_ms: Utc::now().timestamp_millis().max(0).cast_unsigned(),
         is_mutation,
     };
     passport.verify(&secret, &ctx).map_err(|code| {
@@ -685,7 +687,7 @@ pub fn stage_subagent_write(storage: &Storage, child_agent: &str, mem_id: &str) 
         return;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     let branch_name = format!("branch:{child_agent}");
     k.branch_dag.append(&branch_name, mem_id.to_string());
@@ -703,7 +705,7 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
         return None;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     let passport = k.passports.remove(child_agent)?;
     let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
@@ -742,9 +744,28 @@ pub fn simulate_edit_blast_radius(
     target_file: &str,
     cwd: Option<&Path>,
 ) -> BlastRadiusReport {
+    use std::borrow::Cow;
+    const GENERIC_LEAVES: &[&str] = &[
+        "lib.rs",
+        "mod.rs",
+        "main.rs",
+        "index.ts",
+        "index.js",
+        "index.cjs",
+        "package.json",
+        "cargo.toml",
+        "readme.md",
+    ];
     let norm = target_file.replace('\\', "/");
     let leaf = norm.rsplit('/').next().unwrap_or(&norm);
-    let nodes = storage.get_all_nodes(i32::MAX, 0).unwrap_or_default();
+    let leaf_lower = leaf.to_ascii_lowercase();
+    let specific_leaf = !leaf.is_empty()
+        && leaf.len() >= 5
+        && !GENERIC_LEAVES.contains(&leaf_lower.as_str());
+    let file_tag = format!("file:{norm}");
+    let suffix_norm = format!("/{norm}");
+    let suffix_leaf = format!("/{leaf}");
+
     let retired = storage.superseded_node_ids().unwrap_or_default();
     let labile = labile_memory_ids(storage);
 
@@ -755,49 +776,54 @@ pub fn simulate_edit_blast_radius(
     // Ochiai co-failure counts: (failed_with_file, passed_with_file, failed_without_file)
     let (mut ef, mut ep, mut nf) = (0usize, 0usize, 0usize);
 
-    for node in &nodes {
-        if retired.contains(&node.id) {
-            continue;
+    let mut eval_node = |id: &String, tags: &[String], node_type: &str, content: &str| {
+        if retired.contains(id) {
+            return;
         }
-        const GENERIC_LEAVES: &[&str] = &[
-            "lib.rs",
-            "mod.rs",
-            "main.rs",
-            "index.ts",
-            "index.js",
-            "index.cjs",
-            "package.json",
-            "cargo.toml",
-            "readme.md",
-        ];
-        let leaf_lower = leaf.to_ascii_lowercase();
-        let specific_leaf = !leaf.is_empty()
-            && leaf.len() >= 5
-            && !GENERIC_LEAVES.contains(&leaf_lower.as_str());
-        let touches_file = node.tags.iter().any(|t| {
-            let t_norm = t.replace('\\', "/");
-            t_norm == format!("file:{norm}")
-                || t_norm.ends_with(&format!("/{norm}"))
-                || (specific_leaf && t_norm.ends_with(&format!("/{leaf}")))
-        }) || (specific_leaf && node.content.contains(leaf));
+        let touches_file = tags.iter().any(|t| {
+            let t_norm: Cow<'_, str> = if t.contains('\\') {
+                Cow::Owned(t.replace('\\', "/"))
+            } else {
+                Cow::Borrowed(t.as_str())
+            };
+            t_norm == file_tag
+                || t_norm.ends_with(&suffix_norm)
+                || (specific_leaf && t_norm.ends_with(&suffix_leaf))
+        }) || (specific_leaf && content.contains(leaf));
 
-        let is_failure = node.tags.iter().any(|t| {
+        let is_failure = tags.iter().any(|t| {
             t == "operator-stop" || t == "failure" || t == "bug" || t == "regression"
-        }) || node.node_type == "event";
+        }) || node_type == "event";
 
         if touches_file {
             if is_failure {
                 ef += 1;
-                historical_failures.push(node.id.clone());
+                historical_failures.push(id.clone());
             } else {
                 ep += 1;
-                anchored_memories.push(node.id.clone());
+                anchored_memories.push(id.clone());
             }
-            if labile.contains(&node.id) {
-                labile_drifted_memories.push(node.id.clone());
+            if labile.contains(id) {
+                labile_drifted_memories.push(id.clone());
             }
         } else if is_failure {
             nf += 1;
+        }
+    };
+
+    if crate::strata_memory::read_store(storage, |store| {
+        for rec in store.node_map().values() {
+            if !rec.is_live() || rec.superseded_by.is_some() {
+                continue;
+            }
+            eval_node(&rec.id, &rec.tags, &rec.node_type, &rec.content);
+        }
+    })
+    .is_none()
+    {
+        let nodes = storage.get_all_nodes(i32::MAX, 0).unwrap_or_default();
+        for node in &nodes {
+            eval_node(&node.id, &node.tags, &node.node_type, &node.content);
         }
     }
 
@@ -862,10 +888,10 @@ pub fn simulate_edit_blast_radius(
 /// 2. False abstention rejection when grounded memories are already held (`verify_post_generation`)
 /// 3. Forged verification / unwitnessed test-pass claims after code edits (`verify_completion_claim`)
 /// 4. Contradiction against pinned `forbid` laws (`check_claim_against_memories`)
-pub fn audit_stop_output(
+pub fn audit_stop_output<S: std::hash::BuildHasher>(
     storage: &Storage,
     draft_answer: &str,
-    held_ids: &HashSet<String>,
+    held_ids: &HashSet<String, S>,
     edited_files: &[String],
     passed_gates: &[String],
     last_prompt: &str,
@@ -967,7 +993,7 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
         return;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     for (id, summary) in due_items {
         if k.announced_due.insert(id.clone()) {
@@ -979,7 +1005,7 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
 /// Drain pending due intentions on the very next `UserPromptSubmit` or `PreToolUse` hook firing.
 pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(k) = reg.get_mut(&dir) else {
         return Vec::new();
     };
@@ -1139,7 +1165,7 @@ pub fn induce_standing_laws(
 /// Inspect live kernel telemetry (for health/status/tests).
 pub fn kernel_telemetry(storage: &Storage) -> Value {
     let dir = storage.data_dir().to_path_buf();
-    let reg = kernel_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(k) = reg.get(&dir) else {
         return json!({
             "active": true,
@@ -1224,12 +1250,9 @@ pub mod autopilot {
         storage: Arc<Storage>,
         event_tx: broadcast::Sender<VestigeEvent>,
     ) {
-        match std::env::var("VESTIGE_AUTOPILOT_ENABLED").as_deref() {
-            Ok("0") | Ok("false") | Ok("no") | Ok("off") => {
-                info!("Autopilot disabled via VESTIGE_AUTOPILOT_ENABLED — cognitive modules remain passive");
-                return;
-            }
-            _ => {}
+        if let Ok("0" | "false" | "no" | "off") = std::env::var("VESTIGE_AUTOPILOT_ENABLED").as_deref() {
+            info!("Autopilot disabled via VESTIGE_AUTOPILOT_ENABLED — cognitive modules remain passive");
+            return;
         }
 
         {
@@ -1271,9 +1294,9 @@ pub mod autopilot {
         }
 
         {
-            let cognitive = cognitive.clone();
-            let storage = storage.clone();
-            let event_tx = event_tx.clone();
+            let cognitive = cognitive;
+            let storage = storage;
+            let event_tx = event_tx;
             tokio::spawn(async move {
                 loop {
                     let cog = cognitive.clone();
@@ -1394,7 +1417,7 @@ pub mod autopilot {
                 }
                 let mut session = AttentionSession::new("autopilot-search");
                 session.query_count = 1;
-                session.unique_memories_accessed = top.len() as u32;
+                session.unique_memories_accessed = u32::try_from(top.len()).unwrap_or(u32::MAX);
                 session.duration_minutes = 1.0;
                 if !query.is_empty() {
                     session.query_topics.push(query.clone());
@@ -1459,8 +1482,7 @@ pub mod autopilot {
                 let now = Instant::now();
                 let cooldown_elapsed = sweep_state
                     .last_fired
-                    .map(|t| now.duration_since(t).as_secs() >= DUPLICATES_SWEEP_COOLDOWN_SECS)
-                    .unwrap_or(true);
+                    .is_none_or(|t| now.duration_since(t).as_secs() >= DUPLICATES_SWEEP_COOLDOWN_SECS);
                 if !cooldown_elapsed {
                     return;
                 }

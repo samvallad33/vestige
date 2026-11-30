@@ -106,8 +106,7 @@ impl ExactHandleIndex {
                 }
                 Ok(matching_commits
                     .first()
-                    .map(|(_, ids)| ids.iter().cloned().collect())
-                    .unwrap_or_default())
+                    .map_or_else(Vec::new, |(_, ids)| ids.iter().cloned().collect()))
             }
             other => {
                 let (ns, key) = match other {
@@ -120,8 +119,7 @@ impl ExactHandleIndex {
                 Ok(self
                     .entries
                     .get(&(ns, key))
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default())
+                    .map_or_else(Vec::new, |s| s.iter().cloned().collect()))
             }
         }
     }
@@ -177,14 +175,14 @@ pub enum TimeTravelCutoff {
 
 pub fn recall_as_of<'a>(frames: &'a [WriterFrame], cutoff: &TimeTravelCutoff) -> Vec<&'a WriterFrame> {
     let slice: &[WriterFrame] = match cutoff {
-        TimeTravelCutoff::LogSeq(seq) => &frames[..(*seq).min(frames.len())],
+        TimeTravelCutoff::LogSeq(seq) => frames.get(..(*seq).min(frames.len())).unwrap_or(&[]),
         TimeTravelCutoff::ValidTimeMs(_) => frames,
         TimeTravelCutoff::CommitSha(sha) => {
             if let Some(pos) = frames
                 .iter()
                 .rposition(|f| f.commit_sha.as_deref() == Some(sha.as_str()))
             {
-                &frames[..=pos]
+                frames.get(..=pos).unwrap_or(&[])
             } else {
                 &[]
             }
@@ -244,11 +242,10 @@ impl CompensatingTxLog {
     /// Roll back to `step` by appending compensating records in reverse order (#411).
     pub fn rollback_to(&mut self, step: u32) -> usize {
         let mut compensated = 0usize;
-        while let Some((s, _, _)) = self.snapshots.last() {
-            if *s <= step {
+        while self.snapshots.last().is_some_and(|(s, _, _)| *s > step) {
+            let Some((s, k, prev)) = self.snapshots.pop() else {
                 break;
-            }
-            let (s, k, prev) = self.snapshots.pop().unwrap();
+            };
             match &prev {
                 Some(old) => {
                     self.state.insert(k.clone(), old.clone());
@@ -397,8 +394,11 @@ pub fn evaluate_ghostlink_exposures(
     let mut minted = Vec::new();
     for (edge, (trials, surf_wins, decoy_wins)) in stats {
         if trials >= min_trials {
-            let surf_rate = (surf_wins as i64 * 1000) / (trials as i64);
-            let decoy_rate = (decoy_wins as i64 * 1000) / (trials as i64);
+            let trials_i = i64::try_from(trials).unwrap_or(i64::MAX);
+            let surf_i = i64::try_from(surf_wins).unwrap_or(i64::MAX);
+            let decoy_i = i64::try_from(decoy_wins).unwrap_or(i64::MAX);
+            let surf_rate = (surf_i.saturating_mul(1000)) / trials_i;
+            let decoy_rate = (decoy_i.saturating_mul(1000)) / trials_i;
             if surf_rate - decoy_rate >= min_lift_milli {
                 minted.push(edge);
             }
@@ -418,6 +418,7 @@ pub struct CausalPackBundle {
 }
 
 impl CausalPackBundle {
+    #[allow(clippy::expect_used, reason = "WriterFrame derives Serialize over primitive strings/Vec; JSON serialization is infallible")]
     pub fn pack(
         signing_key: &[u8; 32],
         pack_name: impl Into<String>,
@@ -442,9 +443,8 @@ impl CausalPackBundle {
     }
 
     pub fn verify(&self, signing_key: &[u8; 32]) -> bool {
-        let serialized = match serde_json::to_vec(&self.frames) {
-            Ok(b) => b,
-            Err(_) => return false,
+        let Ok(serialized) = serde_json::to_vec(&self.frames) else {
+            return false;
         };
         if blake3::hash(&serialized).to_hex().as_str() != self.bundle_blake3 {
             return false;

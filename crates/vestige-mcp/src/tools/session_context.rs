@@ -35,7 +35,7 @@ pub fn schema() -> Value {
                 "description": "Serialized response budget in estimated tokens (UTF-8 bytes / 4, rounded up; not a model tokenizer). Includes metadata. Default: 1000.",
                 "default": 1000,
                 "minimum": 100,
-                "maximum": 100000
+                "maximum": 100_000
             },
             "scope": {"type":"string", "description":"Memory namespace (default: user)"},
             "context": {
@@ -144,7 +144,7 @@ pub async fn execute(
         return crate::capsule::session_tool(storage.as_ref(), args.as_ref());
     }
     let args: SessionContextArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => SessionContextArgs::default(),
     };
     if let Some(hook) = &args.memory_hook {
@@ -169,7 +169,7 @@ pub async fn execute(
     // The `lean` profile suppresses the inline memory date to save tokens.
     let show_dates = output_config.show_timestamps;
 
-    let token_budget = args.token_budget.unwrap_or(1000).clamp(100, 100000) as usize;
+    let token_budget = usize::try_from(args.token_budget.unwrap_or(1000).clamp(100, 100_000)).unwrap_or(1000);
     let budget_chars = token_budget * 4;
     let include_status = args.include_status.unwrap_or(true);
     let include_intentions = args.include_intentions.unwrap_or(true);
@@ -247,7 +247,6 @@ pub async fn execute(
     // 1. Search queries — extract first sentence per result, dedup by ID
     // ====================================================================
     let mut seen_ids = HashSet::new();
-    let mut shown_ids = Vec::new();
     let mut memory_lines: Vec<String> = Vec::new();
 
     for query in queries.iter().take(16) {
@@ -274,7 +273,7 @@ pub async fn execute(
                 if project.is_none_or(|cb| r.node.tags.contains(&format!("codebase:{cb}"))) {
                     code_items.push(serde_json::json!({"id":r.node.id,"kind":r.node.node_type,
                         "summary":code_context::summary(&r.node.content)}));
-                    seen_ids.insert(r.node.id.clone());
+                    seen_ids.insert(r.node.id);
                 }
                 continue;
             }
@@ -291,10 +290,9 @@ pub async fn execute(
                 expandable_ids.push(r.node.id.clone());
             } else {
                 memory_lines.push(line);
-                shown_ids.push(r.node.id.clone());
                 char_count += line_len;
             }
-            seen_ids.insert(r.node.id.clone());
+            seen_ids.insert(r.node.id);
         }
     }
 
@@ -336,7 +334,7 @@ pub async fn execute(
         let mut triggered_lines: Vec<String> = Vec::new();
 
         for intention in &intentions {
-            let is_overdue = intention.deadline.map(|d| d < now).unwrap_or(false);
+            let is_overdue = intention.deadline.is_some_and(|d| d < now);
 
             // Check context-based triggers
             let empty_context = ContextSpec::default();
@@ -354,8 +352,7 @@ pub async fn execute(
                 };
                 let deadline_str = intention
                     .deadline
-                    .map(|d| format!(" [due {}]", d.format("%b %d, %Y")))
-                    .unwrap_or_default();
+                    .map_or_default(|d| format!(" [due {}]", d.format("%b %d, %Y")));
                 let overdue_str = if is_overdue { " OVERDUE" } else { "" };
                 let line = format!(
                     "- [{}] {}{}{}{}",
@@ -402,11 +399,9 @@ pub async fn execute(
     let now = Utc::now();
 
     let needs_dream = last_dream
-        .map(|dt| now - dt > Duration::hours(24) || saves_since_last_dream > 50)
-        .unwrap_or(true);
+        .is_none_or(|dt| now - dt > Duration::hours(24) || saves_since_last_dream > 50);
     let needs_backup = last_backup
-        .map(|dt| now - dt > Duration::days(7))
-        .unwrap_or(true);
+        .is_none_or(|dt| now - dt > Duration::days(7));
     let needs_gc = status == "degraded" || status == "critical";
 
     if include_status {
@@ -483,27 +478,37 @@ pub async fn execute(
         "codeContext": {"scope":scope,"codebase":args.context.as_ref().and_then(|c| c.codebase.as_deref()),"verification":verification,"items":code_items},
         "automationTriggers": {"needsDream":needs_dream,"needsBackup":needs_backup,"needsGc":needs_gc},
     });
-    if let Some(elsewhere) = code_elsewhere {
-        result["codeContext"]["elsewhere"] = elsewhere;
+    if let Some(elsewhere) = code_elsewhere
+        && let Some(code_ctx) = result.get_mut("codeContext").and_then(Value::as_object_mut)
+    {
+        code_ctx.insert("elsewhere".to_string(), elsewhere);
     }
-    if !notices.is_empty() {
-        result["notices"] = serde_json::json!(notices);
+    if !notices.is_empty()
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert("notices".to_string(), serde_json::json!(notices));
     }
     // Reserve evidence as an atomic item: never retain a summary but trim off
     // its warning. Drop other sections first, then whole code items. Expansion
     // hints are bounded too. The final count includes the serialized envelope.
     loop {
-        let items = result["codeContext"]["items"].as_array();
+        let items = result
+            .get("codeContext")
+            .and_then(|c| c.get("items"))
+            .and_then(Value::as_array);
         let code_lines: Vec<String> = items
             .into_iter()
             .flatten()
             .map(|item| {
                 format!(
                     "- [{}] [{} / {}] {}",
-                    item["id"].as_str().unwrap_or(""),
-                    item["kind"].as_str().unwrap_or("code"),
-                    item["evidence"]["state"].as_str().unwrap_or("unavailable"),
-                    item["summary"].as_str().unwrap_or("")
+                    item.get("id").and_then(Value::as_str).unwrap_or(""),
+                    item.get("kind").and_then(Value::as_str).unwrap_or("code"),
+                    item.get("evidence")
+                        .and_then(|e| e.get("state"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unavailable"),
+                    item.get("summary").and_then(Value::as_str).unwrap_or("")
                 )
             })
             .collect();
@@ -519,27 +524,39 @@ pub async fn execute(
             ));
         }
         sections.extend(context_parts.iter().cloned());
-        result["context"] = Value::String(sections.join("\n\n"));
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("context".to_string(), Value::String(sections.join("\n\n")));
+        }
         if fits_budget(&mut result, budget_chars) {
             break;
         }
         if context_parts.pop().is_some() {
-            result["omitted"] = serde_json::json!(result["omitted"].as_u64().unwrap_or(0) + 1);
+            let next_omitted = result.get("omitted").and_then(Value::as_u64).unwrap_or(0) + 1;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("omitted".to_string(), serde_json::json!(next_omitted));
+            }
             continue;
         }
-        if let Some(item) = result["codeContext"]["items"]
-            .as_array_mut()
+        if let Some(item) = result
+            .get_mut("codeContext")
+            .and_then(|c| c.get_mut("items"))
+            .and_then(Value::as_array_mut)
             .and_then(Vec::pop)
         {
-            result["expandable"]
-                .as_array_mut()
-                .unwrap()
-                .push(item["id"].clone());
-            result["omitted"] = serde_json::json!(result["omitted"].as_u64().unwrap_or(0) + 1);
+            if let Some(id_val) = item.get("id").cloned()
+                && let Some(expandable) = result.get_mut("expandable").and_then(Value::as_array_mut)
+            {
+                expandable.push(id_val);
+            }
+            let next_omitted = result.get("omitted").and_then(Value::as_u64).unwrap_or(0) + 1;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("omitted".to_string(), serde_json::json!(next_omitted));
+            }
             continue;
         }
-        if result["expandable"]
-            .as_array_mut()
+        if result
+            .get_mut("expandable")
+            .and_then(Value::as_array_mut)
             .and_then(Vec::pop)
             .is_some()
         {
@@ -547,22 +564,25 @@ pub async fn execute(
         }
         if result
             .as_object_mut()
-            .unwrap()
-            .remove("codeContext")
+            .and_then(|obj| obj.remove("codeContext"))
             .is_some()
         {
             continue;
         }
         // Minimum budgets may omit all optional sections, but retain honest
         // accounting and an explicit omission signal.
-        result["context"] =
-            serde_json::json!("Context omitted to fit budget; increase token_budget.");
-        result.as_object_mut().unwrap().remove("automationTriggers");
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "context".to_string(),
+                serde_json::json!("Context omitted to fit budget; increase token_budget."),
+            );
+            obj.remove("automationTriggers");
+        }
         fits_budget(&mut result, budget_chars);
         break;
     }
     // Only final exposure is recorded; retrieval never promotes a memory.
-    let rendered = result["context"].as_str().unwrap_or("");
+    let rendered = result.get("context").and_then(Value::as_str).unwrap_or("");
     // `seen_ids` is a hash set: put the ids in id order before they reach the
     // store, so the same response records its exposures in the same order.
     let mut visible: Vec<&str> = seen_ids
@@ -608,16 +628,18 @@ fn code_elsewhere_notice(
 fn fits_budget(result: &mut Value, bytes: usize) -> bool {
     // A fixed point accounts for the decimal digits of tokensUsed itself.
     for _ in 0..4 {
-        let used = serde_json::to_vec(result)
-            .expect("JSON value")
-            .len()
-            .div_ceil(4);
-        if result["tokensUsed"].as_u64() == Some(used as u64) {
+        let Ok(encoded) = serde_json::to_vec(result) else {
+            return false;
+        };
+        let used = encoded.len().div_ceil(4);
+        if result.get("tokensUsed").and_then(Value::as_u64) == Some(used as u64) {
             return used * 4 <= bytes;
         }
-        result["tokensUsed"] = serde_json::json!(used);
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("tokensUsed".to_string(), serde_json::json!(used));
+        }
     }
-    serde_json::to_vec(result).expect("JSON value").len() <= bytes
+    serde_json::to_vec(result).is_ok_and(|encoded| encoded.len() <= bytes)
 }
 
 /// Check if an intention should be surfaced given the current context.
@@ -648,7 +670,7 @@ fn check_intention_triggered(
         prospective_ctx.active_files = vec![file.clone()];
     }
     if let Some(topics) = &ctx.topics {
-        prospective_ctx.active_topics = topics.clone();
+        prospective_ctx.active_topics.clone_from(topics);
     }
     trigger.is_triggered(&prospective_ctx, &[])
 }
@@ -909,17 +931,20 @@ fn strata_prediction_lines(
     let mut ranked: Vec<(f64, String, String)> = Vec::new();
     for file in targets.into_iter().take(16) {
         let mut context = serde_json::json!({ "current_file": file });
-        if let Some(spec) = &args.context {
-            if let Some(codebase) = &spec.codebase {
-                context["codebase"] = serde_json::Value::String(codebase.clone());
+        if let Some(obj) = context.as_object_mut() {
+            if let Some(codebase) = args.context.as_ref().and_then(|spec| spec.codebase.as_ref()) {
+                obj.insert(
+                    "codebase".to_string(),
+                    serde_json::Value::String(codebase.clone()),
+                );
             }
             if let Some(cwd) = cwd {
-                context["cwd"] = serde_json::Value::String(cwd.to_string());
+                obj.insert("cwd".to_string(), serde_json::Value::String(cwd.to_string()));
             }
         }
-        let predicted = match crate::strata_memory::ghostlink::predict(storage, Some(&context)) {
-            Ok(value) => value,
-            Err(_) => continue,
+        let Ok(predicted) = crate::strata_memory::ghostlink::predict(storage, Some(&context))
+        else {
+            continue;
         };
         let Some(rows) = predicted.get("predictions").and_then(|value| value.as_array()) else {
             continue;
@@ -940,12 +965,10 @@ fn strata_prediction_lines(
             let preview = row
                 .get("content_preview")
                 .and_then(|value| value.as_str())
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| first_sentence(&node.content));
+                .filter(|text| !text.is_empty()).map_or_else(|| first_sentence(&node.content), str::to_string);
             let confidence = row
                 .get("confidence")
-                .and_then(|value| value.as_f64())
+                .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.0);
             let line = format!("- [{id}] {preview}");
             ranked.push((confidence, id.to_string(), line));

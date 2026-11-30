@@ -48,13 +48,16 @@ fn fruchterman_reingold(
         return vec![(width / 2.0, height / 2.0)];
     }
 
+    let node_count_f64 = f64::from(u32::try_from(node_count).unwrap_or(u32::MAX));
+    let iterations_f64 = f64::from(u32::try_from(iterations.max(1)).unwrap_or(u32::MAX));
     let area = width * height;
-    let k = (area / node_count as f64).sqrt();
+    let k = (area / node_count_f64).sqrt();
 
     // Initialize positions in a circle
     let mut positions: Vec<(f64, f64)> = (0..node_count)
         .map(|i| {
-            let angle = 2.0 * std::f64::consts::PI * i as f64 / node_count as f64;
+            let i_f64 = f64::from(u32::try_from(i).unwrap_or(u32::MAX));
+            let angle = 2.0 * std::f64::consts::PI * i_f64 / node_count_f64;
             (
                 width / 2.0 + (width / 3.0) * angle.cos(),
                 height / 2.0 + (height / 3.0) * angle.sin(),
@@ -63,53 +66,64 @@ fn fruchterman_reingold(
         .collect();
 
     let mut temperature = width / 10.0;
-    let cooling = temperature / iterations as f64;
+    let cooling = temperature / iterations_f64;
 
     for _ in 0..iterations {
         let mut displacements = vec![(0.0f64, 0.0f64); node_count];
 
         // Repulsive forces between all pairs
         for i in 0..node_count {
+            let Some(&(xi, yi)) = positions.get(i) else {
+                continue;
+            };
             for j in (i + 1)..node_count {
-                let dx = positions[i].0 - positions[j].0;
-                let dy = positions[i].1 - positions[j].1;
+                let Some(&(xj, yj)) = positions.get(j) else {
+                    continue;
+                };
+                let dx = xi - xj;
+                let dy = yi - yj;
                 let dist = (dx * dx + dy * dy).sqrt().max(0.01);
                 let force = k * k / dist;
                 let fx = dx / dist * force;
                 let fy = dy / dist * force;
-                displacements[i].0 += fx;
-                displacements[i].1 += fy;
-                displacements[j].0 -= fx;
-                displacements[j].1 -= fy;
+                if let Some(di) = displacements.get_mut(i) {
+                    di.0 += fx;
+                    di.1 += fy;
+                }
+                if let Some(dj) = displacements.get_mut(j) {
+                    dj.0 -= fx;
+                    dj.1 -= fy;
+                }
             }
         }
 
         // Attractive forces along edges
         for &(u, v, weight) in edges {
-            let dx = positions[u].0 - positions[v].0;
-            let dy = positions[u].1 - positions[v].1;
+            let (Some(&(xu, yu)), Some(&(xv, yv))) = (positions.get(u), positions.get(v)) else {
+                continue;
+            };
+            let dx = xu - xv;
+            let dy = yu - yv;
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
             let force = dist * dist / k * weight;
             let fx = dx / dist * force;
             let fy = dy / dist * force;
-            displacements[u].0 -= fx;
-            displacements[u].1 -= fy;
-            displacements[v].0 += fx;
-            displacements[v].1 += fy;
+            if let Some(du) = displacements.get_mut(u) {
+                du.0 -= fx;
+                du.1 -= fy;
+            }
+            if let Some(dv) = displacements.get_mut(v) {
+                dv.0 += fx;
+                dv.1 += fy;
+            }
         }
 
         // Apply displacements with temperature limiting
-        for i in 0..node_count {
-            let dx = displacements[i].0;
-            let dy = displacements[i].1;
+        for (pos, &(dx, dy)) in positions.iter_mut().zip(displacements.iter()) {
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
             let capped = dist.min(temperature);
-            positions[i].0 += dx / dist * capped;
-            positions[i].1 += dy / dist * capped;
-
-            // Clamp to bounds
-            positions[i].0 = positions[i].0.clamp(10.0, width - 10.0);
-            positions[i].1 = positions[i].1.clamp(10.0, height - 10.0);
+            pos.0 = (pos.0 + dx / dist * capped).clamp(10.0, width - 10.0);
+            pos.1 = (pos.1 + dy / dist * capped).clamp(10.0, height - 10.0);
         }
 
         temperature -= cooling;
@@ -156,6 +170,10 @@ fn strata_center(
         .ok_or_else(|| "No memories in database".to_string())
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     args: Option<serde_json::Value>,
@@ -163,14 +181,14 @@ pub async fn execute(
     let depth = args
         .as_ref()
         .and_then(|a| a.get("depth"))
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .unwrap_or(2)
         .min(3) as u32;
 
     let max_nodes = args
         .as_ref()
         .and_then(|a| a.get("max_nodes"))
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .unwrap_or(50)
         .min(200) as usize;
 
@@ -192,7 +210,7 @@ pub async fn execute(
         // Search for center node
         let results = storage
             .search(query, 1)
-            .map_err(|e| format!("Search failed: {}", e))?;
+            .map_err(|e| format!("Search failed: {e}"))?;
         results
             .first()
             .map(|n| n.id.clone())
@@ -201,7 +219,7 @@ pub async fn execute(
         // Default: use the most recent memory
         let recent = storage
             .get_all_nodes(1, 0)
-            .map_err(|e| format!("Failed to get recent node: {}", e))?;
+            .map_err(|e| format!("Failed to get recent node: {e}"))?;
         recent
             .first()
             .map(|n| n.id.clone())
@@ -211,12 +229,11 @@ pub async fn execute(
     // Get subgraph
     let (nodes, edges) = storage
         .get_memory_subgraph(&center_id, depth, max_nodes)
-        .map_err(|e| format!("Failed to get subgraph: {}", e))?;
+        .map_err(|e| format!("Failed to get subgraph: {e}"))?;
 
     if nodes.is_empty() || !nodes.iter().any(|n| n.id == center_id) {
         return Err(format!(
-            "Memory '{}' not found or has no accessible data",
-            center_id
+            "Memory '{center_id}' not found or has no accessible data"
         ));
     }
 

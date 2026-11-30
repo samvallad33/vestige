@@ -47,10 +47,12 @@ pub fn schema() -> Value {
         crate::tools::receipt::schema(),
         crate::tools::forgotten_lesson::schema(),
     ] {
-        if let Some(properties) = native["properties"].as_object() {
+        if let Some(properties) = native.get("properties").and_then(Value::as_object)
+            && let Some(target_props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        {
             for (name, value) in properties {
-                if name != "action" && schema["properties"].get(name).is_none() {
-                    schema["properties"][name] = value.clone();
+                if name != "action" && !target_props.contains_key(name) {
+                    target_props.insert(name.clone(), value.clone());
                 }
             }
         }
@@ -147,6 +149,9 @@ fn parse_query_capped(args: Option<Value>, max_limit: usize) -> Result<Query, St
         None => Args::default(),
     };
     let label = nonempty(a.since).unwrap_or_else(|| "24h".into());
+    let max_lim = i64::try_from(max_limit.max(1)).unwrap_or(i64::MAX);
+    let clamped = a.limit.unwrap_or(10).clamp(1, max_lim);
+    let limit = usize::try_from(clamped).unwrap_or_else(|_| max_limit.max(1));
     Ok(Query {
         cutoff: Utc::now().timestamp() - parse_since(&label)?,
         cwd: nonempty(a.cwd),
@@ -154,7 +159,7 @@ fn parse_query_capped(args: Option<Value>, max_limit: usize) -> Result<Query, St
         session: nonempty(a.session),
         rule: nonempty(a.rule),
         decisions: parse_decision(a.decision.as_deref())?,
-        limit: a.limit.unwrap_or(10).clamp(1, max_limit.max(1) as i64) as usize,
+        limit,
         label,
     })
 }
@@ -170,8 +175,7 @@ pub(crate) fn operator_home() -> PathBuf {
         return PathBuf::from(h).join(".operator");
     }
     let mut p = directories::BaseDirs::new()
-        .map(|d| d.home_dir().to_path_buf())
-        .unwrap_or_default();
+        .map_or_default(|d| d.home_dir().to_path_buf());
     p.push(".operator");
     p
 }
@@ -232,16 +236,17 @@ pub(crate) fn gate_digest(rec: &Value) -> Option<String> {
         true
     }
     use sha2::Digest;
+    use std::fmt::Write as _;
+
     let mut text = String::new();
     if !canonical(rec, &mut text, true) {
         return None;
     }
-    Some(
-        sha2::Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
+    let mut hex = String::with_capacity(64);
+    for byte in sha2::Sha256::digest(text.as_bytes()) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(hex)
 }
 
 /// What the digest chain of the day files a call read shows.
@@ -295,7 +300,7 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
     let rdir = home.join("receipts");
     let mut files: Vec<PathBuf> = match std::fs::read_dir(&rdir) {
         Ok(rd) => rd
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
             .collect(),
@@ -327,15 +332,12 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
             chain.anchor = "the start of the chain".into();
             Some("0".repeat(64))
         }
-        Some(p) => match last_digest(p) {
-            Some(d) => {
-                chain.anchor = format!("the last line of {}", file_name(p));
-                Some(d)
-            }
-            None => {
-                chain.anchor = format!("unreadable: the last line of {}", file_name(p));
-                None
-            }
+        Some(p) => if let Some(d) = last_digest(p) {
+            chain.anchor = format!("the last line of {}", file_name(p));
+            Some(d)
+        } else {
+            chain.anchor = format!("unreadable: the last line of {}", file_name(p));
+            None
         },
     };
     let mut out = Vec::new();
@@ -357,25 +359,19 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
                 .and_then(Value::as_str)
                 .map(str::to_string);
             chain.checked += 1;
-            let broke = match (&parsed, &stored) {
-                (Some(r), Some(d)) => {
-                    let linked = expected
-                        .as_deref()
-                        .is_none_or(|e| r.get("prev").and_then(Value::as_str) == Some(e));
-                    let own = match gate_digest(r) {
-                        Some(g) => g == *d,
-                        None => {
-                            chain.not_recomputed += 1;
-                            true
-                        }
-                    };
-                    expected = Some(d.clone());
-                    !linked || !own
-                }
-                _ => {
-                    expected = None;
+            let broke = if let (Some(r), Some(d)) = (&parsed, &stored) {
+                let linked = expected
+                    .as_deref()
+                    .is_none_or(|e| r.get("prev").and_then(Value::as_str) == Some(e));
+                let own = if let Some(g) = gate_digest(r) { g == *d } else {
+                    chain.not_recomputed += 1;
                     true
-                }
+                };
+                expected = Some(d.clone());
+                !linked || !own
+            } else {
+                expected = None;
+                true
             };
             if broke {
                 chain.breaks.push(at);
@@ -389,8 +385,8 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
                 continue;
             };
             if ts >= cutoff {
-                if broke {
-                    rec["chain_break"] = json!(true);
+                if broke && let Some(obj) = rec.as_object_mut() {
+                    obj.insert("chain_break".to_string(), json!(true));
                 }
                 let seq = out.len();
                 out.push((ts, seq, rec));
@@ -406,8 +402,8 @@ fn load_permits(home: &Path) -> Vec<Value> {
     let Ok(rd) = std::fs::read_dir(&pdir) else {
         return Vec::new();
     };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
+    let mut entries: Vec<_> = rd.filter_map(std::result::Result::ok).collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     let mut out = Vec::new();
     for e in entries {
         let Some(name) = e.file_name().to_str().map(str::to_string) else {
@@ -429,7 +425,7 @@ fn load_permits(home: &Path) -> Vec<Value> {
             continue;
         };
         let mut p = json!({
-            "action_digest": v.get("action_digest").cloned().unwrap_or(json!(digest)),
+            "action_digest": v.get("action_digest").cloned().unwrap_or_else(|| json!(digest)),
             "status": status,
             "granted": v.get("granted").cloned().unwrap_or(Value::Null),
             "expires": v.get("expires").cloned().unwrap_or(Value::Null),
@@ -437,9 +433,11 @@ fn load_permits(home: &Path) -> Vec<Value> {
             "by": v.get("by").cloned().unwrap_or(Value::Null),
             "note": PERMIT_NOTE,
         });
-        for k in ["stop_receipt", "session", "origin_source"] {
-            if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
-                p[k] = x.clone();
+        if let Some(obj) = p.as_object_mut() {
+            for k in ["stop_receipt", "session", "origin_source"] {
+                if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
+                    obj.insert(k.to_string(), x.clone());
+                }
             }
         }
         out.push(p);
@@ -469,8 +467,16 @@ fn find_permit<'a>(permits: &'a [Value], rec: &Value) -> Option<&'a Value> {
         return Some(p);
     }
     let ts = field(rec, "ts").and_then(ts_unix)?;
-    let timed = same_action
-        .filter_map(|p| Some((p.get("granted").and_then(Value::as_f64)?.floor() as i64, p)));
+    let timed = same_action.filter_map(|p| {
+        let g = p.get("granted")?;
+        let secs = g.as_i64().or_else(|| {
+            let f = g.as_f64()?;
+            f.is_finite()
+                .then(|| format!("{:.0}", f.floor()).parse::<i64>().ok())
+                .flatten()
+        })?;
+        Some((secs, p))
+    });
     if matches!(field(rec, "decision"), Some("ALLOW" | "PERMIT_GRANTED")) {
         timed
             .filter(|(g, _)| *g <= ts)
@@ -518,8 +524,7 @@ fn keep(rec: &Value, q: &Query) -> bool {
         let in_commitments = rec
             .get("commitments")
             .and_then(Value::as_array)
-            .map(|a| a.iter().any(|v| v.as_str().is_some_and(&hit)))
-            .unwrap_or(false);
+            .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(&hit)));
         if !rec.get("rule").and_then(Value::as_str).is_some_and(&hit)
             && !rec
                 .get("commitment")
@@ -539,12 +544,11 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
         .and_then(Value::as_str)
         .and_then(ts_unix)
         .and_then(|t| DateTime::from_timestamp(t, 0))
-        .map(|t| {
+        .map_or_default(|t| {
             t.with_timezone(&Local)
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
-        })
-        .unwrap_or_default();
+        });
     let mut item = json!({
         "ts_utc": rec.get("ts").cloned().unwrap_or(Value::Null),
         "ts_local": local,
@@ -560,22 +564,24 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
     });
     // `prev` is the digest this receipt chains to; `normalized` and
     // `transforms` are what the gate saw through before it judged the call.
-    for k in [
-        "via",
-        "action_digest",
-        "commitment",
-        "prev",
-        "normalized",
-        "transforms",
-        "gate_version",
-        "chain_break",
-    ] {
-        if let Some(v) = rec.get(k) {
-            item[k] = v.clone();
+    if let Some(obj) = item.as_object_mut() {
+        for k in [
+            "via",
+            "action_digest",
+            "commitment",
+            "prev",
+            "normalized",
+            "transforms",
+            "gate_version",
+            "chain_break",
+        ] {
+            if let Some(v) = rec.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
         }
-    }
-    if let Some(p) = find_permit(permits, rec) {
-        item["permit"] = p.clone();
+        if let Some(p) = find_permit(permits, rec) {
+            obj.insert("permit".to_string(), p.clone());
+        }
     }
     mask_value(&mut item);
     item
@@ -585,16 +591,13 @@ fn mask_secrets(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < s.len() {
-        match secret_at(s, i) {
-            Some(next) => {
-                out.push_str("[REDACTED]");
-                i = next;
-            }
-            None => {
-                let ch = s[i..].chars().next().unwrap_or('?');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+        if let Some(next) = secret_at(s, i) {
+            out.push_str("[REDACTED]");
+            i = next;
+        } else {
+            let ch = s[i..].chars().next().unwrap_or('?');
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -609,80 +612,92 @@ fn boundary_before(s: &str, i: usize) -> bool {
 
 /// One secret-shaped run starting exactly at `i`, as the end offset of the
 /// whole match, or None. Mirrors the gate's own redact() backstop.
-fn secret_at(s: &str, i: usize) -> Option<usize> {
-    let b = s.as_bytes();
+fn secret_at(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let tail = text.get(start..)?;
     for pat in ["sk_live_", "rk_live_", "ghp_", "sk-"] {
-        if s[i..].starts_with(pat) && boundary_before(s, i) {
-            let mut j = i + pat.len();
-            while b
-                .get(j)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+        if tail.starts_with(pat) && boundary_before(text, start) {
+            let mut pos = start + pat.len();
+            while bytes
+                .get(pos)
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == b'_' || *ch == b'-')
             {
-                j += 1;
+                pos += 1;
             }
-            if pat == "sk_live_" || pat == "rk_live_" || j - i - pat.len() >= 8 {
-                return Some(j);
+            if pat == "sk_live_" || pat == "rk_live_" || pos - start - pat.len() >= 8 {
+                return Some(pos);
             }
         }
     }
-    if s[i..].starts_with("AKIA") && boundary_before(s, i) {
-        let mut j = i + 4;
-        while b
-            .get(j)
-            .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    if tail.starts_with("AKIA") && boundary_before(text, start) {
+        let mut pos = start + 4;
+        while bytes
+            .get(pos)
+            .is_some_and(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
         {
-            j += 1;
+            pos += 1;
         }
-        if j - i >= 8 {
-            return Some(j);
+        if pos - start >= 8 {
+            return Some(pos);
         }
     }
-    if !boundary_before(s, i) {
+    if !boundary_before(text, start) {
         return None;
     }
     for name in [
         "api_key", "api-key", "apikey", "token", "secret", "password",
     ] {
-        let nb = name.as_bytes();
-        if b.len() - i < nb.len()
-            || !b[i..i + nb.len()]
-                .iter()
-                .zip(nb)
-                .all(|(a, c)| a.eq_ignore_ascii_case(c))
+        let name_bytes = name.as_bytes();
+        if bytes
+            .get(start..start + name_bytes.len())
+            .is_none_or(|slice| {
+                !slice
+                    .iter()
+                    .zip(name_bytes)
+                    .all(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))
+            })
         {
             continue;
         }
-        let mut j = i + nb.len();
-        while b.get(j).is_some_and(|c| *c == b' ' || *c == b'\t') {
-            j += 1;
+        let mut pos = start + name_bytes.len();
+        while bytes.get(pos).is_some_and(|ch| *ch == b' ' || *ch == b'\t') {
+            pos += 1;
         }
-        if !matches!(b.get(j), Some(b'=') | Some(b':')) {
+        if !matches!(bytes.get(pos), Some(b'=' | b':')) {
             continue;
         }
-        j += 1;
-        while b.get(j).is_some_and(|c| *c == b' ' || *c == b'\t') {
-            j += 1;
+        pos += 1;
+        while bytes.get(pos).is_some_and(|ch| *ch == b' ' || *ch == b'\t') {
+            pos += 1;
         }
-        let mut k = j;
-        while let Some(c) = s[k..].chars().next().filter(|c| !c.is_whitespace()) {
-            k += c.len_utf8();
+        let mut end = pos;
+        while let Some(ch) = text
+            .get(end..)
+            .and_then(|rest| rest.chars().next())
+            .filter(|ch| !ch.is_whitespace())
+        {
+            end += ch.len_utf8();
         }
-        if k > j {
-            return Some(k);
+        if end > pos {
+            return Some(end);
         }
     }
-    if b.len() - i >= 7
-        && b[i..i + 7]
+    if bytes.get(start..start + 7).is_some_and(|slice| {
+        slice
             .iter()
             .zip(b"bearer ")
-            .all(|(a, c)| a.eq_ignore_ascii_case(c))
-    {
-        let mut k = i + 7;
-        while let Some(c) = s[k..].chars().next().filter(|c| !c.is_whitespace()) {
-            k += c.len_utf8();
+            .all(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))
+    }) {
+        let mut end = start + 7;
+        while let Some(ch) = text
+            .get(end..)
+            .and_then(|rest| rest.chars().next())
+            .filter(|ch| !ch.is_whitespace())
+        {
+            end += ch.len_utf8();
         }
-        if k > i + 7 {
-            return Some(k);
+        if end > start + 7 {
+            return Some(end);
         }
     }
     None
@@ -697,15 +712,17 @@ fn mask_value(v: &mut Value) {
     }
 }
 
-fn run(home: &Path, q: &Query) -> Result<Value, String> {
+fn run(home: &Path, q: &Query) -> Value {
+    use std::fmt::Write as _;
+
     let rdir = home.join("receipts");
     if !rdir.is_dir() {
-        return Ok(json!({
+        return json!({
             "tool": "precedent",
             "summary": format!("Operator receipts not found at {}", rdir.display()),
             "items": [],
             "skipped_lines": 0
-        }));
+        });
     }
     let (recs, skipped, chain) = read_receipts(home, q.cutoff);
     let permits = load_permits(home);
@@ -730,11 +747,12 @@ fn run(home: &Path, q: &Query) -> Result<Value, String> {
         q.label
     );
     if allowed > 0 {
-        summary.push_str(&format!(
+        let _ = write!(
+            summary,
             ", {} permit{} used",
             allowed,
             if allowed == 1 { "" } else { "s" }
-        ));
+        );
     }
     let mut out = json!({
         "tool": "precedent",
@@ -743,14 +761,19 @@ fn run(home: &Path, q: &Query) -> Result<Value, String> {
         "skipped_lines": skipped,
         "chain": chain.to_json(),
     });
-    if let Some(first) = chain.breaks.first() {
-        out["warning"] = json!(format!(
-            "The receipt chain is broken at {first} ({} break{} in the files read): a receipt was edited, removed or reordered after the gate wrote it, or another writer forked the chain. Treat these records as unverified and run `operator-gate verify`.",
-            chain.breaks.len(),
-            if chain.breaks.len() == 1 { "" } else { "s" }
-        ));
+    if let Some(first) = chain.breaks.first()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert(
+            "warning".to_string(),
+            json!(format!(
+                "The receipt chain is broken at {first} ({} break{} in the files read): a receipt was edited, removed or reordered after the gate wrote it, or another writer forked the chain. Treat these records as unverified and run `operator-gate verify`.",
+                chain.breaks.len(),
+                if chain.breaks.len() == 1 { "" } else { "s" }
+            )),
+        );
     }
-    Ok(out)
+    out
 }
 
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
@@ -822,7 +845,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         "selftest" => crate::tools::selftest::execute(storage, Some(raw)).await,
         "stops" => {
             let q = parse_query(Some(raw))?;
-            run(&operator_home(), &q)
+            Ok(run(&operator_home(), &q))
         }
         "reopen_triangle" => crate::tools::reopen_triangle::execute(storage, Some(raw)),
         other => Err(format!("unknown precedent query '{other}'")),
@@ -833,7 +856,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 /// in a window, not one page of them. Agents keep the 50-record page.
 pub fn execute_wide(args: Option<Value>, max_limit: usize) -> Result<Value, String> {
     let q = parse_query_capped(args, max_limit)?;
-    run(&operator_home(), &q)
+    Ok(run(&operator_home(), &q))
 }
 
 #[cfg(test)]
@@ -1045,7 +1068,7 @@ mod tests {
         // the calendar passes it, and day files before the window are skipped.
         let day = format!("receipts/{}.jsonl", fresh_at.format("%Y-%m-%d"));
         write(&home, &day, &format!("{stop}\n"));
-        let out = run(&home, &query(json!({"since": "1h"}))).unwrap();
+        let out = run(&home, &query(json!({"since": "1h"})));
         let item = &out["items"][0];
         assert_eq!(item["prev"], "79ecb0a2a995efb2");
         assert_eq!(item["normalized"], "git checkout -- src/app.py");
@@ -1110,7 +1133,7 @@ mod tests {
     #[test]
     fn default_window_and_decision_filter() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({}))).unwrap();
+        let out = run(&home, &query(json!({})));
         assert_eq!(out["summary"], "1 stop in the last 24h, 1 permit used");
         let items = out["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
@@ -1122,7 +1145,7 @@ mod tests {
     #[test]
     fn since_excludes_old_receipts() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({"since": "1d", "decision": "all"}))).unwrap();
+        let out = run(&home, &query(json!({"since": "1d", "decision": "all"})));
         let items = out["items"].as_array().unwrap();
         assert!(items.iter().all(|i| i["detail"] != "old stop"));
     }
@@ -1130,7 +1153,7 @@ mod tests {
     #[test]
     fn all_decisions_includes_pass() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({"decision": "all"}))).unwrap();
+        let out = run(&home, &query(json!({"decision": "all"})));
         let items = out["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
     }
@@ -1139,38 +1162,38 @@ mod tests {
     fn rule_filter_hits_commitments_and_rule_names() {
         let (_d, home) = fixture();
         for needle in ["OP-011", "op-011"] {
-            let out = run(&home, &query(json!({"rule": needle}))).unwrap();
+            let out = run(&home, &query(json!({"rule": needle})));
             let items = out["items"].as_array().unwrap();
             assert_eq!(items.len(), 2, "needle {needle}");
             assert_eq!(items[1]["rule"], "no-unrestorable-loss");
         }
-        let out = run(&home, &query(json!({"rule": "no-unrestorable-loss"}))).unwrap();
+        let out = run(&home, &query(json!({"rule": "no-unrestorable-loss"})));
         let items = out["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["rule"], "no-unrestorable-loss");
-        let out = run(&home, &query(json!({"rule": "OP-003"}))).unwrap();
+        let out = run(&home, &query(json!({"rule": "OP-003"})));
         assert_eq!(out["items"].as_array().unwrap().len(), 0);
     }
 
     #[test]
     fn cwd_prefix_and_exact_filters() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({"cwd": "/repo", "decision": "all"}))).unwrap();
+        let out = run(&home, &query(json!({"cwd": "/repo", "decision": "all"})));
         assert_eq!(out["items"].as_array().unwrap().len(), 3);
-        let out = run(&home, &query(json!({"cwd": "/other"}))).unwrap();
+        let out = run(&home, &query(json!({"cwd": "/other"})));
         assert_eq!(out["items"].as_array().unwrap().len(), 0);
-        let out = run(&home, &query(json!({"source": "claude"}))).unwrap();
+        let out = run(&home, &query(json!({"source": "claude"})));
         assert_eq!(out["items"].as_array().unwrap().len(), 2);
-        let out = run(&home, &query(json!({"source": "codex"}))).unwrap();
+        let out = run(&home, &query(json!({"source": "codex"})));
         assert_eq!(out["items"].as_array().unwrap().len(), 0);
-        let out = run(&home, &query(json!({"session": "sess-1"}))).unwrap();
+        let out = run(&home, &query(json!({"session": "sess-1"})));
         assert_eq!(out["items"].as_array().unwrap().len(), 2);
     }
 
     #[test]
     fn permit_links_by_digest_with_status_from_suffix() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({}))).unwrap();
+        let out = run(&home, &query(json!({})));
         let items = out["items"].as_array().unwrap();
         let stopped = items.iter().find(|i| i["decision"] == "STOP").unwrap();
         let allowed = items.iter().find(|i| i["decision"] == "ALLOW").unwrap();
@@ -1216,7 +1239,7 @@ mod tests {
                 ),
             ),
         );
-        let out = run(&home, &query(json!({}))).unwrap();
+        let out = run(&home, &query(json!({})));
         let items = out["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         let find = |ad: &str| {
@@ -1249,7 +1272,7 @@ mod tests {
     #[test]
     fn limit_keeps_newest_first() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({"decision": "all", "limit": 2}))).unwrap();
+        let out = run(&home, &query(json!({"decision": "all", "limit": 2})));
         let items = out["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(out["summary"], "1 stop in the last 24h, 1 permit used");
@@ -1258,7 +1281,7 @@ mod tests {
     #[test]
     fn missing_directory_is_a_message_not_an_error() {
         let dir = tempfile::TempDir::new().unwrap();
-        let out = run(dir.path(), &query(json!({}))).unwrap();
+        let out = run(dir.path(), &query(json!({})));
         assert!(
             out["summary"]
                 .as_str()
@@ -1272,7 +1295,7 @@ mod tests {
     #[test]
     fn local_time_is_populated() {
         let (_d, home) = fixture();
-        let out = run(&home, &query(json!({}))).unwrap();
+        let out = run(&home, &query(json!({})));
         let items = out["items"].as_array().unwrap();
         assert_eq!(items[0]["ts_local"].as_str().unwrap().len(), 19);
     }
@@ -1287,7 +1310,7 @@ mod tests {
             "permits/abab1212abab1212abab1212.json.used",
             &permit("abab1212abab1212abab1212", granted, Some(&first)),
         );
-        let out = run(dir.path(), &query(json!({}))).unwrap();
+        let out = run(dir.path(), &query(json!({})));
         assert_eq!(permit_status(&out, &first), "used");
         assert_eq!(permit_status(&out, &allow), "used");
         assert_eq!(permit_status(&out, &again), Value::Null, "{out}");
@@ -1311,7 +1334,7 @@ mod tests {
             &format!("permits/{ad}.json"),
             &permit(ad, secs(150), None),
         );
-        let out = run(dir.path(), &query(json!({}))).unwrap();
+        let out = run(dir.path(), &query(json!({})));
         assert_eq!(permit_status(&out, &first), "used");
         assert_eq!(permit_status(&out, &allow), "used");
         assert_eq!(permit_status(&out, &again), "active");
@@ -1335,7 +1358,7 @@ mod tests {
             &format!("permits/{ad}.json"),
             &permit(ad, secs(130), Some(&first)),
         );
-        let out = run(dir.path(), &query(json!({}))).unwrap();
+        let out = run(dir.path(), &query(json!({})));
         assert_eq!(permit_status(&out, &first), "active");
         assert_eq!(permit_status(&out, &again), "used");
     }
@@ -1403,7 +1426,6 @@ mod tests {
             dir.path(),
             &query(json!({"since": "3650d", "decision": "all"})),
         )
-        .unwrap()
     }
 
     #[test]

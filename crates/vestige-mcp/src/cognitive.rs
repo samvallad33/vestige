@@ -50,11 +50,9 @@ impl CognitiveEngine {
             Ok(connections) => {
                 for conn in &connections {
                     let link_type = match conn.link_type.as_str() {
-                        "semantic" => LinkType::Semantic,
                         "temporal" => LinkType::Temporal,
                         "causal" => LinkType::Causal,
                         "spatial" => LinkType::Spatial,
-                        "shared_concepts" | "complementary" => LinkType::Semantic,
                         _ => LinkType::Semantic,
                     };
                     self.activation_network.add_edge(

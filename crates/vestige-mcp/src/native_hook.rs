@@ -79,13 +79,6 @@ impl CanonicalEvent {
             | "pre_user_prompt"
             | "preinvocation"
             | "prompt" => Self::UserPromptSubmit,
-            "pretooluse"
-            | "beforetool"
-            | "pre_run_command"
-            | "pre_write_code"
-            | "pre_read_code"
-            | "pre_mcp_tool_use"
-            | "tool.execute.before" => Self::PreToolUse,
             "posttooluse"
             | "aftertool"
             | "post_run_command"
@@ -183,10 +176,10 @@ fn mission_file_path(dir: &Path, session_id: &str) -> PathBuf {
     } else {
         session_id.trim()
     };
-    let hex: String = Sha256::digest(key.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let mut hex = String::with_capacity(64);
+    for b in Sha256::digest(key.as_bytes()) {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+    }
     dir.join(format!("{}.json", &hex[..24]))
 }
 
@@ -391,7 +384,7 @@ pub fn format_host_response(
 ) -> HookDispatchResult {
     let rt = runtime.trim().to_ascii_lowercase();
     let is_denied = verdict.is_some_and(|v| v.decision == GuardDecision::Deny);
-    let reason = verdict.map(|v| v.reason.as_str()).unwrap_or("");
+    let reason = verdict.map_or("", |v| v.reason.as_str());
     let rule = verdict.and_then(|v| v.rule_id.as_deref()).unwrap_or("GATE");
 
     // Stop event block format across hosts.

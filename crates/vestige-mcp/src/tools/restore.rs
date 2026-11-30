@@ -70,9 +70,13 @@ struct MemoryBackup {
     source: Option<String>,
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: RestoreArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -144,7 +148,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         if let Ok(wrapper) = serde_json::from_str::<Vec<BackupWrapper>>(&backup_content) {
             if let Some(first) = wrapper.first() {
                 let recall: RecallResult = serde_json::from_str(&first.text)
-                    .map_err(|e| format!("Failed to parse backup contents: {}", e))?;
+                    .map_err(|e| format!("Failed to parse backup contents: {e}"))?;
                 recall.results
             } else {
                 return Err("Empty backup file".to_string());
@@ -218,7 +222,9 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             .position(|column| column == "has_embedding")
         {
             for row in &mut table.rows {
-                row[index] = vestige_core::storage::PortableValue::Integer(0);
+                if let Some(slot) = row.get_mut(index) {
+                    *slot = vestige_core::storage::PortableValue::Integer(0);
+                }
             }
         }
     }
@@ -243,7 +249,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 fn ensure_restore_path_allowed(storage: &Arc<Storage>, path: &Path) -> Result<(), String> {
     let canonical_path = path
         .canonicalize()
-        .map_err(|e| format!("Failed to resolve restore path: {}", e))?;
+        .map_err(|e| format!("Failed to resolve restore path: {e}"))?;
 
     for dir in [
         storage.sidecar_dir("exports"),
@@ -254,7 +260,7 @@ fn ensure_restore_path_allowed(storage: &Arc<Storage>, path: &Path) -> Result<()
         }
         let canonical_dir = dir
             .canonicalize()
-            .map_err(|e| format!("Failed to resolve allowed restore directory: {}", e))?;
+            .map_err(|e| format!("Failed to resolve allowed restore directory: {e}"))?;
         if canonical_path.starts_with(&canonical_dir) {
             return Ok(());
         }

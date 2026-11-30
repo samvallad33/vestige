@@ -327,9 +327,7 @@ impl CommitFacts {
         };
         let gates = gate_output
             .map(str::trim)
-            .filter(|g| !g.is_empty())
-            .map(|g| g.chars().take(4000).collect::<String>())
-            .unwrap_or_else(|| "not captured by the git hook".to_string());
+            .filter(|g| !g.is_empty()).map_or_else(|| "not captured by the git hook".to_string(), |g| g.chars().take(4000).collect::<String>());
         format!(
             "COMMIT RECEIPT, written by the Vestige post-commit hook.\n\
              SHA: {}\nParent(s): {}\nBranch: {}\nAuthor: {}\nSubject: {}\n\
@@ -364,7 +362,7 @@ pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
             current = rest.strip_prefix("b/").unwrap_or("").to_string();
             continue;
         }
-        if line.starts_with("+") && !current.is_empty() {
+        if line.starts_with('+') && !current.is_empty() {
             match out.last_mut() {
                 Some((p, body)) if *p == current => {
                     body.push_str(&line[1..]);
@@ -498,7 +496,9 @@ pub fn post_commit(
             .take(8)
             .map(|wid| serde_json::json!({ "kind": "derived_from", "to": wid }))
             .collect();
-        args["links"] = serde_json::Value::Array(links);
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("links".to_string(), serde_json::Value::Array(links));
+        }
     }
     let value = store.remember(args)?;
     let mut ids = Vec::new();
@@ -595,8 +595,14 @@ pub fn pre_commit(
         let (_, zombies) =
             crate::tools::causal_frontier::git_native_zombie_matches(repo, &staged_diff);
         for z in zombies {
-            let rev = z["reverted_commit"].as_str().unwrap_or("?");
-            let by = z["reverted_by_commit"].as_str().unwrap_or("?");
+            let rev = z
+                .get("reverted_commit")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let by = z
+                .get("reverted_by_commit")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
             let short_rev = &rev[..rev.len().min(8)];
             let short_by = &by[..by.len().min(8)];
             problems.push(format!(

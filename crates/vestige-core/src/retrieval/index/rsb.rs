@@ -357,8 +357,9 @@ pub(in crate::retrieval) fn rsb_seat_behind(ix: &Index, list: &mut Vec<usize>, k
                 continue;
             }
             list.remove(cause_at);
-            let sym_at = list.iter().position(|&t| t == snapshot[i]).unwrap();
-            list.insert(sym_at + 1, cause);
+            if let Some(sym_at) = list.iter().position(|&t| t == snapshot[i]) {
+                list.insert(sym_at + 1, cause);
+            }
         } else if list.len() < k {
             list.insert(sym_at + 1, cause);
         }

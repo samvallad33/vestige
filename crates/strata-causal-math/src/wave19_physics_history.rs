@@ -33,20 +33,20 @@ pub fn dort_dominant_cause_focus(g_matrix: &[Vec<f64>], iters: usize) -> Vec<f64
     if cols == 0 {
         return Vec::new();
     }
-    let mut v = vec![1.0 / (cols as f64).sqrt(); cols];
+    let mut v = vec![1.0 / f64::from(u32::try_from(cols).unwrap_or(u32::MAX)).sqrt(); cols];
     for _ in 0..iters {
         // w = G v
         let mut w = vec![0.0; rows];
-        for r in 0..rows {
-            for c in 0..cols {
-                w[r] += g_matrix[r][c] * v[c];
+        for (wr, row) in w.iter_mut().zip(g_matrix.iter()) {
+            for (&g_val, &v_val) in row.iter().zip(v.iter()) {
+                *wr += g_val * v_val;
             }
         }
         // next = G^T w
         let mut next = vec![0.0; cols];
-        for c in 0..cols {
-            for r in 0..rows {
-                next[c] += g_matrix[r][c] * w[r];
+        for (row, &w_val) in g_matrix.iter().zip(w.iter()) {
+            for (n_slot, &g_val) in next.iter_mut().zip(row.iter()) {
+                *n_slot += g_val * w_val;
             }
         }
         let norm = next.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -73,20 +73,28 @@ pub fn feinberg_deficiency(
     // 1. Linkage classes `l` (connected components of undirected reaction graph)
     let mut adj = vec![Vec::new(); n];
     for &(u, v) in reactions {
-        adj[u].push(v);
-        adj[v].push(u);
+        if let Some(au) = adj.get_mut(u) {
+            au.push(v);
+        }
+        if let Some(av) = adj.get_mut(v) {
+            av.push(u);
+        }
     }
     let mut seen = vec![false; n];
     let mut linkage_classes = 0usize;
     for start in 0..n {
-        if !seen[start] {
+        if seen.get(start).copied() == Some(false) {
             linkage_classes += 1;
             let mut q = VecDeque::from([start]);
-            seen[start] = true;
+            if let Some(s) = seen.get_mut(start) {
+                *s = true;
+            }
             while let Some(u) = q.pop_front() {
-                for &w in &adj[u] {
-                    if !seen[w] {
-                        seen[w] = true;
+                for &w in adj.get(u).into_iter().flatten() {
+                    if let Some(sw) = seen.get_mut(w)
+                        && !*sw
+                    {
+                        *sw = true;
                         q.push_back(w);
                     }
                 }
@@ -99,24 +107,45 @@ pub fn feinberg_deficiency(
         .iter()
         .map(|&(u, v)| {
             (0..num_species)
-                .map(|sp| complexes[v][sp] - complexes[u][sp])
+                .map(|sp| {
+                    let cv = complexes.get(v).and_then(|r| r.get(sp)).copied().unwrap_or(0.0);
+                    let cu = complexes.get(u).and_then(|r| r.get(sp)).copied().unwrap_or(0.0);
+                    cv - cu
+                })
                 .collect()
         })
         .collect();
 
     let mut rank = 0usize;
     for col in 0..num_species {
-        if let Some(piv) = (rank..mat.len()).find(|&r| mat[r][col].abs() > 1e-9) {
+        let piv = (rank..mat.len()).find(|&r| {
+            mat.get(r)
+                .and_then(|row| row.get(col))
+                .is_some_and(|x| x.abs() > 1e-9)
+        });
+        if let Some(piv) = piv {
             mat.swap(rank, piv);
-            let pv = mat[rank][col];
-            for val in &mut mat[rank][col..num_species] {
-                *val /= pv;
+            let pv = mat.get(rank).and_then(|r| r.get(col)).copied().unwrap_or(1.0);
+            if let Some(piv_slice) = mat.get_mut(rank).and_then(|r| r.get_mut(col..num_species)) {
+                for val in piv_slice {
+                    *val /= pv;
+                }
             }
+            let piv_row = mat
+                .get(rank)
+                .and_then(|r| r.get(col..num_species))
+                .unwrap_or(&[])
+                .to_vec();
             for r in 0..mat.len() {
-                if r != rank && mat[r][col].abs() > 1e-9 {
-                    let factor = mat[r][col];
-                    let piv_row = mat[rank][col..num_species].to_vec();
-                    for (dst, &pv_elem) in mat[r][col..num_species].iter_mut().zip(piv_row.iter()) {
+                let factor = if r == rank {
+                    0.0
+                } else {
+                    mat.get(r).and_then(|row| row.get(col)).copied().unwrap_or(0.0)
+                };
+                if factor.abs() > 1e-9
+                    && let Some(row_slice) = mat.get_mut(r).and_then(|row| row.get_mut(col..num_species))
+                {
+                    for (dst, &pv_elem) in row_slice.iter_mut().zip(piv_row.iter()) {
                         *dst -= factor * pv_elem;
                     }
                 }
@@ -139,19 +168,37 @@ pub fn hodge_1_laplacian_apply(
     // Gradient/divergence part: B1^T (B1 f)
     let mut div = vec![0.0; num_vertices];
     for (e_idx, &(u, v)) in edges.iter().enumerate() {
-        div[v] += edge_flow[e_idx];
-        div[u] -= edge_flow[e_idx];
+        let f_e = edge_flow.get(e_idx).copied().unwrap_or(0.0);
+        if let Some(dv) = div.get_mut(v) {
+            *dv += f_e;
+        }
+        if let Some(du) = div.get_mut(u) {
+            *du -= f_e;
+        }
     }
     let mut out = vec![0.0; m];
     for (e_idx, &(u, v)) in edges.iter().enumerate() {
-        out[e_idx] += div[v] - div[u];
+        let dv = div.get(v).copied().unwrap_or(0.0);
+        let du = div.get(u).copied().unwrap_or(0.0);
+        if let Some(slot) = out.get_mut(e_idx) {
+            *slot += dv - du;
+        }
     }
     // Curl part: B2 (B2^T f)
     for &(e0, e1, e2) in triangles {
-        let curl = edge_flow[e0] + edge_flow[e1] - edge_flow[e2];
-        out[e0] += curl;
-        out[e1] += curl;
-        out[e2] -= curl;
+        let f0 = edge_flow.get(e0).copied().unwrap_or(0.0);
+        let f1 = edge_flow.get(e1).copied().unwrap_or(0.0);
+        let f2 = edge_flow.get(e2).copied().unwrap_or(0.0);
+        let curl = f0 + f1 - f2;
+        if let Some(s) = out.get_mut(e0) {
+            *s += curl;
+        }
+        if let Some(s) = out.get_mut(e1) {
+            *s += curl;
+        }
+        if let Some(s) = out.get_mut(e2) {
+            *s -= curl;
+        }
     }
     out
 }
@@ -164,7 +211,8 @@ pub fn renormalize_haystack_pyramid(
 ) -> (Vec<f64>, Vec<usize>) {
     let mut coarse = Vec::with_capacity(fine_scores.len().div_ceil(2));
     for pair in fine_scores.chunks(2) {
-        let mean = pair.iter().sum::<f64>() / (pair.len() as f64);
+        let denom = if pair.len() <= 1 { 1.0 } else { 2.0 };
+        let mean = pair.iter().sum::<f64>() / denom;
         coarse.push(mean);
     }
     let captured: Vec<usize> = synaptic_tags

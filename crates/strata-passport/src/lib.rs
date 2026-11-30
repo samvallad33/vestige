@@ -34,6 +34,7 @@ pub enum Caveat {
 }
 
 impl Caveat {
+    #[allow(clippy::expect_used, reason = "Caveat contains only primitive strings/integers/sets; JSON serialization is infallible")]
     fn canonical_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("caveat serializes deterministically")
     }
@@ -66,6 +67,30 @@ fn keyed_chain_step(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(key, msg).as_bytes()
 }
 
+fn push_len_prefixed(buf: &mut Vec<u8>, field: &str) {
+    let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(field.as_bytes());
+}
+
+fn passport_header_bytes(
+    passport_id: &str,
+    parent_session_id: &str,
+    child_agent_id: &str,
+    injected_handles: &[String],
+) -> Vec<u8> {
+    let mut header = Vec::new();
+    push_len_prefixed(&mut header, passport_id);
+    push_len_prefixed(&mut header, parent_session_id);
+    push_len_prefixed(&mut header, child_agent_id);
+    let count = u32::try_from(injected_handles.len()).unwrap_or(u32::MAX);
+    header.extend_from_slice(&count.to_le_bytes());
+    for h in injected_handles {
+        push_len_prefixed(&mut header, h);
+    }
+    header
+}
+
 impl SubagentPassport {
     /// Mint a root Subagent Passport carrying exact memory handles (#523).
     pub fn issue(
@@ -78,16 +103,12 @@ impl SubagentPassport {
         let passport_id = passport_id.into();
         let parent_session_id = parent_session_id.into();
         let child_agent_id = child_agent_id.into();
-        let mut header = Vec::new();
-        header.extend_from_slice(passport_id.as_bytes());
-        header.push(b'|');
-        header.extend_from_slice(parent_session_id.as_bytes());
-        header.push(b'|');
-        header.extend_from_slice(child_agent_id.as_bytes());
-        for h in &injected_handles {
-            header.push(b'|');
-            header.extend_from_slice(h.as_bytes());
-        }
+        let header = passport_header_bytes(
+            &passport_id,
+            &parent_session_id,
+            &child_agent_id,
+            &injected_handles,
+        );
         let signature_tag = keyed_chain_step(root_secret, &header);
         Self {
             passport_id,
@@ -115,21 +136,17 @@ impl SubagentPassport {
         root_secret: &[u8; 32],
         ctx: &CapabilityContext,
     ) -> Result<(), &'static str> {
-        let mut header = Vec::new();
-        header.extend_from_slice(self.passport_id.as_bytes());
-        header.push(b'|');
-        header.extend_from_slice(self.parent_session_id.as_bytes());
-        header.push(b'|');
-        header.extend_from_slice(self.child_agent_id.as_bytes());
-        for h in &self.injected_handles {
-            header.push(b'|');
-            header.extend_from_slice(h.as_bytes());
-        }
+        let header = passport_header_bytes(
+            &self.passport_id,
+            &self.parent_session_id,
+            &self.child_agent_id,
+            &self.injected_handles,
+        );
         let mut tag = keyed_chain_step(root_secret, &header);
         for cav in &self.caveats {
             tag = keyed_chain_step(&tag, &cav.canonical_bytes());
         }
-        if tag != self.signature_tag {
+        if blake3::Hash::from(tag) != blake3::Hash::from(self.signature_tag) {
             return Err("PassportSignatureMismatch");
         }
 
@@ -141,11 +158,14 @@ impl SubagentPassport {
                     }
                 }
                 Caveat::AllowPathPrefixes(prefixes) => {
-                    if let Some(path) = &ctx.target_path {
-                        let norm = path.replace('\\', "/");
-                        if !prefixes.iter().any(|p| norm.starts_with(p)) {
-                            return Err("PathDeniedByCaveat");
-                        }
+                    let Some(path) = &ctx.target_path else {
+                        return Err("PathDeniedByCaveat");
+                    };
+                    let norm = path.replace('\\', "/");
+                    if norm.split('/').any(|seg| seg == "..")
+                        || !prefixes.iter().any(|p| norm.starts_with(p))
+                    {
+                        return Err("PathDeniedByCaveat");
                     }
                 }
                 Caveat::AllowNamespacePrefix(ns_prefix) => {
@@ -463,9 +483,7 @@ pub fn check_claim_against_memories(
             contradicted_by.push(mem_id.clone());
         }
     }
-    let (verdict, cited) = if !contradicted_by.is_empty() {
-        (GuardVerdictKind::Contradicted, contradicted_by)
-    } else {
+    let (verdict, cited) = if contradicted_by.is_empty() {
         let mut supporting = Vec::new();
         for (mem_id, fact) in active_facts {
             if low.contains(&fact.to_ascii_lowercase()) {
@@ -477,6 +495,8 @@ pub fn check_claim_against_memories(
         } else {
             (GuardVerdictKind::Allow, supporting)
         }
+    } else {
+        (GuardVerdictKind::Contradicted, contradicted_by)
     };
     let mut h = blake3::Hasher::new();
     h.update(claim.as_bytes());
@@ -518,7 +538,7 @@ pub struct McpStatelessTaskRouter {
 impl McpStatelessTaskRouter {
     pub fn validate_headers(protocol_version: Option<&str>) -> Result<&'static str, &'static str> {
         match protocol_version {
-            Some("2025-07-01") | Some("2025-03-26") | Some("2024-11-05") | None => {
+            Some("2025-07-01" | "2025-03-26" | "2024-11-05") | None => {
                 Ok(MCP_JULY_PROTOCOL_VERSION)
             }
             Some(_) => Err("UnsupportedMcpProtocolVersion"),

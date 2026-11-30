@@ -36,12 +36,10 @@ impl CognitiveBranchDag {
         let base_set: BTreeSet<&String> = self
             .branches
             .get(base)
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
+            .map_or_else(BTreeSet::new, |v| v.iter().collect());
         self.branches
             .get(head)
-            .map(|v| v.iter().filter(|x| !base_set.contains(x)).cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |v| v.iter().filter(|x| !base_set.contains(x)).cloned().collect())
     }
 
     pub fn guarded_merge(&mut self, source: &str, target: &str, forbidden_prefix: &str) -> Result<usize, &'static str> {
@@ -247,17 +245,14 @@ pub fn evaluate_candidate_policy_branch(
 
 /// #587: Allocation-safe bounded frame decoder (`[u32_le_len][payload]`).
 pub fn decode_frame_bounded_safe(buf: &[u8], max_cap: usize) -> Result<&[u8], &'static str> {
-    if buf.len() < 4 {
+    let Some((&hdr, rest)) = buf.split_first_chunk::<4>() else {
         return Err("TruncatedLengthHeader");
-    }
-    let declared = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    };
+    let declared = u32::from_le_bytes(hdr) as usize;
     if declared > max_cap {
         return Err("FrameExceedsAllocationCap");
     }
-    if buf.len() < 4 + declared {
-        return Err("TruncatedFramePayload");
-    }
-    Ok(&buf[4..4 + declared])
+    rest.get(..declared).ok_or("TruncatedFramePayload")
 }
 
 /// #588: Durable per-replica logical event journal.

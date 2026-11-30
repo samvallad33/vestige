@@ -152,8 +152,7 @@ impl<R: AsyncBufRead + Unpin> CappedLines<R> {
             return Ok(());
         }
         match self.next().await? {
-            CappedRead::TooLong => Ok(()),
-            CappedRead::Eof => Ok(()),
+            CappedRead::TooLong | CappedRead::Eof => Ok(()),
             CappedRead::Line(line) => Err(io::Error::other(format!(
                 "discard ended on a line of {} bytes",
                 line.len()
@@ -170,13 +169,10 @@ impl<R: AsyncBufRead + Unpin> CappedLines<R> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok([])) => (Vec::new(), 0),
-                Poll::Ready(Ok(data)) => match data.iter().position(|byte| *byte == b'\n') {
-                    Some(pos) => (data[..=pos].to_vec(), pos + 1),
-                    None => {
-                        let owned = data.to_vec();
-                        let n = owned.len();
-                        (owned, n)
-                    }
+                Poll::Ready(Ok(data)) => if let Some(pos) = data.iter().position(|byte| *byte == b'\n') { (data.get(..=pos).map_or_else(|| data.to_vec(), <[u8]>::to_vec), pos + 1) } else {
+                    let owned = data.to_vec();
+                    let n = owned.len();
+                    (owned, n)
                 },
             };
             if consume_n > 0 {
@@ -241,7 +237,7 @@ fn decode_line(bytes: Vec<u8>) -> io::Result<CappedRead> {
 }
 
 /// One response, serialized into the single line this transport writes.
-fn response_line(response: JsonRpcResponse) -> String {
+fn response_line(response: &JsonRpcResponse) -> String {
     match serde_json::to_string(&response) {
         Ok(json) => {
             debug!("Sending: {} bytes", json.len());
@@ -264,7 +260,7 @@ fn response_line(response: JsonRpcResponse) -> String {
 /// [`run_io_with`]. The read loop queues its own lines through [`queue_line`],
 /// which watches stdin while it waits.
 async fn send_response(tx: &mpsc::Sender<String>, response: JsonRpcResponse) {
-    let _ = tx.send(response_line(response)).await;
+    let _ = tx.send(response_line(&response)).await;
 }
 
 /// How an attempt by the read loop to queue a line ended.
@@ -303,7 +299,7 @@ where
             reserved = tx.reserve() => {
                 return match reserved {
                     Ok(permit) => {
-                        permit.send(pending.take().expect("the line is queued once"));
+                        if let Some(msg) = pending.take() { permit.send(msg); }
                         InlineQueue::Queued
                     }
                     Err(_) => InlineQueue::Closed,
@@ -429,12 +425,12 @@ pub struct Notifier {
 impl Notifier {
     /// Queue one logging notification. `level` is an MCP log level
     /// (`info`, `warning`, ...), `logger` names the subsystem.
-    pub fn log(&self, level: &str, logger: &str, data: Value) {
+    pub fn log(&self, level: &str, logger: &str, data: &Value) {
         let _ = self.tx.send(Self::message(level, logger, data));
     }
 
     /// The wire shape of a logging notification, kept pure for tests.
-    pub fn message(level: &str, logger: &str, data: Value) -> Value {
+    pub fn message(level: &str, logger: &str, data: &Value) -> Value {
         serde_json::json!({
             "jsonrpc": "2.0",
             "method": "notifications/message",
@@ -622,7 +618,7 @@ where
                         );
                         let queued = queue_line(
                             &tx,
-                            response_line(JsonRpcResponse::error(
+                            response_line(&JsonRpcResponse::error(
                                 None,
                                 JsonRpcError::invalid_request(&format!(
                                     "request line exceeds {MAX_REQUEST_LINE} bytes"
@@ -653,7 +649,7 @@ where
                                 warn!("Failed to parse request: {}", e);
                                 let queued = queue_line(
                                     &tx,
-                                    response_line(JsonRpcResponse::error(
+                                    response_line(&JsonRpcResponse::error(
                                         None,
                                         JsonRpcError::parse_error(),
                                     )),
@@ -683,7 +679,7 @@ where
                         {
                             if let Some(response) = server.handle_request(request).await
                                 && let InlineQueue::Eof =
-                                    queue_line(&tx, response_line(response), &mut lines).await
+                                    queue_line(&tx, response_line(&response), &mut lines).await
                             {
                                 info!("stdin closed (EOF) while queueing the handshake response");
                                 break 'read;
@@ -777,12 +773,9 @@ where
                             // head-of-line blocking this change removes, and it
                             // would stop a cheap call from overtaking queued
                             // slow ones.
-                            let _permit = match permits.acquire_owned().await {
-                                Ok(permit) => permit,
-                                // Only on a closed semaphore, i.e. shutdown.
-                                // The guard answers the id as it drops.
-                                Err(_) => return,
-                            };
+                            // Only on a closed semaphore, i.e. shutdown.
+                            // The guard answers the id as it drops.
+                            let Ok(_permit) = permits.acquire_owned().await else { return };
                             // Drives the guard's drop paths through the real
                             // dispatch arm. Compiled out of every build but
                             // this crate's own unit tests.
@@ -1730,7 +1723,7 @@ mod tests {
         let notifier = Notifier {
             tx: notification_tx.clone(),
         };
-        notifier.log("warning", "t", json!({ "n": 1 }));
+        notifier.log("warning", "t", &json!({ "n": 1 }));
 
         let (mut client_w, server_r) = tokio::io::duplex(1 << 16);
         let (server_w, client_r) = tokio::io::duplex(1 << 20);
@@ -1772,7 +1765,7 @@ mod tests {
         let message = Notifier::message(
             "info",
             "vestige.embeddings",
-            serde_json::json!({ "event": "model_download_started" }),
+            &serde_json::json!({ "event": "model_download_started" }),
         );
         assert_eq!(message["jsonrpc"], "2.0");
         assert_eq!(message["method"], "notifications/message");
@@ -1785,8 +1778,8 @@ mod tests {
     #[tokio::test]
     async fn queued_notifications_are_delivered_in_order() {
         let (mut transport, notifier) = super::StdioTransport::with_notifications();
-        notifier.log("info", "t", serde_json::json!({ "n": 1 }));
-        notifier.log("info", "t", serde_json::json!({ "n": 2 }));
+        notifier.log("info", "t", &serde_json::json!({ "n": 1 }));
+        notifier.log("info", "t", &serde_json::json!({ "n": 2 }));
         let first = super::next_notification(&mut transport.notifications)
             .await
             .unwrap();

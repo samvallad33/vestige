@@ -5,7 +5,7 @@
 //! sha256 of `wikidata-cc0-4rel.tsv` is pinned in [`DATA_SHA256`] and verified by a unit test.
 //! Zero floats, zero hand-typed open-class word lists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const DATA_TSV: &str = include_str!("../data/wikidata-cc0-4rel.tsv");
@@ -40,7 +40,7 @@ struct TopoGraph {
     /// Nodes whose outgoing `Country` (`P17`) edges point to >= 2 distinct countries
     /// (e.g., `"central district"` shared across Israel, Botswana, Iran, Russia) —
     /// forbidden as multi-hop intermediate bridges so cities never cross country borders!
-    ambiguous_admin: HashMap<&'static str, bool>,
+    ambiguous_admin: HashSet<&'static str>,
 }
 
 fn graph() -> &'static TopoGraph {
@@ -103,16 +103,17 @@ fn graph() -> &'static TopoGraph {
             list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)).then_with(|| a.1.cmp(&b.1)));
             list.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         }
-        let mut ambiguous_admin: HashMap<&'static str, bool> = HashMap::new();
+        let mut ambiguous_admin: HashSet<&'static str> = HashSet::new();
         for (node, mut countries) in p17_countries {
             if countries.len() >= 2 {
                 countries.sort_by_key(|a| std::cmp::Reverse(a.1));
-                let top_w = countries[0].1;
-                let second_w = countries[1].1;
-                // Only block multi-hop traversal when no single country dominates (>= 3x sitelinks);
-                // e.g. "paris" (france:367 vs us:33) is canonical, whereas "central district" is ambiguous.
-                if top_w < second_w.saturating_mul(3) {
-                    ambiguous_admin.insert(node, true);
+                if let (Some(&(_, top_w)), Some(&(_, second_w))) =
+                    (countries.first(), countries.get(1))
+                    && top_w < second_w.saturating_mul(3)
+                {
+                    // Only block multi-hop traversal when no single country dominates (>= 3x sitelinks);
+                    // e.g. "paris" (france:367 vs us:33) is canonical, whereas "central district" is ambiguous.
+                    ambiguous_admin.insert(node);
                 }
             }
         }
@@ -187,7 +188,7 @@ pub fn direct_typed_edges(entity: &str) -> Vec<(&'static str, EdgeRel)> {
 /// True if `node` is an ambiguous cross-country administrative label (e.g. `"central district"`)
 /// that must never be used as a multi-hop geographic intermediate.
 pub fn is_ambiguous_admin(node: &str) -> bool {
-    graph().ambiguous_admin.contains_key(node)
+    graph().ambiguous_admin.contains(node)
 }
 
 /// Forward 1..=3 hop topological containment closure (`entity -> container -> country`),
@@ -217,7 +218,7 @@ pub fn upward_containers(entity: &str, max_hops: usize) -> Vec<&'static str> {
     for hop in 0..max_hops {
         let mut next: Vec<&'static str> = Vec::new();
         for &cur in &frontier {
-            if hop > 0 && g.ambiguous_admin.contains_key(cur) {
+            if hop > 0 && g.ambiguous_admin.contains(cur) {
                 continue;
             }
             if let Some(edges) = g.fwd.get(cur) {

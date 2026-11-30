@@ -75,15 +75,22 @@ pub fn stats_schema() -> Value {
 }
 
 /// Get the cognitive state of a specific memory
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_get(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args = args.ok_or("Missing arguments")?;
 
-    let memory_id = args["memory_id"].as_str().ok_or("memory_id is required")?;
+    let memory_id = args
+        .get("memory_id")
+        .and_then(Value::as_str)
+        .ok_or("memory_id is required")?;
 
     // Get the memory
     let memory = storage
         .get_node(memory_id)
-        .map_err(|e| format!("Error: {}", e))?
+        .map_err(|e| format!("Error: {e}"))?
         .ok_or("Memory not found")?;
 
     // Calculate accessibility score
@@ -123,11 +130,21 @@ pub async fn execute_get(storage: &Arc<Storage>, args: Option<Value>) -> Result<
 }
 
 /// List memories by state
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_list(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let args = args.unwrap_or(serde_json::json!({}));
+    let args = args.unwrap_or_else(|| serde_json::json!({}));
 
-    let state_filter = args["state"].as_str();
-    let limit = args["limit"].as_i64().unwrap_or(20) as usize;
+    let state_filter = args.get("state").and_then(Value::as_str);
+    let limit = usize::try_from(
+        args.get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(20)
+            .max(0),
+    )
+    .unwrap_or(20);
 
     // Get all memories
     let memories = storage.get_all_nodes(500, 0).map_err(|e| e.to_string())?;
@@ -196,10 +213,15 @@ pub async fn execute_list(storage: &Arc<Storage>, args: Option<Value>) -> Result
 }
 
 /// Get memory state statistics
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_stats(storage: &Arc<Storage>) -> Result<Value, String> {
     let memories = storage.get_all_nodes(1000, 0).map_err(|e| e.to_string())?;
 
     let total = memories.len();
+    let total_f64 = f64::from(u32::try_from(total).unwrap_or(u32::MAX));
     let mut active_count = 0;
     let mut dormant_count = 0;
     let mut silent_count = 0;
@@ -224,7 +246,7 @@ pub async fn execute_stats(storage: &Arc<Storage>) -> Result<Value, String> {
     }
 
     let avg_accessibility = if total > 0 {
-        total_accessibility / total as f64
+        total_accessibility / total_f64
     } else {
         0.0
     };
@@ -235,19 +257,19 @@ pub async fn execute_stats(storage: &Arc<Storage>) -> Result<Value, String> {
         "stateDistribution": {
             "active": {
                 "count": active_count,
-                "percentage": if total > 0 { (active_count as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (f64::from(active_count) / total_f64) * 100.0 } else { 0.0 }
             },
             "dormant": {
                 "count": dormant_count,
-                "percentage": if total > 0 { (dormant_count as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (f64::from(dormant_count) / total_f64) * 100.0 } else { 0.0 }
             },
             "silent": {
                 "count": silent_count,
-                "percentage": if total > 0 { (silent_count as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (f64::from(silent_count) / total_f64) * 100.0 } else { 0.0 }
             },
             "unavailable": {
                 "count": unavailable_count,
-                "percentage": if total > 0 { (unavailable_count as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (f64::from(unavailable_count) / total_f64) * 100.0 } else { 0.0 }
             }
         },
         "thresholds": {

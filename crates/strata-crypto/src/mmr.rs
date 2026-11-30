@@ -60,7 +60,9 @@ impl MmrTree {
         let mut rem = size.min(self.leaves.len());
         while rem > 0 {
             let pow = 1usize << (usize::BITS - 1 - rem.leading_zeros());
-            peaks.push(Self::subtree_root(&self.leaves[offset..offset + pow]));
+            if let Some(sub) = self.leaves.get(offset..offset + pow) {
+                peaks.push(Self::subtree_root(sub));
+            }
             offset += pow;
             rem -= pow;
         }
@@ -69,13 +71,17 @@ impl MmrTree {
 
     fn subtree_root(slice: &[[u8; 32]]) -> [u8; 32] {
         debug_assert!(slice.len().is_power_of_two());
-        if slice.len() == 1 {
-            return slice[0];
+        if let Some((&only, [])) = slice.split_first() {
+            return only;
         }
         let mid = slice.len() / 2;
-        let l = Self::subtree_root(&slice[..mid]);
-        let r = Self::subtree_root(&slice[mid..]);
-        hash_parent(&l, &r)
+        if let Some((left, right)) = slice.split_at_checked(mid) {
+            let l = Self::subtree_root(left);
+            let r = Self::subtree_root(right);
+            hash_parent(&l, &r)
+        } else {
+            *blake3::hash(b"strata-mmr-empty").as_bytes()
+        }
     }
 
     /// Bag all peaks right-to-left into one canonical 32-byte MMR root.
@@ -89,11 +95,11 @@ impl MmrTree {
     }
 
     pub fn bag_peaks(peaks: &[[u8; 32]]) -> [u8; 32] {
-        if peaks.is_empty() {
+        let Some((&last, rest)) = peaks.split_last() else {
             return *blake3::hash(b"strata-mmr-empty").as_bytes();
-        }
-        let mut acc = *peaks.last().unwrap();
-        for peak in peaks[..peaks.len() - 1].iter().rev() {
+        };
+        let mut acc = last;
+        for peak in rest.iter().rev() {
             acc = hash_parent(peak, &acc);
         }
         acc
@@ -113,11 +119,9 @@ impl MmrTree {
             let pow = 1usize << (usize::BITS - 1 - rem.leading_zeros());
             if leaf_index < offset + pow {
                 let mut siblings = Vec::new();
-                Self::collect_siblings(
-                    &self.leaves[offset..offset + pow],
-                    leaf_index - offset,
-                    &mut siblings,
-                );
+                if let Some(sub) = self.leaves.get(offset..offset + pow) {
+                    Self::collect_siblings(sub, leaf_index - offset, &mut siblings);
+                }
                 return Some(InclusionProof {
                     leaf_index,
                     tree_size: size,
@@ -138,25 +142,28 @@ impl MmrTree {
         rel_idx: usize,
         out: &mut Vec<([u8; 32], bool)>,
     ) {
-        if slice.len() == 1 {
+        if slice.len() <= 1 {
             return;
         }
         let mid = slice.len() / 2;
+        let Some((left, right)) = slice.split_at_checked(mid) else {
+            return;
+        };
         if rel_idx < mid {
-            Self::collect_siblings(&slice[..mid], rel_idx, out);
-            let right_hash = Self::subtree_root(&slice[mid..]);
+            Self::collect_siblings(left, rel_idx, out);
+            let right_hash = Self::subtree_root(right);
             out.push((right_hash, true));
         } else {
-            Self::collect_siblings(&slice[mid..], rel_idx - mid, out);
-            let left_hash = Self::subtree_root(&slice[..mid]);
+            Self::collect_siblings(right, rel_idx - mid, out);
+            let left_hash = Self::subtree_root(left);
             out.push((left_hash, false));
         }
     }
 
     pub fn verify_inclusion(payload: &[u8], proof: &InclusionProof, expected_root: &[u8; 32]) -> bool {
-        if proof.peak_index >= proof.all_peaks.len() {
+        let Some(&peak) = proof.all_peaks.get(proof.peak_index) else {
             return false;
-        }
+        };
         let mut curr = hash_leaf(payload);
         for (sib, sib_is_right) in &proof.siblings {
             curr = if *sib_is_right {
@@ -165,7 +172,7 @@ impl MmrTree {
                 hash_parent(sib, &curr)
             };
         }
-        if curr != proof.all_peaks[proof.peak_index] {
+        if curr != peak {
             return false;
         }
         &Self::bag_peaks(&proof.all_peaks) == expected_root
@@ -370,10 +377,10 @@ pub fn encode_rs_parity_2(data_shards: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
     let mut p = vec![0u8; len];
     let mut q = vec![0u8; len];
     for (i, shard) in data_shards.iter().enumerate() {
-        let coeff = gf256_pow(2, i as u8);
-        for (idx, &byte) in shard.iter().enumerate() {
-            p[idx] ^= byte;
-            q[idx] ^= gf256_mul(coeff, byte);
+        let coeff = gf256_pow(2, u8::try_from(i & 0xff).unwrap_or(0));
+        for ((p_byte, q_byte), &byte) in p.iter_mut().zip(q.iter_mut()).zip(shard.iter()) {
+            *p_byte ^= byte;
+            *q_byte ^= gf256_mul(coeff, byte);
         }
     }
     (p, q)
@@ -398,20 +405,25 @@ pub fn repair_single_shard(
         if i != missing_idx
             && let Some(s) = opt
         {
-            for (b_idx, &b) in s.iter().enumerate() {
-                recovered[b_idx] ^= b;
+            for (r_byte, &b) in recovered.iter_mut().zip(s.iter()) {
+                *r_byte ^= b;
             }
         }
     }
-    shards[missing_idx] = Some(recovered.clone());
+    let Some(slot) = shards.get_mut(missing_idx) else {
+        return Err("MissingShardIndexOutOfBounds");
+    };
+    *slot = Some(recovered.clone());
 
     // Verify against independent GF(2^8) Q parity shard!
     let mut q_check = vec![0u8; len];
     for (i, opt) in shards.iter().enumerate() {
-        let s = opt.as_ref().unwrap();
-        let coeff = gf256_pow(2, i as u8);
-        for (b_idx, &b) in s.iter().enumerate() {
-            q_check[b_idx] ^= gf256_mul(coeff, b);
+        let Some(s) = opt.as_ref() else {
+            return Err("ShardUnexpectedlyMissingAfterRepair");
+        };
+        let coeff = gf256_pow(2, u8::try_from(i & 0xff).unwrap_or(0));
+        for (q_byte, &b) in q_check.iter_mut().zip(s.iter()) {
+            *q_byte ^= gf256_mul(coeff, b);
         }
     }
     let _ = gf256_inv(1); // keep field inversion helper live & verified

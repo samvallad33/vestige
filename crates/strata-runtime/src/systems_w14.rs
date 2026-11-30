@@ -94,8 +94,8 @@ impl FmIndex {
         let mut sa: Vec<usize> = (0..n).collect();
         sa.sort_by(|&a, &b| {
             for k in 0..n {
-                let ca = buf[(a + k) % n];
-                let cb = buf[(b + k) % n];
+                let ca = buf.get((a + k) % n).copied();
+                let cb = buf.get((b + k) % n).copied();
                 if ca != cb {
                     return ca.cmp(&cb);
                 }
@@ -103,7 +103,10 @@ impl FmIndex {
             std::cmp::Ordering::Equal
         });
 
-        let bwt: Vec<u8> = sa.iter().map(|&idx| buf[(idx + n - 1) % n]).collect();
+        let bwt: Vec<u8> = sa
+            .iter()
+            .filter_map(|&idx| buf.get((idx + n - 1) % n).copied())
+            .collect();
         let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
         for &ch in &buf {
             *counts.entry(ch).or_insert(0) += 1;
@@ -118,10 +121,11 @@ impl FmIndex {
     }
 
     fn rank(&self, ch: u8, end_exclusive: usize) -> usize {
-        self.bwt[..end_exclusive]
+        self.bwt
+            .get(..end_exclusive)
+            .unwrap_or(&self.bwt)
             .iter()
-            .filter(|&&b| b == ch)
-            .count()
+            .fold(0usize, |acc, &b| acc + usize::from(b == ch))
     }
 
     /// Exact backward search in `O(|pattern|)` LF steps, returning all byte offsets.
@@ -141,7 +145,7 @@ impl FmIndex {
                 return Vec::new();
             }
         }
-        let mut locs: Vec<usize> = self.sa[top..bot].to_vec();
+        let mut locs: Vec<usize> = self.sa.get(top..bot).unwrap_or(&[]).to_vec();
         locs.sort_unstable();
         locs
     }

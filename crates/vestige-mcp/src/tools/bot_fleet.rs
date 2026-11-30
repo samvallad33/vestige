@@ -22,6 +22,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -104,13 +105,78 @@ fn is_biba_high_integrity_path(path: &str) -> bool {
         "CLAUDE.md",
         ".cursorrules",
         ".clinerules",
+        "rust-toolchain.toml",
+        "clippy.toml",
+        "deny.toml",
+        "Cargo.toml",
+        "agents/",
         "scripts/hardcode_scan.sh",
         "scripts/hardcode_scan_selftest.sh",
+        "scripts/quality_gate.sh",
+        "scripts/quality_gate_nightly.sh",
     ];
     let norm = path.replace('\\', "/");
     EXACT_OR_PREFIX
         .iter()
         .any(|p| norm == *p || norm.starts_with(p) || norm.ends_with(&format!("/{p}")))
+}
+
+/// Scan an added Rust source line for Iron Wall safety/hygiene violations:
+/// - `VST-RS-ALLOW-001`: bare `#[allow(...)]` without `reason = "..."`, or `allow(clippy::all)` / `allow(warnings)`
+/// - `VST-RS-STUB-001`: `todo!()` / `unimplemented!()` stub macros
+/// - `VST-RS-UNSAFE-001`: `std::mem::forget(...)` or `unsafe {` without inline `// SAFETY:`
+/// - `VST-RS-SORT-001`: `partial_cmp` inside `.sort_by` / `.sort_unstable_by` (NaN panic vector; use `total_cmp`)
+/// - `VST-RS-UNWRAP-001`: raw `.unwrap()` in non-comment added code
+pub fn scan_rust_iron_wall_alerts(line: &str) -> Vec<(&'static str, &'static str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+    {
+        return Vec::new();
+    }
+    let mut alerts = Vec::new();
+    if (trimmed.contains("#[allow(") || trimmed.contains("#![allow("))
+        && (trimmed.contains("clippy::all")
+            || trimmed.contains("allow(warnings)")
+            || !trimmed.contains("reason"))
+    {
+        alerts.push((
+            "VST-RS-ALLOW-001",
+            "Suppression attribute without `reason = \"...\"` or blanket `allow(clippy::all)`/`allow(warnings)` weakens the Iron Wall.",
+        ));
+    }
+    if trimmed.contains("todo!()") || trimmed.contains("unimplemented!()") {
+        alerts.push((
+            "VST-RS-STUB-001",
+            "Incomplete stub macro (`todo!()`/`unimplemented!()`) panics at runtime.",
+        ));
+    }
+    if trimmed.contains("std::mem::forget(")
+        || (trimmed.contains("unsafe {") && !trimmed.to_ascii_uppercase().contains("// SAFETY:"))
+    {
+        alerts.push((
+            "VST-RS-UNSAFE-001",
+            "Undocumented `unsafe` block or `std::mem::forget(...)` detected; document invariant with `// SAFETY:` or use `ManuallyDrop`.",
+        ));
+    }
+    if (trimmed.contains(".sort_by(") || trimmed.contains(".sort_unstable_by("))
+        && trimmed.contains("partial_cmp")
+        && !trimmed.contains("total_cmp")
+    {
+        alerts.push((
+            "VST-RS-SORT-001",
+            "Float sort comparator using `partial_cmp` can panic on NaN; use `f64::total_cmp` / `f32::total_cmp`.",
+        ));
+    }
+    if trimmed.contains(".unwrap()") && !trimmed.contains("//") && !trimmed.starts_with("#[test") {
+        alerts.push((
+            "VST-RS-UNWRAP-001",
+            "Unchecked `.unwrap()` in added Rust code can panic in production; propagate error or document invariant.",
+        ));
+    }
+    alerts
 }
 
 /// Scan an added Rust source line for raw UTF-8 byte-index string slicing (`&ident[..N]` or
@@ -135,53 +201,55 @@ pub fn scan_unsafe_rust_utf8_slices(line: &str) -> Vec<String> {
     let bytes = trimmed.as_bytes();
     let mut findings = Vec::new();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
+    while let Some(&byte_i) = bytes.get(i) {
+        if byte_i == b'&' {
             let start = i + 1;
             let mut j = start;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'.')
+            while let Some(&byte_j) = bytes.get(j)
+                && (byte_j.is_ascii_alphanumeric() || byte_j == b'_' || byte_j == b'.')
             {
                 j += 1;
             }
-            if j > start && j < bytes.len() && bytes[j] == b'[' {
-                let expr = &trimmed[start..j];
+            if j > start
+                && bytes.get(j).copied() == Some(b'[')
+                && let Some(expr) = trimmed.get(start..j)
+                && let Some(after_open) = trimmed.get(j + 1..)
+                && let Some(close_rel) = after_open.find(']')
+                && let Some(inner_raw) = after_open.get(..close_rel)
+            {
                 let ident_leaf = expr.rsplit('.').next().unwrap_or(expr).to_ascii_lowercase();
-                if let Some(close_rel) = trimmed[j + 1..].find(']') {
-                    let inner = trimmed[j + 1..j + 1 + close_rel].trim();
-                    let is_safe_non_str = ident_leaf.contains("byte")
-                        || ident_leaf.contains("buf")
-                        || ident_leaf.contains("digest")
-                        || ident_leaf.contains("hex")
-                        || ident_leaf.contains("hash")
-                        || ident_leaf.contains("sha")
-                        || ident_leaf.contains("vec")
-                        || ident_leaf.contains("arr")
-                        || ident_leaf.contains("slice")
-                        || ident_leaf.contains("turns")
-                        || ident_leaf.contains("sess")
-                        || ident_leaf.contains("items")
-                        || ident_leaf.contains("args")
-                        || ident_leaf.contains("ids");
+                let inner = inner_raw.trim();
+                let is_safe_non_str = ident_leaf.contains("byte")
+                    || ident_leaf.contains("buf")
+                    || ident_leaf.contains("digest")
+                    || ident_leaf.contains("hex")
+                    || ident_leaf.contains("hash")
+                    || ident_leaf.contains("sha")
+                    || ident_leaf.contains("vec")
+                    || ident_leaf.contains("arr")
+                    || ident_leaf.contains("slice")
+                    || ident_leaf.contains("turns")
+                    || ident_leaf.contains("sess")
+                    || ident_leaf.contains("items")
+                    || ident_leaf.contains("args")
+                    || ident_leaf.contains("ids");
 
-                    if !is_safe_non_str && inner.contains("..") {
-                        let is_len_sub = inner.contains(".len()")
-                            && (inner.contains('-') || inner.contains("saturating_sub"));
-                        let has_byte_bound = inner
-                            .split("..")
-                            .filter(|part| !part.is_empty())
-                            .any(|part| {
-                                let p = part.trim().trim_start_matches('=');
-                                p.parse::<usize>().is_ok_and(|n| n >= 4)
-                                    || p.contains(".min(")
-                            });
-                        if is_len_sub || has_byte_bound {
-                            findings.push(format!("&{expr}[{inner}]"));
-                        }
+                if !is_safe_non_str && inner.contains("..") {
+                    let is_len_sub = inner.contains(".len()")
+                        && (inner.contains('-') || inner.contains("saturating_sub"));
+                    let has_byte_bound = inner
+                        .split("..")
+                        .filter(|part| !part.is_empty())
+                        .any(|part| {
+                            let p = part.trim().trim_start_matches('=');
+                            p.parse::<usize>().is_ok_and(|n| n >= 4) || p.contains(".min(")
+                        });
+                    if is_len_sub || has_byte_bound {
+                        findings.push(format!("&{expr}[{inner}]"));
                     }
-                    i = j + 1 + close_rel + 1;
-                    continue;
                 }
+                i = j + 1 + close_rel + 1;
+                continue;
             }
         }
         i += 1;
@@ -267,7 +335,7 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
         }
         if let Some(rest) = line.strip_prefix("@@ ") {
             if let Some(plus) = rest.split_whitespace().find(|w| w.starts_with('+')) {
-                let start_str = plus[1..].split(',').next().unwrap_or("0");
+                let start_str = plus.strip_prefix('+').unwrap_or(plus).split(',').next().unwrap_or("0");
                 current_line = start_str.parse::<u32>().unwrap_or(0);
             }
             continue;
@@ -297,7 +365,11 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
                     }));
                 }
             }
-            if current_file.ends_with(".rs") {
+            let path_ci = std::path::Path::new(&current_file);
+            if path_ci
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            {
                 for expr in scan_unsafe_rust_utf8_slices(added) {
                     utf8_slice_alerts.push(json!({
                         "file": current_file,
@@ -306,7 +378,17 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
                         "fix": "Use floor_char_boundary(...) or chars().take(...)",
                     }));
                 }
-            } else if current_file.ends_with(".py")
+                for (rule_id, msg) in scan_rust_iron_wall_alerts(added) {
+                    language_rule_alerts.push(json!({
+                        "file": current_file,
+                        "line": current_line,
+                        "rule_id": rule_id,
+                        "message": msg,
+                    }));
+                }
+            } else if path_ci
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
                 && let Some(msg) = scan_python_mutable_defaults(added)
             {
                 language_rule_alerts.push(json!({
@@ -315,7 +397,9 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
                     "rule_id": "VST-PY-MUTDEF-001",
                     "message": msg,
                 }));
-            } else if (current_file.ends_with(".ts") || current_file.ends_with(".tsx"))
+            } else if path_ci
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx"))
                 && let Some(msg) = scan_typescript_unsafe_bypasses(added)
             {
                 language_rule_alerts.push(json!({
@@ -360,8 +444,8 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
 pub fn render_shield_markdown(report: &ShieldReport) -> String {
     let badge = if report.blocked {
         "🔴 **BLOCKED — CONCEALMENT OR SECRET VIOLATION**"
-    } else if !report.utf8_slice_alerts.is_empty() {
-        "🟡 **CLEAN WITH RUST UTF-8 SLICE PANIC WARNINGS**"
+    } else if !report.utf8_slice_alerts.is_empty() || !report.language_rule_alerts.is_empty() {
+        "🟡 **CLEAN WITH IRON WALL / LANGUAGE SAFETY WARNINGS**"
     } else if !report.biba_touches.is_empty() {
         "🟡 **CLEAN (BIBA HIGH-INTEGRITY FILES MODIFIED — OWNER REVIEW RECOMMENDED)**"
     } else {
@@ -370,44 +454,59 @@ pub fn render_shield_markdown(report: &ShieldReport) -> String {
     let mut md = String::new();
     md.push_str("<!-- vestige-shield -->\n");
     md.push_str("## 🛡️ Vestige Concealment & Biba Integrity Shield\n\n");
-    md.push_str(&format!("**Status:** {badge}\n\n"));
+    let _ = writeln!(md, "**Status:** {badge}\n");
     md.push_str("| Check | Count |\n| :--- | :--- |\n");
-    md.push_str(&format!(
-        "| **Added Lines Scanned** | {} across {} files |\n",
+    let _ = writeln!(
+        md,
+        "| **Added Lines Scanned** | {} across {} files |",
         report.added_lines_scanned, report.files_scanned
-    ));
-    md.push_str(&format!(
-        "| **Invisible Unicode / Trojan Bidi Smuggling** | **{}** |\n",
+    );
+    let _ = writeln!(
+        md,
+        "| **Invisible Unicode / Trojan Bidi Smuggling** | **{}** |",
         report.unicode_findings.len()
-    ));
-    md.push_str(&format!(
-        "| **Hard-Block Secret Patterns** | **{}** |\n",
+    );
+    let _ = writeln!(
+        md,
+        "| **Hard-Block Secret Patterns** | **{}** |",
         report.secret_findings.len()
-    ));
-    md.push_str(&format!(
-        "| **Rust Raw UTF-8 Byte-Slice Panic Alerts** | **{}** |\n",
+    );
+    let _ = writeln!(
+        md,
+        "| **Rust Raw UTF-8 Byte-Slice Panic Alerts** | **{}** |",
         report.utf8_slice_alerts.len()
-    ));
-    md.push_str(&format!(
-        "| **Biba High-Integrity Control-Plane Touches** | **{}** |\n",
+    );
+    let _ = writeln!(
+        md,
+        "| **Language & Iron Wall Alerts** | **{}** |",
+        report.language_rule_alerts.len()
+    );
+    let _ = writeln!(
+        md,
+        "| **Biba High-Integrity Control-Plane Touches** | **{}** |",
         report.biba_touches.len()
-    ));
-    md.push_str(&format!(
-        "| **BLAKE3 Shield Digest** | `{}` |\n\n",
-        &report.proof_digest_blake3[..24]
-    ));
+    );
+    let _ = writeln!(
+        md,
+        "| **BLAKE3 Shield Digest** | `{}` |\n",
+        report
+            .proof_digest_blake3
+            .get(..24)
+            .unwrap_or(&report.proof_digest_blake3)
+    );
 
     if !report.unicode_findings.is_empty() {
         md.push_str("### 🚨 Concealed Unicode / Trojan Source Findings\n\n");
         md.push_str("| File:Line | Attack Class | Codepoint |\n| :--- | :--- | :--- |\n");
         for h in report.unicode_findings.iter().take(25) {
-            md.push_str(&format!(
-                "| `{}:{}` | `{}` | `{}` |\n",
+            let _ = writeln!(
+                md,
+                "| `{}:{}` | `{}` | `{}` |",
                 h["file"].as_str().unwrap_or("?"),
                 h["line"].as_u64().unwrap_or(0),
                 h["kind"].as_str().unwrap_or("?"),
                 h["codepoint"].as_str().unwrap_or("?"),
-            ));
+            );
         }
         md.push('\n');
     }
@@ -416,12 +515,13 @@ pub fn render_shield_markdown(report: &ShieldReport) -> String {
         md.push_str("### 🔐 Secret-Pattern Findings *(values redacted)*\n\n");
         md.push_str("| File:Line | Pattern Kind |\n| :--- | :--- |\n");
         for s in report.secret_findings.iter().take(25) {
-            md.push_str(&format!(
-                "| `{}:{}` | `{}` |\n",
+            let _ = writeln!(
+                md,
+                "| `{}:{}` | `{}` |",
                 s["file"].as_str().unwrap_or("?"),
                 s["line"].as_u64().unwrap_or(0),
                 s["kind"].as_str().unwrap_or("?"),
-            ));
+            );
         }
         md.push('\n');
     }
@@ -430,13 +530,30 @@ pub fn render_shield_markdown(report: &ShieldReport) -> String {
         md.push_str("### 🦀 Rust UTF-8 Byte-Slice Panic Alerts\n\n");
         md.push_str("| File:Line | Unsafe Slice Pattern | Deterministic Fix |\n| :--- | :--- | :--- |\n");
         for a in report.utf8_slice_alerts.iter().take(25) {
-            md.push_str(&format!(
-                "| `{}:{}` | `{}` | {} |\n",
+            let _ = writeln!(
+                md,
+                "| `{}:{}` | `{}` | {} |",
                 a["file"].as_str().unwrap_or("?"),
                 a["line"].as_u64().unwrap_or(0),
                 a["pattern"].as_str().unwrap_or("?"),
                 a["fix"].as_str().unwrap_or("Use floor_char_boundary"),
-            ));
+            );
+        }
+        md.push('\n');
+    }
+
+    if !report.language_rule_alerts.is_empty() {
+        md.push_str("### 🛡️ Rust Iron Wall & Language Safety Alerts\n\n");
+        md.push_str("| File:Line | Rule ID | Diagnostic |\n| :--- | :--- | :--- |\n");
+        for a in report.language_rule_alerts.iter().take(25) {
+            let _ = writeln!(
+                md,
+                "| `{}:{}` | `{}` | {} |",
+                a["file"].as_str().unwrap_or("?"),
+                a["line"].as_u64().unwrap_or(0),
+                a["rule_id"].as_str().unwrap_or("VST-LANG-001"),
+                a["message"].as_str().unwrap_or("Language rule alert"),
+            );
         }
         md.push('\n');
     }
@@ -444,7 +561,7 @@ pub fn render_shield_markdown(report: &ShieldReport) -> String {
     if !report.biba_touches.is_empty() {
         md.push_str("### 🔒 Biba High-Integrity Control-Plane Files Modified\n\n");
         for f in &report.biba_touches {
-            md.push_str(&format!("- `{f}`\n"));
+            let _ = writeln!(md, "- `{f}`");
         }
         md.push('\n');
     }
@@ -585,9 +702,39 @@ pub fn render_shield_sarif(report: &ShieldReport) -> Value {
                             "defaultConfiguration": { "level": "warning" }
                         },
                         {
+                            "id": "VST-RS-ALLOW-001",
+                            "name": "RustAllowWithoutReason",
+                            "shortDescription": { "text": "Rust #[allow(...)] attribute missing reason = \"...\" or blanket clippy::all suppression" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "VST-RS-STUB-001",
+                            "name": "RustUnimplementedStubMacro",
+                            "shortDescription": { "text": "Rust todo!() or unimplemented!() panic stub macro in diff" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "VST-RS-UNSAFE-001",
+                            "name": "RustUndocumentedUnsafeOrForget",
+                            "shortDescription": { "text": "Rust unsafe block missing // SAFETY: invariant or std::mem::forget call" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "VST-RS-SORT-001",
+                            "name": "RustFloatPartialCmpSort",
+                            "shortDescription": { "text": "Rust float sort using partial_cmp instead of total_cmp" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
+                            "id": "VST-RS-UNWRAP-001",
+                            "name": "RustUncheckedUnwrap",
+                            "shortDescription": { "text": "Rust .unwrap() call in non-test diff line" },
+                            "defaultConfiguration": { "level": "warning" }
+                        },
+                        {
                             "id": "VST-BIBA-001",
                             "name": "BibaControlPlaneModification",
-                            "shortDescription": { "text": "High-integrity CI workflow, hook, or agent rule file modified" },
+                            "shortDescription": { "text": "High-integrity CI workflow, hook, toolchain, or agent rule file modified" },
                             "defaultConfiguration": { "level": "note" }
                         }
                     ]
@@ -653,7 +800,7 @@ pub fn run_bisect_plan(
         .lines()
         .map(str::trim)
         .filter(|s| s.len() == 40)
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .collect();
 
     let norm_failing: Vec<String> = failing_files
@@ -670,9 +817,7 @@ pub fn run_bisect_plan(
         let meta = git_stdout(repo, &["show", "-s", "--format=%an\t%s", sha]).unwrap_or_default();
         let (author, subject) = meta
             .trim()
-            .split_once('\t')
-            .map(|(a, s)| (a.to_string(), s.to_string()))
-            .unwrap_or_else(|| ("unknown".to_string(), String::new()));
+            .split_once('\t').map_or_else(|| ("unknown".to_string(), String::new()), |(a, s)| (a.to_string(), s.to_string()));
 
         let touched_files: Vec<String> =
             git_stdout(repo, &["diff-tree", "--no-commit-id", "--name-only", "-r", sha])
@@ -727,8 +872,7 @@ pub fn run_bisect_plan(
 
     let top1_idx = top_suspects
         .first()
-        .map(|c| c.index_oldest_first)
-        .unwrap_or(0);
+        .map_or(0, |c| c.index_oldest_first);
     let expected_biscepter_probes_top1 = simulate_weighted_probes(&weights, top1_idx);
     let uniform_bisect_probes_top1 = simulate_uniform_probes(total, top1_idx);
 
@@ -755,53 +899,59 @@ pub fn render_bisect_plan_markdown(report: &BisectPlanReport) -> String {
     md.push_str("<!-- vestige-bisector -->\n");
     md.push_str("## 🎯 Vestige Bisector — BISCEPTER Q16.16 Red-Main Triage\n\n");
     md.push_str("| Metric | Value |\n| :--- | :--- |\n");
-    md.push_str(&format!(
-        "| **Range (`good..bad`)** | `{}..{}` ({} commits) |\n",
+    let _ = writeln!(
+        md,
+        "| **Range (`good..bad`)** | `{}..{}` ({} commits) |",
         &report.good_sha[..report.good_sha.len().min(8)],
         &report.bad_sha[..report.bad_sha.len().min(8)],
         report.total_commits
-    ));
+    );
     if let Some(ref p) = report.recommended_pivot {
-        md.push_str(&format!(
-            "| **Recommended BISCEPTER First Pivot** | `{}` (#{}/{}) — {} |\n",
+        let _ = writeln!(
+            md,
+            "| **Recommended BISCEPTER First Pivot** | `{}` (#{}/{}) — {} |",
             &p.sha[..p.sha.len().min(8)],
             p.index_oldest_first + 1,
             report.total_commits,
             p.subject.replace('|', "\\|")
-        ));
+        );
     }
-    md.push_str(&format!(
-        "| **Probes to Top-1 Suspect (BISCEPTER vs 50/50)** | **{}** vs **{}** |\n",
+    let _ = writeln!(
+        md,
+        "| **Probes to Top-1 Suspect (BISCEPTER vs 50/50)** | **{}** vs **{}** |",
         report.expected_biscepter_probes_top1, report.uniform_bisect_probes_top1
-    ));
-    md.push_str(&format!(
-        "| **BLAKE3 Plan Digest** | `{}` |\n\n",
+    );
+    let _ = writeln!(
+        md,
+        "| **BLAKE3 Plan Digest** | `{}` |\n",
         &report.proof_digest_blake3[..24]
-    ));
+    );
 
     if !report.top_suspects.is_empty() {
         md.push_str("### 🔬 Top Ranked Suspects (Deterministic Q16.16 Mass)\n\n");
         md.push_str("| Rank | Commit | Q16 Mass | Anchor Hit | Author | Subject |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n");
         for (i, c) in report.top_suspects.iter().enumerate() {
-            md.push_str(&format!(
-                "| #{} | `{}` | `{}` | {} | {} | {} |\n",
+            let _ = writeln!(
+                md,
+                "| #{} | `{}` | `{}` | {} | {} | {} |",
                 i + 1,
                 &c.sha[..c.sha.len().min(8)],
                 c.prior_weight_q16,
                 if c.touches_failing_anchor { "YES" } else { "-" },
                 c.author,
                 c.subject.replace('|', "\\|")
-            ));
+            );
         }
         md.push('\n');
     }
 
     md.push_str("### ▶️ Run Deterministic Proof Locally\n\n```sh\n");
-    md.push_str(&format!(
-        "vestige prove --repo . --good {} --bad {} --test <repro-script>\n",
+    let _ = writeln!(
+        md,
+        "vestige prove --repo . --good {} --bad {} --test <repro-script>",
         &report.good_sha[..report.good_sha.len().min(10)],
         &report.bad_sha[..report.bad_sha.len().min(10)]
-    ));
+    );
     md.push_str("```\n\n---\n*Computed offline by **Vestige Bisector (BISCEPTER Q16.16)** — zero LLMs, zero cloud, \\$0.00.*\n");
     md
 }
@@ -859,8 +1009,7 @@ fn extract_cited_repo_paths(text: &str) -> Vec<String> {
         }
         let path_part = cleaned
             .rsplit_once(':')
-            .map(|(l, _)| l)
-            .unwrap_or(cleaned)
+            .map_or(cleaned, |(l, _)| l)
             .split('#')
             .next()
             .unwrap_or(cleaned)
@@ -881,11 +1030,14 @@ fn extract_cited_repo_paths(text: &str) -> Vec<String> {
 
 /// Run weekly deterministic Memory Hygiene & RETRACE Oscillation Hotspot audit on `repo`.
 pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneReport, String> {
+    const SEP: &str = "---VESTIGE-HYGIENE-SEP---";
+    // hardcode-scan: protocol (standard agent instruction rule filenames)
+    const RULE_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".cursorrules"];
+
     if !repo.is_dir() {
         return Err(format!("repo '{}' is not a directory", repo.display()));
     }
     let limit = max_commits.clamp(10, 2000);
-    const SEP: &str = "---VESTIGE-HYGIENE-SEP---";
     let log = git_stdout(
         repo,
         &[
@@ -909,7 +1061,7 @@ pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneRepor
             continue;
         };
         commits_scanned += 1;
-        let subject = header.split_once('\t').map(|(_, s)| s).unwrap_or("");
+        let subject = header.split_once('\t').map_or("", |(_, s)| s);
         let lower = subject.trim().to_ascii_lowercase();
         let is_revert = lower.starts_with("revert ") || lower.contains("revert \"");
         let is_fix = lower.starts_with("fix:") || lower.starts_with("fix(");
@@ -955,8 +1107,6 @@ pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneRepor
         .collect();
 
     // Audit rule files (AGENTS.md, CLAUDE.md, .cursorrules) for >250-line bloat & dead file refs!
-    // hardcode-scan: protocol (standard agent instruction rule filenames)
-    const RULE_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".cursorrules"];
     let mut rule_file_audits = Vec::new();
     let mut penalty: u32 = 0;
 
@@ -979,7 +1129,8 @@ pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneRepor
             .into_iter()
             .filter(|p| !repo.join(p).exists())
             .collect();
-        penalty = penalty.saturating_add((dead_refs.len() as u32).saturating_mul(5));
+        penalty = penalty
+            .saturating_add(u32::try_from(dead_refs.len()).unwrap_or(u32::MAX).saturating_mul(5));
 
         rule_file_audits.push(json!({
             "file": name,
@@ -996,11 +1147,14 @@ pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneRepor
         }));
     }
 
-    let revert_hotspot_penalty = (oscillation_hotspots
-        .iter()
-        .filter(|h| h["reverts"].as_u64().unwrap_or(0) >= 1)
-        .count() as u32)
-        .saturating_mul(5);
+    let revert_hotspot_count = u32::try_from(
+        oscillation_hotspots
+            .iter()
+            .filter(|h| h["reverts"].as_u64().unwrap_or(0) >= 1)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let revert_hotspot_penalty = revert_hotspot_count.saturating_mul(5);
     let hygiene_score = 100u32.saturating_sub(penalty.saturating_add(revert_hotspot_penalty));
 
     let digest_input = format!(
@@ -1020,6 +1174,7 @@ pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneRepor
 }
 
 pub fn render_hygiene_markdown(report: &HygieneReport) -> String {
+    use std::fmt::Write as _;
     let badge = if report.hygiene_score >= 85 {
         "🟢 **HEALTHY**"
     } else if report.hygiene_score >= 60 {
@@ -1030,12 +1185,13 @@ pub fn render_hygiene_markdown(report: &HygieneReport) -> String {
     let mut md = String::new();
     md.push_str("<!-- vestige-hygiene -->\n");
     md.push_str("## 🧹 Vestige Weekly Memory Hygiene & RETRACE Oscillation Report\n\n");
-    md.push_str(&format!(
-        "**Score:** **{}/100** ({badge}) · Scanned **{}** commits · Digest `{}`\n\n",
+    let _ = writeln!(
+        md,
+        "**Score:** **{}/100** ({badge}) · Scanned **{}** commits · Digest `{}`\n",
         report.hygiene_score,
         report.commits_scanned,
         &report.proof_digest_blake3[..24]
-    ));
+    );
 
     if !report.rule_file_audits.is_empty() {
         md.push_str("### 📄 Agent Rule-File Rot & Context-Bloat Audit\n\n");
@@ -1043,20 +1199,20 @@ pub fn render_hygiene_markdown(report: &HygieneReport) -> String {
         for r in &report.rule_file_audits {
             let dead: Vec<&str> = r["dead_file_refs"]
                 .as_array()
-                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
             let dead_str = if dead.is_empty() {
                 "none".to_string()
             } else {
                 dead.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ")
             };
-            md.push_str(&format!(
-                "| `{}` | {} | `{}` | {} |\n",
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | `{}` | {} |",
                 r["file"].as_str().unwrap_or("?"),
                 r["authored_lines"].as_u64().unwrap_or(0),
                 r["status"].as_str().unwrap_or("?"),
                 dead_str
-            ));
+            );
         }
         md.push('\n');
     }
@@ -1065,14 +1221,15 @@ pub fn render_hygiene_markdown(report: &HygieneReport) -> String {
         md.push_str("### 🔁 RETRACE Oscillation & Churn Hotspots\n\n");
         md.push_str("| File | Reverts | Fix Commits | Total Touches | Risk |\n| :--- | :--- | :--- | :--- | :--- |\n");
         for h in &report.oscillation_hotspots {
-            md.push_str(&format!(
-                "| `{}` | **{}** | {} | {} | `{}` |\n",
+            let _ = writeln!(
+                md,
+                "| `{}` | **{}** | {} | {} | `{}` |",
                 h["file"].as_str().unwrap_or("?"),
                 h["reverts"].as_u64().unwrap_or(0),
                 h["fixes"].as_u64().unwrap_or(0),
                 h["total_touches"].as_u64().unwrap_or(0),
                 h["oscillation_risk"].as_u64().unwrap_or(0),
-            ));
+            );
         }
         md.push('\n');
     }
@@ -1246,5 +1403,32 @@ mod tests {
         assert!(scan_unsafe_rust_utf8_slices("// comment &lower[..64]").is_empty());
         assert!(scan_unsafe_rust_utf8_slices("let d = &report.proof_digest_blake3[..24];").is_empty());
         assert!(scan_unsafe_rust_utf8_slices("let b = &raw_bytes[..16];").is_empty());
+    }
+
+    #[test]
+    fn shield_catches_rust_iron_wall_violations_and_biba_paths() {
+        let bare = scan_rust_iron_wall_alerts("#[allow(dead_code)]");
+        assert!(bare.iter().any(|(id, _)| *id == "VST-RS-ALLOW-001"));
+        let blanket = scan_rust_iron_wall_alerts("#[allow(clippy::all, reason = \"legacy\")]");
+        assert!(blanket.iter().any(|(id, _)| *id == "VST-RS-ALLOW-001"));
+        let justified = scan_rust_iron_wall_alerts("#[allow(dead_code, reason = \"kept for FFI\")]");
+        assert!(justified.is_empty());
+
+        let stub = scan_rust_iron_wall_alerts("pub fn f() -> u8 { todo!() }");
+        assert!(stub.iter().any(|(id, _)| *id == "VST-RS-STUB-001"));
+
+        let forget = scan_rust_iron_wall_alerts("std::mem::forget(guard);");
+        assert!(forget.iter().any(|(id, _)| *id == "VST-RS-UNSAFE-001"));
+
+        let unsafe_ok = scan_rust_iron_wall_alerts("unsafe { ptr.read() } // SAFETY: initialized above");
+        assert!(unsafe_ok.is_empty());
+
+        let partial = scan_rust_iron_wall_alerts("scores.sort_by(|a, b| a.partial_cmp(b).unwrap());");
+        assert!(partial.iter().any(|(id, _)| *id == "VST-RS-SORT-001"));
+        assert!(partial.iter().any(|(id, _)| *id == "VST-RS-UNWRAP-001"));
+
+        assert!(is_biba_high_integrity_path("rust-toolchain.toml"));
+        assert!(is_biba_high_integrity_path("scripts/quality_gate.sh"));
+        assert!(is_biba_high_integrity_path("agents/rust-auditor.md"));
     }
 }

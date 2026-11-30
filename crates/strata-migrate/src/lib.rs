@@ -100,6 +100,8 @@
 //! hashed collections are ordered Vecs. Two runs over one source produce
 //! byte-identical segments.
 
+#![forbid(unsafe_code)]
+
 pub mod records;
 pub mod snapshot;
 // v3 comparison against a source SQLite store. Absent unless `sqlite-reader`.
@@ -492,7 +494,7 @@ pub fn migrate_with_options(
         true,
         snapshot,
         started,
-        Some(files),
+        Some(&files),
         Hooks {
             before_import: options.before_import,
             before_publish: options.before_publish,
@@ -521,7 +523,9 @@ const STAGING_LOCK_POLL: Duration = Duration::from_millis(20);
 /// Sibling of `dest`: `<dest>`'s file name plus [`STAGING_SUFFIX`].
 #[cfg(feature = "sqlite-reader")]
 fn staging_path(dest: &Path) -> std::path::PathBuf {
-    let name = dest.file_name().unwrap_or(std::ffi::OsStr::new("strata"));
+    let name = dest
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("strata"));
     let mut staging_name = name.to_os_string();
     staging_name.push(STAGING_SUFFIX);
     dest.with_file_name(staging_name)
@@ -534,7 +538,7 @@ fn staging_path(dest: &Path) -> std::path::PathBuf {
 fn staging_lock_path(staging: &Path) -> std::path::PathBuf {
     let name = staging
         .file_name()
-        .unwrap_or(std::ffi::OsStr::new("strata-staging"));
+        .unwrap_or_else(|| std::ffi::OsStr::new("strata-staging"));
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".lock");
@@ -586,9 +590,8 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
             if cursor.is_empty() {
                 break;
             }
-            let frame = match strata::Frame::deserialize_reader(&mut cursor) {
-                Ok(frame) => frame,
-                Err(_) => break,
+            let Ok(frame) = strata::Frame::deserialize_reader(&mut cursor) else {
+                break;
             };
             if frame.kind != records::KIND_MIGRATION_RECEIPT {
                 continue;
@@ -613,7 +616,10 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
 /// directory an earlier importer left and starts over. A process that finds
 /// the lock held waits for it, then sees `dest` published or takes over.
 #[cfg(feature = "sqlite-reader")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal staging coordinator threads caller-prepared migration state, lock, and hooks"
+)]
 fn stage_import(
     dest: &Path,
     seed: Option<[u8; 32]>,
@@ -621,7 +627,7 @@ fn stage_import(
     allow_idempotent: bool,
     snapshot: source::SourceSnapshot,
     started: Instant,
-    files: Option<source::SourceFiles>,
+    files: Option<&source::SourceFiles>,
     hooks: Hooks,
 ) -> Result<MigrationReport, MigrationError> {
     let staging = staging_path(dest);
@@ -672,7 +678,10 @@ fn stage_import(
 }
 
 #[cfg(feature = "sqlite-reader")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal lock-guarded importer threads staging lock, paths, seed, snapshot, and hooks"
+)]
 fn import_holding_lock(
     lock: std::fs::File,
     staging: &Path,
@@ -681,7 +690,7 @@ fn import_holding_lock(
     source_blake3: &str,
     snapshot: source::SourceSnapshot,
     started: Instant,
-    files: Option<source::SourceFiles>,
+    files: Option<&source::SourceFiles>,
     hooks: Hooks,
 ) -> Result<MigrationReport, MigrationError> {
     let Hooks {
@@ -726,7 +735,7 @@ fn import_holding_lock(
         std::thread::sleep(Duration::from_secs(60));
     }
 
-    let sealed_hash = if let Some(files) = &files {
+    let sealed_hash = if let Some(files) = files {
         let blake3_after = match files.blake3_hex() {
             Ok(hash) => hash,
             Err(err) => {
@@ -750,7 +759,7 @@ fn import_holding_lock(
         source_blake3.to_string()
     };
 
-    let mut report = match finish(log, staging, outcome, snapshot, &sealed_hash, started) {
+    let mut report = match finish(log, staging, &outcome, snapshot, &sealed_hash, started) {
         Ok(report) => report,
         Err(err) => return Err(discard_staging(lock, staging, err)),
     };
@@ -847,7 +856,6 @@ fn publish(staging: &Path, dest: &Path) -> Result<(), MigrationError> {
 }
 
 #[cfg(feature = "sqlite-reader")]
-#[allow(clippy::too_many_arguments)]
 fn idempotent_report(
     snapshot: &source::SourceSnapshot,
     receipt: &records::MigrationReceipt,
@@ -884,17 +892,16 @@ fn open_log(
     // Deriving it from the source BLAKE3 put the seed inside the log itself
     // (the PARAMS frame), so any reader could re-derive strata.key and forge
     // segments (audit finding (a): CONFIRMED forge).
-    let seed = match pinned_seed {
-        Some(seed) => seed,
-        None => {
-            let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed).map_err(|e| {
-                MigrationError::Io(std::io::Error::other(format!(
-                    "no OS entropy for the log signing seed: {e}"
-                )))
-            })?;
-            seed
-        }
+    let seed = if let Some(seed) = pinned_seed {
+        seed
+    } else {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|e| {
+            MigrationError::Io(std::io::Error::other(format!(
+                "no OS entropy for the log signing seed: {e}"
+            )))
+        })?;
+        seed
     };
     StrataLog::open_seeded(strata_dir, seed).map_err(|e| MigrationError::Strata(e.to_string()))
 }
@@ -942,12 +949,11 @@ struct DanglingRows {
 fn dangling_rows(archive: &PortableArchive) -> DanglingRows {
     let mut out = DanglingRows::default();
     let ids: std::collections::HashSet<&str> = source::table(archive, "knowledge_nodes")
-        .map(|table| {
+        .map_or_else(std::collections::HashSet::new, |table| {
             (0..table.rows.len())
                 .filter_map(|i| source::Row::new(table, i).text("id").ok())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     if let Some(table) = source::table(archive, "memory_connections") {
         for index in 0..table.rows.len() {
             let row = source::Row::new(table, index);
@@ -970,9 +976,7 @@ fn dangling_rows(archive: &PortableArchive) -> DanglingRows {
 
 #[cfg(feature = "sqlite-reader")]
 fn table_rows(snapshot: &source::SourceSnapshot, table: &str) -> u64 {
-    source::table(&snapshot.archive, table)
-        .map(|t| t.rows.len() as u64)
-        .unwrap_or(0)
+    source::table(&snapshot.archive, table).map_or(0, |t| t.rows.len() as u64)
 }
 
 #[cfg(feature = "sqlite-reader")]
@@ -1019,7 +1023,7 @@ fn migrate_snapshot_into(
     let (mut node_records, kernel_ids, supersessions) = extract_nodes(archive)?;
     let (edge_records, skipped_dangling_edges) = extract_edges(archive, &kernel_ids)?;
     let tombstones = extract_tombstones(archive)?;
-    let walk_nodes = extract_walk_receipts(snapshot, &kernel_ids)?;
+    let walk_nodes = extract_walk_receipts(snapshot, &kernel_ids);
     attach_fsrs_legacy(archive, &kernel_ids, &mut node_records)?;
 
     let mut nodes = 0u64;
@@ -1077,7 +1081,7 @@ fn migrate_snapshot_into(
                 skipped_dangling_cards += 1;
                 continue;
             };
-            let reps = row.integer_or("reps", 0)?.clamp(0, u32::MAX as i64);
+            let reps = row.integer_or("reps", 0)?.clamp(0, i64::from(u32::MAX));
             let lapses = row.integer_or("lapses", 0)?.clamp(0, reps);
             let reviewed_at_ms = last_review_ms(&row)?;
             let ratings = fsrs_ratings_for(reps, lapses);
@@ -1159,10 +1163,14 @@ fn migrate_snapshot_into(
 /// Append the sealed MIGRATION_RECEIPT, close the segment, verify the log,
 /// and assemble the report.
 #[cfg(feature = "sqlite-reader")]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consumes and drops StrataLog inside finish so Windows releases file handles before publish rename"
+)]
 fn finish(
     log: StrataLog,
     strata_dir: &Path,
-    outcome: ReplayOutcome,
+    outcome: &ReplayOutcome,
     snapshot: source::SourceSnapshot,
     source_blake3: &str,
     started: Instant,
@@ -1208,7 +1216,13 @@ fn finish(
     let verify_passed = match verify_migrated(&log, outcome.anchor) {
         Ok(passed) => passed,
         Err(reason) => {
-            eprintln!("strata-migrate: verification error: {reason}");
+            #[allow(
+                clippy::print_stderr,
+                reason = "diagnostic notice on verify_migrated failure before returning verify_passed = false"
+            )]
+            {
+                eprintln!("strata-migrate: verification error: {reason}");
+            }
             false
         }
     };
@@ -1243,7 +1257,17 @@ fn receipt_key_dir_of(strata_dir: &Path) -> std::path::PathBuf {
 
 #[cfg(feature = "sqlite-reader")]
 fn hex32(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(char::from(
+            HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+        ));
+        out.push(char::from(
+            HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+        ));
+    }
+    out
 }
 
 /// Batched append helper: predicts frame seqs from the log head, asserts the
@@ -1334,7 +1358,13 @@ fn verify_migrated(log: &StrataLog, anchor: [u8; 32]) -> Result<bool, MigrationE
     let replay = verify_with_head(&snapshot.checkpoints, Some(anchor), events.into_iter());
     let replay_ok = replay.is_ok();
     if let Err(error) = replay {
-        eprintln!("strata-migrate: kernel verify failed: {error}");
+        #[allow(
+            clippy::print_stderr,
+            reason = "diagnostic notice on kernel verify failure before returning false"
+        )]
+        {
+            eprintln!("strata-migrate: kernel verify failed: {error}");
+        }
     }
     Ok(tail_ok && replay_ok)
 }
@@ -1363,9 +1393,9 @@ fn fsrs_ratings_for(reps: i64, lapses: i64) -> Vec<u8> {
     if reps <= 0 {
         return Vec::new();
     }
-    let reps = reps.min(u32::MAX as i64);
-    let again = lapses.clamp(0, reps) as usize;
-    let good = (reps as usize) - again;
+    let reps = usize::try_from(reps.min(i64::from(u32::MAX))).unwrap_or(usize::MAX);
+    let again = usize::try_from(lapses.max(0)).unwrap_or(0).min(reps);
+    let good = reps - again;
     let mut ratings = Vec::with_capacity(good + again);
     ratings.resize(good, 3);
     ratings.resize(good + again, 1);
@@ -1468,6 +1498,10 @@ fn v3_decay(archive: &PortableArchive) -> f64 {
 fn portable_f64(value: &PortableValue) -> Option<f64> {
     match value {
         PortableValue::Real(v) => Some(*v),
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "SQLite integer coercion to f64 follows dynamic typing rules"
+        )]
         PortableValue::Integer(v) => Some(*v as f64),
         PortableValue::Text(text) => text.trim().parse().ok(),
         PortableValue::Null | PortableValue::Blob(_) => None,
@@ -1561,8 +1595,18 @@ fn extract_fsrs_states(
         let stability = fsrs_column(&row, "stability", 1.0);
         let difficulty = fsrs_column(&row, "difficulty", 5.0);
         let sentiment = fsrs_column(&row, "sentiment_magnitude", 0.0);
-        let reps = (fsrs_column(&row, "reps", 0.0) as i64).clamp(0, i64::from(u32::MAX));
-        let lapses = (fsrs_column(&row, "lapses", 0.0) as i64).clamp(0, reps);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "value is clamped to 0.0..=f64::from(u32::MAX) before narrowing to u32"
+        )]
+        let reps = fsrs_column(&row, "reps", 0.0).clamp(0.0, f64::from(u32::MAX)) as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "value is clamped to 0.0..=f64::from(reps) before narrowing to u32"
+        )]
+        let lapses = fsrs_column(&row, "lapses", 0.0).clamp(0.0, f64::from(reps)) as u32;
 
         // Fit at the source clock, or one day after the last access when
         // that is later: Strata measures whole days, and a card younger
@@ -1571,6 +1615,10 @@ fn extract_fsrs_states(
         let fitted_at_ms = source_clock.max(reviewed_at_ms.saturating_add(DAY_MS));
         let elapsed_ms = fitted_at_ms.saturating_sub(reviewed_at_ms);
         // v3: (now - last_accessed).num_seconds() / 86400.
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "elapsed seconds easily fit within 52-bit IEEE-754 mantissa"
+        )]
         let v3_days = (elapsed_ms / 1000) as f64 / 86_400.0;
         let v3_retrievability = vestige_core::fsrs::retrievability_with_decay(
             stability * (1.0 + sentiment * V3_SENTIMENT_STABILITY_BOOST),
@@ -1589,8 +1637,8 @@ fn extract_fsrs_states(
             algo_version: FSRS_STATE_ALGO,
             stability_q: to_q32_32(fitted),
             difficulty_q: to_q32_32(difficulty.clamp(D_MIN, D_MAX)),
-            review_count: reps as u32,
-            lapse_count: lapses as u32,
+            review_count: reps,
+            lapse_count: lapses,
             phase: v3_phase(&row),
             reviewed_at_ms,
             v3_retrievability_q: to_q32_32(v3_retrievability),
@@ -1608,9 +1656,9 @@ fn extract_fsrs_states(
 fn extract_walk_receipts(
     snapshot: &source::SourceSnapshot,
     kernel_ids: &HashMap<String, u64>,
-) -> Result<Vec<NodeRecord>, MigrationError> {
+) -> Vec<NodeRecord> {
     let base_kernel_id = kernel_ids.values().copied().max().unwrap_or(0);
-    let records = snapshot
+    snapshot
         .walk_receipts
         .iter()
         .enumerate()
@@ -1628,8 +1676,7 @@ fn extract_walk_receipts(
             source: None,
             source_updated_at_ms: None,
         })
-        .collect();
-    Ok(records)
+        .collect()
 }
 
 /// Canonical string form of a snapshot value for legacy column capture:
@@ -1863,7 +1910,11 @@ fn extract_edges(
             legacy_link_type,
             created_ms: source::timestamp_ms(row.text("created_at")?)?,
             last_activated_ms: source::timestamp_ms(row.text("last_activated")?)?,
-            activation_count: row.integer_or("activation_count", 0)? as i32,
+            activation_count: i32::try_from(
+                row.integer_or("activation_count", 0)?
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)),
+            )
+            .unwrap_or(0),
             legacy,
             source_legacy_id,
             target_legacy_id,

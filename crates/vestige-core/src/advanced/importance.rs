@@ -112,7 +112,7 @@ impl ImportanceScore {
         if self.retrieval_count == 0 {
             return 0.5; // Default when no data
         }
-        self.helpful_count as f64 / self.retrieval_count as f64
+        f64::from(self.helpful_count) / f64::from(self.retrieval_count)
     }
 }
 
@@ -245,25 +245,25 @@ impl ImportanceTracker {
         if let Ok(mut scores) = self.scores.write() {
             for score in scores.values_mut() {
                 // Calculate days since last access
-                let days_inactive = score
-                    .last_accessed
-                    .map(|last| (now - last).num_days() as u32)
-                    .unwrap_or(self.config.grace_period_days + 1);
+                let days_inactive = score.last_accessed.map_or(
+                    self.config.grace_period_days + 1,
+                    |last| u32::try_from((now - last).num_days().max(0)).unwrap_or(u32::MAX),
+                );
 
                 // Apply decay if past grace period
                 if days_inactive > self.config.grace_period_days {
                     let decay_days = days_inactive - self.config.grace_period_days;
-                    let decay_factor = self.config.decay_rate.powi(decay_days as i32);
+                    let decay_factor = self.config.decay_rate.powi(decay_days.min(i32::MAX as u32).cast_signed());
 
                     score.usage_importance =
                         (score.usage_importance * decay_factor).max(self.config.min_importance);
                 }
 
                 // Apply recency decay
-                let recency_days = score
-                    .last_accessed
-                    .map(|last| (now - last).num_days() as f64)
-                    .unwrap_or(self.config.recency_half_life_days * 2.0);
+                let recency_days = score.last_accessed.map_or(
+                    self.config.recency_half_life_days * 2.0,
+                    |last| f64::from(i32::try_from((now - last).num_days().clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX)),
+                );
 
                 score.recency_importance =
                     0.5_f64.powf(recency_days / self.config.recency_half_life_days);
@@ -287,8 +287,7 @@ impl ImportanceTracker {
                 let importance = scores
                     .as_ref()
                     .and_then(|s| s.get(result.memory_id()))
-                    .map(|s| s.final_score)
-                    .unwrap_or(0.5);
+                    .map_or(0.5, |s| s.final_score);
 
                 WeightedResult { result, importance }
             })
@@ -333,8 +332,7 @@ impl ImportanceTracker {
     pub fn get_all_scores(&self) -> Vec<ImportanceScore> {
         self.scores
             .read()
-            .map(|scores| scores.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(|_| Vec::new(), |scores| scores.values().cloned().collect())
     }
 
     /// Get memories sorted by importance

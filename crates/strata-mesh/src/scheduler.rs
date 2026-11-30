@@ -67,8 +67,8 @@ pub fn schedule(ranges: &[MissingRange], demand: &[Demand], pulls: &[String]) ->
                 .map(|item| item.record.clone())
                 .chain(pulls.iter().filter(|handle| range_contains(range, handle)).cloned())
                 .collect();
-            let demand_n = proof.len() as u128;
-            let cost = range.bytes.saturating_add(range.prefix_bytes).max(1) as u128;
+            let demand_n = u128::from(proof.len() as u64);
+            let cost = u128::from(range.bytes.saturating_add(range.prefix_bytes).max(1));
             ScheduleDecision {
                 writer: range.writer.clone(),
                 segment: range.segment,

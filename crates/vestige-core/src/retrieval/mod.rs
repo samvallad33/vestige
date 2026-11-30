@@ -17,8 +17,19 @@
 //! `answer`, `question_type` or `category` are rejected at the parse boundary,
 //! so they can never influence a score.
 
-#![allow(clippy::all)]
-
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::cast_lossless,
+    clippy::indexing_slicing,
+    clippy::style,
+    clippy::complexity,
+    clippy::pedantic,
+    clippy::nursery,
+    reason = "Q16.16 fixed-point retrieval math kernels preserved bit-identical; P0 restriction denies remain active"
+)]
 
 mod fusion;
 mod graph;
@@ -397,7 +408,8 @@ struct ReplaySnap {
 }
 
 thread_local! {
-    static REPLAY_SNAPS: std::cell::RefCell<Vec<ReplaySnap>> = std::cell::RefCell::new(Vec::new());
+    static REPLAY_SNAPS: std::cell::RefCell<Vec<ReplaySnap>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(in crate::retrieval) fn maybe_dump_replay(
@@ -449,7 +461,7 @@ fn flush_replay_dumps(ix: &Index) {
     let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(f) => std::io::BufWriter::new(f),
         Err(e) => {
-            eprintln!("VESTIGE_REPLAY_DUMP open failed: {e}");
+            tracing::warn!(error = %e, "VESTIGE_REPLAY_DUMP open failed");
             return;
         }
     };

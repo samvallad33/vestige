@@ -53,13 +53,13 @@ pub fn schema() -> Value {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContradictionArgs {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "deserialized schema field validated for unknown-field checks")]
     topic: Option<String>,
     since: Option<String>,
     #[serde(alias = "min_trust")]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "deserialized schema field preserved for wire compatibility")]
     min_trust: Option<f64>,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "deserialized schema field preserved for wire compatibility")]
     limit: Option<i32>,
     scope: Option<String>,
     #[serde(alias = "include_cross_scope")]
@@ -114,11 +114,17 @@ fn parse_scope(args: &ContradictionArgs) -> Result<(String, bool), String> {
     Ok((scope, args.include_cross_scope.unwrap_or(false)))
 }
 
+const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: ContradictionArgs = match args {
         Some(value) => {
             validate_envelope(&value)?;
-            serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {}", e))?
+            serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {e}"))?
         }
         None => ContradictionArgs {
             topic: None,
@@ -134,7 +140,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     let since_dt = match args.since.as_deref() {
         Some(raw) => Some(
             DateTime::parse_from_rfc3339(raw)
-                .map_err(|e| format!("Invalid since timestamp: {}", e))?
+                .map_err(|e| format!("Invalid since timestamp: {e}"))?
                 .with_timezone(&Utc),
         ),
         None => None,
@@ -161,8 +167,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
         let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
         let min_trust = args.min_trust.unwrap_or(0.0).clamp(0.0, 1.0);
-        let max_pairs = args.limit.unwrap_or(50).clamp(2, 200) as usize;
-        const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+        let max_pairs = usize::try_from(args.limit.unwrap_or(50).clamp(2, 200)).unwrap_or(50);
 
         let mut edges: Vec<_> = storage
             .get_all_connections()

@@ -124,7 +124,6 @@ pub mod provenance;
 /// - Spreading activation networks
 pub mod neuroscience;
 /// Zero-LLM, zero-vector, deterministic lexical retrieval engine (Total-Recall).
-#[allow(clippy::all)]
 pub mod retrieval;
 pub(crate) mod zero_overlap;
 /// Bundled sha256-pinned lexical graphs re-exported from the isolated `vestige-lexicons` leaf crate.

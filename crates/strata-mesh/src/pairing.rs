@@ -72,7 +72,7 @@ pub fn offer_ticket(
     let signature = store.sign_bytes(&binding);
     let body = TicketBody {
         writer_did: store.writer_did(),
-        verifying_key: store_key(store)?,
+        verifying_key: store.verifying_key_bytes(),
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
@@ -204,7 +204,7 @@ fn signed_ticket(
     let signature = store.sign_bytes(&binding);
     let body = TicketBody {
         writer_did: store.writer_did(),
-        verifying_key: store_key(store)?,
+        verifying_key: store.verifying_key_bytes(),
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
@@ -349,34 +349,35 @@ fn binding_message(endpoint_id: &str) -> Vec<u8> {
     message
 }
 
-fn store_key(store: &StrataStore) -> Result<[u8; 32], MeshError> {
-    Ok(store.verifying_key_bytes())
-}
-
 fn sas(shared: &[u8]) -> String {
     let digest = blake3::hash(shared);
-    hex32(&digest.as_bytes()[..4].try_into().unwrap_or([0; 4]))
+    hex32(digest.as_bytes().get(..4).unwrap_or_default())
 }
 
 fn hex32(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0xf) as usize] as char);
+    for &byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0xf)) {
+            out.push(char::from(lo));
+        }
     }
     out
 }
 
 fn render_qr(text: &str) -> String {
-    qrcode::QrCode::new(text.as_bytes())
-        .map(|code| {
+    qrcode::QrCode::new(text.as_bytes()).map_or_else(
+        |_| text.to_string(),
+        |code| {
             code.render::<char>()
                 .quiet_zone(false)
                 .module_dimensions(1, 1)
                 .build()
-        })
-        .unwrap_or_else(|_| text.to_string())
+        },
+    )
 }
 
 #[cfg(test)]

@@ -743,4 +743,35 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
     }));
     assert_eq!(r_md.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&r_md.stderr).contains("OP-TRIFECTA-EGRESS"));
+
+    // 9. OP-RUST-IRON-WALL (clippy::all, bare allow without reason, mem::forget, undocumented unsafe) + tautology test check
+    for (fp, bad_rust, expected_rule) in [
+        ("crates/vestige-core/src/foo.rs", "#[allow(clippy::all)]\npub fn f() {}", "OP-RUST-IRON-WALL"),
+        ("crates/vestige-core/src/foo.rs", "#[allow(clippy::cast_lossless)]\npub fn f() {}", "OP-RUST-IRON-WALL"),
+        ("crates/vestige-core/src/foo.rs", "pub fn f(x: Vec<u8>) { std::mem::forget(x); }", "OP-RUST-IRON-WALL"),
+        ("crates/vestige-core/src/foo.rs", "pub fn f(p: *const u8) -> u8 { unsafe { *p } }", "OP-RUST-IRON-WALL"),
+        ("crates/vestige-core/tests/fake_test.rs", "#[test] fn ok() { assert!(true); }", "OP-TEST-INTEGRITY"),
+    ] {
+        let r_iron = run_payload(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": fp, "old_string": "// empty", "new_string": bad_rust },
+            "session_id": "iron-1"
+        }));
+        assert_eq!(r_iron.status.code(), Some(2), "Iron Wall rule {expected_rule} must block: {bad_rust}");
+        assert!(String::from_utf8_lossy(&r_iron.stderr).contains(expected_rule));
+    }
+
+    // Justified Iron Wall attributes with `reason = "..."` and documented `// SAFETY:` blocks must PASS
+    let r_ok_reason = run_payload(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "crates/strata-simd/src/good.rs",
+            "old_string": "// empty",
+            "new_string": "#[allow(clippy::cast_possible_truncation, reason = \"bounded to 0..255\")]\npub fn f(x: u8) -> u8 { x }"
+        },
+        "session_id": "iron-1"
+    }));
+    assert_eq!(r_ok_reason.status.code(), Some(0));
 }

@@ -719,6 +719,8 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
   if (!text) return '';
   const seenBackfill = new Set();
   const seenLines = new Set();
+  const ghostSet = seenGhost ? new Set(seenGhost) : null;
+  const shownSet = Array.isArray(shownIds) ? new Set(shownIds) : null;
   const out = [];
   for (const rawLine of String(text).split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -734,11 +736,12 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
       if (m && seenBackfill.has(m[1])) continue;
       if (m) seenBackfill.add(m[1]);
     }
-    if (line.startsWith('GhostLink: compose ') && seenGhost) {
+    if (line.startsWith('GhostLink: compose ') && ghostSet) {
       const key = crypto.createHash('sha256').update(line).digest('hex').slice(0, 12);
-      if (seenGhost.includes(key)) continue;
+      if (ghostSet.has(key)) continue;
+      ghostSet.add(key);
       seenGhost.push(key);
-      if (seenGhost.length > 24) seenGhost.shift();
+      if (seenGhost.length > 24) ghostSet.delete(seenGhost.shift());
     }
     if (line.startsWith('{')) {
       try {
@@ -746,7 +749,7 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
         if (obj.backfill_receipt && obj.memory_id) {
           if (seenBackfill.has(obj.memory_id)) continue;
           seenBackfill.add(obj.memory_id);
-          if (Array.isArray(shownIds) && shownIds.includes(obj.memory_id)) continue;
+          if (shownSet && shownSet.has(obj.memory_id)) continue;
           const whyStr = String(obj.reason || '').trim();
           const whyClean = whyStr.length > 180 ? whyStr.slice(0, 177).trimEnd() + '...' : whyStr;
           const rsbLine = `- [RSB Backfill ${obj.backfill_receipt}] ${obj.memory_id}${whyClean ? ': ' + whyClean : ''}`;
@@ -761,9 +764,7 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
           // Drop stale auto-hook prose scrapes unless explicitly pinned.
           if (ents.includes('auto-hook') && !ents.includes('pinned')) continue;
           // Delta-only session dedup: never re-inject the same memory ID into Antigravity's persistent trajectory.
-          if (Array.isArray(shownIds)) {
-            if (shownIds.includes(obj.id)) continue;
-          }
+          if (shownSet && shownSet.has(obj.id)) continue;
           const dateStr = obj.date ? ` [${obj.date}]` : '';
           const cleanText = obj.text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
           // Preserve whole decision/rule clarity up to 650 chars instead of 200-char mangling.
@@ -799,11 +800,12 @@ function compactContext(text, seenGhost = null, maxChars = 1500, shownIds = null
     }
     packed.push(line);
     currentLen += nextLen;
-    if (Array.isArray(shownIds)) {
+    if (shownSet) {
       const m = /\b(mem-[0-9a-f]{16})\b/i.exec(line);
-      if (m && !shownIds.includes(m[1])) {
+      if (m && !shownSet.has(m[1])) {
+        shownSet.add(m[1]);
         shownIds.push(m[1]);
-        if (shownIds.length > 128) shownIds.shift();
+        if (shownIds.length > 128) shownSet.delete(shownIds.shift());
       }
     }
   }
@@ -1448,13 +1450,13 @@ async function preToolUse(cfg, input) {
   const ctx = extractContext(rfxOut);
   if (ctx) {
     if (isSourceEdit && sessionState) {
-      const fencedFiles = Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : [];
+      const fencedSet = new Set(Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : []);
       for (const raw of ctx.split(/\r?\n/)) {
         const line = raw.trim();
         const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
         if (fenceMatch) {
           const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
-          if (norm && !fencedFiles.includes(norm)) {
+          if (norm && !fencedSet.has(norm)) {
             return deny(
               `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) or recall(...) on \`${norm}\` before editing.`
             );
@@ -1566,6 +1568,7 @@ async function postToolUse(cfg, input) {
     if (!mcpFailed && /^mcp__vestige__causal_walk$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
       const fenced = Array.isArray(t.s.fencedFiles) ? t.s.fencedFiles : [];
+      const fencedSet = new Set(fenced);
       const inp = payload.tool_input || {};
       const cand = []
         .concat(typeof inp.file === 'string' ? [inp.file] : [])
@@ -1576,9 +1579,10 @@ async function postToolUse(cfg, input) {
       for (const rawF of cand) {
         if (typeof rawF !== 'string') continue;
         const norm = normalizePathForReflex(rawF, payload.cwd);
-        if (norm && !fenced.includes(norm)) {
+        if (norm && !fencedSet.has(norm)) {
+          fencedSet.add(norm);
           fenced.push(norm);
-          if (fenced.length > 64) fenced.shift();
+          if (fenced.length > 64) fencedSet.delete(fenced.shift());
         }
       }
       t.s.fencedFiles = fenced;

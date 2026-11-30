@@ -363,20 +363,19 @@ fn parse_prefixed_line(content: &str, prefix: &str) -> Vec<String> {
     content
         .lines()
         .find(|l| l.starts_with(prefix))
-        .map(|l| {
-            l[prefix.len()..]
-                .split(", ")
+        .and_then(|l| l.get(prefix.len()..))
+        .map_or_else(Vec::new, |rest| {
+            rest.split(", ")
                 .map(|p| {
                     // strip a trailing " (+N more)" marker from the last entry
                     match p.find(" (+") {
-                        Some(i) => p[..i].to_string(),
+                        Some(i) => p.get(..i).unwrap_or(p).to_string(),
                         None => p.to_string(),
                     }
                 })
                 .filter(|p| !p.is_empty() && !p.starts_with('('))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn walk_record_of(
@@ -455,6 +454,12 @@ fn add_seed<'a>(
     entry.via_edge |= via_edge;
 }
 
+struct StartAnchors {
+    entities: BTreeSet<String>,
+    record_ids: BTreeSet<String>,
+    time: Option<DateTime<Utc>>,
+}
+
 impl CausalWalkOptions {
     /// Run the walk. `records` is the whole in-scope pool; `starts` the
     /// explicit evidence handles; `ctx` the out-of-band evidence (runs,
@@ -487,7 +492,8 @@ impl CausalWalkOptions {
                     ],
                     required_start_points: REQUIRED_START_POINTS
                         .iter()
-                        .map(|s| s.to_string())
+                        .copied()
+                        .map(ToString::to_string)
                         .collect(),
                 }),
                 rejected: vec![],
@@ -505,11 +511,6 @@ impl CausalWalkOptions {
         // The failure anchor is the NEWEST thing the start points pin down:
         // after that, the failure is live and nothing newer is a cause.
         // ------------------------------------------------------------------
-        struct StartAnchors {
-            entities: BTreeSet<String>,
-            record_ids: BTreeSet<String>,
-            time: Option<DateTime<Utc>>,
-        }
         let by_id: HashMap<&str, &WalkRecord> =
             records.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut anchors: Vec<Option<StartAnchors>> = Vec::with_capacity(starts.len());
@@ -586,7 +587,7 @@ impl CausalWalkOptions {
                 },
                 StartPoint::LoggedWrite { node_id } => match by_id.get(node_id.as_str()) {
                     None => {
-                        missing.push(format!("logged write '{node_id}' not found in this scope"))
+                        missing.push(format!("logged write '{node_id}' not found in this scope"));
                     }
                     Some(r) => {
                         a.entities.extend(r.entities.iter().cloned());
@@ -619,12 +620,12 @@ impl CausalWalkOptions {
         let anchor_pool: HashSet<&str> = anchors
             .iter()
             .flatten()
-            .flat_map(|a| a.entities.iter().map(|e| e.as_str()))
+            .flat_map(|a| a.entities.iter().map(String::as_str))
             .collect();
         let anchor_record_ids: HashSet<&str> = anchors
             .iter()
             .flatten()
-            .flat_map(|a| a.record_ids.iter().map(|e| e.as_str()))
+            .flat_map(|a| a.record_ids.iter().map(String::as_str))
             .collect();
 
         let mut seeds: HashMap<&str, Seed> = HashMap::new();
@@ -633,7 +634,7 @@ impl CausalWalkOptions {
         for (idx, start) in starts.iter().enumerate() {
             match start {
                 StartPoint::FailingTest { name, .. } => {
-                    let Some(a) = &anchors[idx] else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else { continue };
                     if a.record_ids.is_empty() {
                         continue; // pass A already reported the dead handle
                     }
@@ -657,17 +658,17 @@ impl CausalWalkOptions {
                         let touched: Vec<&String> = test_files
                             .iter()
                             .filter(|f| r.files.iter().any(|rf| path_matches(rf, f)))
-                            .cloned()
+                            .copied()
                             .collect();
                         if r.is_commit {
-                            if !touched.is_empty() {
+                            if let Some(&first_touched) = touched.first() {
                                 let others: Vec<String> = r
                                     .files
                                     .iter()
                                     .filter(|f| !test_files.iter().any(|t| path_matches(f, t)))
                                     .cloned()
                                     .collect();
-                                let hop_file = touched[0].clone();
+                                let hop_file = first_touched.clone();
                                 let others_s = if others.is_empty() {
                                     "no other file".to_string()
                                 } else {
@@ -703,7 +704,7 @@ impl CausalWalkOptions {
                     }
                 }
                 StartPoint::StackFrame { frame, .. } => {
-                    let Some(a) = &anchors[idx] else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else { continue };
                     let file = frame.split(':').next().unwrap_or(frame).trim();
                     let file_anchor = &a.entities.iter().next().cloned().unwrap_or_default();
                     let touches = |r: &WalkRecord| {
@@ -762,7 +763,7 @@ impl CausalWalkOptions {
                     }
                 }
                 StartPoint::CiRun { run_id, .. } => {
-                    let Some(a) = &anchors[idx] else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else { continue };
                     for r in records {
                         if anchor_record_ids.contains(r.id.as_str()) {
                             continue;
@@ -773,10 +774,9 @@ impl CausalWalkOptions {
                             .filter(|e| a.entities.contains(*e))
                             .cloned()
                             .collect();
-                        if shared.is_empty() {
+                        let Some(hop_anchor) = shared.first().cloned() else {
                             continue;
-                        }
-                        let hop_anchor = shared[0].clone();
+                        };
                         add_seed(
                             &mut seeds,
                             r,
@@ -790,7 +790,7 @@ impl CausalWalkOptions {
                     }
                 }
                 StartPoint::LoggedWrite { node_id } => {
-                    let Some(a) = &anchors[idx] else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else { continue };
                     let neighbours: Option<&Vec<String>> = ctx.edges.get(node_id);
                     for r in records {
                         if r.id == *node_id || anchor_record_ids.contains(r.id.as_str()) {
@@ -816,8 +816,7 @@ impl CausalWalkOptions {
                                 true,
                             );
                         }
-                        if !shared.is_empty() {
-                            let hop_anchor = shared[0].clone();
+                        if let Some(hop_anchor) = shared.first().cloned() {
                             add_seed(
                                 &mut seeds,
                                 r,
@@ -856,10 +855,9 @@ impl CausalWalkOptions {
                                     .filter(|e| anchor_pool.contains(e.as_str()))
                                     .cloned()
                                     .collect();
-                                if overlapping.is_empty() {
+                                let Some(hop_anchor) = overlapping.first().cloned() else {
                                     continue; // in range, but no failure overlap to join on
-                                }
-                                let hop_anchor = overlapping[0].clone();
+                                };
                                 add_seed(
                                     &mut seeds,
                                     r,
@@ -893,10 +891,16 @@ impl CausalWalkOptions {
         // ------------------------------------------------------------------
         // Window + restriction + ranking (ported from run_trail).
         // ------------------------------------------------------------------
+        let lookback_days_f64 = f64::from(
+            i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
+        );
         let mut candidates: Vec<(&WalkRecord, Seed)> = Vec::new();
         for (id, s) in &seeds {
             let Some(r) = by_id.get(id) else { continue };
-            let age_days = (failure_time - r.created_at).num_seconds() as f64 / 86_400.0;
+            let age_secs = (failure_time - r.created_at)
+                .num_seconds()
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+            let age_days = f64::from(i32::try_from(age_secs).unwrap_or(0)) / 86_400.0;
             let shared_n = s.anchors.len();
             if age_days <= 0.0 {
                 rejections.push(WalkRejection {
@@ -906,7 +910,7 @@ impl CausalWalkOptions {
                 });
                 continue;
             }
-            if age_days > self.lookback_days as f64 {
+            if age_days > lookback_days_f64 {
                 rejections.push(WalkRejection {
                     id: r.id.clone(),
                     reason: format!("outside the {}d lookback window", self.lookback_days),
@@ -928,12 +932,16 @@ impl CausalWalkOptions {
                     .as_ref()
                     .is_some_and(|sha| active_ranges.iter().any(|rg| rg.shas.contains(sha)));
                 if !in_any {
-                    let (w, b) = (&active_ranges[0].worked_in, &active_ranges[0].broke_in);
-                    rejections.push(WalkRejection {
-                        id: r.id.clone(),
-                        reason: format!("outside version range {w}..{b}"),
-                        shared_anchors: shared_n,
-                    });
+                    if let Some(first_range) = active_ranges.first() {
+                        rejections.push(WalkRejection {
+                            id: r.id.clone(),
+                            reason: format!(
+                                "outside version range {}..{}",
+                                first_range.worked_in, first_range.broke_in
+                            ),
+                            shared_anchors: shared_n,
+                        });
+                    }
                     continue;
                 }
             }
@@ -950,16 +958,24 @@ impl CausalWalkOptions {
             }
         }
         let idf = |e: &str| -> f64 {
-            let d = df.get(e).copied().unwrap_or(0) as f64;
-            ((1.0 + n as f64) / (1.0 + d)).ln().max(0.0) * normalized_tier(e).weight()
+            let d = f64::from(u32::try_from(df.get(e).copied().unwrap_or(0)).unwrap_or(u32::MAX));
+            let n_f = f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+            ((1.0 + n_f) / (1.0 + d)).ln().max(0.0) * normalized_tier(e).weight()
         };
 
         let mut causes: Vec<CausalCause> = candidates
             .iter()
             .map(|(r, s)| {
-                let age_days = (failure_time - r.created_at).num_seconds() as f64 / 86_400.0;
+                let age_secs = (failure_time - r.created_at)
+                    .num_seconds()
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                let age_days = f64::from(i32::try_from(age_secs).unwrap_or(0)) / 86_400.0;
                 let entity_term: f64 = s.anchors.iter().map(|a| idf(a)).sum();
-                let recency_term = 0.3 * (1.0 / (1.0 + age_days / self.lookback_days as f64));
+                let lookback_days_f64 = f64::from(
+                    i32::try_from(self.lookback_days.clamp(0, i64::from(i32::MAX)))
+                        .unwrap_or(i32::MAX),
+                );
+                let recency_term = 0.3 * (1.0 / (1.0 + age_days / lookback_days_f64));
                 let change_term = if r.is_commit {
                     CHANGE_RECORD_BONUS
                 } else {
@@ -977,7 +993,7 @@ impl CausalWalkOptions {
                     score: entity_term + recency_term + change_term,
                     path: s.hops.iter().take(MAX_HOPS).cloned().collect(),
                     shared_anchors: anchors_sorted,
-                    evidence_to: anchor_record_ids.iter().map(|s| s.to_string()).collect(),
+                    evidence_to: anchor_record_ids.iter().copied().map(ToString::to_string).collect(),
                 }
             })
             .collect();
@@ -990,26 +1006,18 @@ impl CausalWalkOptions {
                 .then(
                     by_id
                         .get(b.id.as_str())
-                        .map(|r| r.is_commit)
-                        .unwrap_or(false)
-                        .cmp(
-                            &by_id
-                                .get(a.id.as_str())
-                                .map(|r| r.is_commit)
-                                .unwrap_or(false),
-                        ),
+                        .is_some_and(|r| r.is_commit)
+                        .cmp(&by_id.get(a.id.as_str()).is_some_and(|r| r.is_commit)),
                 )
                 // older-first ties (the older change had more time to be the origin)
                 .then(
                     by_id
                         .get(a.id.as_str())
-                        .map(|r| r.created_at)
-                        .unwrap_or(failure_time)
+                        .map_or(failure_time, |r| r.created_at)
                         .cmp(
                             &by_id
                                 .get(b.id.as_str())
-                                .map(|r| r.created_at)
-                                .unwrap_or(failure_time),
+                                .map_or(failure_time, |r| r.created_at),
                         ),
                 )
         });
@@ -1026,7 +1034,8 @@ impl CausalWalkOptions {
             let required: Vec<String> = if starts.is_empty() {
                 REQUIRED_START_POINTS
                     .iter()
-                    .map(|s| s.to_string())
+                    .copied()
+                    .map(ToString::to_string)
                     .collect()
             } else {
                 let mut req: Vec<String> = starts
@@ -1042,9 +1051,12 @@ impl CausalWalkOptions {
                     .iter()
                     .all(|s| matches!(s, StartPoint::VersionRange { .. }))
                 {
-                    req = REQUIRED_START_POINTS[..4]
+                    req = REQUIRED_START_POINTS
+                        .get(..4)
+                        .unwrap_or(REQUIRED_START_POINTS)
                         .iter()
-                        .map(|s| s.to_string())
+                        .copied()
+                        .map(ToString::to_string)
                         .collect();
                 }
                 req.sort();

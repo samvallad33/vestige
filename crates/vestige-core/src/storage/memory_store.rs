@@ -4,6 +4,11 @@
 //! intentionally flat: one trait, plus the Phase 4 sync product seam
 //! (~175 sync methods mirroring the SQLite reference surface).
 
+#![allow(
+    clippy::used_underscore_binding,
+    reason = "trait default method stubs intentionally accept underscore-prefixed backend parameters"
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -95,7 +100,7 @@ impl From<crate::storage::StorageError> for MemoryStoreError {
         use crate::storage::StorageError as S;
         match e {
             S::NotFound(s) => MemoryStoreError::NotFound(s),
-            S::Database(e) => MemoryStoreError::Backend(e.to_string()),
+            S::Database(e) => MemoryStoreError::Backend(e),
             S::Io(e) => MemoryStoreError::Backend(e.to_string()),
             S::InvalidTimestamp(s) => MemoryStoreError::Backend(format!("invalid timestamp: {s}")),
             S::InvalidScope(s) => MemoryStoreError::InvalidInput(s),
@@ -698,6 +703,10 @@ pub trait LocalMemoryStore: Sync + 'static {
     }
 
     /// Root data directory backing this store.
+    #[allow(
+        clippy::unimplemented,
+        reason = "trait default contract; every concrete backend overrides data_dir"
+    )]
     fn data_dir(&self) -> &Path {
         unimplemented!(concat!(
             stringify!(data_dir),
@@ -706,6 +715,10 @@ pub trait LocalMemoryStore: Sync + 'static {
     }
 
     /// Path of the primary database artifact.
+    #[allow(
+        clippy::unimplemented,
+        reason = "trait default contract; every concrete backend overrides db_path"
+    )]
     fn db_path(&self) -> &Path {
         unimplemented!(concat!(
             stringify!(db_path),
@@ -2498,6 +2511,10 @@ pub trait LocalMemoryStore: Sync + 'static {
     }
 
     /// Named sidecar directory under the data dir.
+    #[allow(
+        clippy::unimplemented,
+        reason = "trait default contract; every concrete backend overrides sidecar_dir"
+    )]
     fn sidecar_dir(&self, _name: &str) -> PathBuf {
         unimplemented!(concat!(
             stringify!(sidecar_dir),
@@ -2812,16 +2829,16 @@ pub type BoxedStoreFuture<'a, T> = Pin<Box<dyn Future<Output = MemoryStoreResult
 /// implementation automatically. Each call boxes the returned future
 /// exactly once, identical to the cost of the previous design.
 pub trait MemoryStore: Send + Sync + 'static {
-    fn init<'a>(&'a self) -> BoxedStoreFuture<'a, ()>;
-    fn health_check<'a>(&'a self) -> BoxedStoreFuture<'a, HealthStatus>;
+    fn init(&self) -> BoxedStoreFuture<'_, ()>;
+    fn health_check(&self) -> BoxedStoreFuture<'_, HealthStatus>;
 
-    fn registered_model<'a>(&'a self) -> BoxedStoreFuture<'a, Option<ModelSignature>>;
+    fn registered_model(&self) -> BoxedStoreFuture<'_, Option<ModelSignature>>;
     fn register_model<'a>(&'a self, sig: &'a ModelSignature) -> BoxedStoreFuture<'a, ()>;
 
     fn insert<'a>(&'a self, record: &'a MemoryRecord) -> BoxedStoreFuture<'a, Uuid>;
-    fn get<'a>(&'a self, id: Uuid) -> BoxedStoreFuture<'a, Option<MemoryRecord>>;
+    fn get(&self, id: Uuid) -> BoxedStoreFuture<'_, Option<MemoryRecord>>;
     fn update<'a>(&'a self, record: &'a MemoryRecord) -> BoxedStoreFuture<'a, ()>;
-    fn delete<'a>(&'a self, id: Uuid) -> BoxedStoreFuture<'a, ()>;
+    fn delete(&self, id: Uuid) -> BoxedStoreFuture<'_, ()>;
 
     fn search_records<'a>(
         &'a self,
@@ -2838,16 +2855,13 @@ pub trait MemoryStore: Send + Sync + 'static {
         limit: usize,
     ) -> BoxedStoreFuture<'a, Vec<SearchResult>>;
 
-    fn get_scheduling<'a>(
-        &'a self,
-        memory_id: Uuid,
-    ) -> BoxedStoreFuture<'a, Option<SchedulingState>>;
+    fn get_scheduling(&self, memory_id: Uuid) -> BoxedStoreFuture<'_, Option<SchedulingState>>;
     fn update_scheduling<'a>(&'a self, state: &'a SchedulingState) -> BoxedStoreFuture<'a, ()>;
-    fn get_due_memories<'a>(
-        &'a self,
+    fn get_due_memories(
+        &self,
         before: DateTime<Utc>,
         limit: usize,
-    ) -> BoxedStoreFuture<'a, Vec<(MemoryRecord, SchedulingState)>>;
+    ) -> BoxedStoreFuture<'_, Vec<(MemoryRecord, SchedulingState)>>;
 
     fn add_edge<'a>(&'a self, edge: &'a MemoryEdge) -> BoxedStoreFuture<'a, ()>;
     fn get_edges<'a>(
@@ -2855,22 +2869,22 @@ pub trait MemoryStore: Send + Sync + 'static {
         node_id: Uuid,
         edge_type: Option<&'a str>,
     ) -> BoxedStoreFuture<'a, Vec<MemoryEdge>>;
-    fn remove_edge<'a>(&'a self, source: Uuid, target: Uuid) -> BoxedStoreFuture<'a, ()>;
-    fn get_neighbors<'a>(
-        &'a self,
+    fn remove_edge(&self, source: Uuid, target: Uuid) -> BoxedStoreFuture<'_, ()>;
+    fn get_neighbors(
+        &self,
         node_id: Uuid,
         depth: usize,
-    ) -> BoxedStoreFuture<'a, Vec<(MemoryRecord, f64)>>;
+    ) -> BoxedStoreFuture<'_, Vec<(MemoryRecord, f64)>>;
 
-    fn list_domains<'a>(&'a self) -> BoxedStoreFuture<'a, Vec<Domain>>;
+    fn list_domains(&self) -> BoxedStoreFuture<'_, Vec<Domain>>;
     fn get_domain<'a>(&'a self, id: &'a str) -> BoxedStoreFuture<'a, Option<Domain>>;
     fn upsert_domain<'a>(&'a self, domain: &'a Domain) -> BoxedStoreFuture<'a, ()>;
     fn delete_domain<'a>(&'a self, id: &'a str) -> BoxedStoreFuture<'a, ()>;
     fn classify<'a>(&'a self, embedding: &'a [f32]) -> BoxedStoreFuture<'a, Vec<(String, f64)>>;
 
-    fn count<'a>(&'a self) -> BoxedStoreFuture<'a, usize>;
-    fn get_store_stats<'a>(&'a self) -> BoxedStoreFuture<'a, StoreStats>;
-    fn vacuum<'a>(&'a self) -> BoxedStoreFuture<'a, ()>;
+    fn count(&self) -> BoxedStoreFuture<'_, usize>;
+    fn get_store_stats(&self) -> BoxedStoreFuture<'_, StoreStats>;
+    fn vacuum(&self) -> BoxedStoreFuture<'_, ()>;
 
     // --- Phase 4 product seam (sync; dyn-compatible, forwarded from MemoryStoreSend) ---
     fn admit_projection(
@@ -3419,14 +3433,14 @@ impl<T> MemoryStore for T
 where
     T: MemoryStoreSend,
 {
-    fn init<'a>(&'a self) -> BoxedStoreFuture<'a, ()> {
+    fn init(&self) -> BoxedStoreFuture<'_, ()> {
         Box::pin(<T as MemoryStoreSend>::init(self))
     }
-    fn health_check<'a>(&'a self) -> BoxedStoreFuture<'a, HealthStatus> {
+    fn health_check(&self) -> BoxedStoreFuture<'_, HealthStatus> {
         Box::pin(<T as MemoryStoreSend>::health_check(self))
     }
 
-    fn registered_model<'a>(&'a self) -> BoxedStoreFuture<'a, Option<ModelSignature>> {
+    fn registered_model(&self) -> BoxedStoreFuture<'_, Option<ModelSignature>> {
         Box::pin(<T as MemoryStoreSend>::registered_model(self))
     }
     fn register_model<'a>(&'a self, sig: &'a ModelSignature) -> BoxedStoreFuture<'a, ()> {
@@ -3436,13 +3450,13 @@ where
     fn insert<'a>(&'a self, record: &'a MemoryRecord) -> BoxedStoreFuture<'a, Uuid> {
         Box::pin(<T as MemoryStoreSend>::insert(self, record))
     }
-    fn get<'a>(&'a self, id: Uuid) -> BoxedStoreFuture<'a, Option<MemoryRecord>> {
+    fn get(&self, id: Uuid) -> BoxedStoreFuture<'_, Option<MemoryRecord>> {
         Box::pin(<T as MemoryStoreSend>::get(self, id))
     }
     fn update<'a>(&'a self, record: &'a MemoryRecord) -> BoxedStoreFuture<'a, ()> {
         Box::pin(<T as MemoryStoreSend>::update(self, record))
     }
-    fn delete<'a>(&'a self, id: Uuid) -> BoxedStoreFuture<'a, ()> {
+    fn delete(&self, id: Uuid) -> BoxedStoreFuture<'_, ()> {
         Box::pin(<T as MemoryStoreSend>::delete(self, id))
     }
 
@@ -3469,20 +3483,17 @@ where
         ))
     }
 
-    fn get_scheduling<'a>(
-        &'a self,
-        memory_id: Uuid,
-    ) -> BoxedStoreFuture<'a, Option<SchedulingState>> {
+    fn get_scheduling(&self, memory_id: Uuid) -> BoxedStoreFuture<'_, Option<SchedulingState>> {
         Box::pin(<T as MemoryStoreSend>::get_scheduling(self, memory_id))
     }
     fn update_scheduling<'a>(&'a self, state: &'a SchedulingState) -> BoxedStoreFuture<'a, ()> {
         Box::pin(<T as MemoryStoreSend>::update_scheduling(self, state))
     }
-    fn get_due_memories<'a>(
-        &'a self,
+    fn get_due_memories(
+        &self,
         before: DateTime<Utc>,
         limit: usize,
-    ) -> BoxedStoreFuture<'a, Vec<(MemoryRecord, SchedulingState)>> {
+    ) -> BoxedStoreFuture<'_, Vec<(MemoryRecord, SchedulingState)>> {
         Box::pin(<T as MemoryStoreSend>::get_due_memories(
             self, before, limit,
         ))
@@ -3498,18 +3509,18 @@ where
     ) -> BoxedStoreFuture<'a, Vec<MemoryEdge>> {
         Box::pin(<T as MemoryStoreSend>::get_edges(self, node_id, edge_type))
     }
-    fn remove_edge<'a>(&'a self, source: Uuid, target: Uuid) -> BoxedStoreFuture<'a, ()> {
+    fn remove_edge(&self, source: Uuid, target: Uuid) -> BoxedStoreFuture<'_, ()> {
         Box::pin(<T as MemoryStoreSend>::remove_edge(self, source, target))
     }
-    fn get_neighbors<'a>(
-        &'a self,
+    fn get_neighbors(
+        &self,
         node_id: Uuid,
         depth: usize,
-    ) -> BoxedStoreFuture<'a, Vec<(MemoryRecord, f64)>> {
+    ) -> BoxedStoreFuture<'_, Vec<(MemoryRecord, f64)>> {
         Box::pin(<T as MemoryStoreSend>::get_neighbors(self, node_id, depth))
     }
 
-    fn list_domains<'a>(&'a self) -> BoxedStoreFuture<'a, Vec<Domain>> {
+    fn list_domains(&self) -> BoxedStoreFuture<'_, Vec<Domain>> {
         Box::pin(<T as MemoryStoreSend>::list_domains(self))
     }
     fn get_domain<'a>(&'a self, id: &'a str) -> BoxedStoreFuture<'a, Option<Domain>> {
@@ -3525,13 +3536,13 @@ where
         Box::pin(<T as MemoryStoreSend>::classify(self, embedding))
     }
 
-    fn count<'a>(&'a self) -> BoxedStoreFuture<'a, usize> {
+    fn count(&self) -> BoxedStoreFuture<'_, usize> {
         Box::pin(<T as MemoryStoreSend>::count(self))
     }
-    fn get_store_stats<'a>(&'a self) -> BoxedStoreFuture<'a, StoreStats> {
+    fn get_store_stats(&self) -> BoxedStoreFuture<'_, StoreStats> {
         Box::pin(<T as MemoryStoreSend>::get_store_stats(self))
     }
-    fn vacuum<'a>(&'a self) -> BoxedStoreFuture<'a, ()> {
+    fn vacuum(&self) -> BoxedStoreFuture<'_, ()> {
         Box::pin(<T as MemoryStoreSend>::vacuum(self))
     }
 
