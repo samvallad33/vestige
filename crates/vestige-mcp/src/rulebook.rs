@@ -147,8 +147,7 @@ pub fn replace_section(text: &str, id: &str, body: &str) -> String {
     let after = start + header.len();
     let end = text[after..]
         .find("\n## ")
-        .map(|i| after + i)
-        .unwrap_or(text.len());
+        .map_or(text.len(), |i| after + i);
     let mut out = String::with_capacity(text.len() + body.len());
     out.push_str(&text[..start]);
     let body = body.trim_end_matches('\n');
@@ -349,7 +348,9 @@ pub fn verify_done_citations(
     repo_root: Option<&std::path::Path>,
 ) -> Vec<String> {
     let mut unresolved: Vec<String> = Vec::new();
-    for tok in final_message.split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ';' | ')' | '(' | '[' | ']')) {
+    for tok in final_message
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ';' | ')' | '(' | '[' | ']'))
+    {
         let t = tok.trim_matches(|c: char| c == '.' || c == ':' || c == '"' || c == '\'');
         if t.is_empty() {
             continue;
@@ -363,11 +364,15 @@ pub fn verify_done_citations(
     }
     let words: Vec<&str> = final_message.split_whitespace().collect();
     for pair in words.windows(2) {
-        if pair[0].eq_ignore_ascii_case("commit") {
-            let sha = pair[1].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if let [first, second] = pair
+            && first.eq_ignore_ascii_case("commit")
+        {
+            let sha = second.trim_matches(|c: char| !c.is_ascii_alphanumeric());
             if (7..=40).contains(&sha.len())
                 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-                && !known_shas.iter().any(|k| k.starts_with(sha) || sha.starts_with(*k))
+                && !known_shas
+                    .iter()
+                    .any(|k| k.starts_with(sha) || sha.starts_with(*k))
             {
                 unresolved.push(sha.to_string());
             }
@@ -375,7 +380,9 @@ pub fn verify_done_citations(
     }
     if let Some(root) = repo_root {
         for tok in final_message.split('`').skip(1).step_by(2) {
-            if (tok.starts_with("crates/") || tok.starts_with("src/") || tok.starts_with("scripts/"))
+            if (tok.starts_with("crates/")
+                || tok.starts_with("src/")
+                || tok.starts_with("scripts/"))
                 && !tok.contains(' ')
                 && !root.join(tok).exists()
             {
@@ -463,7 +470,7 @@ pub fn verify_postmortem_pack(pack: &[PostmortemEntry]) -> Result<(), u64> {
         if e.entry_hash_hex != expected {
             return Err(e.seq);
         }
-        prev = e.entry_hash_hex.clone();
+        prev.clone_from(&e.entry_hash_hex);
         last_ts = e.timestamp_ms;
     }
     Ok(())
@@ -483,10 +490,8 @@ pub struct AgentFileWrite {
 /// on `path` and both write different `write_hash` states without chaining (`w2.read_hash != w1.write_hash`).
 pub fn detect_elle_lost_updates(writes: &[AgentFileWrite]) -> Vec<(String, String, String)> {
     let mut anomalies: Vec<(String, String, String)> = Vec::new();
-    for i in 0..writes.len() {
-        for j in (i + 1)..writes.len() {
-            let a = &writes[i];
-            let b = &writes[j];
+    for (i, a) in writes.iter().enumerate() {
+        for b in writes.iter().skip(i + 1) {
             if a.path == b.path
                 && a.agent_id != b.agent_id
                 && a.read_hash == b.read_hash
@@ -713,7 +718,10 @@ mod tests {
             &["mem-0000166a"],
             None,
         );
-        assert_eq!(bad, vec!["deadbeef1234".to_string(), "mem-99999999".to_string()]);
+        assert_eq!(
+            bad,
+            vec!["deadbeef1234".to_string(), "mem-99999999".to_string()]
+        );
         let good = verify_done_citations(
             "Landed in commit 70851594 and saved mem-0000166a.",
             &["70851594abcd"],

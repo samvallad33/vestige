@@ -9,12 +9,12 @@
 //! monotonicity between reviews.
 
 use strata_kernel::canonical::{lint_roundtrip, to_q32_32};
-use strata_kernel::checkpoint::{checkpoint_hash, state_root, Checkpoint, MAGIC};
+use strata_kernel::checkpoint::{Checkpoint, MAGIC, checkpoint_hash, state_root};
 use strata_kernel::event::{ReviewEvent, StrataEvent};
-use strata_kernel::fsrs::{CardPhase, FsrsFold, ALGO_V1, ALGO_V2};
-use strata_kernel::kernel::{kernel_for, Kernel};
+use strata_kernel::fsrs::{ALGO_V1, ALGO_V2, CardPhase, FsrsFold};
+use strata_kernel::kernel::{Kernel, kernel_for};
 use strata_kernel::state::State;
-use strata_kernel::verify::{verify, verify_with_head, VerifyError};
+use strata_kernel::verify::{VerifyError, verify, verify_with_head};
 
 /// Deterministic xorshift64* PRNG — no external rand dependency, no
 /// platform variance.

@@ -631,7 +631,8 @@ fn rescue_zero_exact_entity_head(
         let cand_mask_cnt = (ctx.t_mask[cand] & topical_mask).count_ones();
         let zero_t0_multi_exact = t0_any_topical == 0
             && !tr.is_question
-            && (cand_exact_cnt >= 2 || (cand_mask_cnt >= 1 && has_update_or_supersession_marker(&tr.body_for_headers)));
+            && (cand_exact_cnt >= 2
+                || (cand_mask_cnt >= 1 && has_update_or_supersession_marker(&tr.body_for_headers)));
         if !has_star_exact
             && !((t0_exact_cnt <= 1 && !t0_has_star_any) && has_star_stem)
             && !zero_t0_multi_exact
@@ -648,8 +649,7 @@ fn rescue_zero_exact_entity_head(
             continue;
         }
         let role_ok = (!role_pref_user || tr.field == 0) && (!role_pref_asst || tr.field == 1);
-        let t0_role_ok =
-            (!role_pref_user || tr0.field == 0) && (!role_pref_asst || tr0.field == 1);
+        let t0_role_ok = (!role_pref_user || tr0.field == 0) && (!role_pref_asst || tr0.field == 1);
         if !role_ok && t0_role_ok {
             continue;
         }
@@ -657,8 +657,8 @@ fn rescue_zero_exact_entity_head(
         if t0_any_topical != 0 && exact_cnt <= t0_exact_cnt {
             continue;
         }
-        let sp_ok = queried_speakers.len() != 1
-            || tr.speaker.eq_ignore_ascii_case(&queried_speakers[0]);
+        let sp_ok =
+            queried_speakers.len() != 1 || tr.speaker.eq_ignore_ascii_case(&queried_speakers[0]);
         let decl_ok = !tr.is_question;
         let key = (exact_cnt, role_ok, sp_ok, decl_ok, ctx.t_scene[cand]);
         if best_pos.is_none() || key > best_key {
@@ -722,7 +722,8 @@ fn shares_provenance(
         // so generic ambient nouns like "project" never bridge unrelated topics.
         let sel_df_cap = ((ctx.ns / 5) as u32).max(3);
         let has_selective_shared = ctx.plan.terms.iter().any(|qt| {
-            qt.group.is_some_and(|gi| gi < 62 && (shared_topical & (1u64 << gi)) != 0)
+            qt.group
+                .is_some_and(|gi| gi < 62 && (shared_topical & (1u64 << gi)) != 0)
                 && ctx.ix.s_stats.df.get(&qt.id).copied().unwrap_or(u32::MAX) <= sel_df_cap
         });
         if has_selective_shared || ctx.ns < 8 {
@@ -742,15 +743,16 @@ fn shares_provenance(
 }
 
 /// Pass 2: Forward-Time Supersession Chaining for current-state user queries.
-fn apply_forward_supersession_chain(
-    ctx: &mut RankCtx<'_>,
-    topical_mask: u64,
-    star_bit: u64,
-) {
+fn apply_forward_supersession_chain(ctx: &mut RankCtx<'_>, topical_mask: u64, star_bit: u64) {
     let present_q = is_present_state_query(&ctx.q.text, &ctx.eff_it);
     let explicit_wh_fact = is_explicit_wh_fact_query(&ctx.q.text);
     let past_self_correction_q = !present_q
-        && ctx.q.text.trim().to_ascii_lowercase().starts_with("what was ");
+        && ctx
+            .q
+            .text
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("what was ");
     let window = ctx.final_turn_indices.len().min(20);
     if window < 2
         || ctx.has_named_speakers_eff
@@ -770,7 +772,10 @@ fn apply_forward_supersession_chain(
     let tr0 = &ctx.ix.turns[t0];
     // Past-tense habitual descriptions ("my alarm was always set for...") are factual states,
     // not active standing instructions, so a newer revision turn may still supersede them.
-    let tr0_past_habit = tr0.body_for_headers.to_ascii_lowercase().contains("was always ");
+    let tr0_past_habit = tr0
+        .body_for_headers
+        .to_ascii_lowercase()
+        .contains("was always ");
     if tr0.is_standing_policy && !tr0_past_habit {
         return;
     }
@@ -833,17 +838,16 @@ fn apply_forward_supersession_chain(
 
     for (pos, &cand) in cand_pool.iter().enumerate() {
         let trc = &ctx.ix.turns[cand];
-        let pure_q_without_stmt =
-            trc.is_pure_info_question && !trc.body_for_headers.contains(". ");
-        if trc.field != 0 || pure_q_without_stmt || trc.is_backchannel || trc.is_standing_policy
-        {
+        let pure_q_without_stmt = trc.is_pure_info_question && !trc.body_for_headers.contains(". ");
+        if trc.field != 0 || pure_q_without_stmt || trc.is_backchannel || trc.is_standing_policy {
             continue;
         }
         let c_sess = trc.session;
         let c_ts = ctx.ix.session_ts.get(c_sess).copied().unwrap_or(0);
         // Strictly later in conversation order AND not chronologically earlier
         // (or any high-evidence superseding turn when `t0` is a zero-entity/missing-star decoy or opener).
-        let is_later = cand > t0 && (c_ts > t0_ts || (c_ts == t0_ts && (c_sess > t0_sess || cand > t0)));
+        let is_later =
+            cand > t0 && (c_ts > t0_ts || (c_ts == t0_ts && (c_sess > t0_sess || cand > t0)));
         let explicit_edge = trc.supersedes_turns.contains(&t0);
         let has_self_corr = has_epistemic_self_correction_marker(&trc.body_for_headers);
         if past_self_correction_q && !has_self_corr {
@@ -895,9 +899,18 @@ fn apply_forward_supersession_chain(
         // or carrying an explicit rule/state-change marker on a shared selective topical entity.
         let rule_change_override = has_update
             && !has_update_or_supersession_marker(&tr0.body_for_headers)
-            && (trc.body_for_headers.to_ascii_lowercase().contains("changing the rules")
-                || trc.body_for_headers.to_ascii_lowercase().contains("changed the rules")
-                || trc.body_for_headers.to_ascii_lowercase().contains("finally changing"))
+            && (trc
+                .body_for_headers
+                .to_ascii_lowercase()
+                .contains("changing the rules")
+                || trc
+                    .body_for_headers
+                    .to_ascii_lowercase()
+                    .contains("changed the rules")
+                || trc
+                    .body_for_headers
+                    .to_ascii_lowercase()
+                    .contains("finally changing"))
             && (ctx.t_mask[cand] & ctx.t_mask[t0] & topical_mask) != 0;
         if t0_has_star
             && !t0_stale
@@ -932,7 +945,9 @@ fn apply_forward_supersession_chain(
         if trc.content.len() < 4 {
             continue;
         }
-        if pos >= 12 && !(explicit_edge || (has_update && (cand_has_star || cand_exact_topical_cnt >= 1))) {
+        if pos >= 12
+            && !(explicit_edge || (has_update && (cand_has_star || cand_exact_topical_cnt >= 1)))
+        {
             continue;
         }
         if !(explicit_edge
@@ -1044,7 +1059,9 @@ fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) 
         {
             continue;
         }
-        let prev_in_top5_pos = ctx.final_turn_indices[..top_n].iter().position(|&x| x == prev);
+        let prev_in_top5_pos = ctx.final_turn_indices[..top_n]
+            .iter()
+            .position(|&x| x == prev);
         if let Some(ppos) = prev_in_top5_pos
             && ppos < slot
         {
@@ -1106,7 +1123,9 @@ fn snap_assistant_echo_to_user_origin(ctx: &mut RankCtx<'_>, topical_mask: u64) 
     // Zero-eviction in-place Top-5 promotion: move `prev` ahead of its assistant echo `ti`
     // while keeping both turns inside Top-5 (strictly preserves Any@5 and All@5).
     for (slot, prev) in in_top5_echo_promotes {
-        if let Some(cur_pos) = ctx.final_turn_indices[..top_n].iter().position(|&x| x == prev)
+        if let Some(cur_pos) = ctx.final_turn_indices[..top_n]
+            .iter()
+            .position(|&x| x == prev)
             && cur_pos > slot
         {
             ctx.final_turn_indices.remove(cur_pos);
@@ -1156,7 +1175,12 @@ pub(in crate::retrieval) fn apply_late_supersession_integrity_guard(ctx: &mut Ra
         return;
     }
     if !present_q
-        && !ctx.q.text.trim().to_ascii_lowercase().starts_with("what was ")
+        && !ctx
+            .q
+            .text
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("what was ")
     {
         return;
     }
@@ -1173,7 +1197,9 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
     if !ctx.ix.has_tool_calls
         && let Some(&t0) = ctx.final_turn_indices.first()
         && crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
-            ctx.ix, t0, &ctx.q.text,
+            ctx.ix,
+            t0,
+            &ctx.q.text,
         )
     {
         let w_ev = ctx.final_turn_indices.len().min(10);
@@ -1210,6 +1236,17 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
     let (topical_mask, star_bit, queried_speakers) = compute_topical_and_star(ctx);
     snap_assistant_echo_to_user_origin(ctx, topical_mask);
     rescue_zero_exact_entity_head(ctx, topical_mask, star_bit, &queried_speakers);
+    // Wave 2: Assertion-vs-Echo + Polarity Symmetry Law + 1SG Episodic Grounding (`AED`)
+    crate::retrieval::graph::assertion_echo_disc::apply_echo_and_episodic_grounding(
+        ctx,
+        topical_mask,
+    );
+    // Wave 2: Event Calculus Fluent Ledger + Pollock Policy Undercutter + Dung Grounded Extension (`ME-SRD`)
+    crate::retrieval::graph::fluent_defeasible::apply_ecfl_grounded_extension(
+        ctx,
+        topical_mask,
+        star_bit,
+    );
     apply_forward_supersession_chain(ctx, topical_mask, star_bit);
 
     // Pass 3: Dominant Session-0 Declarative Turn Synchronization (closes 91.0% S@1 -> 57.4% T@1 gap on LME Temporal):
@@ -1245,9 +1282,7 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
         let t0_sup = !is_historical_or_order_query(&ctx.q.text)
             && (turn_is_superseded(ctx.ix, t0)
                 || ctx.ix.torrens_superseded.get(t0).copied().unwrap_or(false));
-        let desynced = (ctx.eff_it.temporal && tr0.session != s0)
-            || t0_is_opener_req
-            || t0_sup;
+        let desynced = (ctx.eff_it.temporal && tr0.session != s0) || t0_is_opener_req || t0_sup;
         if desynced
             && (t0_is_opener_req || sight0 >= 1.20 * sight1.max(1e-6))
             && (ctx.s_mask[s0] & topical_mask) != 0
@@ -1272,14 +1307,32 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
                         && exact_cov >= 1
                 })
                 .max_by(|&a, &b| {
-                    let ra = u8::from(ctx.ix.turns[a].field == role_want && !ctx.ix.turns[a].is_question);
-                    let rb = u8::from(ctx.ix.turns[b].field == role_want && !ctx.ix.turns[b].is_question);
-                    let ua = u8::from(present_q && has_update_or_supersession_marker(&ctx.ix.turns[a].body_for_headers));
-                    let ub = u8::from(present_q && has_update_or_supersession_marker(&ctx.ix.turns[b].body_for_headers));
+                    let ra = u8::from(
+                        ctx.ix.turns[a].field == role_want && !ctx.ix.turns[a].is_question,
+                    );
+                    let rb = u8::from(
+                        ctx.ix.turns[b].field == role_want && !ctx.ix.turns[b].is_question,
+                    );
+                    let ua = u8::from(
+                        present_q
+                            && has_update_or_supersession_marker(&ctx.ix.turns[a].body_for_headers),
+                    );
+                    let ub = u8::from(
+                        present_q
+                            && has_update_or_supersession_marker(&ctx.ix.turns[b].body_for_headers),
+                    );
                     let ca = (ctx.t_exact_mask[a] & topical_mask).count_ones();
                     let cb = (ctx.t_exact_mask[b] & topical_mask).count_ones();
-                    let ta = u8::from(!ctx.eff_it.temporal || ctx.ix.turns[a].has_temporal || !ctx.ix.turns[a].resolved_timex.is_empty());
-                    let tb = u8::from(!ctx.eff_it.temporal || ctx.ix.turns[b].has_temporal || !ctx.ix.turns[b].resolved_timex.is_empty());
+                    let ta = u8::from(
+                        !ctx.eff_it.temporal
+                            || ctx.ix.turns[a].has_temporal
+                            || !ctx.ix.turns[a].resolved_timex.is_empty(),
+                    );
+                    let tb = u8::from(
+                        !ctx.eff_it.temporal
+                            || ctx.ix.turns[b].has_temporal
+                            || !ctx.ix.turns[b].resolved_timex.is_empty(),
+                    );
                     ra.cmp(&rb)
                         .then_with(|| ua.cmp(&ub))
                         .then_with(|| ca.cmp(&cb))
@@ -1312,15 +1365,42 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
             }
         }
     }
+    let is_hist_q = ctx.eff_it.is_event_sequence || is_historical_or_order_query(&ctx.q.text);
     let neutral_present_state =
         ctx.eff_it.current_state || is_present_state_query(&ctx.q.text, &ctx.eff_it);
     crate::retrieval::graph::state_entrenchment_dag::apply_agm_entrenchment_demotion(
         ctx.ix,
         neutral_present_state,
-        ctx.eff_it.is_event_sequence || is_historical_or_order_query(&ctx.q.text),
+        is_hist_q,
         &ctx.t_exact_mask,
         &mut ctx.final_turn_indices,
     );
+    // Keep Rank-1 session synchronized when Slot-0 turn explicitly supersedes a turn inside Rank-1 session.
+    if !is_hist_q && !ctx.final_turn_indices.is_empty() && !ctx.final_session_indices.is_empty() {
+        let head_ti = ctx.final_turn_indices[0];
+        let head_s = ctx.ix.turns[head_ti].session;
+        let cur_s0 = ctx.final_session_indices[0];
+        if head_s != cur_s0
+            && ctx.ix.turns[head_ti]
+                .supersedes_turns
+                .iter()
+                .any(|&old| ctx.ix.turns[old].session == cur_s0)
+        {
+            if let Some(sp) = ctx.final_session_indices.iter().position(|&s| s == head_s) {
+                if sp < 5 {
+                    ctx.final_session_indices[..=sp].rotate_right(1);
+                } else {
+                    ctx.final_session_indices.remove(sp);
+                    ctx.final_session_indices.insert(0, head_s);
+                }
+            } else {
+                ctx.final_session_indices.insert(0, head_s);
+                ctx.final_session_indices.truncate(ctx.k);
+            }
+        }
+    }
+    // Wave 3: 5-Channel Dual-QPP HodgeRank-BTL Calibrator with Exact Curl-Ratio Brake
+    crate::retrieval::rank::hodgerank_cal_q16::apply_qpp_hodgerank_calibration_q16(ctx);
 }
 
 #[cfg(test)]
@@ -1460,7 +1540,11 @@ mod tests {
         assert!(
             res.results[0].turns[0].id == "28" || res.results[0].turns[0].id == "52",
             "expected substantive user turn 28 or 52 at Slot 0 instead of assistant echo: {:?}",
-            res.results[0].turns.iter().map(|t| &t.id).collect::<Vec<_>>()
+            res.results[0]
+                .turns
+                .iter()
+                .map(|t| &t.id)
+                .collect::<Vec<_>>()
         );
     }
 

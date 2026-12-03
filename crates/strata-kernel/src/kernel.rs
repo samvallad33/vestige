@@ -53,7 +53,7 @@ pub fn kernel_for<E: VersionedFold>(
     version: u32,
 ) -> Result<&'static ApplyFn<E>, UnknownAlgoVersion> {
     let table = E::kernel_table();
-    for entry in table.iter() {
+    for entry in table {
         if entry.0 == version {
             // &fn-ptr coerces to &dyn Fn; points into the promoted table.
             return Ok(&entry.1);
@@ -84,7 +84,7 @@ impl<E: VersionedFold> Kernel<E> {
 
     /// Fold one event into `state`.
     pub fn apply(&self, state: &mut State, event: &E) {
-        (self.apply)(state, event)
+        (self.apply)(state, event);
     }
 
     /// Fold many events, in iterator order.

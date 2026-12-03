@@ -76,24 +76,27 @@ fn parse_datetime(s: &str) -> Result<DateTime<Utc>, String> {
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         let dt = date
             .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| format!("Invalid date: {}", s))?
+            .ok_or_else(|| format!("Invalid date: {s}"))?
             .and_utc();
         return Ok(dt);
     }
     Err(format!(
-        "Invalid date/datetime '{}'. Use ISO 8601 format: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ",
-        s
+        "Invalid date/datetime '{s}'. Use ISO 8601 format: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ"
     ))
 }
 
 /// Execute memory_timeline tool
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     output_config: &OutputConfig,
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: TimelineArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => TimelineArgs {
             start: None,
             end: None,
@@ -112,8 +115,7 @@ pub async fn execute(
         "summary" => "summary",
         invalid => {
             return Err(format!(
-                "Invalid detail_level '{}'. Must be 'brief', 'summary', or 'full'.",
-                invalid
+                "Invalid detail_level '{invalid}'. Must be 'brief', 'summary', or 'full'."
             ));
         }
     };
@@ -186,7 +188,7 @@ pub async fn execute(
         // callers do not mistake it for the range's full population.
         "totalMemories": total,
         "returned": total,
-        "truncated": total >= limit as usize,
+        "truncated": total >= usize::try_from(limit).unwrap_or(0),
         "days": days,
         "timeline": timeline,
     }))

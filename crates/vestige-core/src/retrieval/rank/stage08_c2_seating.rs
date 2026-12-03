@@ -1,7 +1,7 @@
 //! Stage 08: C2 seating lane, `rsb_seat_behind`, Rank-1 gatekeeper, Steps 31–38, Pool C/B, peaks, and RST nucleus.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -57,24 +57,48 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 // unmentioned speaker's question yields to the next
                 // same-session turn by a speaker the query names, already
                 // in the top 5. Skipped on preference.
-                apply_c2_queried_speaker_seat(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+                apply_c2_queried_speaker_seat(
+                    ix,
+                    &plan,
+                    &q.text,
+                    &mut final_turn_indices,
+                    &t_scene,
+                );
                 // Queried-speaker previous: in a named-speaker dialogue, an
                 // unmentioned speaker's declarative comment yields to the
                 // previous same-session statement by a speaker the query
                 // names, already in the top 5. Skipped on preference.
-                apply_c2_queried_speaker_prev_seat(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+                apply_c2_queried_speaker_prev_seat(
+                    ix,
+                    &plan,
+                    &q.text,
+                    &mut final_turn_indices,
+                    &t_scene,
+                );
                 // Queried-speaker question-head previous: in a
                 // named-speaker dialogue, an unmentioned speaker's
                 // question yields to the previous same-session turn
                 // by a speaker the query names, already in the top 5.
                 // Skipped on preference.
-                apply_c2_queried_speaker_qhead_prev_seat(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+                apply_c2_queried_speaker_qhead_prev_seat(
+                    ix,
+                    &plan,
+                    &q.text,
+                    &mut final_turn_indices,
+                    &t_scene,
+                );
                 // Queried-speaker T@5 entry: a declarative turn by a
                 // speaker the query names, already in official k outside
                 // the top 5, swaps with the last unmentioned named
                 // speaker in the top 5. Membership-preserving. Skipped
                 // on preference.
-                apply_c2_queried_speaker_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+                apply_c2_queried_speaker_t5_entry(
+                    ix,
+                    &plan,
+                    &q.text,
+                    &mut final_turn_indices,
+                    &t_scene,
+                );
             }
         }
         // Preference source: ReplySource is skipped on assistant_attribution,
@@ -127,7 +151,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // speaker. Declaratives have no scene floor; questions reuse
         // C2_XWITNESS_RATIO. Post-gatekeeper, after the first #22 pass.
         // Skipped on preference.
-        apply_c2_queried_speaker_first_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_queried_speaker_first_t5_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Queried-speaker first-in-session seat, again, after #23. A
         // first-in-session turn that #23 just admitted into the top 5
         // can now take slot 1; the earlier #22 pass could not see it
@@ -182,7 +212,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // by an assistant, swaps with the last same-session assistant
         // in the top 5. After #30. Later post-gatekeeper C2 seats may
         // still run after this pass. Skipped on preference.
-        apply_c2_same_session_opener_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_same_session_opener_t5_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Pool mentioned-speaker T@10 entry: a mentioned-speaker turn
         // in the scene-ranked pool, not already in official k, takes
         // the official-k seat of the last unmentioned named speaker in
@@ -206,30 +242,60 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // already in official k, swaps with the least on-scene top-5
         // user from another session when at least as on-scene. After
         // #34, last ranking change. Skipped on preference.
-        apply_c2_head_session_opener_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_head_session_opener_t5_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Session substitution T@5 entry: the most on-scene official-k
         // user from a session outside the top 5 swaps with the weakest
         // top-5 user when that user is a declarative at most
         // C2_XWITNESS_RATIO of its scene. After #35, last ranking
         // change. Skipped on preference.
-        apply_c2_session_substitution_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_session_substitution_t5_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Pool session substitution T@10 entry: the most on-scene pool
         // user from a session with no official-k seat replaces the
         // weakest official-k tail turn when that turn is a declarative
         // at most C2_XWITNESS_RATIO of its scene. The top 5 is
         // unchanged. After #36, last ranking change. Skipped on
         // preference.
-        apply_c2_pool_session_substitution_t10_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_pool_session_substitution_t10_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Session substitution T@5 entry again after #37, so a pool user
         // that #37 just seated into official k can still enter the top
         // 5. After #37, last ranking change. Skipped on preference.
-        apply_c2_session_substitution_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_session_substitution_t5_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Mentioned-declarative session-mate T@5 entry: in a named-speaker
         // dialogue, a mentioned speaker's declarative from a top-5 session
         // swaps with the weakest top-5 declarative (at most
         // C2_XWITNESS_RATIO of its scene, never from an earlier session).
         // After #38, last ranking change. Skipped on preference.
-        apply_c2_mentioned_session_mate_t5_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_mentioned_session_mate_t5_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Episode-run edge T@10 entry: the pool turn just before / after two
         // back-to-back official-k turns of one session takes the tail seat of
         // the least on-scene lone-session turn (at least as on-scene, never an
@@ -257,7 +323,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // the most on-scene declarative opener of a session with no official-k
         // seat takes the tail seat of the least on-scene lone-session turn
         // (at least as on-scene, never an earlier session). After #43.
-        apply_c2_attribution_unseated_opener_t10_entry(ix, &plan, &q.text, &mut final_turn_indices, &t_scene);
+        apply_c2_attribution_unseated_opener_t10_entry(
+            ix,
+            &plan,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+        );
         // Exchequer split tally: for assistant-attribution questions, an
         // assistant turn whose own groups and the user turn it answers are
         // complementary halves takes slot 1 when that pair covers the
@@ -345,14 +417,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // declarative whose own score beats the entire scene pool takes the
     // lowest-own question seat inside slots 1..4. Slot 0 and the session
     // list stay. Does not touch rsb_seat_behind.
-    apply_c2_buried_lexical_peak(
-        ix,
-        &mut final_turn_indices,
-        &t_scene,
-        &t_own,
-        &turn_ts,
-        k,
-    );
+    apply_c2_buried_lexical_peak(ix, &mut final_turn_indices, &t_scene, &t_own, &turn_ts, k);
     // Anaphoric tail. After the buried peak. The strongest anaphoric
     // declarative in ranks 5..9 swaps with the lowest-own question in slots
     // 1..4 when its own score beats the whole top 5. Slot 0 and the session
@@ -365,7 +430,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // Does not touch rsb_seat_behind.
     apply_c2_unseated_session_peak(ix, &mut final_turn_indices, &t_own, k);
     // #810: Stede RST Nucleus/Satellite preference at Rank 1 (0..5 membership unchanged)
-    crate::retrieval::seating::apply_rst_nucleus_preference(ix, &mut final_turn_indices, &t_scene, &t_exact_mask);
+    crate::retrieval::seating::apply_rst_nucleus_preference(
+        ix,
+        &mut final_turn_indices,
+        &t_scene,
+        &t_exact_mask,
+    );
 
     ctx.final_turn_indices = final_turn_indices;
 }

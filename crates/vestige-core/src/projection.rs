@@ -192,6 +192,7 @@ fn render_line(item: &ProjectedItem) -> String {
 /// no timestamps inside the fence, so an unchanged store projects to an
 /// unchanged file.
 pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) -> String {
+    use std::fmt::Write as _;
     let scope = scope
         .trim()
         .replace('&', "&amp;")
@@ -199,22 +200,24 @@ pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) ->
         .replace('>', "&gt;")
         .replace('`', "&#96;");
     let mut out = String::new();
-    out.push_str(&format!(
-        "{BEGIN_MARKER} scope={scope} format={} -->\n",
+    let _ = writeln!(
+        out,
+        "{BEGIN_MARKER} scope={scope} format={} -->",
         format.label()
-    ));
+    );
     match format {
         ProjectionFormat::ClaudeMd => {
             out.push_str("## Vestige memory (projected)\n\n");
-            out.push_str(&format!(
-                "{} durable memories from scope `{scope}`. Change them in Vestige, not here: the next projection replaces this block. The comment at the end of each line is the memory id.\n",
+            let _ = writeln!(
+                out,
+                "{} durable memories from scope `{scope}`. Change them in Vestige, not here: the next projection replaces this block. The comment at the end of each line is the memory id.",
                 items.len()
-            ));
+            );
             let mut current: Option<u8> = None;
             for item in items {
                 let rank = kind_rank(&item.node_type, &item.tags);
                 if current != Some(rank) {
-                    out.push_str(&format!("\n### {}\n", kind_heading(rank)));
+                    let _ = write!(out, "\n### {}\n", kind_heading(rank));
                     current = Some(rank);
                 }
                 out.push_str(&render_line(item));
@@ -223,10 +226,11 @@ pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) ->
         }
         ProjectionFormat::MemoryMd => {
             out.push_str("# Memory index (projected by Vestige)\n\n");
-            out.push_str(&format!(
-                "{} durable memories from scope `{scope}`; one line each, memory id at the end.\n\n",
+            let _ = writeln!(
+                out,
+                "{} durable memories from scope `{scope}`; one line each, memory id at the end.\n",
                 items.len()
-            ));
+            );
             for item in items {
                 let line = render_line(item);
                 out.push_str(&line.replacen("- ", &format!("- [{}] ", item.node_type), 1));
@@ -348,65 +352,95 @@ pub struct DiffLine {
 /// quadratic table stays bounded.
 pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
     const LCS_MAX_LINES: usize = 4_000;
-    let a: Vec<&str> = old.lines().collect();
-    let b: Vec<&str> = new.lines().collect();
-    if a.len() > LCS_MAX_LINES || b.len() > LCS_MAX_LINES {
-        let mut out: Vec<DiffLine> = a
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    if old_lines.len() > LCS_MAX_LINES || new_lines.len() > LCS_MAX_LINES {
+        let mut out: Vec<DiffLine> = old_lines
             .iter()
             .map(|l| DiffLine {
                 kind: '-',
                 text: l.to_string(),
             })
             .collect();
-        out.extend(b.iter().map(|l| DiffLine {
+        out.extend(new_lines.iter().map(|l| DiffLine {
             kind: '+',
             text: l.to_string(),
         }));
         return out;
     }
-    let (n, m) = (a.len(), b.len());
-    let mut table = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i][j] = if a[i] == b[j] {
-                table[i + 1][j + 1] + 1
+    let (rows, cols_count) = (old_lines.len(), new_lines.len());
+    let stride = cols_count + 1;
+    let mut table = vec![0u32; (rows + 1) * stride];
+    for row in (0..rows).rev() {
+        for col in (0..cols_count).rev() {
+            let val = if old_lines.get(row) == new_lines.get(col) {
+                table
+                    .get((row + 1) * stride + col + 1)
+                    .copied()
+                    .unwrap_or(0)
+                    + 1
             } else {
-                table[i + 1][j].max(table[i][j + 1])
+                let down = table.get((row + 1) * stride + col).copied().unwrap_or(0);
+                let right = table.get(row * stride + col + 1).copied().unwrap_or(0);
+                down.max(right)
             };
+            if let Some(cell) = table.get_mut(row * stride + col) {
+                *cell = val;
+            }
         }
     }
-    let (mut i, mut j) = (0, 0);
+    let (mut row, mut col) = (0, 0);
     let mut out = Vec::new();
-    while i < n && j < m {
-        if a[i] == b[j] {
+    while row < rows && col < cols_count {
+        let Some(&left) = old_lines.get(row) else {
+            break;
+        };
+        let Some(&right) = new_lines.get(col) else {
+            break;
+        };
+        if left == right {
             out.push(DiffLine {
                 kind: ' ',
-                text: a[i].to_string(),
+                text: left.to_string(),
             });
-            i += 1;
-            j += 1;
-        } else if table[i + 1][j] >= table[i][j + 1] {
+            row += 1;
+            col += 1;
+        } else if table.get((row + 1) * stride + col).copied().unwrap_or(0)
+            >= table.get(row * stride + col + 1).copied().unwrap_or(0)
+        {
             out.push(DiffLine {
                 kind: '-',
-                text: a[i].to_string(),
+                text: left.to_string(),
             });
-            i += 1;
+            row += 1;
         } else {
             out.push(DiffLine {
                 kind: '+',
-                text: b[j].to_string(),
+                text: right.to_string(),
             });
-            j += 1;
+            col += 1;
         }
     }
-    out.extend(a[i..].iter().map(|l| DiffLine {
-        kind: '-',
-        text: l.to_string(),
-    }));
-    out.extend(b[j..].iter().map(|l| DiffLine {
-        kind: '+',
-        text: l.to_string(),
-    }));
+    out.extend(
+        old_lines
+            .get(row..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| DiffLine {
+                kind: '-',
+                text: l.to_string(),
+            }),
+    );
+    out.extend(
+        new_lines
+            .get(col..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| DiffLine {
+                kind: '+',
+                text: l.to_string(),
+            }),
+    );
     out
 }
 
@@ -421,12 +455,14 @@ pub fn diff_summary(diff: &[DiffLine]) -> (usize, usize) {
 /// prefixed text; unchanged runs are elided with `...`.
 pub fn unified(diff: &[DiffLine], max_lines: usize) -> String {
     let mut keep = vec![false; diff.len()];
-    for (i, line) in diff.iter().enumerate() {
-        if line.kind != ' ' {
-            let lo = i.saturating_sub(1);
-            let hi = (i + 1).min(diff.len().saturating_sub(1));
-            for flag in &mut keep[lo..=hi] {
-                *flag = true;
+    if !diff.is_empty() {
+        for (i, line) in diff.iter().enumerate() {
+            if line.kind != ' ' {
+                let lo = i.saturating_sub(1);
+                let hi = (i + 1).min(diff.len().saturating_sub(1));
+                if let Some(slice) = keep.get_mut(lo..=hi) {
+                    slice.fill(true);
+                }
             }
         }
     }
@@ -434,7 +470,7 @@ pub fn unified(diff: &[DiffLine], max_lines: usize) -> String {
     let mut emitted = 0usize;
     let mut eliding = false;
     for (i, line) in diff.iter().enumerate() {
-        if !keep[i] {
+        if !keep.get(i).copied().unwrap_or(false) {
             if !eliding {
                 out.push_str("...\n");
                 eliding = true;

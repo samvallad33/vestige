@@ -21,6 +21,8 @@
 //! before. The `cognitive` lock is never held across a forwarded call.
 
 use serde_json::{Value, json};
+
+const MAX_PROVENANCE_RESULTS: usize = 50;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -49,31 +51,39 @@ pub fn tool_guide(catalog: &Value, args: &Value) -> Result<Value, String> {
         if selected.is_some_and(|name| definition["name"] != name) {
             continue;
         }
-        let schema = &definition["inputSchema"];
+        let Some(schema) = definition.get("inputSchema") else {
+            continue;
+        };
         let mut selectors = serde_json::Map::new();
         for field in ["action", "mode", "view"] {
-            if let Some(values) = schema["properties"][field]["enum"].as_array() {
+            if let Some(field_schema) = schema.get("properties").and_then(|p| p.get(field))
+                && let Some(values) = field_schema.get("enum").and_then(Value::as_array)
+            {
                 selectors.insert(
                     field.into(),
                     serde_json::json!({
                         "values": values,
-                        "default": schema["properties"][field]["default"],
+                        "default": field_schema.get("default").cloned().unwrap_or(Value::Null),
                     }),
                 );
             }
         }
         let mut entry = serde_json::json!({
-            "name": definition["name"],
-            "description": definition["description"],
+            "name": definition.get("name").cloned().unwrap_or(Value::Null),
+            "description": definition.get("description").cloned().unwrap_or(Value::Null),
             "selectors": selectors,
-            "toolAnnotations": definition["annotations"],
+            "toolAnnotations": definition.get("annotations").cloned().unwrap_or(Value::Null),
         });
         if let Some(name) = selected {
             // #212: the catalog schema is compact; the selected tool gets the
             // full registry schema, falling back to the catalog form only if
             // the registry ever missed a name (the parity test forbids that).
-            entry["inputSchema"] =
-                crate::tools::compact::full_schema(name).unwrap_or_else(|| schema.clone());
+            if let Some(entry_obj) = entry.as_object_mut() {
+                entry_obj.insert(
+                    "inputSchema".to_string(),
+                    crate::tools::compact::full_schema(name).unwrap_or_else(|| schema.clone()),
+                );
+            }
         }
         entries.push(entry);
     }
@@ -259,7 +269,6 @@ pub fn execute_provenance(storage: &Arc<Storage>, args: Option<Value>) -> Result
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         return crate::strata_memory::execute_node_provenance(storage.as_ref(), args.as_ref());
     }
-    const MAX_PROVENANCE_RESULTS: usize = 50;
     let memory_id = args
         .as_ref()
         .and_then(|a| a.get("memoryId"))
@@ -271,9 +280,10 @@ pub fn execute_provenance(storage: &Arc<Storage>, args: Option<Value>) -> Result
     let limit = args
         .as_ref()
         .and_then(|a| a.get("limit"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
-        .unwrap_or(MAX_PROVENANCE_RESULTS);
+        .and_then(serde_json::Value::as_u64)
+        .map_or(MAX_PROVENANCE_RESULTS, |v| {
+            usize::try_from(v).unwrap_or(MAX_PROVENANCE_RESULTS)
+        });
 
     let events = storage
         .list_endorsement_events(memory_id, actor_id, limit)

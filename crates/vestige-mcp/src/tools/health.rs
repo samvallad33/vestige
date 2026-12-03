@@ -11,6 +11,10 @@ pub fn schema() -> serde_json::Value {
     })
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _args: Option<serde_json::Value>,
@@ -18,12 +22,12 @@ pub async fn execute(
     // Average retention
     let avg_retention = storage
         .get_avg_retention()
-        .map_err(|e| format!("Failed to get avg retention: {}", e))?;
+        .map_err(|e| format!("Failed to get avg retention: {e}"))?;
 
     // Retention distribution
     let distribution = storage
         .get_retention_distribution()
-        .map_err(|e| format!("Failed to get retention distribution: {}", e))?;
+        .map_err(|e| format!("Failed to get retention distribution: {e}"))?;
 
     let distribution_json: serde_json::Value = distribution
         .iter()
@@ -38,7 +42,7 @@ pub async fn execute(
     // Total memories and those below key thresholds
     let stats = storage
         .get_stats()
-        .map_err(|e| format!("Failed to get stats: {}", e))?;
+        .map_err(|e| format!("Failed to get stats: {e}"))?;
 
     let below_30 = storage.count_memories_below_retention(0.3).unwrap_or(0);
     let below_50 = storage.count_memories_below_retention(0.5).unwrap_or(0);

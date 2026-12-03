@@ -205,7 +205,7 @@ pub fn from_junit(xml: &str) -> Option<TestCount> {
     while let Some(lt) = rest.find('<') {
         rest = &rest[lt + 1..];
         if let Some(after) = rest.strip_prefix("!--") {
-            rest = after.split_once("-->").map(|(_, r)| r).unwrap_or("");
+            rest = after.split_once("-->").map_or("", |(_, r)| r);
             continue;
         }
         let Some(gt) = rest.find('>') else { break };
@@ -219,9 +219,9 @@ pub fn from_junit(xml: &str) -> Option<TestCount> {
         let self_closing = tag.trim_end().ends_with('/');
         match (name.as_str(), closing) {
             ("testsuites", false) if suites_root.is_none() => {
-                suites_root = Some(attributes(&tag[name.len()..]))
+                suites_root = Some(attributes(tag.get(name.len()..).unwrap_or("")));
             }
-            ("testsuite", false) => suites.push(attributes(&tag[name.len()..])),
+            ("testsuite", false) => suites.push(attributes(tag.get(name.len()..).unwrap_or(""))),
             ("testcase", false) => {
                 cases.close();
                 cases.open = Some((false, false));

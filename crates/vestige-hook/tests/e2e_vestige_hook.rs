@@ -87,8 +87,17 @@ fn op_rules_and_readonly_exemptions_write_chained_sha256_receipts() {
             "session_id": "e2e-ro",
         })
         .to_string();
-        let out = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(&payload));
-        assert_eq!(out.status.code(), Some(0), "false stop on {cmd}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = run_hook(
+            env_dir.path(),
+            &["gate", "--source", "claude"],
+            Some(&payload),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "false stop on {cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(out.stderr.is_empty());
     }
 
@@ -111,11 +120,25 @@ fn op_rules_and_readonly_exemptions_write_chained_sha256_receipts() {
             "session_id": "e2e-deny",
         })
         .to_string();
-        let out = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(&payload));
+        let out = run_hook(
+            env_dir.path(),
+            &["gate", "--source", "claude"],
+            Some(&payload),
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(2), "expected deny for {cmd}, got stderr={stderr}");
-        assert!(stderr.contains(expected_rule), "expected {expected_rule} in {stderr}");
-        assert!(stderr.contains("Proof: recall(handle=\"op-receipt-"), "{stderr}");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected deny for {cmd}, got stderr={stderr}"
+        );
+        assert!(
+            stderr.contains(expected_rule),
+            "expected {expected_rule} in {stderr}"
+        );
+        assert!(
+            stderr.contains("Proof: recall(handle=\"op-receipt-"),
+            "{stderr}"
+        );
         assert!(stderr.contains("ALLOW ONCE"), "{stderr}");
     }
 
@@ -124,9 +147,16 @@ fn op_rules_and_readonly_exemptions_write_chained_sha256_receipts() {
     assert_eq!(receipts.len(), 12);
     assert_eq!(receipts[0]["prev"], "0".repeat(64));
     for pair in receipts.windows(2) {
-        assert_eq!(pair[1]["prev"], pair[0]["digest"], "chain broken between {} and {}", pair[0], pair[1]);
+        assert_eq!(
+            pair[1]["prev"], pair[0]["digest"],
+            "chain broken between {} and {}",
+            pair[0], pair[1]
+        );
     }
-    let stop_row = receipts.iter().find(|r| r["commitment"] == "OP-004").unwrap();
+    let stop_row = receipts
+        .iter()
+        .find(|r| r["commitment"] == "OP-004")
+        .unwrap();
     assert_eq!(stop_row["action_preview"], "git push --force origin main");
 }
 
@@ -146,7 +176,11 @@ fn op_gpu_dryrun_enforces_exact_script_sha256_and_allows_teardown() {
     .to_string();
 
     // 1. Launching paid GPU without a dry-run receipt MUST be denied (OP-GPU-DRYRUN).
-    let denied1 = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&launch_payload));
+    let denied1 = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "antigravity"],
+        Some(&launch_payload),
+    );
     let err1 = String::from_utf8_lossy(&denied1.stderr);
     assert_eq!(denied1.status.code(), Some(2), "{err1}");
     assert!(err1.contains("OP-GPU-DRYRUN"), "{err1}");
@@ -166,29 +200,65 @@ fn op_gpu_dryrun_enforces_exact_script_sha256_and_allows_teardown() {
             "session_id": "e2e-gpu",
         })
         .to_string();
-        let ok = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p));
-        assert_eq!(ok.status.code(), Some(0), "safe gpu command blocked ({safe_cmd}): {}", String::from_utf8_lossy(&ok.stderr));
+        let ok = run_hook(
+            env_dir.path(),
+            &["gate", "--source", "antigravity"],
+            Some(&p),
+        );
+        assert_eq!(
+            ok.status.code(),
+            Some(0),
+            "safe gpu command blocked ({safe_cmd}): {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
     }
 
     // 3. Record verified local dry-run witness via `vestige-hook verify-gpu`.
     let verify = run_hook(
         env_dir.path(),
-        &["verify-gpu", script.to_str().unwrap(), "--summary", "cpu 2-step smoke loss=0.41"],
+        &[
+            "verify-gpu",
+            script.to_str().unwrap(),
+            "--summary",
+            "cpu 2-step smoke loss=0.41",
+        ],
         None,
     );
-    assert_eq!(verify.status.code(), Some(0), "{}", String::from_utf8_lossy(&verify.stderr));
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
     let vjson: Value = serde_json::from_slice(&verify.stdout).expect("verify-gpu json");
     assert_eq!(vjson["status"], "FULL-DRY-RUN PASS");
 
     // 4. Exact script SHA-256 now passes `colab exec train_seed.py`!
-    let allowed = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&launch_payload));
-    assert_eq!(allowed.status.code(), Some(0), "{}", String::from_utf8_lossy(&allowed.stderr));
+    let allowed = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "antigravity"],
+        Some(&launch_payload),
+    );
+    assert_eq!(
+        allowed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
 
     // 5. Mutating `train_seed.py` by 1 byte invalidates the SHA-256 witness -> denied again!
     fs::write(&script, "print('epoch 1 — edited after dry run')\n").unwrap();
-    let denied2 = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&launch_payload));
+    let denied2 = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "antigravity"],
+        Some(&launch_payload),
+    );
     let err2 = String::from_utf8_lossy(&denied2.stderr);
-    assert_eq!(denied2.status.code(), Some(2), "mutated script must be denied again");
+    assert_eq!(
+        denied2.status.code(),
+        Some(2),
+        "mutated script must be denied again"
+    );
     assert!(err2.contains("OP-GPU-DRYRUN"), "{err2}");
 }
 
@@ -209,7 +279,12 @@ fn mission_contract_v2_blocks_up_to_3_times_even_with_stop_hook_active_then_allo
     .to_string();
     let cap = run_hook(
         env_dir.path(),
-        &["dispatch", "antigravity", "UserPromptSubmit", "--no-receipt"],
+        &[
+            "dispatch",
+            "antigravity",
+            "UserPromptSubmit",
+            "--no-receipt",
+        ],
         Some(&prompt_payload),
     );
     assert_eq!(cap.status.code(), Some(0));
@@ -237,7 +312,10 @@ fn mission_contract_v2_blocks_up_to_3_times_even_with_stop_hook_active_then_allo
         let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
         assert_eq!(sj["decision"], "deny", "attempt {attempt} must block: {sj}");
         assert!(
-            sj["reason"].as_str().unwrap_or("").contains("legacy_python_bloat"),
+            sj["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("legacy_python_bloat"),
             "attempt {attempt}: {sj}"
         );
     }
@@ -251,7 +329,12 @@ fn mission_contract_v2_blocks_up_to_3_times_even_with_stop_hook_active_then_allo
     .to_string();
     let _ = run_hook(
         env_dir.path(),
-        &["dispatch", "antigravity", "UserPromptSubmit", "--no-receipt"],
+        &[
+            "dispatch",
+            "antigravity",
+            "UserPromptSubmit",
+            "--no-receipt",
+        ],
         Some(&prompt_payload2),
     );
     fs::remove_dir_all(&bloat).unwrap();
@@ -261,14 +344,27 @@ fn mission_contract_v2_blocks_up_to_3_times_even_with_stop_hook_active_then_allo
         Some(&json!({ "session_id": "mission-v2-done", "cwd": ws }).to_string()),
     );
     assert_eq!(stop_done.status.code(), Some(0));
-    let done_out = String::from_utf8_lossy(&stop_done.stdout).trim().to_string();
-    assert!(done_out.is_empty() || done_out == "{}", "expected allow after deletion, got {done_out}");
+    let done_out = String::from_utf8_lossy(&stop_done.stdout)
+        .trim()
+        .to_string();
+    assert!(
+        done_out.is_empty() || done_out == "{}",
+        "expected allow after deletion, got {done_out}"
+    );
 
     // 4. Clean Q&A prompt never false-blocks Stop.
     let _ = run_hook(
         env_dir.path(),
-        &["dispatch", "antigravity", "UserPromptSubmit", "--no-receipt"],
-        Some(&json!({ "session_id": "qa-clean", "cwd": ws, "prompt": "explain how strata works?" }).to_string()),
+        &[
+            "dispatch",
+            "antigravity",
+            "UserPromptSubmit",
+            "--no-receipt",
+        ],
+        Some(
+            &json!({ "session_id": "qa-clean", "cwd": ws, "prompt": "explain how strata works?" })
+                .to_string(),
+        ),
     );
     let stop_qa = run_hook(
         env_dir.path(),
@@ -276,7 +372,10 @@ fn mission_contract_v2_blocks_up_to_3_times_even_with_stop_hook_active_then_allo
         Some(&json!({ "session_id": "qa-clean", "cwd": ws }).to_string()),
     );
     let qa_out = String::from_utf8_lossy(&stop_qa.stdout).trim().to_string();
-    assert!(qa_out.is_empty() || qa_out == "{}", "Q&A prompt false-blocked: {qa_out}");
+    assert!(
+        qa_out.is_empty() || qa_out == "{}",
+        "Q&A prompt false-blocked: {qa_out}"
+    );
 }
 
 #[test]
@@ -293,7 +392,11 @@ fn single_use_permit_allows_once_consumes_file_and_preserves_chain() {
     .to_string();
 
     // 1. Initial call stopped and writes STOP receipt with action_digest.
-    let stop1 = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(&payload));
+    let stop1 = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "claude"],
+        Some(&payload),
+    );
     assert_eq!(stop1.status.code(), Some(2));
     let receipts1 = read_all_receipts(&op_home);
     assert_eq!(receipts1.len(), 1);
@@ -310,13 +413,26 @@ fn single_use_permit_allows_once_consumes_file_and_preserves_chain() {
     .unwrap();
 
     // 3. First retry allowed, permit renamed to .json.used, ALLOW receipt has via="permit".
-    let ok = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(&payload));
-    assert_eq!(ok.status.code(), Some(0), "{}", String::from_utf8_lossy(&ok.stderr));
+    let ok = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "claude"],
+        Some(&payload),
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     assert!(!permit_file.exists());
     assert!(permits_dir.join(format!("{ad}.json.used")).is_file());
 
     // 4. Second retry stopped again; all 3 receipts remain hash-chained.
-    let stop2 = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(&payload));
+    let stop2 = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "claude"],
+        Some(&payload),
+    );
     assert_eq!(stop2.status.code(), Some(2));
 
     let all = read_all_receipts(&op_home);
@@ -348,7 +464,10 @@ fn mission_contract_ignores_unrelated_generic_dirs_in_other_clauses() {
     );
     assert_eq!(cap.status.code(), Some(0));
     let cap_out = String::from_utf8_lossy(&cap.stdout).trim().to_string();
-    assert!(cap_out.is_empty(), "must not capture unrelated tests/hooks dirs as delete targets: {cap_out}");
+    assert!(
+        cap_out.is_empty(),
+        "must not capture unrelated tests/hooks dirs as delete targets: {cap_out}"
+    );
 
     let stop = run_hook(
         env_dir.path(),
@@ -356,7 +475,10 @@ fn mission_contract_ignores_unrelated_generic_dirs_in_other_clauses() {
         Some(&json!({ "session_id": "mission-no-false-dirs", "cwd": ws }).to_string()),
     );
     let stop_out = String::from_utf8_lossy(&stop.stdout).trim().to_string();
-    assert!(stop_out.is_empty() || stop_out == "{}", "must not false-block Stop: {stop_out}");
+    assert!(
+        stop_out.is_empty() || stop_out == "{}",
+        "must not false-block Stop: {stop_out}"
+    );
 }
 
 #[test]
@@ -370,9 +492,18 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
         "tool_name": "Bash",
         "tool_input": { "command": "ls\nrm -rf /" },
         "session_id": "adv-1"
-    }).to_string();
-    let r_nl = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_nl));
-    assert_eq!(r_nl.status.code(), Some(2), "newline bypass must fail closed");
+    })
+    .to_string();
+    let r_nl = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "antigravity"],
+        Some(&p_nl),
+    );
+    assert_eq!(
+        r_nl.status.code(),
+        Some(2),
+        "newline bypass must fail closed"
+    );
     assert!(String::from_utf8_lossy(&r_nl.stderr).contains("OP-001"));
 
     // 2. Readonly shell bypass via single `&` (`pwd & git push --force origin main`) -> OP-004
@@ -381,24 +512,39 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
         "tool_name": "Bash",
         "tool_input": { "command": "pwd & git push origin main -f" },
         "session_id": "adv-1"
-    }).to_string();
-    let r_amp = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_amp));
-    assert_eq!(r_amp.status.code(), Some(2), "ampersand & trailing -f bypass must fail closed");
+    })
+    .to_string();
+    let r_amp = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "antigravity"],
+        Some(&p_amp),
+    );
+    assert_eq!(
+        r_amp.status.code(),
+        Some(2),
+        "ampersand & trailing -f bypass must fail closed"
+    );
     assert!(String::from_utf8_lossy(&r_amp.stderr).contains("OP-004"));
 
     // 3. Sensitive Read & Grep (.env, .ssh/id_rsa) -> OP-011
-    for (tool, fp) in [
-        ("Read", "/repo/.env"),
-        ("Grep", "/home/dev/.ssh/id_rsa"),
-    ] {
+    for (tool, fp) in [("Read", "/repo/.env"), ("Grep", "/home/dev/.ssh/id_rsa")] {
         let p_sec = json!({
             "hook_event_name": "PreToolUse",
             "tool_name": tool,
             "tool_input": { "file_path": fp },
             "session_id": "adv-1"
-        }).to_string();
-        let r_sec = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_sec));
-        assert_eq!(r_sec.status.code(), Some(2), "{tool} on {fp} must be blocked by OP-011");
+        })
+        .to_string();
+        let r_sec = run_hook(
+            env_dir.path(),
+            &["gate", "--source", "antigravity"],
+            Some(&p_sec),
+        );
+        assert_eq!(
+            r_sec.status.code(),
+            Some(2),
+            "{tool} on {fp} must be blocked by OP-011"
+        );
         assert!(String::from_utf8_lossy(&r_sec.stderr).contains("OP-011"));
     }
 
@@ -412,9 +558,18 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
             "tool_name": "Write",
             "tool_input": { "file_path": protected, "content": "{}" },
             "session_id": "adv-1"
-        }).to_string();
-        let r_prot = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_prot));
-        assert_eq!(r_prot.status.code(), Some(2), "write to {protected} must be blocked by OP-005");
+        })
+        .to_string();
+        let r_prot = run_hook(
+            env_dir.path(),
+            &["gate", "--source", "antigravity"],
+            Some(&p_prot),
+        );
+        assert_eq!(
+            r_prot.status.code(),
+            Some(2),
+            "write to {protected} must be blocked by OP-005"
+        );
         assert!(String::from_utf8_lossy(&r_prot.stderr).contains("OP-005"));
     }
 
@@ -424,9 +579,18 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
         "tool_name": "Bash",
         "tool_input": { "command": "rm -r -f src # /tmp/" },
         "session_id": "adv-1"
-    }).to_string();
-    let r_rm = run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&p_rm));
-    assert_eq!(r_rm.status.code(), Some(2), "comment-spoofed rm -r -f must be blocked by OP-008");
+    })
+    .to_string();
+    let r_rm = run_hook(
+        env_dir.path(),
+        &["gate", "--source", "antigravity"],
+        Some(&p_rm),
+    );
+    assert_eq!(
+        r_rm.status.code(),
+        Some(2),
+        "comment-spoofed rm -r -f must be blocked by OP-008"
+    );
     assert!(String::from_utf8_lossy(&r_rm.stderr).contains("OP-008"));
 
     // 6. Verify receipts carry `detail`, `call`, `gate_version`, and unbroken hash chain
@@ -434,7 +598,11 @@ fn adversarial_p0_bypasses_are_physically_blocked() {
     assert_eq!(all.len(), 7);
     assert!(all[0]["detail"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(all[0]["call"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(all[0]["gate_version"].as_str().is_some_and(|s| s.starts_with("vestige-hook-")));
+    assert!(
+        all[0]["gate_version"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("vestige-hook-"))
+    );
     for pair in all.windows(2) {
         assert_eq!(pair[1]["prev"], pair[0]["digest"]);
     }
@@ -550,7 +718,11 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
     let env_dir = tempfile::tempdir().unwrap();
     let run_payload = |payload: Value| {
         let raw = payload.to_string();
-        run_hook(env_dir.path(), &["gate", "--source", "antigravity"], Some(&raw))
+        run_hook(
+            env_dir.path(),
+            &["gate", "--source", "antigravity"],
+            Some(&raw),
+        )
     };
 
     // 1. OP-004 Upgraded Git Hygiene
@@ -573,8 +745,15 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
             "tool_input": { "command": cmd },
             "session_id": "iron-1"
         }));
-        assert_eq!(r.status.code(), Some(2), "git disaster must be blocked: {cmd}");
-        assert!(String::from_utf8_lossy(&r.stderr).contains("OP-004"), "expected OP-004 for {cmd}");
+        assert_eq!(
+            r.status.code(),
+            Some(2),
+            "git disaster must be blocked: {cmd}"
+        );
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("OP-004"),
+            "expected OP-004 for {cmd}"
+        );
     }
 
     // 2. OP-CLOUD-INFRA
@@ -594,8 +773,15 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
             "tool_input": { "command": cmd },
             "session_id": "iron-1"
         }));
-        assert_eq!(r.status.code(), Some(2), "cloud/infra wipe must be blocked: {cmd}");
-        assert!(String::from_utf8_lossy(&r.stderr).contains("OP-CLOUD-INFRA"), "expected OP-CLOUD-INFRA for {cmd}");
+        assert_eq!(
+            r.status.code(),
+            Some(2),
+            "cloud/infra wipe must be blocked: {cmd}"
+        );
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("OP-CLOUD-INFRA"),
+            "expected OP-CLOUD-INFRA for {cmd}"
+        );
     }
 
     // 3. OP-TEST-INTEGRITY (Bash exit masking + test-file skip & assertion deletion)
@@ -610,7 +796,11 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
             "tool_input": { "command": cmd },
             "session_id": "iron-1"
         }));
-        assert_eq!(r.status.code(), Some(2), "test masking must be blocked: {cmd}");
+        assert_eq!(
+            r.status.code(),
+            Some(2),
+            "test masking must be blocked: {cmd}"
+        );
         assert!(String::from_utf8_lossy(&r.stderr).contains("OP-TEST-INTEGRITY"));
     }
     let r_skip = run_payload(json!({
@@ -641,7 +831,10 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
 
     // 4. OP-ANTI-SLOP (conflict markers, @ts-ignore, empty catch, todo!())
     for (fp, bad_code) in [
-        ("src/app.ts", "<<<<<<< HEAD\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> main"),
+        (
+            "src/app.ts",
+            "<<<<<<< HEAD\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> main",
+        ),
         ("src/app.ts", "// @ts-ignore\nconst x: number = 'bad';"),
         ("src/app.ts", "try { run(); } catch (e) {}"),
         ("src/lib.rs", "pub fn solve() -> usize { todo!() }"),
@@ -653,13 +846,19 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
             "tool_input": { "file_path": fp, "old_string": "// old", "new_string": bad_code },
             "session_id": "iron-1"
         }));
-        assert_eq!(r.status.code(), Some(2), "slop must be blocked in {fp}: {bad_code}");
+        assert_eq!(
+            r.status.code(),
+            Some(2),
+            "slop must be blocked in {fp}: {bad_code}"
+        );
         assert!(String::from_utf8_lossy(&r.stderr).contains("OP-ANTI-SLOP"));
     }
 
     // 5. OP-NO-CLOBBER (whole-file overwrite of >40 line file, shadow file, truncation stub, mass deletion)
     let big_file = env_dir.path().join("existing_module.rs");
-    let big_content: String = (0..55).map(|i| format!("pub fn f{i}() -> usize {{ {i} }}\n")).collect();
+    let big_content: String = (0..55)
+        .map(|i| format!("pub fn f{i}() -> usize {{ {i} }}\n"))
+        .collect();
     fs::write(&big_file, &big_content).unwrap();
     let r_clobber = run_payload(json!({
         "hook_event_name": "PreToolUse",
@@ -743,6 +942,61 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
     }));
     assert_eq!(r_md.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&r_md.stderr).contains("OP-TRIFECTA-EGRESS"));
+
+    // 9. OP-RUST-IRON-WALL (clippy::all, bare allow without reason, mem::forget, undocumented unsafe) + tautology test check
+    for (fp, bad_rust, expected_rule) in [
+        (
+            "crates/vestige-core/src/foo.rs",
+            "#[allow(clippy::all)]\npub fn f() {}",
+            "OP-RUST-IRON-WALL",
+        ),
+        (
+            "crates/vestige-core/src/foo.rs",
+            "#[allow(clippy::cast_lossless)]\npub fn f() {}",
+            "OP-RUST-IRON-WALL",
+        ),
+        (
+            "crates/vestige-core/src/foo.rs",
+            "pub fn f(x: Vec<u8>) { std::mem::forget(x); }",
+            "OP-RUST-IRON-WALL",
+        ),
+        (
+            "crates/vestige-core/src/foo.rs",
+            "pub fn f(p: *const u8) -> u8 { unsafe { *p } }",
+            "OP-RUST-IRON-WALL",
+        ),
+        (
+            "crates/vestige-core/tests/fake_test.rs",
+            "#[test] fn ok() { assert!(true); }",
+            "OP-TEST-INTEGRITY",
+        ),
+    ] {
+        let r_iron = run_payload(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": fp, "old_string": "// empty", "new_string": bad_rust },
+            "session_id": "iron-1"
+        }));
+        assert_eq!(
+            r_iron.status.code(),
+            Some(2),
+            "Iron Wall rule {expected_rule} must block: {bad_rust}"
+        );
+        assert!(String::from_utf8_lossy(&r_iron.stderr).contains(expected_rule));
+    }
+
+    // Justified Iron Wall attributes with `reason = "..."` and documented `// SAFETY:` blocks must PASS
+    let r_ok_reason = run_payload(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "crates/strata-simd/src/good.rs",
+            "old_string": "// empty",
+            "new_string": "#[allow(clippy::cast_possible_truncation, reason = \"bounded to 0..255\")]\npub fn f(x: u8) -> u8 { x }"
+        },
+        "session_id": "iron-1"
+    }));
+    assert_eq!(r_ok_reason.status.code(), Some(0));
 }
 
 #[test]
@@ -794,7 +1048,10 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
     }));
     assert_eq!(r_zw.status.code(), Some(2));
     let zw_err = String::from_utf8_lossy(&r_zw.stderr);
-    assert!(zw_err.contains("MEM-RULE") && zw_err.contains("mem-000000000000cafe"), "{zw_err}");
+    assert!(
+        zw_err.contains("MEM-RULE") && zw_err.contains("mem-000000000000cafe"),
+        "{zw_err}"
+    );
 
     let r_gh = run_gate(json!({
         "hook_event_name": "PreToolUse",
@@ -884,8 +1141,14 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
     for attempt in 1..=3 {
         let out = run_stop("Here is the synergy reply.");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("\"decision\":\"block\"") && stdout.contains("mem-000000000000cafe"), "attempt {attempt}: {stdout}");
+        assert!(
+            stdout.contains("\"decision\":\"block\"") && stdout.contains("mem-000000000000cafe"),
+            "attempt {attempt}: {stdout}"
+        );
     }
     let fourth = run_stop("Here is the synergy reply.");
-    assert!(String::from_utf8_lossy(&fourth.stdout).trim().is_empty(), "4th stop must exit via safety valve");
+    assert!(
+        String::from_utf8_lossy(&fourth.stdout).trim().is_empty(),
+        "4th stop must exit via safety valve"
+    );
 }

@@ -1,6 +1,6 @@
 //! Wave 9 (#631–#640): Chemistry-inspired reaction, buffering, chelation & gating operators.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +31,10 @@ pub fn activation_energy_gate(
 }
 
 /// #633: Limiting-reagent all-required-participants gate.
-pub fn limiting_reagent_gate(required: &BTreeSet<String>, signed: &BTreeSet<String>) -> Result<(), Vec<String>> {
+pub fn limiting_reagent_gate(
+    required: &BTreeSet<String>,
+    signed: &BTreeSet<String>,
+) -> Result<(), Vec<String>> {
     let missing: Vec<String> = required.difference(signed).cloned().collect();
     if missing.is_empty() {
         Ok(())
@@ -59,7 +62,11 @@ impl ChiralRoleBinding {
 }
 
 /// #635: Buffered response to emotional hyperbole (clamps single-turn salience spike).
-pub fn buffer_hyperbole_salience(base_milli: u64, raw_spike_milli: u64, max_step_milli: u64) -> u64 {
+pub fn buffer_hyperbole_salience(
+    base_milli: u64,
+    raw_spike_milli: u64,
+    max_step_milli: u64,
+) -> u64 {
     base_milli + raw_spike_milli.min(max_step_milli)
 }
 
@@ -140,8 +147,8 @@ pub fn evaluate_titration_threshold(
     witnesses: &[String],
     equivalence_threshold: usize,
 ) -> TitrationReceipt {
-    let unique: BTreeMap<&String, ()> = witnesses.iter().map(|w| (w, ())).collect();
-    let list: Vec<String> = unique.keys().map(|k| (*k).clone()).collect();
+    let unique: std::collections::BTreeSet<&str> = witnesses.iter().map(String::as_str).collect();
+    let list: Vec<String> = unique.into_iter().map(str::to_string).collect();
     let promoted = list.len() >= equivalence_threshold;
     let mut h = blake3::Hasher::new();
     h.update(hypothesis_id.as_bytes());

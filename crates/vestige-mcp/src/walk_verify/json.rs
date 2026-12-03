@@ -7,6 +7,8 @@
 //! [`canonical_json`] is that form, so a chain written here verifies in the
 //! reference tool and the other way round.
 
+use std::fmt::Write as _;
+
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
@@ -18,10 +20,12 @@ pub(super) const ZERO_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// `json.dumps(value, sort_keys=True, separators=(",", ":"))`, byte for byte.
@@ -94,7 +98,7 @@ fn write_string(text: &str, out: &mut String) {
             _ => {
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{unit:04x}"));
+                    let _ = write!(out, "\\u{unit:04x}");
                 }
             }
         }
@@ -157,10 +161,14 @@ pub(super) fn float_repr(value: f64) -> String {
             exponent.unsigned_abs()
         )
     } else if exponent < 0 {
-        let zeros = "0".repeat(exponent.unsigned_abs() as usize - 1);
+        let zeros = "0".repeat(
+            usize::try_from(exponent.unsigned_abs())
+                .unwrap_or(0)
+                .saturating_sub(1),
+        );
         format!("{sign}0.{zeros}{digits}")
     } else {
-        let whole = exponent as usize + 1;
+        let whole = usize::try_from(exponent).unwrap_or(0) + 1;
         if digits.len() <= whole {
             let zeros = "0".repeat(whole - digits.len());
             format!("{sign}{digits}{zeros}.0")

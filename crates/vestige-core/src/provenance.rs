@@ -133,8 +133,12 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(hi as char);
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(lo as char);
+        }
     }
     out
 }
@@ -145,11 +149,11 @@ pub fn decode_hex_32(text: &str) -> Option<Hash32> {
         return None;
     }
     let mut out = [0u8; 32];
-    let bytes = text.as_bytes();
-    for index in 0..32 {
-        let hi = hex_nibble(bytes[index * 2])?;
-        let lo = hex_nibble(bytes[index * 2 + 1])?;
-        out[index] = (hi << 4) | lo;
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (dest, [hi_byte, lo_byte]) in out.iter_mut().zip(pairs) {
+        let hi = hex_nibble(*hi_byte)?;
+        let lo = hex_nibble(*lo_byte)?;
+        *dest = (hi << 4) | lo;
     }
     Some(out)
 }

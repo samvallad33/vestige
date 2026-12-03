@@ -51,18 +51,20 @@ fn record_canonical_tool_event(
     // Skip internal hook RPC traffic (`session(action="reflex"|"context")` / `memory_hook`).
     if tool == "session"
         && let Some(a) = args
-        && (matches!(a.get("action").and_then(|v| v.as_str()), Some("reflex" | "context"))
-            || a.get("memory_hook").is_some())
+        && (matches!(
+            a.get("action").and_then(|v| v.as_str()),
+            Some("reflex" | "context")
+        ) || a.get("memory_hook").is_some())
     {
         return;
     }
     // Never write to the data dir on dry-run / preview calls.
     if let Some(a) = args {
-        let is_dry_run = a.get("dry_run").and_then(|v| v.as_bool()) == Some(true)
-            || a.get("dryRun").and_then(|v| v.as_bool()) == Some(true)
+        let is_dry_run = a.get("dry_run").and_then(serde_json::Value::as_bool) == Some(true)
+            || a.get("dryRun").and_then(serde_json::Value::as_bool) == Some(true)
             || a.get("params")
                 .and_then(|p| p.get("dry_run").or_else(|| p.get("dryRun")))
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 == Some(true);
         if is_dry_run {
             return;
@@ -70,12 +72,20 @@ fn record_canonical_tool_event(
     }
     let now_ms = Utc::now().timestamp_millis();
     let action = args
-        .and_then(|a| a.get("action").or_else(|| a.get("query")).and_then(|v| v.as_str()))
+        .and_then(|a| {
+            a.get("action")
+                .or_else(|| a.get("query"))
+                .and_then(|v| v.as_str())
+        })
         .unwrap_or("");
     let mut files: Vec<String> = Vec::new();
     if let Some(a) = args {
         for key in ["file", "from_handle", "handle"] {
-            if let Some(s) = a.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            if let Some(s) = a
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
                 files.push(s.trim().to_string());
             }
         }
@@ -101,14 +111,27 @@ fn record_canonical_tool_event(
             }
         }
     }
-    let (ok, error_str, node_id, causes_len, nodes_len, contradictions, retired_ids) = match result {
-        Err(e) => (false, Some(e.chars().take(240).collect::<String>()), None, None, None, Vec::new(), Vec::new()),
+    let (ok, error_str, node_id, causes_len, nodes_len, contradictions, retired_ids) = match result
+    {
+        Err(e) => (
+            false,
+            Some(e.chars().take(240).collect::<String>()),
+            None,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ),
         Ok(val) => {
-            let err_field = val
-                .get("error")
-                .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())));
-            let is_err = val.get("isError").and_then(|v| v.as_bool()) == Some(true)
-                || err_field.as_deref().is_some_and(|s| !s.trim().is_empty() && s != "null");
+            let err_field = val.get("error").and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| Some(v.to_string()))
+            });
+            let is_err = val.get("isError").and_then(serde_json::Value::as_bool) == Some(true)
+                || err_field
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty() && s != "null");
             let nid = val
                 .get("nodeId")
                 .or_else(|| val.get("echoNodeId"))
@@ -134,16 +157,17 @@ fn record_canonical_tool_event(
                         .or_else(|| item.get("nodeId"))
                         .or_else(|| item.get("memory_id"))
                         .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| item.to_string());
+                        .map_or_else(|| item.to_string(), str::to_string);
                     contras.push(cid);
                 }
             }
             let mut retired = Vec::new();
             if let Some(arr) = n_arr {
                 for item in arr {
-                    let is_ret = item.get("retired").and_then(|v| v.as_bool()) == Some(true)
-                        || item.get("suppressed").and_then(|v| v.as_bool()) == Some(true)
+                    let is_ret = item.get("retired").and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                        || item.get("suppressed").and_then(serde_json::Value::as_bool)
+                            == Some(true)
                         || item.get("supersededBy").is_some()
                         || item.get("superseded_by").is_some();
                     if is_ret
@@ -159,7 +183,15 @@ fn record_canonical_tool_event(
                     }
                 }
             }
-            (!is_err, err_field.map(|s| s.chars().take(240).collect()), nid, c_len, n_len, contras, retired)
+            (
+                !is_err,
+                err_field.map(|s| s.chars().take(240).collect()),
+                nid,
+                c_len,
+                n_len,
+                contras,
+                retired,
+            )
         }
     };
     let record = serde_json::json!({
@@ -175,7 +207,9 @@ fn record_canonical_tool_event(
         "retired": retired_ids,
         "files": files,
     });
-    let _guard = TOOL_EVENT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = TOOL_EVENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = storage.data_dir().join("reflex");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -186,12 +220,13 @@ fn record_canonical_tool_event(
         && let Ok(bytes) = std::fs::read(&path)
     {
         let keep_from = bytes.len().saturating_sub(65_536);
-        let nl_offset = bytes[keep_from..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| keep_from + p + 1)
-            .unwrap_or(keep_from);
-        let _ = std::fs::write(&path, &bytes[nl_offset..]);
+        let nl_offset = bytes
+            .get(keep_from..)
+            .and_then(|tail| tail.iter().position(|&b| b == b'\n'))
+            .map_or(keep_from, |p| keep_from + p + 1);
+        if let Some(kept) = bytes.get(nl_offset..) {
+            let _ = std::fs::write(&path, kept);
+        }
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
@@ -220,7 +255,9 @@ fn audit_legacy_call(storage: &Storage, name: &str) {
     });
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let _guard = ALIAS_AUDIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = ALIAS_AUDIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -233,7 +270,9 @@ fn audit_legacy_call(storage: &Storage, name: &str) {
         file.sync_data()
     })();
     match result {
-        Ok(()) => warn!(tool = name, receipt_id = %receipt["receipt_id"], "Legacy MCP tripwire"),
+        Ok(()) => {
+            warn!(tool = name, receipt_id = %receipt.get("receipt_id").unwrap_or(&serde_json::Value::Null), "Legacy MCP tripwire");
+        }
         Err(error) => warn!(tool = name, %error, "Legacy MCP tripwire persistence failed"),
     }
 }
@@ -245,7 +284,9 @@ fn migration_runtime_status(storage: &Storage) -> serde_json::Value {
     let mut first = None;
     let mut last = None;
     let mut read_error = None;
-    let _guard = ALIAS_AUDIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = ALIAS_AUDIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match std::fs::File::open(&path) {
         Ok(file) => {
             for line in BufReader::new(file).lines() {
@@ -254,12 +295,17 @@ fn migration_runtime_status(storage: &Storage) -> serde_json::Value {
                 }) {
                     Ok(row) => {
                         *counts
-                            .entry(row["tool"].as_str().unwrap_or("unknown").to_owned())
+                            .entry(
+                                row.get("tool")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_owned(),
+                            )
                             .or_default() += 1;
                         if first.is_none() {
-                            first = Some(row["timestamp"].clone());
+                            first = row.get("timestamp").cloned();
                         }
-                        last = Some(row["timestamp"].clone());
+                        last = row.get("timestamp").cloned();
                     }
                     Err(e) => {
                         read_error = Some(e.to_string());
@@ -285,7 +331,7 @@ fn migration_runtime_status(storage: &Storage) -> serde_json::Value {
 /// store resolved it) and the reason.
 fn shown_memory(
     tool_name: &str,
-    args: &Option<serde_json::Value>,
+    args: Option<&serde_json::Value>,
     result: &serde_json::Value,
 ) -> Option<(String, String)> {
     if tool_name != "memory" {
@@ -641,7 +687,9 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
         _ => None,
     };
     if let Some(target) = nested {
-        let raw = args.as_ref().unwrap();
+        let raw = args
+            .as_ref()
+            .ok_or_else(|| format!("{} action={action} requires object 'params'", request.name))?;
         let mut params = raw
             .get("params")
             .filter(|p| p.is_object())
@@ -651,9 +699,7 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
         // confirm/scope must not be mistaken for authority on the inner action.
         if raw
             .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| k != "action" && k != "params")
+            .is_some_and(|obj| obj.keys().any(|k| k != "action" && k != "params"))
         {
             return Err(format!(
                 "{} action={action} takes only action and params; put operation fields inside params",
@@ -670,11 +716,9 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
             .is_some_and(tools::session_unified::uses_context_packet)
     {
         name = "session_start".into();
-        args.as_mut()
-            .unwrap()
-            .as_object_mut()
-            .unwrap()
-            .remove("action");
+        if let Some(obj) = args.as_mut().and_then(serde_json::Value::as_object_mut) {
+            obj.remove("action");
+        }
     } else if name == "session"
         && (action == "status" || action.is_empty())
         && args
@@ -683,9 +727,14 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
     {
         name = "memory_status".into();
         let raw = args.get_or_insert_with(|| serde_json::json!({}));
-        raw.as_object_mut().unwrap().remove("action");
-        if raw.get("view").is_none() || raw["view"] == "system" {
-            raw["view"] = serde_json::json!("health");
+        let Some(obj) = raw.as_object_mut() else {
+            return Err("arguments must be a JSON object".into());
+        };
+        obj.remove("action");
+        if obj.get("view").is_none()
+            || obj.get("view").and_then(serde_json::Value::as_str) == Some("system")
+        {
+            obj.insert("view".into(), serde_json::json!("health"));
         }
     }
     Ok(CallToolRequest {
@@ -1198,21 +1247,18 @@ impl McpServer {
         }
 
         let mut result = match request.method.as_str() {
-            "initialize" => self.handle_initialize(request.params).await,
+            "initialize" => self.handle_initialize(request.params),
             "notifications/initialized" => Err(JsonRpcError::invalid_request(
                 "notifications/initialized must be sent without an id",
             )),
-            "tools/list" => self.handle_tools_list(request.params.as_ref(), era).await,
+            "tools/list" => self.handle_tools_list(request.params.as_ref(), era),
             "tools/call" => self.handle_tools_call(request.params).await,
-            "resources/list" => {
-                self.handle_resources_list(request.params.as_ref(), era)
-                    .await
-            }
+            "resources/list" => Self::handle_resources_list(request.params.as_ref(), era),
             "resources/templates/list" => {
-                self.handle_resources_templates_list(request.params.as_ref(), era)
+                Self::handle_resources_templates_list(request.params.as_ref(), era)
             }
             "resources/read" => self.handle_resources_read(request.params, era).await,
-            "server/discover" => self.handle_server_discover(),
+            "server/discover" => Ok(Self::handle_server_discover()),
             "ping" => Ok(serde_json::json!({})),
             // The server only emits info and warning messages about its own
             // startup (model downloads), so any requested level is accepted.
@@ -1292,8 +1338,8 @@ impl McpServer {
     /// `serverInfo`); a conforming client could not read them, concluded the
     /// server offered no revision at all, and tested the newest one anyway
     /// (#175).
-    fn handle_server_discover(&self) -> Result<serde_json::Value, JsonRpcError> {
-        Ok(serde_json::json!({
+    fn handle_server_discover() -> serde_json::Value {
+        serde_json::json!({
             "resultType": "complete",
             "supportedVersions": supported_protocol_versions(),
             "capabilities": {
@@ -1312,11 +1358,11 @@ impl McpServer {
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             },
-        }))
+        })
     }
 
     /// Handle initialize request
-    async fn handle_initialize(
+    fn handle_initialize(
         &self,
         params: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, JsonRpcError> {
@@ -1353,7 +1399,7 @@ impl McpServer {
             };
 
         self.initialized.store(true, Ordering::Release);
-        let _ = self.client_name.set(request.client_info.name.clone());
+        let _ = self.client_name.set(request.client_info.name);
         info!(
             "MCP session initialized with protocol version {}",
             negotiated_version
@@ -1391,8 +1437,9 @@ impl McpServer {
     /// transport holds server-initiated notifications until then, so nothing
     /// precedes the initialize response on the wire.
     pub fn logging_allows(&self, notification: &serde_json::Value) -> bool {
-        notification["params"]["level"]
-            .as_str()
+        notification
+            .pointer("/params/level")
+            .and_then(serde_json::Value::as_str)
             .and_then(log_level_rank)
             .is_some_and(|level| level >= self.logging_level.load(Ordering::Acquire))
     }
@@ -1512,7 +1559,7 @@ impl McpServer {
     }
 
     /// Handle tools/list request
-    async fn handle_tools_list(
+    fn handle_tools_list(
         &self,
         params: Option<&serde_json::Value>,
         era: Era,
@@ -1547,13 +1594,12 @@ impl McpServer {
         // future workload (`deep_reference`, `cross_reference`, `memory_graph`,
         // `explore_connections`, `session_context`) are left unannotated until
         // empirical measurement shows truncation under realistic use.
-        for tool in tools.iter_mut() {
+        for tool in &mut tools {
             let max_chars: Option<u64> = match tool.name.as_str() {
                 // v2.2: search folded into recall (mode='lookup'); annotation moved.
                 "recall" => Some(300_000),
                 "memory_status" => Some(200_000),
-                "memory" => Some(100_000),
-                "codebase" => Some(100_000),
+                "memory" | "codebase" => Some(100_000),
                 // v2.2: dedup action='scan' returns duplicate clusters +
                 // merge candidates + policy in one payload.
                 "dedup" => Some(150_000),
@@ -1761,7 +1807,7 @@ impl McpServer {
                 // The pre-gate already emitted MemoryPrOpened. `success`
                 // is false, so emitting the normal tool event cannot claim
                 // a deletion or suppression that did not happen.
-                self.emit_tool_event(&operation_name, &operation_args, &content);
+                self.emit_tool_event(&operation_name, operation_args.as_ref(), &content);
                 let call_result = CallToolResult {
                     content: vec![crate::protocol::messages::ToolResultContent {
                         content_type: "text".to_string(),
@@ -1826,7 +1872,7 @@ impl McpServer {
                 .as_ref()
                 .ok()
                 .and_then(|content| content.get("success"))
-                .and_then(|value| value.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 == Some(true)
         {
             let mut rebuilt = CognitiveEngine::new();
@@ -1935,7 +1981,9 @@ impl McpServer {
                     // "quarantined" for those would be false.
                     let held = opened
                         .iter()
-                        .filter(|o| o.get("held").and_then(|v| v.as_bool()) == Some(true))
+                        .filter(|o| {
+                            o.get("held").and_then(serde_json::Value::as_bool) == Some(true)
+                        })
                         .count();
                     let recorded = opened.len() - held;
                     let mut parts = Vec::new();
@@ -1966,13 +2014,20 @@ impl McpServer {
             // the retrieval receipt. Account for the actual attached metadata
             // here; a caller-supplied trace ID may be arbitrarily long, so omit
             // that optional echo if necessary (the receipt keeps correlation).
-            if let Some(budget) = content.get("tokenBudgetLimit").and_then(|v| v.as_u64()) {
+            if let Some(budget) = content
+                .get("tokenBudgetLimit")
+                .and_then(serde_json::Value::as_u64)
+            {
                 content["budgetUnit"] = serde_json::json!("utf8_bytes_div_4_ceiling");
                 for _ in 0..3 {
                     let bytes = content.to_string().len();
                     content["tokensUsed"] = serde_json::json!(bytes.div_ceil(4));
                 }
-                if content.to_string().len() > budget as usize * 4 {
+                if content.to_string().len()
+                    > usize::try_from(budget)
+                        .unwrap_or(usize::MAX / 4)
+                        .saturating_mul(4)
+                {
                     if let Some(object) = content.as_object_mut() {
                         object.remove("runId");
                         object.insert("runIdOmitted".into(), serde_json::json!(true));
@@ -1986,7 +2041,7 @@ impl McpServer {
             // A memory read with a reason is an agent showing that memory to
             // its user: the reply carries the dashboard view of it, and the
             // emit below takes every open dashboard inside it.
-            if let Some((id, _)) = shown_memory(&operation_name, &operation_args, content)
+            if let Some((id, _)) = shown_memory(&operation_name, operation_args.as_ref(), content)
                 && let Some(object) = content.as_object_mut()
             {
                 object.insert(
@@ -1999,7 +2054,7 @@ impl McpServer {
             }
             // Emit after receipt attachment and gating so the dashboard sees the
             // same final evidence and review state returned to the calling agent.
-            self.emit_tool_event(&operation_name, &operation_args, content);
+            self.emit_tool_event(&operation_name, operation_args.as_ref(), content);
             // Last, so receipts and the dashboard keep the whole result: reflex
             // records what this read put in front of the agent, folds bodies it
             // already holds word for word, and keeps the memory hook from
@@ -2011,7 +2066,7 @@ impl McpServer {
                 .filter(|h| h.get("session").is_some());
             match hook {
                 Some(hook) if operation_name == "session_start" => {
-                    tools::reflex::admit_injection(&self.storage, hook, content)
+                    tools::reflex::admit_injection(&self.storage, hook, content);
                 }
                 _ => tools::reflex::fold(
                     &self.reflex,
@@ -2030,8 +2085,16 @@ impl McpServer {
                     .get("receiptId")
                     .and_then(|v| v.as_str())
                     .or_else(|| content.get("receipt_id").and_then(|v| v.as_str()))
-                    .or_else(|| content.pointer("/receipt/receipt_id").and_then(|v| v.as_str()))
-                    .or_else(|| content.pointer("/autoConnect/receiptId").and_then(|v| v.as_str()))
+                    .or_else(|| {
+                        content
+                            .pointer("/receipt/receipt_id")
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| {
+                        content
+                            .pointer("/autoConnect/receiptId")
+                            .and_then(|v| v.as_str())
+                    })
                     .unwrap_or("local-verified");
                 let elapsed_us = call_started.elapsed().as_micros();
                 let badge = format!(
@@ -2074,12 +2137,10 @@ impl McpServer {
 
         // Inline consolidation trigger: uses ConsolidationScheduler instead of fixed count
         let count = self.tool_call_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let should_consolidate = self
-            .cognitive
-            .try_lock()
-            .ok()
-            .map(|cog| cog.consolidation_scheduler.should_consolidate())
-            .unwrap_or(count.is_multiple_of(100)); // Fallback to count-based if lock unavailable
+        let should_consolidate = self.cognitive.try_lock().ok().map_or_else(
+            || count.is_multiple_of(100),
+            |cog| cog.consolidation_scheduler.should_consolidate(),
+        ); // Fallback to count-based if lock unavailable
 
         // The claim is what holds this to one worker at a time; the predicate
         // above cannot, because it reads state it never changes.
@@ -2150,11 +2211,11 @@ impl McpServer {
     ) -> Result<Result<serde_json::Value, String>, JsonRpcError> {
         let result = match request.name.as_str() {
             "session" if request.arguments.as_ref().is_some_and(|a| (a["action"] == "status" || a.get("action").is_none()) && a["view"] == "tools") => {
-                let catalog = self.handle_tools_list(None, Era::LegacyHandshake).await?;
-                tools::memory_status::tool_guide(&catalog, request.arguments.as_ref().unwrap())
+                let catalog = self.handle_tools_list(None, Era::LegacyHandshake)?;
+                tools::memory_status::tool_guide(&catalog, request.arguments.as_ref().unwrap_or(&serde_json::Value::Null))
             }
             "session" if request.arguments.as_ref().is_some_and(|a| (a["action"] == "status" || a.get("action").is_none()) && a["view"] == "memory_prs") => {
-                tools::session_unified::memory_prs(&self.storage, request.arguments.as_ref().unwrap())
+                tools::session_unified::memory_prs(&self.storage, request.arguments.as_ref().unwrap_or(&serde_json::Value::Null))
             }
             "session" => tools::session_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
             "remember" => tools::remember_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
@@ -2351,9 +2412,9 @@ impl McpServer {
                 // no-newer-revision-fields rule for declared-legacy requests
                 // does not apply here; the catalog rides with the same hints
                 // it has always carried.
-                let catalog = self.handle_tools_list(None, Era::LegacyHandshake).await?;
+                let catalog = self.handle_tools_list(None, Era::LegacyHandshake)?;
                 let mut guide =
-                    tools::memory_status::tool_guide(&catalog, request.arguments.as_ref().unwrap());
+                    tools::memory_status::tool_guide(&catalog, request.arguments.as_ref().unwrap_or(&serde_json::Value::Null));
                 if crate::strata_memory::is_strata_backend(self.storage.as_ref())
                     && let Ok(guide) = guide.as_mut()
                     && let Some(entries) = guide["tools"].as_array_mut()
@@ -2608,7 +2669,7 @@ impl McpServer {
                         let minutes = args
                             .get("minutes")
                             .cloned()
-                            .unwrap_or(serde_json::json!(30));
+                            .unwrap_or_else(|| serde_json::json!(30));
                         Some(serde_json::json!({
                             "action": "update",
                             "id": id,
@@ -2701,8 +2762,7 @@ impl McpServer {
                         memory_count: self
                             .storage
                             .get_stats()
-                            .map(|s| s.total_nodes as usize)
-                            .unwrap_or(0),
+                            .map_or(0, |s| usize::try_from(s.total_nodes.max(0)).unwrap_or(0)),
                         timestamp: chrono::Utc::now(),
                     }),
                     _ => {}
@@ -2793,8 +2853,7 @@ impl McpServer {
                     memory_count: self
                         .storage
                         .get_stats()
-                        .map(|s| s.total_nodes as usize)
-                        .unwrap_or(0),
+                        .map_or(0, |s| usize::try_from(s.total_nodes.max(0)).unwrap_or(0)),
                     timestamp: chrono::Utc::now(),
                 });
                 tools::dream::execute(&self.storage, &self.cognitive, request.arguments).await
@@ -2916,8 +2975,7 @@ impl McpServer {
 
             name => {
                 return Err(JsonRpcError::invalid_params(&format!(
-                    "Unknown tool: {}",
-                    name
+                    "Unknown tool: {name}"
                 )));
             }
         };
@@ -2925,8 +2983,7 @@ impl McpServer {
     }
 
     /// Handle resources/list request
-    async fn handle_resources_list(
-        &self,
+    fn handle_resources_list(
         params: Option<&serde_json::Value>,
         era: Era,
     ) -> Result<serde_json::Value, JsonRpcError> {
@@ -3038,7 +3095,6 @@ impl McpServer {
     /// "method not found". The conformance suite could not verify this surface
     /// while it errored (#175).
     fn handle_resources_templates_list(
-        &self,
         params: Option<&serde_json::Value>,
         era: Era,
     ) -> Result<serde_json::Value, JsonRpcError> {
@@ -3098,7 +3154,7 @@ impl McpServer {
         } else if normalized_uri.starts_with("codebase://") {
             resources::codebase::read(&self.storage, normalized_uri).await
         } else {
-            Err(format!("Unknown resource scheme: {}", uri))
+            Err(format!("Unknown resource scheme: {uri}"))
         };
 
         match content {
@@ -3143,8 +3199,7 @@ impl McpServer {
                     // code they were built to match on.
                     if era == Era::Modern {
                         Err(JsonRpcError::invalid_params(&format!(
-                            "Resource not found: {}",
-                            uri
+                            "Resource not found: {uri}"
                         )))
                     } else {
                         Err(JsonRpcError::resource_not_found(uri))
@@ -3160,7 +3215,7 @@ impl McpServer {
     fn emit_tool_event(
         &self,
         tool_name: &str,
-        args: &Option<serde_json::Value>,
+        args: Option<&serde_json::Value>,
         result: &serde_json::Value,
     ) {
         if self.event_tx.is_none() {
@@ -3186,7 +3241,7 @@ impl McpServer {
                 .and_then(|a| a.get("mode"))
                 .and_then(|v| v.as_str())
             {
-                Some("reason") | Some("contradictions") => "recall_noemit",
+                Some("reason" | "contradictions") => "recall_noemit",
                 _ => "search", // lookup (default) → SearchPerformed
             }
         } else {
@@ -3200,13 +3255,13 @@ impl McpServer {
                 if let Some(decision) = result.get("decision").and_then(|a| a.as_str()) {
                     let id = result
                         .get("nodeId")
-                        .or(result.get("id"))
+                        .or_else(|| result.get("id"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
                     let preview = result
                         .get("contentPreview")
-                        .or(result.get("content"))
+                        .or_else(|| result.get("content"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
@@ -3220,12 +3275,11 @@ impl McpServer {
                             let tags = result
                                 .get("tags")
                                 .and_then(|v| v.as_array())
-                                .map(|arr| {
+                                .map_or_default(|arr| {
                                     arr.iter()
                                         .filter_map(|t| t.as_str().map(String::from))
                                         .collect()
-                                })
-                                .unwrap_or_default();
+                                });
                             self.emit(VestigeEvent::MemoryCreated {
                                 id,
                                 content_preview: preview,
@@ -3252,7 +3306,7 @@ impl McpServer {
                         let decision = item.get("decision").and_then(|a| a.as_str()).unwrap_or("");
                         let id = item
                             .get("nodeId")
-                            .or(item.get("id"))
+                            .or_else(|| item.get("id"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
@@ -3307,7 +3361,7 @@ impl McpServer {
                     "delete" | "purge"
                         if result
                             .get("success")
-                            .and_then(|value| value.as_bool())
+                            .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false) =>
                     {
                         let node_id = result
@@ -3323,8 +3377,8 @@ impl McpServer {
                     "promote" => {
                         let retention = result
                             .get("newRetention")
-                            .or(result.get("retrievalStrength"))
-                            .and_then(|v| v.as_f64())
+                            .or_else(|| result.get("retrievalStrength"))
+                            .and_then(serde_json::Value::as_f64)
                             .unwrap_or(0.0);
                         self.emit(VestigeEvent::MemoryPromoted {
                             id,
@@ -3335,8 +3389,8 @@ impl McpServer {
                     "demote" => {
                         let retention = result
                             .get("newRetention")
-                            .or(result.get("retrievalStrength"))
-                            .and_then(|v| v.as_f64())
+                            .or_else(|| result.get("retrievalStrength"))
+                            .and_then(serde_json::Value::as_f64)
                             .unwrap_or(0.0);
                         self.emit(VestigeEvent::MemoryDemoted {
                             id,
@@ -3371,20 +3425,18 @@ impl McpServer {
                     .unwrap_or("")
                     .to_string();
                 let results = result.get("results").and_then(|r| r.as_array());
-                let result_count = results.map(|r| r.len()).unwrap_or(0);
-                let result_ids: Vec<String> = results
-                    .map(|r| {
-                        r.iter()
-                            .filter_map(|item| {
-                                item.get("id").and_then(|v| v.as_str()).map(String::from)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let result_count = results.map_or(0, std::vec::Vec::len);
+                let result_ids: Vec<String> = results.map_or_default(|r| {
+                    r.iter()
+                        .filter_map(|item| {
+                            item.get("id").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect()
+                });
                 let duration_ms = result
                     .get("durationMs")
-                    .or(result.get("duration_ms"))
-                    .and_then(|v| v.as_u64())
+                    .or_else(|| result.get("duration_ms"))
+                    .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 self.emit(VestigeEvent::SearchPerformed {
                     query,
@@ -3399,9 +3451,10 @@ impl McpServer {
             "dream" => {
                 let replayed = result
                     .get("memoriesReplayed")
-                    .or(result.get("memories_replayed"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .or_else(|| result.get("memories_replayed"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 // On Strata, connectionsFound counts the recorded edges the
                 // dream replayed; the connections it found that were not
                 // there before are stats.new_connections_found. The event
@@ -3409,20 +3462,20 @@ impl McpServer {
                 let connections = result
                     .get("stats")
                     .and_then(|stats| stats.get("new_connections_found"))
-                    .or(result.get("connectionsFound"))
-                    .or(result.get("connections_found"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .or_else(|| result.get("connectionsFound"))
+                    .or_else(|| result.get("connections_found"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 let insights = result
                     .get("insightsGenerated")
-                    .or(result.get("insights"))
+                    .or_else(|| result.get("insights"))
                     .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
+                    .map_or(0, std::vec::Vec::len);
                 let duration_ms = result
                     .get("durationMs")
-                    .or(result.get("duration_ms"))
-                    .and_then(|v| v.as_u64())
+                    .or_else(|| result.get("duration_ms"))
+                    .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 self.emit(VestigeEvent::DreamCompleted {
                     memories_replayed: replayed,
@@ -3437,23 +3490,26 @@ impl McpServer {
             "consolidate" => {
                 let processed = result
                     .get("nodesProcessed")
-                    .or(result.get("nodes_processed"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .or_else(|| result.get("nodes_processed"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 let decay = result
                     .get("decayApplied")
-                    .or(result.get("decay_applied"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .or_else(|| result.get("decay_applied"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 let embeddings = result
                     .get("embeddingsGenerated")
-                    .or(result.get("embeddings_generated"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .or_else(|| result.get("embeddings_generated"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
                 let duration_ms = result
                     .get("durationMs")
-                    .or(result.get("duration_ms"))
-                    .and_then(|v| v.as_u64())
+                    .or_else(|| result.get("duration_ms"))
+                    .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 self.emit(VestigeEvent::ConsolidationCompleted {
                     nodes_processed: processed,
@@ -3470,35 +3526,34 @@ impl McpServer {
                     .as_ref()
                     .and_then(|a| a.get("content"))
                     .and_then(|v| v.as_str())
-                    .map(|s| {
+                    .map_or_default(|s| {
                         if s.len() > 100 {
                             format!("{}...", &s[..s.floor_char_boundary(100)])
                         } else {
                             s.to_string()
                         }
-                    })
-                    .unwrap_or_default();
+                    });
                 let composite = result
                     .get("compositeScore")
-                    .or(result.get("composite_score"))
-                    .and_then(|v| v.as_f64())
+                    .or_else(|| result.get("composite_score"))
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
-                let channels = result.get("channels").or(result.get("breakdown"));
+                let channels = result.get("channels").or_else(|| result.get("breakdown"));
                 let novelty = channels
                     .and_then(|c| c.get("novelty"))
-                    .and_then(|v| v.as_f64())
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
                 let arousal = channels
                     .and_then(|c| c.get("arousal"))
-                    .and_then(|v| v.as_f64())
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
                 let reward = channels
                     .and_then(|c| c.get("reward"))
-                    .and_then(|v| v.as_f64())
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
                 let attention = channels
                     .and_then(|c| c.get("attention"))
-                    .and_then(|v| v.as_f64())
+                    .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
                 self.emit(VestigeEvent::ImportanceScored {
                     memory_id: None, // importance_score tool runs on arbitrary content

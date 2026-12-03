@@ -116,6 +116,10 @@ impl Statement {
         }
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "Statement derives Serialize over deterministic maps/strings; JSON serialization is infallible"
+    )]
     pub fn seal(&self, keyid: &str, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Envelope {
         let body = serde_json::to_vec(self).expect("a statement always serializes");
         dsse::seal(INTOTO_PAYLOAD_TYPE, &body, keyid, sign)
@@ -155,6 +159,10 @@ impl Statement {
 }
 
 /// A bundle file's text: the envelope as one JSON line.
+#[allow(
+    clippy::expect_used,
+    reason = "Envelope derives Serialize over strings/base64; JSON serialization is infallible"
+)]
 pub fn bundle_text(env: &Envelope) -> String {
     let mut line = serde_json::to_string(env).expect("an envelope always serializes");
     line.push('\n');

@@ -16,7 +16,9 @@
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 use crate::retrieval::lexical::tier_bridge_q16::detect_single_subject_speaker;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
-use crate::retrieval::{DetHashSet, Index, Query, QueryIntent, QueryPlan, raw_tokens, turn_is_superseded};
+use crate::retrieval::{
+    DetHashSet, Index, Query, QueryIntent, QueryPlan, raw_tokens, turn_is_superseded,
+};
 
 /// Fixed-point unit `1.0` in `Q16.16`.
 pub(in crate::retrieval) const Q16_ONE: i64 = 65_536;
@@ -98,7 +100,10 @@ pub(in crate::retrieval) struct LambekSlot0Ctx<'a> {
 
 /// Classify the closed-class Lambek QUD slash type `X` from query syntax and intent.
 /// hardcode-scan: closed-class (WH-interrogatives, auxiliaries, and measure pronouns only).
-pub(in crate::retrieval) fn classify_qud_slot_type(query: &str, eff_it: &QueryIntent) -> QudSlotType {
+pub(in crate::retrieval) fn classify_qud_slot_type(
+    query: &str,
+    eff_it: &QueryIntent,
+) -> QudSlotType {
     let ql = query.trim().to_ascii_lowercase();
     if eff_it.sniper_how_many
         || ql.starts_with("how many ")
@@ -356,9 +361,8 @@ pub(in crate::retrieval) fn score_lambek_qud_candidates_q16(
         };
         let (filler_ok, mut elim_q16) = turn_satisfies_qud_filler(ix, ti, frame.slot, &ctx.q.text);
 
-        let exact_cov =
-            (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & frame.topic_group_mask).count_ones()
-                as i64;
+        let exact_cov = (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & frame.topic_group_mask)
+            .count_ones() as i64;
         if filler_ok && exact_cov > 0 {
             elim_q16 = elim_q16.saturating_add((exact_cov.min(4)) * (Q16_ONE >> 3));
         }
@@ -459,7 +463,8 @@ pub(in crate::retrieval) fn apply_lambek_qud_slot0_tiebreak(
         (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & frame.topic_group_mask).count_ones();
     let t0_unsaturated_echo = ctx.ix.turns[t0].is_backchannel
         || is_discourse_closure_or_meta_echo(ctx.ix, t0, &ctx.q.text)
-        || (ctx.ix.turns[t0].is_pure_info_question && s0.q_echo_penalty_q16 >= ECHO_NON_CANCEL_PENALTY_Q16);
+        || (ctx.ix.turns[t0].is_pure_info_question
+            && s0.q_echo_penalty_q16 >= ECHO_NON_CANCEL_PENALTY_Q16);
 
     let t0_sess = ctx.ix.turns[t0].session;
     let t0_scene = ctx.t_scene.get(t0).copied().unwrap_or(0.0);
@@ -593,7 +598,10 @@ mod tests {
                 "s1",
                 1_700_000_000,
                 &[
-                    ("user", "What is the estimated estate tax rate in Montserrat?"),
+                    (
+                        "user",
+                        "What is the estimated estate tax rate in Montserrat?",
+                    ),
                     ("assistant", "Let me check your earlier legal notes."),
                 ],
             ),
@@ -633,8 +641,14 @@ mod tests {
         let mut final_turns = vec![0usize, 2, 3, 1];
         let mut final_sessions = vec![0usize, 1];
         apply_lambek_qud_slot0_tiebreak(&lctx, &mut final_turns, &mut final_sessions);
-        assert_eq!(final_turns[0], 2, "numeric declarative filler must cancel S/Quantity");
-        assert_eq!(final_sessions[0], 1, "session rank 1 must sync with filler winner");
+        assert_eq!(
+            final_turns[0], 2,
+            "numeric declarative filler must cancel S/Quantity"
+        );
+        assert_eq!(
+            final_sessions[0], 1,
+            "session rank 1 must sync with filler winner"
+        );
     }
 
     #[test]
@@ -736,6 +750,9 @@ mod tests {
         let mut final_turns = vec![0usize, 1];
         let mut final_sessions = vec![0usize, 1];
         apply_lambek_qud_slot0_tiebreak(&lctx, &mut final_turns, &mut final_sessions);
-        assert_eq!(final_turns[0], 0, "incumbent Slot-0 filler must remain untouched");
+        assert_eq!(
+            final_turns[0], 0,
+            "incumbent Slot-0 filler must remain untouched"
+        );
     }
 }

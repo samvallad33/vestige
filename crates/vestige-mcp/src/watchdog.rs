@@ -11,8 +11,8 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Heartbeat period between daemon and watchdog.
@@ -37,7 +37,14 @@ pub fn harden_process() -> HardeningStatus {
     {
         // PR_SET_DUMPABLE = 4, value = 0
         // Prevents ptrace attach and /proc/$PID/mem scraping.
-        let rc = unsafe { libc::prctl(4, 0, 0, 0, 0) };
+        #[allow(
+            unsafe_code,
+            reason = "Linux prctl(PR_SET_DUMPABLE) process hardening FFI requires unsafe"
+        )]
+        let rc = {
+            // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` operates only on the calling process with scalar args.
+            unsafe { libc::prctl(4, 0, 0, 0, 0) }
+        };
         HardeningStatus {
             anti_dump_applied: rc == 0,
             platform: "linux",
@@ -64,6 +71,10 @@ pub fn harden_process() -> HardeningStatus {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(
+    unsafe_code,
+    reason = "Win32 SetProcessMitigationPolicy process hardening FFI requires unsafe"
+)]
 fn apply_windows_mitigation() -> bool {
     #[repr(C)]
     struct ProcessMitigationStrictHandleCheckPolicy {
@@ -78,6 +89,7 @@ fn apply_windows_mitigation() -> bool {
         ) -> i32;
     }
     let policy = ProcessMitigationStrictHandleCheckPolicy { flags: 0x1 };
+    // SAFETY: `policy` is a stack-local `#[repr(C)]` struct matching `PROCESS_STRICT_HANDLE_CHECK_POLICY` and its exact byte size.
     let ok = unsafe {
         SetProcessMitigationPolicy(
             PROCESS_STRICT_HANDLE_CHECK_POLICY,
@@ -190,10 +202,7 @@ pub fn run_watchdog_child_loop() -> io::Result<()> {
     let reader = BufReader::new(stdin.lock());
 
     for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+        let Ok(line) = line else { break };
         if let Some(token) = line.strip_prefix("SHUTDOWN ") {
             if !expected_token.is_empty() && token.trim() == expected_token {
                 let _ = writeln!(stdout, "ACK_SHUTDOWN");

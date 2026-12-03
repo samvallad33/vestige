@@ -1,8 +1,8 @@
 [package]
 name = "strata-kernel"
 version = "7.1.0"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "Strata determinism kernel: canonical FSRS fold, checkpoints, replay verification"
 publish = false
@@ -23,3 +23,6 @@ std = []
 borsh = { version = "1", features = ["derive"] }
 blake3 = "1.8.8"
 libm = "0.2"
+
+[lints]
+workspace = true

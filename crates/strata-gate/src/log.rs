@@ -35,6 +35,24 @@ pub trait EventLog {
     fn tip(&self) -> u64 {
         u64::try_from(self.events_before(u64::MAX).len()).unwrap_or(u64::MAX)
     }
+
+    /// O(1) point lookup when `seq` indexes densely from 0 (default falls back
+    /// to scanning `events_before(seq + 1)`).
+    fn event_at(&self, seq: u64) -> Option<GateEvent> {
+        self.events_before(seq.saturating_add(1))
+            .into_iter()
+            .find(|e| e.seq == seq)
+    }
+
+    /// Visit events with `seq < bound` in ascending order without cloning the
+    /// underlying log buffer. Return `false` from `visitor` to stop early.
+    fn visit_events_before(&self, bound: u64, visitor: &mut dyn FnMut(&GateEvent) -> bool) {
+        for ev in &self.events_before(bound) {
+            if !visitor(ev) {
+                break;
+            }
+        }
+    }
 }
 
 /// In-memory `EventLog` used by tests and as a wiring example.
@@ -66,6 +84,10 @@ impl EventLog for MemLog {
     }
 
     fn append(&mut self, kind: RecordKind, payload: Vec<u8>) -> SeqAck {
+        #[allow(
+            clippy::expect_used,
+            reason = "in-memory log length cannot exhaust u64::MAX"
+        )]
         let seq = u64::try_from(self.events.len()).expect("seq space exhausted");
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[kind.to_u8()]);
@@ -74,6 +96,24 @@ impl EventLog for MemLog {
         let frame_hash: [u8; 32] = *hasher.finalize().as_bytes();
         self.events.push(GateEvent { seq, kind, payload });
         SeqAck { seq, frame_hash }
+    }
+
+    fn tip(&self) -> u64 {
+        self.events.len() as u64
+    }
+
+    fn event_at(&self, seq: u64) -> Option<GateEvent> {
+        let idx = usize::try_from(seq).ok()?;
+        let ev = self.events.get(idx)?;
+        (ev.seq == seq).then(|| ev.clone())
+    }
+
+    fn visit_events_before(&self, bound: u64, visitor: &mut dyn FnMut(&GateEvent) -> bool) {
+        for ev in &self.events {
+            if ev.seq >= bound || !visitor(ev) {
+                break;
+            }
+        }
     }
 }
 

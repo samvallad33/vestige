@@ -81,20 +81,34 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         + report.contradictions_found;
     let compiled = report.status == "compiled";
     let mut value = serde_json::to_value(report).map_err(|e| e.to_string())?;
-    value["inducedLaws"] = serde_json::to_value(&induced_laws).unwrap_or(Value::Null);
-    value["inducedLawCount"] = serde_json::json!(induced_laws.len());
-    if strata {
-        // contradictionsFound and insightsGenerated count RECORDED edges
-        // (corrects; derived_from / evidence_of), while `inducedLaws` uses
-        // zero-vector Galois FCA + Ochiai + Titration over recurring failures.
-        value["discovery"] = super::unavailable::part(
-            super::unavailable::EMBEDDINGS_UNAVAILABLE,
-            "Contradictions and insights are counted from recorded edges; recurring failure laws are induced deterministically via Galois FCA + Ochiai without embeddings.",
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "inducedLaws".to_string(),
+            serde_json::to_value(&induced_laws).unwrap_or(Value::Null),
         );
-        if compiled && touched_edges == 0 && induced_laws.is_empty() {
-            value["emptyBecause"] = serde_json::json!(
-                "no recorded edge joins the replayed memories and fewer than 3 recurring failure signatures matched; record typed edges or episodes first"
+        obj.insert(
+            "inducedLawCount".to_string(),
+            serde_json::json!(induced_laws.len()),
+        );
+        if strata {
+            // contradictionsFound and insightsGenerated count RECORDED edges
+            // (corrects; derived_from / evidence_of), while `inducedLaws` uses
+            // zero-vector Galois FCA + Ochiai + Titration over recurring failures.
+            obj.insert(
+                "discovery".to_string(),
+                super::unavailable::part(
+                    super::unavailable::EMBEDDINGS_UNAVAILABLE,
+                    "Contradictions and insights are counted from recorded edges; recurring failure laws are induced deterministically via Galois FCA + Ochiai without embeddings.",
+                ),
             );
+            if compiled && touched_edges == 0 && induced_laws.is_empty() {
+                obj.insert(
+                    "emptyBecause".to_string(),
+                    serde_json::json!(
+                        "no recorded edge joins the replayed memories and fewer than 3 recurring failure signatures matched; record typed edges or episodes first"
+                    ),
+                );
+            }
         }
     }
     Ok(value)
@@ -280,11 +294,13 @@ fn strength_milli(strength: f64) -> i64 {
     if !strength.is_finite() || strength <= 0.0 {
         return 0;
     }
-    (strength * 1000.0).round().clamp(0.0, CAP_MILLI as f64) as i64
+    let cap_f64 = f64::from(i32::try_from(CAP_MILLI).unwrap_or(1000));
+    let clamped = (strength * 1000.0).round().clamp(0.0, cap_f64);
+    format!("{clamped:.0}").parse::<i64>().unwrap_or(0)
 }
 
 fn i64_milli(milli: i64) -> f64 {
-    milli as f64 / 1000.0
+    f64::from(i32::try_from(milli.clamp(0, CAP_MILLI)).unwrap_or(1000)) / 1000.0
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

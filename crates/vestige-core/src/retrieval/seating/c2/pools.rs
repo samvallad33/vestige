@@ -2,8 +2,6 @@
 
 use crate::retrieval::*;
 
-
-
 /// Pool mentioned-speaker T@10 entry. In a named-speaker dialogue, a
 /// turn by a speaker the query names, in the scene-ranked pool but not
 /// already in the official k, takes the official-k seat of the last
@@ -100,7 +98,6 @@ pub(in crate::retrieval) fn apply_c2_pool_mentioned_t10_entry(
     false
 }
 
-
 /// Pool C session-key opener. The turn at session position 0 is the session
 /// key. An assistant elaboration already in the top 5 yields that seat to the
 /// user opener of the same session when the opener is not yet in the top 5,
@@ -190,7 +187,11 @@ pub(in crate::retrieval) fn apply_c2_pool_c_session_opener_seat(
                 }
             }
             let victim_groups = c2_turn_groups(ix, plan, ng, victim);
-            if victim_groups.iter().zip(&cover).any(|(hit, kept)| *hit && !*kept) {
+            if victim_groups
+                .iter()
+                .zip(&cover)
+                .any(|(hit, kept)| *hit && !*kept)
+            {
                 continue;
             }
             let take = match best {
@@ -216,7 +217,6 @@ pub(in crate::retrieval) fn apply_c2_pool_c_session_opener_seat(
     }
     fired
 }
-
 
 /// Pool C absent session key. A user opener at session position 0 whose
 /// session is outside the top 5 takes the seat of an assistant from a
@@ -269,7 +269,10 @@ pub(in crate::retrieval) fn apply_c2_pool_c_absent_session_key(
         for &t in &top {
             let s = ix.turns[t].session;
             let n = counts[&s];
-            let at = top.iter().position(|&u| ix.turns[u].session == s).unwrap_or(window);
+            let at = top
+                .iter()
+                .position(|&u| ix.turns[u].session == s)
+                .unwrap_or(window);
             if n > mode_n || (n == mode_n && at < mode_at) {
                 mode = s;
                 mode_n = n;
@@ -303,7 +306,11 @@ pub(in crate::retrieval) fn apply_c2_pool_c_absent_session_key(
                 }
             }
             let victim_groups = c2_turn_groups(ix, plan, ng, victim);
-            if victim_groups.iter().zip(&cover).any(|(hit, kept)| *hit && !*kept) {
+            if victim_groups
+                .iter()
+                .zip(&cover)
+                .any(|(hit, kept)| *hit && !*kept)
+            {
                 continue;
             }
             for (sess, members) in ix.session_turns.iter().enumerate() {
@@ -354,7 +361,6 @@ pub(in crate::retrieval) fn apply_c2_pool_c_absent_session_key(
     }
     fired
 }
-
 
 /// Pool-B standing-rule seat. `rank_standing_rules` already names the one
 /// standing imperative that applies. When that rule is a user session-opener
@@ -451,7 +457,6 @@ pub(in crate::retrieval) fn apply_c2_pool_b_standing_seat(
     true
 }
 
-
 /// Buried lexical peak. The scene pool is the same 50 the replay dump calls
 /// pool@50: the seated list, then turns with `t_scene > 0` in scene order.
 /// A declarative in a named-speaker session whose own lexical score strictly
@@ -541,7 +546,6 @@ pub(in crate::retrieval) fn apply_c2_buried_lexical_peak(
     true
 }
 
-
 /// Anaphoric tail. The strongest non-question in ranks 5..9 of a named-speaker
 /// session, when that turn is anaphoric and its own score strictly beats every
 /// turn in the top 5, swaps with the lowest-own question in slots 1..4.
@@ -549,7 +553,11 @@ pub(in crate::retrieval) fn apply_c2_buried_lexical_peak(
 /// Slot 0 stays. Anaphora is the ingest flag (closed-class continuation or
 /// pronoun), not a new word list. Does not read turn text and does not touch
 /// `rsb_seat_behind` or the session list.
-pub(in crate::retrieval) fn apply_c2_anaphoric_tail(ix: &Index, list: &mut Vec<usize>, t_own: &[f32]) -> bool {
+pub(in crate::retrieval) fn apply_c2_anaphoric_tail(
+    ix: &Index,
+    list: &mut Vec<usize>,
+    t_own: &[f32],
+) -> bool {
     if list.len() < 6 {
         return false;
     }
@@ -615,7 +623,6 @@ pub(in crate::retrieval) fn apply_c2_anaphoric_tail(ix: &Index, list: &mut Vec<u
     list.swap(bslot, vslot);
     true
 }
-
 
 /// Unseated session peak. A declarative outside the returned list whose own
 /// score strictly beats every returned turn, when it is the only such turn and

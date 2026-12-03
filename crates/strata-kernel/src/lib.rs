@@ -47,17 +47,17 @@ pub mod verify;
 
 /// Everything the parallel strata crates (log, gate) need to code against.
 pub mod prelude {
-    pub use crate::canonical::{from_q32_32, lint_roundtrip, to_q32_32, HashableState, Q_ONE};
-    pub use crate::checkpoint::{checkpoint_hash, state_root, Checkpoint, MAGIC};
+    pub use crate::canonical::{HashableState, Q_ONE, from_q32_32, lint_roundtrip, to_q32_32};
+    pub use crate::checkpoint::{Checkpoint, MAGIC, checkpoint_hash, state_root};
     pub use crate::event::{ReviewEvent, StrataEvent};
     pub use crate::fsrs::{
-        fold_v3, fold_v4, is_known_algo_version, weights_for, CardPhase, CardState, FsrsFold,
-        ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FSRS6_OFFICIAL_WEIGHTS, FSRS7_WEIGHTS,
-        V1_WEIGHTS_MILLI, V2_WEIGHTS_MILLI,
+        ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, CardPhase, CardState, FSRS6_OFFICIAL_WEIGHTS,
+        FSRS7_WEIGHTS, FsrsFold, V1_WEIGHTS_MILLI, V2_WEIGHTS_MILLI, fold_v3, fold_v4,
+        is_known_algo_version, weights_for,
     };
     pub use crate::kernel::{
-        kernel_for, ApplyFn, Kernel, KernelTableEntry, UnknownAlgoVersion, VersionedFold,
+        ApplyFn, Kernel, KernelTableEntry, UnknownAlgoVersion, VersionedFold, kernel_for,
     };
     pub use crate::state::State;
-    pub use crate::verify::{verify, verify_with_head, VerifyError};
+    pub use crate::verify::{VerifyError, verify, verify_with_head};
 }

@@ -153,9 +153,17 @@ impl ActivityTracker {
             .filter(|&&t| t >= window_start)
             .count();
 
-        let window_minutes = self.activity_window.num_seconds() as f64 / 60.0;
+        let window_secs = f64::from(
+            i32::try_from(
+                self.activity_window
+                    .num_seconds()
+                    .clamp(0, i64::from(i32::MAX)),
+            )
+            .unwrap_or(i32::MAX),
+        );
+        let window_minutes = window_secs / 60.0;
         if window_minutes > 0.0 {
-            recent_count as f64 / window_minutes
+            f64::from(u32::try_from(recent_count).unwrap_or(u32::MAX)) / window_minutes
         } else {
             0.0
         }
@@ -169,8 +177,7 @@ impl ActivityTracker {
     /// Check if system is idle (no recent activity)
     pub fn is_idle(&self) -> bool {
         self.time_since_last_activity()
-            .map(|d| d >= Duration::minutes(MIN_IDLE_TIME_FOR_CONSOLIDATION_MINS))
-            .unwrap_or(true) // No activity ever = idle
+            .is_none_or(|d| d >= Duration::minutes(MIN_IDLE_TIME_FOR_CONSOLIDATION_MINS)) // No activity ever = idle
     }
 
     /// Get activity statistics
@@ -281,8 +288,7 @@ impl ConsolidationScheduler {
         let briefly_idle = self
             .activity_tracker
             .time_since_last_activity()
-            .map(|d| d >= Duration::minutes(MIN_BRIEF_IDLE_MINS))
-            .unwrap_or(true); // No activity ever = idle
+            .is_none_or(|d| d >= Duration::minutes(MIN_BRIEF_IDLE_MINS)); // No activity ever = idle
 
         // Trigger 2: >6h stale — force during any idle period (even brief)
         if time_since_last >= Duration::hours(6) && briefly_idle {
@@ -319,7 +325,7 @@ impl ConsolidationScheduler {
         let mut report = ConsolidationReport::new();
 
         // Stage 1: Memory Replay
-        let replay = self.stage1_replay(memories);
+        let replay = Self::stage1_replay(memories);
         report.stage1_replay = Some(replay.clone());
 
         // Stage 2: Cross-reference
@@ -344,7 +350,7 @@ impl ConsolidationScheduler {
 
         // Update state
         self.last_consolidation = Utc::now();
-        report.duration_ms = start.elapsed().as_millis() as u64;
+        report.duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         report.completed_at = Utc::now();
 
         // Store in history
@@ -357,7 +363,7 @@ impl ConsolidationScheduler {
     }
 
     /// Stage 1: Replay recent memories in sequence
-    fn stage1_replay(&self, memories: &[DreamMemory]) -> MemoryReplay {
+    fn stage1_replay(memories: &[DreamMemory]) -> MemoryReplay {
         // Select the MOST RECENT memories, then order them chronologically for
         // sequential replay. The old code took the first N in arbitrary input
         // order BEFORE sorting, so "recent" memories were dropped whenever the
@@ -371,15 +377,21 @@ impl ConsolidationScheduler {
 
         // Generate synthetic combinations (test pairs that might have hidden connections)
         let mut synthetic_combinations = Vec::new();
-        for i in 0..sorted.len().saturating_sub(1) {
-            for j in (i + 1)..sorted.len().min(i + 5) {
-                // Only combine memories within a close window
-                synthetic_combinations.push((sorted[i].id.clone(), sorted[j].id.clone()));
+        for (i, first) in sorted
+            .iter()
+            .enumerate()
+            .take(sorted.len().saturating_sub(1))
+        {
+            if let Some(window) = sorted.get((i + 1)..sorted.len().min(i + 5)) {
+                for second in window {
+                    // Only combine memories within a close window
+                    synthetic_combinations.push((first.id.clone(), second.id.clone()));
+                }
             }
         }
 
         // Discover patterns from replay
-        let discovered_patterns = self.discover_replay_patterns(&sorted);
+        let discovered_patterns = Self::discover_replay_patterns(&sorted);
 
         MemoryReplay {
             sequence,
@@ -390,7 +402,7 @@ impl ConsolidationScheduler {
     }
 
     /// Discover patterns during replay
-    fn discover_replay_patterns(&self, memories: &[&DreamMemory]) -> Vec<Pattern> {
+    fn discover_replay_patterns(memories: &[&DreamMemory]) -> Vec<Pattern> {
         let mut patterns = Vec::new();
         let mut tag_sequences: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
 
@@ -405,8 +417,10 @@ impl ConsolidationScheduler {
         }
 
         // Identify recurring patterns
+        let mem_count_f = f64::from(u32::try_from(memories.len()).unwrap_or(u32::MAX));
         for (tag, timestamps) in tag_sequences {
             if timestamps.len() >= 3 {
+                let ts_count_f = f64::from(u32::try_from(timestamps.len()).unwrap_or(u32::MAX));
                 patterns.push(Pattern {
                     id: format!("pattern-{}", Uuid::new_v4()),
                     pattern_type: PatternType::Recurring,
@@ -420,7 +434,7 @@ impl ConsolidationScheduler {
                         .filter(|m| m.tags.contains(&tag))
                         .map(|m| m.id.clone())
                         .collect(),
-                    confidence: (timestamps.len() as f64 / memories.len() as f64).min(1.0),
+                    confidence: (ts_count_f / mem_count_f).min(1.0),
                     discovered_at: Utc::now(),
                 });
             }
@@ -472,14 +486,12 @@ impl ConsolidationScheduler {
 
             // Also strengthen based on discovered patterns
             for pattern in &replay.discovered_patterns {
-                for i in 0..pattern.memory_ids.len() {
-                    for j in (i + 1)..pattern.memory_ids.len() {
-                        if graph.strengthen_connection(
-                            &pattern.memory_ids[i],
-                            &pattern.memory_ids[j],
-                            0.05 * pattern.confidence,
-                        ) {
-                            strengthened += 1;
+                for (i, id_i) in pattern.memory_ids.iter().enumerate() {
+                    if let Some(rest) = pattern.memory_ids.get(i + 1..) {
+                        for id_j in rest {
+                            if graph.strengthen_connection(id_i, id_j, 0.05 * pattern.confidence) {
+                                strengthened += 1;
+                            }
                         }
                     }
                 }
@@ -677,6 +689,10 @@ impl ConnectionGraph {
     }
 
     /// Add a connection between two memories
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public API signature clones reason into both symmetric bidirectional edges"
+    )]
     pub fn add_connection(
         &mut self,
         from_id: &str,
@@ -750,31 +766,26 @@ impl ConnectionGraph {
 
     /// Get number of connections for a memory
     pub fn connection_count(&self, memory_id: &str) -> usize {
-        self.connections
-            .get(memory_id)
-            .map(|c| c.len())
-            .unwrap_or(0)
+        self.connections.get(memory_id).map_or(0, Vec::len)
     }
 
     /// Get total connection strength for a memory
     pub fn total_connection_strength(&self, memory_id: &str) -> f64 {
-        self.connections
-            .get(memory_id)
-            .map(|connections| connections.iter().map(|c| c.strength).sum())
-            .unwrap_or(0.0)
+        self.connections.get(memory_id).map_or(0.0, |connections| {
+            connections.iter().map(|c| c.strength).sum()
+        })
     }
 
     /// Get all connections for a memory
     pub fn get_connections(&self, memory_id: &str) -> Vec<&MemoryConnection> {
         self.connections
             .get(memory_id)
-            .map(|c| c.iter().collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |c| c.iter().collect())
     }
 
     /// Get statistics about the connection graph
     pub fn get_stats(&self) -> ConnectionStats {
-        let total_connections: usize = self.connections.values().map(|c| c.len()).sum();
+        let total_connections: usize = self.connections.values().map(Vec::len).sum();
         let total_strength: f64 = self
             .connections
             .values()
@@ -786,7 +797,8 @@ impl ConnectionGraph {
             total_memories: self.connections.len(),
             total_connections: total_connections / 2, // Bidirectional, so divide by 2
             average_strength: if total_connections > 0 {
-                total_strength / total_connections as f64
+                let tc = f64::from(u32::try_from(total_connections).unwrap_or(u32::MAX));
+                total_strength / tc
             } else {
                 0.0
             },
@@ -855,8 +867,7 @@ impl ConsolidationReport {
     pub fn total_insights(&self) -> usize {
         self.dream_result
             .as_ref()
-            .map(|r| r.insights_generated.len())
-            .unwrap_or(0)
+            .map_or(0, |r| r.insights_generated.len())
     }
 
     /// Get total new connections discovered
@@ -865,8 +876,7 @@ impl ConsolidationReport {
             + self
                 .dream_result
                 .as_ref()
-                .map(|r| r.new_connections_found)
-                .unwrap_or(0)
+                .map_or(0, |r| r.new_connections_found)
     }
 }
 
@@ -908,7 +918,8 @@ fn tag_similarity(tags_a: &[String], tags_b: &[String]) -> f64 {
     if union == 0 {
         0.0
     } else {
-        intersection as f64 / union as f64
+        f64::from(u32::try_from(intersection).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(union).unwrap_or(u32::MAX))
     }
 }
 
@@ -916,13 +927,13 @@ fn tag_similarity(tags_a: &[String], tags_b: &[String]) -> f64 {
 fn content_word_similarity(content_a: &str, content_b: &str) -> f64 {
     let words_a: HashSet<_> = content_a
         .split_whitespace()
-        .map(|w| w.to_lowercase())
+        .map(str::to_lowercase)
         .filter(|w| w.len() > 3)
         .collect();
 
     let words_b: HashSet<_> = content_b
         .split_whitespace()
-        .map(|w| w.to_lowercase())
+        .map(str::to_lowercase)
         .filter(|w| w.len() > 3)
         .collect();
 
@@ -932,7 +943,8 @@ fn content_word_similarity(content_a: &str, content_b: &str) -> f64 {
     if union == 0 {
         0.0
     } else {
-        intersection as f64 / union as f64
+        f64::from(u32::try_from(intersection).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(union).unwrap_or(u32::MAX))
     }
 }
 
@@ -1159,20 +1171,24 @@ impl MemoryDreamer {
     }
 
     /// Run a dream cycle and return the exact connections found in that run.
-    pub async fn dream_with_connections(
+    pub fn dream_with_connections(
         &self,
         memories: &[DreamMemory],
-    ) -> (DreamResult, Vec<DiscoveredConnection>) {
-        self.run_dream(memories, &self.config)
+    ) -> impl Future<Output = (DreamResult, Vec<DiscoveredConnection>)> {
+        std::future::ready(self.run_dream(memories, &self.config))
     }
 
     /// Run a dream cycle with a temporary config and return this run's connections.
-    pub async fn dream_with_config_and_connections(
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature takes owned DreamConfig to match blocking sibling"
+    )]
+    pub fn dream_with_config_and_connections(
         &self,
         memories: &[DreamMemory],
         config: DreamConfig,
-    ) -> (DreamResult, Vec<DiscoveredConnection>) {
-        self.run_dream(memories, &config)
+    ) -> impl Future<Output = (DreamResult, Vec<DiscoveredConnection>)> {
+        std::future::ready(self.run_dream(memories, &config))
     }
 
     /// Synchronous twin of [`Self::dream_with_connections`] for callers that
@@ -1187,6 +1203,10 @@ impl MemoryDreamer {
     }
 
     /// Synchronous twin of [`Self::dream_with_config_and_connections`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public blocking twin matches async signature taking owned DreamConfig"
+    )]
     pub fn dream_with_config_and_connections_blocking(
         &self,
         memories: &[DreamMemory],
@@ -1221,25 +1241,25 @@ impl MemoryDreamer {
 
         // Phase 1: Discover new connections
         let new_connections =
-            self.discover_connections(&working_memories, &mut stats, config.min_similarity);
+            Self::discover_connections(&working_memories, &mut stats, config.min_similarity);
 
         // Phase 2: Find clusters/patterns
-        let clusters = self.find_clusters(&working_memories, &new_connections);
+        let clusters = Self::find_clusters(&working_memories, &new_connections);
         stats.clusters_found = clusters.len();
 
         // Phase 3: Generate insights
-        let insights = self.generate_insights(&working_memories, &clusters, &mut stats, config);
+        let insights = Self::generate_insights(&working_memories, &clusters, &mut stats, config);
 
         // Phase 4: Strengthen important memories (would update storage)
         let memories_strengthened = if config.enable_strengthening {
-            self.identify_memories_to_strengthen(&working_memories, &new_connections)
+            Self::identify_memories_to_strengthen(&working_memories, &new_connections)
         } else {
             0
         };
 
         // Phase 5: Identify compression candidates (would compress in storage)
         let memories_compressed = if config.enable_compression {
-            self.identify_compression_candidates(&working_memories)
+            Self::identify_compression_candidates(&working_memories)
         } else {
             0
         };
@@ -1253,7 +1273,7 @@ impl MemoryDreamer {
             memories_strengthened,
             memories_compressed,
             insights_generated: insights,
-            duration_ms: start.elapsed().as_millis() as u64,
+            duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             dreamed_at: Utc::now(),
             stats,
         };
@@ -1275,15 +1295,15 @@ impl MemoryDreamer {
         let mut stats = DreamStats::default();
 
         // Find clusters
-        let connections = self.discover_connections(
+        let connections = Self::discover_connections(
             &memories.iter().collect::<Vec<_>>(),
             &mut stats,
             self.config.min_similarity,
         );
-        let clusters = self.find_clusters(&memories.iter().collect::<Vec<_>>(), &connections);
+        let clusters = Self::find_clusters(&memories.iter().collect::<Vec<_>>(), &connections);
 
         // Generate insights
-        self.generate_insights(
+        Self::generate_insights(
             &memories.iter().collect::<Vec<_>>(),
             &clusters,
             &mut stats,
@@ -1293,14 +1313,16 @@ impl MemoryDreamer {
 
     /// Get all generated insights
     pub fn get_insights(&self) -> Vec<SynthesizedInsight> {
-        self.insights.read().map(|i| i.clone()).unwrap_or_default()
+        self.insights
+            .read()
+            .map_or_else(|_| Vec::new(), |i| i.clone())
     }
 
     /// Get insights by type
     pub fn get_insights_by_type(&self, insight_type: &InsightType) -> Vec<SynthesizedInsight> {
-        self.insights
-            .read()
-            .map(|insights| {
+        self.insights.read().map_or_else(
+            |_| Vec::new(),
+            |insights| {
                 insights
                     .iter()
                     .filter(|i| {
@@ -1309,24 +1331,22 @@ impl MemoryDreamer {
                     })
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     /// Get dream history
     pub fn get_dream_history(&self) -> Vec<DreamResult> {
         self.dream_history
             .read()
-            .map(|h| h.clone())
-            .unwrap_or_default()
+            .map_or_else(|_| Vec::new(), |h| h.clone())
     }
 
     /// Get discovered connections
     pub fn get_connections(&self) -> Vec<DiscoveredConnection> {
         self.connections
             .read()
-            .map(|c| c.clone())
-            .unwrap_or_default()
+            .map_or_else(|_| Vec::new(), |c| c.clone())
     }
 
     // ========================================================================
@@ -1334,7 +1354,6 @@ impl MemoryDreamer {
     // ========================================================================
 
     fn discover_connections(
-        &self,
         memories: &[&DreamMemory],
         stats: &mut DreamStats,
         min_similarity: f64,
@@ -1342,29 +1361,29 @@ impl MemoryDreamer {
         let mut connections = Vec::new();
 
         // Compare each pair of memories
-        for i in 0..memories.len() {
-            for j in (i + 1)..memories.len() {
-                stats.connections_evaluated += 1;
+        for (i, mem_a) in memories.iter().enumerate() {
+            if let Some(rest) = memories.get(i + 1..) {
+                for mem_b in rest {
+                    stats.connections_evaluated += 1;
 
-                let mem_a = &memories[i];
-                let mem_b = &memories[j];
+                    // Calculate similarity
+                    let similarity = Self::calculate_similarity(mem_a, mem_b);
 
-                // Calculate similarity
-                let similarity = self.calculate_similarity(mem_a, mem_b);
+                    if similarity >= min_similarity {
+                        let connection_type =
+                            Self::determine_connection_type(mem_a, mem_b, similarity);
+                        let reasoning =
+                            Self::generate_connection_reasoning(mem_a, mem_b, &connection_type);
 
-                if similarity >= min_similarity {
-                    let connection_type = self.determine_connection_type(mem_a, mem_b, similarity);
-                    let reasoning =
-                        self.generate_connection_reasoning(mem_a, mem_b, &connection_type);
-
-                    connections.push(DiscoveredConnection {
-                        from_id: mem_a.id.clone(),
-                        to_id: mem_b.id.clone(),
-                        similarity,
-                        connection_type,
-                        reasoning,
-                        discovered_at: Utc::now(),
-                    });
+                        connections.push(DiscoveredConnection {
+                            from_id: mem_a.id.clone(),
+                            to_id: mem_b.id.clone(),
+                            similarity,
+                            connection_type,
+                            reasoning,
+                            discovered_at: Utc::now(),
+                        });
+                    }
                 }
             }
         }
@@ -1372,16 +1391,16 @@ impl MemoryDreamer {
         connections
     }
 
-    fn calculate_similarity(&self, a: &DreamMemory, b: &DreamMemory) -> f64 {
+    fn calculate_similarity(a: &DreamMemory, b: &DreamMemory) -> f64 {
         // Tag overlap + content similarity. The embedding-cosine branch was
         // removed; this former fallback is now the primary and only path.
-        let tag_sim = self.tag_similarity(&a.tags, &b.tags);
-        let content_sim = self.content_similarity(&a.content, &b.content);
+        let tag_sim = Self::tag_similarity(&a.tags, &b.tags);
+        let content_sim = Self::content_similarity(&a.content, &b.content);
 
         tag_sim * 0.4 + content_sim * 0.6
     }
 
-    fn tag_similarity(&self, tags_a: &[String], tags_b: &[String]) -> f64 {
+    fn tag_similarity(tags_a: &[String], tags_b: &[String]) -> f64 {
         if tags_a.is_empty() && tags_b.is_empty() {
             return 0.0;
         }
@@ -1395,21 +1414,22 @@ impl MemoryDreamer {
         if union == 0 {
             0.0
         } else {
-            intersection as f64 / union as f64
+            f64::from(u32::try_from(intersection).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(union).unwrap_or(u32::MAX))
         }
     }
 
-    fn content_similarity(&self, content_a: &str, content_b: &str) -> f64 {
+    fn content_similarity(content_a: &str, content_b: &str) -> f64 {
         // Simple word overlap (Jaccard)
         let words_a: HashSet<_> = content_a
             .split_whitespace()
-            .map(|w| w.to_lowercase())
+            .map(str::to_lowercase)
             .filter(|w| w.len() > 3)
             .collect();
 
         let words_b: HashSet<_> = content_b
             .split_whitespace()
-            .map(|w| w.to_lowercase())
+            .map(str::to_lowercase)
             .filter(|w| w.len() > 3)
             .collect();
 
@@ -1419,12 +1439,12 @@ impl MemoryDreamer {
         if union == 0 {
             0.0
         } else {
-            intersection as f64 / union as f64
+            f64::from(u32::try_from(intersection).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(union).unwrap_or(u32::MAX))
         }
     }
 
     fn determine_connection_type(
-        &self,
         a: &DreamMemory,
         b: &DreamMemory,
         similarity: f64,
@@ -1451,7 +1471,6 @@ impl MemoryDreamer {
     }
 
     fn generate_connection_reasoning(
-        &self,
         a: &DreamMemory,
         b: &DreamMemory,
         conn_type: &DiscoveredConnectionType,
@@ -1464,7 +1483,7 @@ impl MemoryDreamer {
             ),
             DiscoveredConnectionType::SharedConcept => {
                 let shared: Vec<_> = a.tags.iter().filter(|t| b.tags.contains(t)).collect();
-                format!("Shared concepts: {:?}", shared)
+                format!("Shared concepts: {shared:?}")
             }
             DiscoveredConnectionType::Temporal => "Created within close time proximity".to_string(),
             DiscoveredConnectionType::Complementary => {
@@ -1477,7 +1496,6 @@ impl MemoryDreamer {
     }
 
     fn find_clusters(
-        &self,
         _memories: &[&DreamMemory],
         connections: &[DiscoveredConnection],
     ) -> Vec<Vec<String>> {
@@ -1486,25 +1504,18 @@ impl MemoryDreamer {
 
         for conn in connections {
             // Find existing cluster containing either endpoint
-            let mut found_cluster = None;
-            for (i, cluster) in clusters.iter().enumerate() {
-                if cluster.contains(&conn.from_id) || cluster.contains(&conn.to_id) {
-                    found_cluster = Some(i);
-                    break;
-                }
-            }
+            let found_idx = clusters.iter().position(|cluster| {
+                cluster.contains(&conn.from_id) || cluster.contains(&conn.to_id)
+            });
 
-            match found_cluster {
-                Some(i) => {
-                    clusters[i].insert(conn.from_id.clone());
-                    clusters[i].insert(conn.to_id.clone());
-                }
-                None => {
-                    let mut new_cluster = HashSet::new();
-                    new_cluster.insert(conn.from_id.clone());
-                    new_cluster.insert(conn.to_id.clone());
-                    clusters.push(new_cluster);
-                }
+            if let Some(cluster) = found_idx.and_then(|i| clusters.get_mut(i)) {
+                cluster.insert(conn.from_id.clone());
+                cluster.insert(conn.to_id.clone());
+            } else {
+                let mut new_cluster = HashSet::new();
+                new_cluster.insert(conn.from_id.clone());
+                new_cluster.insert(conn.to_id.clone());
+                clusters.push(new_cluster);
             }
         }
 
@@ -1513,10 +1524,13 @@ impl MemoryDreamer {
         while merged {
             merged = false;
             for i in 0..clusters.len() {
-                for j in (i + 1)..clusters.len() {
-                    if !clusters[i].is_disjoint(&clusters[j]) {
-                        let to_merge = std::mem::take(&mut clusters[j]);
-                        clusters[i].extend(to_merge);
+                let (head, tail) = clusters.split_at_mut(i + 1);
+                let Some(left) = head.get_mut(i) else {
+                    break;
+                };
+                for right in tail {
+                    if !left.is_disjoint(right) {
+                        left.extend(std::mem::take(right));
                         merged = true;
                         break;
                     }
@@ -1537,7 +1551,6 @@ impl MemoryDreamer {
     }
 
     fn generate_insights(
-        &self,
         memories: &[&DreamMemory],
         clusters: &[Vec<String>],
         stats: &mut DreamStats,
@@ -1560,7 +1573,7 @@ impl MemoryDreamer {
             }
 
             // Try to generate insight from this cluster
-            if let Some(insight) = self.generate_insight_from_cluster(&cluster_memories)
+            if let Some(insight) = Self::generate_insight_from_cluster(&cluster_memories)
                 && insight.novelty_score >= config.min_novelty
             {
                 insights.push(insight);
@@ -1574,10 +1587,7 @@ impl MemoryDreamer {
         insights
     }
 
-    fn generate_insight_from_cluster(
-        &self,
-        memories: &[&DreamMemory],
-    ) -> Option<SynthesizedInsight> {
+    fn generate_insight_from_cluster(memories: &[&DreamMemory]) -> Option<SynthesizedInsight> {
         if memories.is_empty() {
             return None;
         }
@@ -1598,13 +1608,13 @@ impl MemoryDreamer {
             .collect();
 
         // Generate insight based on cluster characteristics
-        let (insight_text, insight_type) = self.synthesize_insight_text(memories, &common_tags);
+        let (insight_text, insight_type) = Self::synthesize_insight_text(memories, &common_tags);
 
         // Calculate novelty (simplified)
-        let novelty = self.calculate_novelty(&insight_text, memories);
+        let novelty = Self::calculate_novelty(&insight_text, memories);
 
         // Calculate confidence based on cluster cohesion
-        let confidence = self.calculate_insight_confidence(memories);
+        let confidence = Self::calculate_insight_confidence(memories);
 
         Some(SynthesizedInsight {
             id: format!("insight-{}", Uuid::new_v4()),
@@ -1619,7 +1629,6 @@ impl MemoryDreamer {
     }
 
     fn synthesize_insight_text(
-        &self,
         memories: &[&DreamMemory],
         common_tags: &[String],
     ) -> (String, InsightType) {
@@ -1635,15 +1644,14 @@ impl MemoryDreamer {
                 None => Some((t, t)),
                 Some((lo, hi)) => Some((lo.min(t), hi.max(t))),
             })
-            .map(|(lo, hi)| (hi - lo).num_days())
-            .unwrap_or(0);
+            .map_or(0, |(lo, hi)| (hi - lo).num_days());
 
         if time_span_days > 30 {
             // Temporal trend
             let insight = format!(
                 "Pattern observed over {} days in '{}': recurring theme across {} related memories",
                 time_span_days,
-                common_tags.first().map(|s| s.as_str()).unwrap_or("topic"),
+                common_tags.first().map_or("topic", String::as_str),
                 memories.len()
             );
             (insight, InsightType::TemporalTrend)
@@ -1651,8 +1659,8 @@ impl MemoryDreamer {
             // Hidden connection
             let insight = format!(
                 "Connection between '{}' and '{}' found across {} memories",
-                common_tags.first().map(|s| s.as_str()).unwrap_or("A"),
-                common_tags.get(1).map(|s| s.as_str()).unwrap_or("B"),
+                common_tags.first().map_or("A", String::as_str),
+                common_tags.get(1).map_or("B", String::as_str),
                 memories.len()
             );
             (insight, InsightType::HiddenConnection)
@@ -1660,7 +1668,7 @@ impl MemoryDreamer {
             // Recurring pattern
             let insight = format!(
                 "Recurring pattern in '{}': {} instances identified with common characteristics",
-                common_tags.first().map(|s| s.as_str()).unwrap_or("topic"),
+                common_tags.first().map_or("topic", String::as_str),
                 memories.len()
             );
             (insight, InsightType::RecurringPattern)
@@ -1669,26 +1677,26 @@ impl MemoryDreamer {
             let insight = format!(
                 "Synthesis: {} related memories about '{}' suggest broader understanding",
                 memories.len(),
-                common_tags.first().map(|s| s.as_str()).unwrap_or("topic")
+                common_tags.first().map_or("topic", String::as_str)
             );
             (insight, InsightType::Synthesis)
         }
     }
 
-    fn calculate_novelty(&self, insight: &str, source_memories: &[&DreamMemory]) -> f64 {
+    fn calculate_novelty(insight: &str, source_memories: &[&DreamMemory]) -> f64 {
         // Novelty = how different is the insight from source memories
 
         // Count unique words in insight not heavily present in sources
         let insight_words: HashSet<_> = insight
             .split_whitespace()
-            .map(|w| w.to_lowercase())
+            .map(str::to_lowercase)
             .filter(|w| w.len() > 3)
             .collect();
 
         let source_words: HashSet<_> = source_memories
             .iter()
             .flat_map(|m| m.content.split_whitespace())
-            .map(|w| w.to_lowercase())
+            .map(str::to_lowercase)
             .filter(|w| w.len() > 3)
             .collect();
 
@@ -1700,56 +1708,64 @@ impl MemoryDreamer {
         }
 
         // Base novelty from word difference
-        let word_novelty = (novel_words as f64 / total_words as f64) * 0.5;
+        let novel_f = f64::from(u32::try_from(novel_words).unwrap_or(u32::MAX));
+        let total_f = f64::from(u32::try_from(total_words).unwrap_or(u32::MAX));
+        let word_novelty = (novel_f / total_f) * 0.5;
 
         // Boost novelty if connecting multiple sources
-        let source_bonus = ((source_memories.len() as f64 - 2.0) * 0.1).clamp(0.0, 0.3);
+        let src_f = f64::from(u32::try_from(source_memories.len()).unwrap_or(u32::MAX));
+        let source_bonus = ((src_f - 2.0) * 0.1).clamp(0.0, 0.3);
 
         (word_novelty + source_bonus + 0.2).min(1.0)
     }
 
-    fn calculate_insight_confidence(&self, memories: &[&DreamMemory]) -> f64 {
+    fn calculate_insight_confidence(memories: &[&DreamMemory]) -> f64 {
         // Confidence based on:
         // 1. Number of supporting memories
         // 2. Access patterns of source memories
         // 3. Tag overlap
 
-        let count_factor = (memories.len() as f64 / 5.0).min(1.0) * 0.4;
+        let count_f = f64::from(u32::try_from(memories.len()).unwrap_or(u32::MAX));
+        let count_factor = (count_f / 5.0).min(1.0) * 0.4;
 
-        let avg_access =
-            memories.iter().map(|m| m.access_count as f64).sum::<f64>() / memories.len() as f64;
+        let avg_access = memories
+            .iter()
+            .map(|m| f64::from(m.access_count))
+            .sum::<f64>()
+            / count_f;
         let access_factor = (avg_access / 10.0).min(1.0) * 0.3;
 
-        let tag_overlap = self.average_tag_overlap(memories);
+        let tag_overlap = Self::average_tag_overlap(memories);
         let tag_factor = tag_overlap * 0.3;
 
         (count_factor + access_factor + tag_factor).min(0.95)
     }
 
-    fn average_tag_overlap(&self, memories: &[&DreamMemory]) -> f64 {
+    fn average_tag_overlap(memories: &[&DreamMemory]) -> f64 {
         if memories.len() < 2 {
             return 0.0;
         }
 
         let mut total_overlap = 0.0;
-        let mut comparisons = 0;
+        let mut comparisons = 0u32;
 
-        for i in 0..memories.len() {
-            for j in (i + 1)..memories.len() {
-                total_overlap += self.tag_similarity(&memories[i].tags, &memories[j].tags);
-                comparisons += 1;
+        for (i, mem_a) in memories.iter().enumerate() {
+            if let Some(rest) = memories.get(i + 1..) {
+                for mem_b in rest {
+                    total_overlap += Self::tag_similarity(&mem_a.tags, &mem_b.tags);
+                    comparisons += 1;
+                }
             }
         }
 
         if comparisons == 0 {
             0.0
         } else {
-            total_overlap / comparisons as f64
+            total_overlap / f64::from(comparisons)
         }
     }
 
     fn identify_memories_to_strengthen(
-        &self,
         _memories: &[&DreamMemory],
         connections: &[DiscoveredConnection],
     ) -> usize {
@@ -1765,16 +1781,20 @@ impl MemoryDreamer {
         let avg_connections = if connection_counts.is_empty() {
             0.0
         } else {
-            connection_counts.values().sum::<usize>() as f64 / connection_counts.len() as f64
+            let sum_f = f64::from(
+                u32::try_from(connection_counts.values().sum::<usize>()).unwrap_or(u32::MAX),
+            );
+            let len_f = f64::from(u32::try_from(connection_counts.len()).unwrap_or(u32::MAX));
+            sum_f / len_f
         };
 
         connection_counts
             .values()
-            .filter(|&&count| count as f64 > avg_connections)
+            .filter(|&&count| f64::from(u32::try_from(count).unwrap_or(u32::MAX)) > avg_connections)
             .count()
     }
 
-    fn identify_compression_candidates(&self, memories: &[&DreamMemory]) -> usize {
+    fn identify_compression_candidates(memories: &[&DreamMemory]) -> usize {
         // Old memories with low access that are similar to others
         let now = Utc::now();
         let old_threshold = now - Duration::days(60);
@@ -1808,11 +1828,12 @@ impl MemoryDreamer {
                 let now = Utc::now();
                 stored.sort_unstable_by(|a, b| {
                     let score = |c: &DiscoveredConnection| -> f64 {
-                        let age_days = now
+                        let secs = now
                             .signed_duration_since(c.discovered_at)
                             .num_seconds()
-                            .max(0) as f64
-                            / 86_400.0;
+                            .clamp(0, i64::from(i32::MAX));
+                        let age_days =
+                            f64::from(i32::try_from(secs).unwrap_or(i32::MAX)) / 86_400.0;
                         let recency = (0.5_f64).powf(age_days / 7.0);
                         c.similarity * 0.6 + recency * 0.4
                     };
@@ -1947,12 +1968,12 @@ mod tests {
 
     #[test]
     fn test_tag_similarity() {
-        let dreamer = MemoryDreamer::new();
+        let _dreamer = MemoryDreamer::new();
 
         let tags_a = vec!["rust".to_string(), "programming".to_string()];
         let tags_b = vec!["rust".to_string(), "memory".to_string()];
 
-        let sim = dreamer.tag_similarity(&tags_a, &tags_b);
+        let sim = MemoryDreamer::tag_similarity(&tags_a, &tags_b);
         assert!(sim > 0.0 && sim < 1.0);
     }
 

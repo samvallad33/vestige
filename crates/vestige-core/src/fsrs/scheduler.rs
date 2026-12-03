@@ -148,10 +148,15 @@ pub struct FSRSParameters {
 
 impl Default for FSRSParameters {
     fn default() -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MAX_STABILITY (36500.0) fits cleanly in i32"
+        )]
+        let max_interval = MAX_STABILITY as i32;
         Self {
             weights: FSRS6_WEIGHTS,
             desired_retention: DEFAULT_RETENTION,
-            max_interval: MAX_STABILITY as i32,
+            max_interval,
             enable_fuzz: true,
         }
     }
@@ -258,7 +263,7 @@ impl FSRSScheduler {
 
         // Apply fuzzing
         if self.params.enable_fuzz && interval > 2 {
-            let seed = state.last_review.timestamp() as u64;
+            let seed = state.last_review.timestamp().cast_unsigned();
             interval = fuzz_interval(interval, seed);
         }
 
@@ -288,7 +293,7 @@ impl FSRSScheduler {
             stability: s,
             state: new_state,
             reps: 1,
-            lapses: if grade == Rating::Again { 1 } else { 0 },
+            lapses: i32::from(grade == Rating::Again),
             last_review: state.last_review,
             scheduled_days: state.scheduled_days,
         }
@@ -363,7 +368,10 @@ impl FSRSScheduler {
     pub fn days_since_review(&self, last_review: &DateTime<Utc>) -> f64 {
         let now = Utc::now();
         let diff = now.signed_duration_since(*last_review);
-        (diff.num_seconds() as f64 / 86400.0).max(0.0)
+        let secs = f64::from(
+            i32::try_from(diff.num_seconds().clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
+        );
+        (secs / 86400.0).max(0.0)
     }
 
     /// Get the personalized forgetting curve decay parameter

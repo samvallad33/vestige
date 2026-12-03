@@ -30,26 +30,33 @@ impl AhoCorasick {
     /// Builds a trie + BFS failure-link automaton in `O(sum(|pattern|))` time.
     pub fn build(patterns: &[&[u8]]) -> Self {
         let mut nodes = vec![Node::default()];
-        let mut pattern_lens = Vec::with_capacity(patterns.len());
 
         for (idx, pat) in patterns.iter().enumerate() {
-            pattern_lens.push(pat.len());
             if pat.is_empty() {
                 continue;
             }
             let mut cur = 0usize;
             for &b in *pat {
-                cur = match nodes[cur].edges.iter().position(|&(eb, _)| eb == b) {
-                    Some(pos) => nodes[cur].edges[pos].1,
-                    None => {
-                        let next_id = nodes.len();
-                        nodes.push(Node::default());
-                        nodes[cur].edges.push((b, next_id));
-                        next_id
+                let found_next = nodes.get(cur).and_then(|n| {
+                    n.edges
+                        .iter()
+                        .find(|&&(eb, _)| eb == b)
+                        .map(|&(_, next)| next)
+                });
+                cur = if let Some(next_id) = found_next {
+                    next_id
+                } else {
+                    let next_id = nodes.len();
+                    nodes.push(Node::default());
+                    if let Some(cur_node) = nodes.get_mut(cur) {
+                        cur_node.edges.push((b, next_id));
                     }
+                    next_id
                 };
             }
-            nodes[cur].outputs.push(idx);
+            if let Some(cur_node) = nodes.get_mut(cur) {
+                cur_node.outputs.push(idx);
+            }
         }
 
         for node in &mut nodes {
@@ -58,32 +65,38 @@ impl AhoCorasick {
 
         // Compute failure links via BFS from root.
         let mut queue = VecDeque::new();
-        let root_edges = nodes[0].edges.clone();
+        let root_edges = nodes.first().map_or_default(|n| n.edges.clone());
         for (_, child) in root_edges {
-            nodes[child].fail = 0;
+            if let Some(child_node) = nodes.get_mut(child) {
+                child_node.fail = 0;
+            }
             queue.push_back(child);
         }
 
         while let Some(u) = queue.pop_front() {
-            let edges = nodes[u].edges.clone();
+            let edges = nodes.get(u).map_or_default(|n| n.edges.clone());
             for (b, v) in edges {
-                let mut f = nodes[u].fail;
-                loop {
-                    if let Some(next_f) = Self::step_node(&nodes[f], b) {
-                        nodes[v].fail = next_f;
-                        break;
+                let mut f = nodes.get(u).map_or(0, |n| n.fail);
+                let next_fail = loop {
+                    if let Some(node_f) = nodes.get(f)
+                        && let Some(next_f) = Self::step_node(node_f, b)
+                    {
+                        break next_f;
                     }
                     if f == 0 {
-                        nodes[v].fail = 0;
-                        break;
+                        break 0;
                     }
-                    f = nodes[f].fail;
+                    f = nodes.get(f).map_or(0, |n| n.fail);
+                };
+                if let Some(v_node) = nodes.get_mut(v) {
+                    v_node.fail = next_fail;
                 }
-                let fail_state = nodes[v].fail;
-                let fail_outputs = nodes[fail_state].outputs.clone();
-                for out_idx in fail_outputs {
-                    if !nodes[v].outputs.contains(&out_idx) {
-                        nodes[v].outputs.push(out_idx);
+                let fail_outputs = nodes.get(next_fail).map_or_default(|n| n.outputs.clone());
+                if let Some(v_node) = nodes.get_mut(v) {
+                    for out_idx in fail_outputs {
+                        if !v_node.outputs.contains(&out_idx) {
+                            v_node.outputs.push(out_idx);
+                        }
                     }
                 }
                 queue.push_back(v);
@@ -101,7 +114,7 @@ impl AhoCorasick {
         node.edges
             .binary_search_by_key(&byte, |&(eb, _)| eb)
             .ok()
-            .map(|pos| node.edges[pos].1)
+            .and_then(|pos| node.edges.get(pos).map(|&(_, target)| target))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,24 +132,37 @@ impl AhoCorasick {
         }
         let mut state = 0usize;
         for (i, &b) in haystack.iter().enumerate() {
-            while state != 0 && Self::step_node(&self.nodes[state], b).is_none() {
-                state = self.nodes[state].fail;
+            while state != 0 {
+                let Some(cur_node) = self.nodes.get(state) else {
+                    state = 0;
+                    break;
+                };
+                if Self::step_node(cur_node, b).is_some() {
+                    break;
+                }
+                state = cur_node.fail;
             }
-            if let Some(next) = Self::step_node(&self.nodes[state], b) {
+            if let Some(cur_node) = self.nodes.get(state)
+                && let Some(next) = Self::step_node(cur_node, b)
+            {
                 state = next;
             }
-            for &pat_idx in &self.nodes[state].outputs {
-                let len = pattern_lens[pat_idx];
-                if len == 0 || i + 1 < len {
-                    continue;
-                }
-                let start = i + 1 - len;
-                if !on_match(AcMatch {
-                    pattern_idx: pat_idx,
-                    start,
-                    end: i + 1,
-                }) {
-                    return;
+            if let Some(state_node) = self.nodes.get(state) {
+                for &pat_idx in &state_node.outputs {
+                    let Some(&len) = pattern_lens.get(pat_idx) else {
+                        continue;
+                    };
+                    if len == 0 || i + 1 < len {
+                        continue;
+                    }
+                    let start = i + 1 - len;
+                    if !on_match(AcMatch {
+                        pattern_idx: pat_idx,
+                        start,
+                        end: i + 1,
+                    }) {
+                        return;
+                    }
                 }
             }
         }
@@ -151,7 +177,7 @@ pub fn normalize_for_scan(input: &str, lowercase: bool) -> String {
         match ch {
             // Zero-width and invisible smuggling formatters
             '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{200E}' | '\u{200F}' | '\u{2060}'
-            | '\u{FEFF}' | '\u{00AD}' | '\u{034F}' | '\u{180E}' => continue,
+            | '\u{FEFF}' | '\u{00AD}' | '\u{034F}' | '\u{180E}' => {}
             // Exotic spaces collapsed to ASCII space
             '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
                 out.push(' ');
@@ -177,13 +203,13 @@ pub fn normalize_for_scan(input: &str, lowercase: bool) -> String {
 
 /// Checks whether a byte range `[start, end)` falls on ASCII/Unicode word boundaries.
 pub fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
-    let before_ok = text[..start]
-        .chars()
-        .next_back()
+    let before_ok = text
+        .get(..start)
+        .and_then(|s| s.chars().next_back())
         .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-    let after_ok = text[end..]
-        .chars()
-        .next()
+    let after_ok = text
+        .get(end..)
+        .and_then(|s| s.chars().next())
         .is_none_or(|c| !c.is_alphanumeric() && c != '_');
     before_ok && after_ok
 }
@@ -192,7 +218,16 @@ fn is_prose_fence_lang(lang: &str) -> bool {
     let trimmed = lang.trim().to_ascii_lowercase();
     matches!(
         trimmed.as_str(),
-        "" | "text" | "txt" | "md" | "markdown" | "email" | "draft" | "pr" | "issue" | "prose" | "copy"
+        "" | "text"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "email"
+            | "draft"
+            | "pr"
+            | "issue"
+            | "prose"
+            | "copy"
     )
 }
 
@@ -266,14 +301,16 @@ pub fn extract_fenced_draft_blocks(input: &str) -> String {
 
 fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
     let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    let marker_byte = match first {
+        '`' => b'`',
+        '~' => b'~',
+        _ => return None,
+    };
+    let count = trimmed.bytes().take_while(|&b| b == marker_byte).count();
     if count < 3 {
         return None;
     }
-    let rest = trimmed[count..].trim();
+    let rest = trimmed.get(count..)?.trim();
     // Same-line inline backticks like ```code``` are not block fences
     if first == '`' && rest.contains("```") {
         return None;
@@ -295,7 +332,9 @@ fn strip_inline_code_and_links_line(line: &str, out: &mut String) {
     let mut in_code = false;
 
     while i < bytes.len() {
-        let ch = line[i..].chars().next().unwrap_or(' ');
+        let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         let clen = ch.len_utf8();
 
         if ch == '`' {
@@ -311,24 +350,26 @@ fn strip_inline_code_and_links_line(line: &str, out: &mut String) {
         }
 
         // Mask Markdown link URLs `[label](dest)` (including `file:///...` / `https://...`)
-        if ch == ']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-            let after_open = &line[i + 2..];
-            if let Some(close_rel) = find_link_close(after_open) {
-                let inner = &after_open[..close_rel];
-                if looks_like_link_destination(inner) {
-                    out.push(']');
-                    out.push(' ');
-                    out.push_str(&" ".repeat(inner.chars().count()));
-                    out.push(' ');
-                    i = i + 2 + close_rel + 1;
-                    continue;
-                }
-            }
+        if ch == ']'
+            && bytes.get(i + 1) == Some(&b'(')
+            && let Some(after_open) = line.get(i + 2..)
+            && let Some(close_rel) = find_link_close(after_open)
+            && let Some(inner) = after_open.get(..close_rel)
+            && looks_like_link_destination(inner)
+        {
+            out.push(']');
+            out.push(' ');
+            out.push_str(&" ".repeat(inner.chars().count()));
+            out.push(' ');
+            i = i + 2 + close_rel + 1;
+            continue;
         }
 
         // Mask bare URLs `http://...`, `https://...`, `file:///...`
-        let rest = &line[i..];
-        if rest.starts_with("http://") || rest.starts_with("https://") || rest.starts_with("file:///")
+        let rest = line.get(i..).unwrap_or("");
+        if rest.starts_with("http://")
+            || rest.starts_with("https://")
+            || rest.starts_with("file:///")
         {
             let url_len = rest
                 .find(|c: char| c.is_whitespace() || matches!(c, '>' | '"' | '\''))
@@ -379,14 +420,15 @@ fn looks_like_link_destination(inner: &str) -> bool {
 pub fn find_parenthetical_prose(prose: &str) -> Option<String> {
     let mut i = 0usize;
     let bytes = prose.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            let prev_char = prose[..i].chars().next_back();
+    while let Some(&b) = bytes.get(i) {
+        if b == b'(' {
+            let prev_char = prose.get(..i).and_then(|s| s.chars().next_back());
             let attached_to_ident = prev_char.is_some_and(|c| c.is_alphanumeric() || c == '_');
             if !attached_to_ident
-                && let Some(close_rel) = find_balanced_paren_same_para(&prose[i + 1..])
+                && let Some(after) = prose.get(i + 1..)
+                && let Some(close_rel) = find_balanced_paren_same_para(after)
             {
-                let inner = &prose[i + 1..i + 1 + close_rel];
+                let inner = after.get(..close_rel).unwrap_or("");
                 let trimmed = inner.trim();
                 let is_short_index = !trimmed.is_empty()
                     && trimmed.len() <= 2
@@ -399,7 +441,7 @@ pub fn find_parenthetical_prose(prose: &str) -> Option<String> {
                 continue;
             }
         }
-        let ch = prose[i..].chars().next().unwrap_or(' ');
+        let ch = prose.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
         i += ch.len_utf8();
     }
     None
@@ -454,7 +496,9 @@ pub fn check_numeric_bound(
             continue;
         }
         let mut off = 0usize;
-        while let Some(pos) = norm[off..].find(&low) {
+        while let Some(sub) = norm.get(off..)
+            && let Some(pos) = sub.find(&low)
+        {
             let abs = off + pos;
             subject_spans.push((abs, abs + low.len()));
             off = abs + low.len();
@@ -463,9 +507,10 @@ pub fn check_numeric_bound(
 
     let bytes = norm.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$'
-            && let Some((raw_val, span_end, period_suffix)) = parse_currency_literal(&norm[i..])
+    while let Some(&b) = bytes.get(i) {
+        if b == b'$'
+            && let Some(tail_norm) = norm.get(i..)
+            && let Some((raw_val, span_end, period_suffix)) = parse_currency_literal(tail_norm)
         {
             let near_subject = subject_terms.is_empty()
                 || subject_spans.iter().any(|&(s, e)| {
@@ -478,7 +523,7 @@ pub fn check_numeric_bound(
                 });
             if near_subject {
                 let effective_val = normalize_period_value(raw_val, period_suffix, unit);
-                let snippet = norm[i..i + span_end].trim().to_string();
+                let snippet = norm.get(i..i + span_end).unwrap_or("").trim().to_string();
                 if is_floor && effective_val < bound {
                     return Some(snippet);
                 }
@@ -525,12 +570,12 @@ fn parse_currency_literal(s: &str) -> Option<(f64, usize, PeriodUnit)> {
     }
     let base: f64 = digits.parse().ok()?;
     let mut end = 1 + num_len;
-    let after_num = &s[end..];
+    let after_num = s.get(end..).unwrap_or("");
     let mut mult = 1.0f64;
     if let Some(first) = after_num.chars().next() {
-        let next_ok = after_num[first.len_utf8()..]
-            .chars()
-            .next()
+        let next_ok = after_num
+            .get(first.len_utf8()..)
+            .and_then(|tail| tail.chars().next())
             .is_none_or(|c| !c.is_ascii_alphabetic());
         if next_ok {
             match first {
@@ -546,23 +591,21 @@ fn parse_currency_literal(s: &str) -> Option<(f64, usize, PeriodUnit)> {
             }
         }
     }
-    let tail = s[end..].trim_start();
-    let (period, extra_advance) = if tail.starts_with("/mo")
-        || tail.starts_with("per month")
-        || tail.starts_with("/month")
-    {
-        let adv = s.len() - tail.len() - end + 3;
-        (PeriodUnit::Monthly, adv)
-    } else if tail.starts_with("/yr")
-        || tail.starts_with("/year")
-        || tail.starts_with("per year")
-        || tail.starts_with("/annual")
-    {
-        let adv = s.len() - tail.len() - end + 3;
-        (PeriodUnit::Annual, adv)
-    } else {
-        (PeriodUnit::Unspec, 0)
-    };
+    let tail = s.get(end..).unwrap_or("").trim_start();
+    let (period, extra_advance) =
+        if tail.starts_with("/mo") || tail.starts_with("per month") || tail.starts_with("/month") {
+            let adv = s.len() - tail.len() - end + 3;
+            (PeriodUnit::Monthly, adv)
+        } else if tail.starts_with("/yr")
+            || tail.starts_with("/year")
+            || tail.starts_with("per year")
+            || tail.starts_with("/annual")
+        {
+            let adv = s.len() - tail.len() - end + 3;
+            (PeriodUnit::Annual, adv)
+        } else {
+            (PeriodUnit::Unspec, 0)
+        };
     Some((base * mult, (end + extra_advance).min(s.len()), period))
 }
 

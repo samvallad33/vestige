@@ -171,8 +171,7 @@ impl Priority {
         match self {
             Self::Low => Self::Normal,
             Self::Normal => Self::High,
-            Self::High => Self::Critical,
-            Self::Critical => Self::Critical,
+            Self::High | Self::Critical => Self::Critical,
         }
     }
 }
@@ -412,7 +411,7 @@ impl IntentionTrigger {
     ) -> bool {
         match self {
             Self::TimeBased { at } => now >= *at,
-            Self::DurationBased { trigger_at, .. } => trigger_at.map(|t| now >= t).unwrap_or(false),
+            Self::DurationBased { trigger_at, .. } => trigger_at.is_some_and(|t| now >= t),
             Self::EventBased { pattern, .. } => events.iter().any(|e| pattern.matches(e)),
             Self::ContextBased { context_match } => context_match.matches(context),
             Self::ActivityBased {
@@ -423,7 +422,7 @@ impl IntentionTrigger {
                 next_occurrence,
                 ..
             } => {
-                next_occurrence.map(|t| now >= t).unwrap_or(false)
+                next_occurrence.is_some_and(|t| now >= t)
                     && base.is_triggered_at(context, events, now)
             }
             Self::Compound { all_of, any_of } => {
@@ -584,20 +583,20 @@ impl IntentionTrigger {
                 let hours = after.num_hours();
                 let minutes = after.num_minutes() % 60;
                 if hours > 0 {
-                    format!("In {} hours {} minutes", hours, minutes)
+                    format!("In {hours} hours {minutes} minutes")
                 } else {
-                    format!("In {} minutes", minutes)
+                    format!("In {minutes} minutes")
                 }
             }
-            Self::EventBased { condition, .. } => format!("When: {}", condition),
+            Self::EventBased { condition, .. } => format!("When: {condition}"),
             Self::ContextBased { context_match } => match context_match {
-                ContextPattern::InCodebase(name) => format!("In {} codebase", name),
-                ContextPattern::FilePattern(pattern) => format!("Working on {}", pattern),
-                ContextPattern::TopicActive(topic) => format!("Discussing {}", topic),
-                ContextPattern::UserMode(mode) => format!("In {} mode", mode),
+                ContextPattern::InCodebase(name) => format!("In {name} codebase"),
+                ContextPattern::FilePattern(pattern) => format!("Working on {pattern}"),
+                ContextPattern::TopicActive(topic) => format!("Discussing {topic}"),
+                ContextPattern::UserMode(mode) => format!("In {mode} mode"),
                 ContextPattern::Composite { .. } => "Complex context".to_string(),
             },
-            Self::ActivityBased { activity, .. } => format!("After completing: {}", activity),
+            Self::ActivityBased { activity, .. } => format!("After completing: {activity}"),
             Self::Recurring {
                 base, recurrence, ..
             } => {
@@ -607,7 +606,7 @@ impl IntentionTrigger {
                 let parts: Vec<String> = all_of
                     .iter()
                     .chain(any_of.iter())
-                    .map(|t| t.description())
+                    .map(IntentionTrigger::description)
                     .collect();
                 parts.join(" and ")
             }
@@ -721,20 +720,15 @@ impl RecurrencePattern {
     /// Get a human-readable description
     pub fn description(&self) -> String {
         match self {
-            Self::EveryMinutes(mins) => format!("every {} minutes", mins),
-            Self::EveryHours(hours) => format!("every {} hours", hours),
-            Self::Daily { hour, minute } => format!("daily at {:02}:{:02}", hour, minute),
+            Self::EveryMinutes(mins) => format!("every {mins} minutes"),
+            Self::EveryHours(hours) => format!("every {hours} hours"),
+            Self::Daily { hour, minute } => format!("daily at {hour:02}:{minute:02}"),
             Self::Weekly { days, hour, minute } => {
-                let day_names: Vec<_> = days.iter().map(|d| format!("{:?}", d)).collect();
-                format!(
-                    "every {} at {:02}:{:02}",
-                    day_names.join(", "),
-                    hour,
-                    minute
-                )
+                let day_names: Vec<_> = days.iter().map(|d| format!("{d:?}")).collect();
+                format!("every {} at {hour:02}:{minute:02}", day_names.join(", "))
             }
             Self::Monthly { day, hour, minute } => {
-                format!("monthly on day {} at {:02}:{:02}", day, hour, minute)
+                format!("monthly on day {day} at {hour:02}:{minute:02}")
             }
             Self::Custom { interval } => format!("every {} minutes", interval.num_minutes()),
         }
@@ -835,17 +829,15 @@ impl Intention {
 
     /// Check if the intention is overdue at an explicitly supplied time.
     pub fn is_overdue_at(&self, now: DateTime<Utc>) -> bool {
-        self.deadline.map(|d| now > d).unwrap_or(false)
+        self.deadline.is_some_and(|d| now > d)
     }
 
     /// Check if deadline is approaching
     pub fn is_deadline_approaching(&self, threshold: Duration) -> bool {
-        self.deadline
-            .map(|d| {
-                let now = Utc::now();
-                now < d && (d - now) < threshold
-            })
-            .unwrap_or(false)
+        self.deadline.is_some_and(|d| {
+            let now = Utc::now();
+            now < d && (d - now) < threshold
+        })
     }
 
     /// Check if should remind again
@@ -1248,7 +1240,7 @@ impl IntentionParser {
         // Check for time-based patterns
         for (keyword, duration) in &self.time_keywords {
             if text_lower.contains(keyword) {
-                let content = self.extract_content(text_lower, original, keyword);
+                let content = Self::extract_content(text_lower, original, keyword);
                 return Ok((IntentionTrigger::after_duration(*duration), content));
             }
         }
@@ -1262,29 +1254,28 @@ impl IntentionParser {
         // byte-window match is guaranteed to fall on char boundaries in `original`.
         let bytes = original.as_bytes();
         let at_idx = bytes.windows(4).position(|w| {
-            (w[0] == b' ')
-                && (w[1] == b'a' || w[1] == b'A')
-                && (w[2] == b't' || w[2] == b'T')
-                && (w[3] == b' ')
+            w.first() == Some(&b' ')
+                && matches!(w.get(1), Some(b'a' | b'A'))
+                && matches!(w.get(2), Some(b't' | b'T'))
+                && w.get(3) == Some(&b' ')
         });
-        if let Some(idx) = at_idx {
-            let parts: Vec<&str> = vec![&original[..idx], &original[idx + 4..]];
-            if parts.len() == 2 {
-                let part0_lower = parts[0].to_lowercase();
-                let content: String = if part0_lower.starts_with("remind me to ") {
-                    parts[0].chars().skip(13).collect()
-                } else if part0_lower.starts_with("remind me ") {
-                    parts[0].chars().skip(10).collect()
-                } else {
-                    parts[0].to_string()
-                };
+        if let Some(idx) = at_idx
+            && let Some(part0) = original.get(..idx)
+        {
+            let part0_lower = part0.to_lowercase();
+            let content: String = if part0_lower.starts_with("remind me to ") {
+                part0.chars().skip(13).collect()
+            } else if part0_lower.starts_with("remind me ") {
+                part0.chars().skip(10).collect()
+            } else {
+                part0.to_string()
+            };
 
-                // Try to parse time (simplified - just use duration for now)
-                return Ok((
-                    IntentionTrigger::after_duration(Duration::hours(1)),
-                    content,
-                ));
-            }
+            // Try to parse time (simplified - just use duration for now)
+            return Ok((
+                IntentionTrigger::after_duration(Duration::hours(1)),
+                content,
+            ));
         }
 
         // Check for implicit intentions ("I should tell Sarah about this")
@@ -1305,10 +1296,10 @@ impl IntentionParser {
             };
 
             // Extract entity if mentioned
-            if let Some(entity) = self.extract_entity(text_lower) {
+            if let Some(entity) = Self::extract_entity(text_lower) {
                 return Ok((
                     IntentionTrigger::EventBased {
-                        condition: format!("Meeting or conversation with {}", entity),
+                        condition: format!("Meeting or conversation with {entity}"),
                         pattern: TriggerPattern::exact(&entity),
                     },
                     content,
@@ -1363,10 +1354,7 @@ impl IntentionParser {
             let start = search_from + relative;
             let number_start = start + "every ".len();
             let tail = &lower[number_start..];
-            let digit_count = tail
-                .bytes()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
+            let digit_count = tail.bytes().take_while(u8::is_ascii_digit).count();
             if digit_count == 0 {
                 search_from = number_start;
                 continue;
@@ -1431,7 +1419,7 @@ impl IntentionParser {
     }
 
     /// Extract content from text, removing trigger keywords
-    fn extract_content(&self, _text_lower: &str, original: &str, keyword: &str) -> String {
+    fn extract_content(_text_lower: &str, original: &str, keyword: &str) -> String {
         original
             .replace(keyword, "")
             .replace(&keyword.to_uppercase(), "")
@@ -1444,7 +1432,7 @@ impl IntentionParser {
     }
 
     /// Extract entity names from text
-    fn extract_entity(&self, text_lower: &str) -> Option<String> {
+    fn extract_entity(text_lower: &str) -> Option<String> {
         // Simple pattern: look for "tell X about" or "ask X about" or "with X"
         let patterns = ["tell ", "ask ", "with ", "to "];
 
@@ -1698,6 +1686,10 @@ impl ProspectiveMemory {
     }
 
     /// Update context and check for triggers
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature takes owned Context while monitor update consumes a clone before trigger evaluation"
+    )]
     pub fn update_context(&self, context: Context) -> Result<Vec<Intention>> {
         // Update monitors
         {
@@ -1742,8 +1734,7 @@ impl ProspectiveMemory {
             let retention_cutoff = Utc::now() - retention_window;
             while history
                 .front()
-                .map(|i| i.fulfilled_at.unwrap_or(i.created_at) < retention_cutoff)
-                .unwrap_or(false)
+                .is_some_and(|i| i.fulfilled_at.unwrap_or(i.created_at) < retention_cutoff)
             {
                 history.pop_front();
             }

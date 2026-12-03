@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 #[test]
 fn primacy_moves_opener_that_covers_rank1_cues() {
     let ix = ix_of(&haystack());
@@ -36,7 +35,13 @@ fn primacy_never_crosses_sessions() {
 fn primacy_respects_top5_window() {
     let ix = ix_of(&haystack());
     let qc = query_cues(&ix, "Which Sony camera do I have?");
-    let (a0, a1, a2, b0, b1) = (idx(&ix, "a0"), idx(&ix, "a1"), idx(&ix, "a2"), idx(&ix, "b0"), idx(&ix, "b1"));
+    let (a0, a1, a2, b0, b1) = (
+        idx(&ix, "a0"),
+        idx(&ix, "a1"),
+        idx(&ix, "a2"),
+        idx(&ix, "b0"),
+        idx(&ix, "b1"),
+    );
     // a0 sits at slot 6, outside the window (a1 repeated only to pad the list).
     let mut list = vec![a2, a1, b0, b1, a1, a0];
     let before = list.clone();
@@ -46,12 +51,27 @@ fn primacy_respects_top5_window() {
 
 #[test]
 fn speaker_name_tokens_are_not_cues() {
-    let ix = ix_of(&[s("d", vec![
-        t("d0", "Caroline", "Hey, I went hiking at the lake yesterday."),
-        t("d1", "Melanie", "Caroline that sounds fun, Caroline loves the lake."),
-    ])]);
+    let ix = ix_of(&[s(
+        "d",
+        vec![
+            t(
+                "d0",
+                "Caroline",
+                "Hey, I went hiking at the lake yesterday.",
+            ),
+            t(
+                "d1",
+                "Melanie",
+                "Caroline that sounds fun, Caroline loves the lake.",
+            ),
+        ],
+    )]);
     let qc = query_cues(&ix, "What did Caroline do at the lake?");
-    let caroline = ix.cue_vocab.get(&cue_tokens("Caroline")[0]).copied().unwrap();
+    let caroline = ix
+        .cue_vocab
+        .get(&cue_tokens("Caroline")[0])
+        .copied()
+        .unwrap();
     assert!(!qc.contains(&caroline));
     // Without the name token, the opener d0 covers d1's cue set and moves up.
     let mut list = vec![idx(&ix, "d1"), idx(&ix, "d0")];
@@ -87,7 +107,13 @@ fn given_new_picks_earliest_covering_turn() {
 fn given_new_does_not_reach_past_top10() {
     let ix = ix_of(&chat());
     let qc = query_cues(&ix, "When is my Lisbon flight?");
-    let (c0, c1, c2, c3, e0) = (idx(&ix, "c0"), idx(&ix, "c1"), idx(&ix, "c2"), idx(&ix, "c3"), idx(&ix, "e0"));
+    let (c0, c1, c2, c3, e0) = (
+        idx(&ix, "c0"),
+        idx(&ix, "c1"),
+        idx(&ix, "c2"),
+        idx(&ix, "c3"),
+        idx(&ix, "e0"),
+    );
     // c1 at slot 11 (padding repeats only fill the list).
     let mut list = vec![c3, c2, c0, e0, c2, c0, e0, c2, c0, e0, c1];
     let before = list.clone();
@@ -121,10 +147,13 @@ fn given_new_is_deterministic_under_shuffled_sessions() {
 
 #[test]
 fn given_new_role_gate_matches_variant() {
-    let ix = ix_of(&[s("n", vec![
-        t("n0", "Caroline", "I adopted a dog named Biscuit."),
-        t("n1", "Melanie", "Biscuit the dog is adorable."),
-    ])]);
+    let ix = ix_of(&[s(
+        "n",
+        vec![
+            t("n0", "Caroline", "I adopted a dog named Biscuit."),
+            t("n1", "Melanie", "Biscuit the dog is adorable."),
+        ],
+    )]);
     let qc = query_cues(&ix, "Biscuit dog?");
     let mut list = vec![idx(&ix, "n1"), idx(&ix, "n0")];
     let moved = given_new(&ix, &qc, &mut list);
@@ -153,12 +182,16 @@ fn session_opener_lift_holds_when_opener_lacks_a_rank1_cue() {
 
 #[test]
 fn session_opener_lift_role_gate() {
-    let ix = ix_of(&[s("n", vec![
-        t("n0", "Caroline", "I adopted a dog named Biscuit."),
-        t("n1", "Melanie", "Biscuit the dog is adorable."),
-    ]), s("p", vec![
-        t("p0", "user", "Biscuit the dog lives here."),
-    ])]);
+    let ix = ix_of(&[
+        s(
+            "n",
+            vec![
+                t("n0", "Caroline", "I adopted a dog named Biscuit."),
+                t("n1", "Melanie", "Biscuit the dog is adorable."),
+            ],
+        ),
+        s("p", vec![t("p0", "user", "Biscuit the dog lives here.")]),
+    ]);
     let qc = query_cues(&ix, "Biscuit dog?");
     let mut list = vec![idx(&ix, "n1"), idx(&ix, "p0")];
     assert!(!session_opener_lift(&ix, &qc, &mut list));
@@ -178,7 +211,13 @@ fn session_opener_lift_skips_when_rank1_is_an_opener() {
 fn session_opener_lift_respects_top5_window() {
     let ix = ix_of(&haystack());
     let qc = query_cues(&ix, "Which Sony camera do I have?");
-    let (a0, a1, a2, b0, b1) = (idx(&ix, "a0"), idx(&ix, "a1"), idx(&ix, "a2"), idx(&ix, "b0"), idx(&ix, "b1"));
+    let (a0, a1, a2, b0, b1) = (
+        idx(&ix, "a0"),
+        idx(&ix, "a1"),
+        idx(&ix, "a2"),
+        idx(&ix, "b0"),
+        idx(&ix, "b1"),
+    );
     // a0 sits at slot 6, outside the window (a1 repeated only to pad the list).
     let mut list = vec![b1, a1, a2, b0, a1, a0];
     let before = list.clone();
@@ -258,7 +297,12 @@ fn hearsay_skips_non_user_candidates() {
 fn hearsay_respects_top5_window() {
     let ix = ix_of(&hearsay_haystack());
     let qc = query_cues(&ix, "When is the Lisbon trip in March?");
-    let (a1, a2, b1, b0) = (idx(&ix, "a1"), idx(&ix, "a2"), idx(&ix, "b1"), idx(&ix, "b0"));
+    let (a1, a2, b1, b0) = (
+        idx(&ix, "a1"),
+        idx(&ix, "a2"),
+        idx(&ix, "b1"),
+        idx(&ix, "b0"),
+    );
     // b0 sits at slot 6, outside the window (a2/b1 repeated only to pad the list).
     let mut list = vec![a1, a2, b1, a2, b1, b0];
     let before = list.clone();
@@ -295,10 +339,13 @@ fn hearsay_is_deterministic_under_shuffled_sessions() {
 
 #[test]
 fn gatekeeper_demotes_a_superseded_rank_one() {
-    let sessions = vec![s("s", vec![
-        t("old", "user", "The camera is a Sony A7."),
-        t("fresh", "user", "The camera is a Sony A7C."),
-    ])];
+    let sessions = vec![s(
+        "s",
+        vec![
+            t("old", "user", "The camera is a Sony A7."),
+            t("fresh", "user", "The camera is a Sony A7C."),
+        ],
+    )];
     let mut ix = ix_of(&sessions);
     let old = idx(&ix, "old");
     let fresh = idx(&ix, "fresh");
@@ -313,10 +360,13 @@ fn gatekeeper_demotes_a_superseded_rank_one() {
 
 #[test]
 fn gatekeeper_when_query_prefers_a_clock_form() {
-    let sessions = vec![s("s", vec![
-        t("plain", "user", "We met downtown after the show."),
-        t("clock", "user", "We met at 18:40 after the show."),
-    ])];
+    let sessions = vec![s(
+        "s",
+        vec![
+            t("plain", "user", "We met downtown after the show."),
+            t("clock", "user", "We met at 18:40 after the show."),
+        ],
+    )];
     let ix = ix_of(&sessions);
     let plain = idx(&ix, "plain");
     let clock = idx(&ix, "clock");
@@ -330,11 +380,14 @@ fn gatekeeper_when_query_prefers_a_clock_form() {
 
 #[test]
 fn gatekeeper_v2_keeps_the_rsb_head_and_reorders_the_tail() {
-    let sessions = vec![s("s", vec![
-        t("plain", "user", "We met downtown after the show."),
-        t("other", "user", "We met downtown after the show again."),
-        t("clock", "user", "We met at 18:40 after the show."),
-    ])];
+    let sessions = vec![s(
+        "s",
+        vec![
+            t("plain", "user", "We met downtown after the show."),
+            t("other", "user", "We met downtown after the show again."),
+            t("clock", "user", "We met at 18:40 after the show."),
+        ],
+    )];
     let ix = ix_of(&sessions);
     let plain = idx(&ix, "plain");
     let other = idx(&ix, "other");
@@ -347,11 +400,14 @@ fn gatekeeper_v2_keeps_the_rsb_head_and_reorders_the_tail() {
 
 #[test]
 fn gatekeeper_v2_does_not_demote_the_rsb_head() {
-    let sessions = vec![s("s", vec![
-        t("head", "user", "The camera is a Sony A7."),
-        t("old", "user", "The lens is a fifty."),
-        t("fresh", "user", "The lens is a thirty five."),
-    ])];
+    let sessions = vec![s(
+        "s",
+        vec![
+            t("head", "user", "The camera is a Sony A7."),
+            t("old", "user", "The lens is a fifty."),
+            t("fresh", "user", "The lens is a thirty five."),
+        ],
+    )];
     let mut ix = ix_of(&sessions);
     let head = idx(&ix, "head");
     let old = idx(&ix, "old");
@@ -365,13 +421,23 @@ fn gatekeeper_v2_does_not_demote_the_rsb_head() {
     let mut list = vec![head, old, fresh];
     rank1_gatekeeper_keep_rsb_head(&ix, "which camera", &mut list, &scene);
     assert_eq!(list[0], head, "slot 1 stays the RSB head");
-    assert_eq!(list[1], fresh, "ATMS still demotes a superseded turn inside the tail");
+    assert_eq!(
+        list[1], fresh,
+        "ATMS still demotes a superseded turn inside the tail"
+    );
 }
 
 #[test]
 fn bullae_seats_digit_turn_over_digit_free_head() {
     let ix = build_index(
-        &[sess("s", &[("user", "I love my bikes a lot."), ("user", "I own 3 bikes now."), ("assistant", "Nice.")])],
+        &[sess(
+            "s",
+            &[
+                ("user", "I love my bikes a lot."),
+                ("user", "I own 3 bikes now."),
+                ("assistant", "Nice."),
+            ],
+        )],
         &Params::default(),
     );
     let mut list = vec![0usize, 1, 2];
@@ -380,14 +446,24 @@ fn bullae_seats_digit_turn_over_digit_free_head() {
     assert_eq!(list, vec![1, 0, 2]);
     // Below the 70% share: no seat.
     let mut list = vec![0usize, 1, 2];
-    assert!(!apply_c2_bullae_numeral_seat(&ix, &mut list, &[1.0, 0.5, 0.5]));
+    assert!(!apply_c2_bullae_numeral_seat(
+        &ix,
+        &mut list,
+        &[1.0, 0.5, 0.5]
+    ));
     assert_eq!(list, vec![0, 1, 2]);
 }
 
 #[test]
 fn bullae_skips_named_speaker_sessions() {
     let ix = build_index(
-        &[sess("D1", &[("Caroline", "I love my bikes a lot."), ("Caroline", "I own 3 bikes now.")])],
+        &[sess(
+            "D1",
+            &[
+                ("Caroline", "I love my bikes a lot."),
+                ("Caroline", "I own 3 bikes now."),
+            ],
+        )],
         &Params::default(),
     );
     let mut list = vec![0usize, 1];
@@ -398,10 +474,20 @@ fn bullae_skips_named_speaker_sessions() {
 #[test]
 fn coverage_margin_needs_superset_of_head_elements() {
     let ix = build_index(
-        &[sess("s", &[("user", "I like hiking."), ("user", "My hiking boots came from Denver."), ("user", "Denver trip soon.")])],
+        &[sess(
+            "s",
+            &[
+                ("user", "I like hiking."),
+                ("user", "My hiking boots came from Denver."),
+                ("user", "Denver trip soon."),
+            ],
+        )],
         &Params::default(),
     );
-    let q = Query { text: "Where did I buy my hiking boots?".into(), date: String::new() };
+    let q = Query {
+        text: "Where did I buy my hiking boots?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     let mut list = vec![0usize, 1, 2];
     assert!(apply_c2_coverage_margin_seat(&ix, &plan, &mut list));
@@ -415,13 +501,28 @@ fn coverage_margin_needs_superset_of_head_elements() {
 fn tap_caps_formless_turn_in_named_session_only() {
     let ix = build_index(
         &[
-            sess("D1", &[("Caroline", "We talked about the concert."), ("Caroline", "The concert was on 7 May 2023.")]),
-            sess("u", &[("user", "We talked about the concert."), ("user", "The concert was on 7 May 2023.")]),
+            sess(
+                "D1",
+                &[
+                    ("Caroline", "We talked about the concert."),
+                    ("Caroline", "The concert was on 7 May 2023."),
+                ],
+            ),
+            sess(
+                "u",
+                &[
+                    ("user", "We talked about the concert."),
+                    ("user", "The concert was on 7 May 2023."),
+                ],
+            ),
         ],
         &Params::default(),
     );
     assert!(ix.turns[1].has_temporal && !ix.turns[0].has_temporal);
-    let it = QueryIntent { sniper_when: true, ..QueryIntent::default() };
+    let it = QueryIntent {
+        sniper_when: true,
+        ..QueryIntent::default()
+    };
     let mut t_scene = vec![1.0f32, 0.5, 1.0, 0.5];
     apply_c2_tap_form_precedence(&ix, &it, false, &mut t_scene);
     assert!((t_scene[0] - 0.45).abs() < 1e-6);
@@ -434,26 +535,54 @@ fn tap_caps_formless_turn_in_named_session_only() {
 #[test]
 fn dichotomous_key_breaks_named_near_tie_on_rarest_split_term() {
     let ix = build_index(
-        &[sess("D1", &[("Caroline", "I went hiking yesterday."), ("Melanie", "I went hiking in Yosemite yesterday.")])],
+        &[sess(
+            "D1",
+            &[
+                ("Caroline", "I went hiking yesterday."),
+                ("Melanie", "I went hiking in Yosemite yesterday."),
+            ],
+        )],
         &Params::default(),
     );
-    let q = Query { text: "When did Melanie go hiking in Yosemite?".into(), date: String::new() };
+    let q = Query {
+        text: "When did Melanie go hiking in Yosemite?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     let mut list = vec![0usize, 1];
-    assert!(apply_c2_dichotomous_key(&ix, &plan, &mut list, &[1.0, 0.99]));
+    assert!(apply_c2_dichotomous_key(
+        &ix,
+        &plan,
+        &mut list,
+        &[1.0, 0.99]
+    ));
     assert_eq!(list, vec![1, 0]);
     // Outside the 3% band: no change.
     let mut list = vec![0usize, 1];
-    assert!(!apply_c2_dichotomous_key(&ix, &plan, &mut list, &[1.0, 0.9]));
+    assert!(!apply_c2_dichotomous_key(
+        &ix,
+        &plan,
+        &mut list,
+        &[1.0, 0.9]
+    ));
 }
 
 #[test]
 fn mimamsa_seats_stronger_sruti_in_named_session() {
     let ix = build_index(
-        &[sess("D1", &[("Caroline", "We went hiking last week."), ("Caroline", "Yosemite hiking was the best trip.")])],
+        &[sess(
+            "D1",
+            &[
+                ("Caroline", "We went hiking last week."),
+                ("Caroline", "Yosemite hiking was the best trip."),
+            ],
+        )],
         &Params::default(),
     );
-    let q = Query { text: "What did Caroline say about Yosemite hiking?".into(), date: String::new() };
+    let q = Query {
+        text: "What did Caroline say about Yosemite hiking?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     let k0 = c2_mimamsa_key(&ix, &plan, 0);
     let k1 = c2_mimamsa_key(&ix, &plan, 1);
@@ -480,38 +609,79 @@ fn primacy_testimony_seats_early_user_statement() {
         )],
         &Params::default(),
     );
-    let q = Query { text: "What is the name of my cat?".into(), date: String::new() };
+    let q = Query {
+        text: "What is the name of my cat?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     // Slot 1 = turn 4 (position 4), challenger turn 0 (position 0 x2 < 4), scene share 0.6.
     let mut list = vec![4usize, 0, 1];
-    assert!(apply_c2_testimony_seat(&ix, &plan, &mut list, &[0.6, 0.1, 0.0, 0.0, 1.0]));
+    assert!(apply_c2_testimony_seat(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.6, 0.1, 0.0, 0.0, 1.0]
+    ));
     assert_eq!(list[0], 0);
     // Below the 50% share: no seat.
     let mut list = vec![4usize, 0, 1];
-    assert!(!apply_c2_testimony_seat(&ix, &plan, &mut list, &[0.4, 0.1, 0.0, 0.0, 1.0]));
+    assert!(!apply_c2_testimony_seat(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.4, 0.1, 0.0, 0.0, 1.0]
+    ));
     // Assistant heads are never displaced.
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_testimony_seat(&ix, &plan, &mut list, &[0.9, 1.0, 0.0, 0.0, 0.0]));
+    assert!(!apply_c2_testimony_seat(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.9, 1.0, 0.0, 0.0, 0.0]
+    ));
 }
 
 #[test]
 fn cross_witness_seats_earlier_user_turn_from_other_session() {
     let ix = build_index(
         &[
-            sess("a", &[("user", "I adopted my cat Luna."), ("assistant", "Lovely.")]),
-            sess("b", &[("user", "Hi."), ("assistant", "Hello."), ("user", "My cat needs toys.")]),
+            sess(
+                "a",
+                &[("user", "I adopted my cat Luna."), ("assistant", "Lovely.")],
+            ),
+            sess(
+                "b",
+                &[
+                    ("user", "Hi."),
+                    ("assistant", "Hello."),
+                    ("user", "My cat needs toys."),
+                ],
+            ),
         ],
         &Params::default(),
     );
-    let q = Query { text: "What is my cat called?".into(), date: String::new() };
+    let q = Query {
+        text: "What is my cat called?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.temporal);
     // Slot 1 = turn 4 (session b, pos 2); challenger turn 0 (session a, pos 0) at 0.8 share.
     let mut list = vec![4usize, 0];
-    assert!(apply_c2_cross_witness_seat(&ix, &plan, &mut list, &[0.8, 0.0, 0.0, 0.0, 1.0]));
+    assert!(apply_c2_cross_witness_seat(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.8, 0.0, 0.0, 0.0, 1.0]
+    ));
     assert_eq!(list, vec![0, 4]);
     let mut list = vec![4usize, 0];
-    assert!(!apply_c2_cross_witness_seat(&ix, &plan, &mut list, &[0.6, 0.0, 0.0, 0.0, 1.0]));
+    assert!(!apply_c2_cross_witness_seat(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.6, 0.0, 0.0, 0.0, 1.0]
+    ));
 }
 
 #[test]
@@ -521,31 +691,55 @@ fn source_superset_realloc_seats_user_over_assistant() {
             "s",
             &[
                 ("user", "I went to Hawaii with my family."),
-                ("assistant", "Family time is wonderful and has unique benefits."),
+                (
+                    "assistant",
+                    "Family time is wonderful and has unique benefits.",
+                ),
                 ("user", "Unrelated note about cooking."),
                 ("assistant", "Nice."),
             ],
         )],
         &Params::default(),
     );
-    let q = Query { text: "Where did I go with my family to Hawaii?".into(), date: String::new() };
+    let q = Query {
+        text: "Where did I go with my family to Hawaii?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     // Assistant at slot 2 (turn 1) attests "family"; leftover user (turn 0) is a strict superset (family+hawaii).
     let mut list = vec![2usize, 1];
     let t_scene = vec![0.7f32, 1.0, 0.4, 0.3];
-    assert!(apply_c2_source_superset_realloc(&ix, &plan, &mut list, &t_scene));
+    assert!(apply_c2_source_superset_realloc(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0]);
     // Below the 50% scene share: no swap.
     let mut list = vec![2usize, 1];
-    assert!(!apply_c2_source_superset_realloc(&ix, &plan, &mut list, &[0.4, 1.0, 0.4, 0.3]));
+    assert!(!apply_c2_source_superset_realloc(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.4, 1.0, 0.4, 0.3]
+    ));
     // Named-speaker sessions are left alone.
     let ix = build_index(
-        &[sess("D1", &[("Caroline", "I went to Hawaii with my family."), ("Melanie", "Family time is wonderful.")])],
+        &[sess(
+            "D1",
+            &[
+                ("Caroline", "I went to Hawaii with my family."),
+                ("Melanie", "Family time is wonderful."),
+            ],
+        )],
         &Params::default(),
     );
     let plan = plan_query(&ix, &q, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_source_superset_realloc(&ix, &plan, &mut list, &[0.8, 1.0]));
+    assert!(!apply_c2_source_superset_realloc(
+        &ix,
+        &plan,
+        &mut list,
+        &[0.8, 1.0]
+    ));
 }
 
 #[test]
@@ -566,7 +760,10 @@ fn unique_group_realloc_seats_user_over_assistant() {
         )],
         &Params::default(),
     );
-    let q = Query { text: "How many movie festivals that I attended?".into(), date: String::new() };
+    let q = Query {
+        text: "How many movie festivals that I attended?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     // Assistant at slot 2 (turn 1) attests "festival"; user turn 2 is already
     // in the window (slot 6) and uniquely attests "attended" (not a superset).
@@ -574,9 +771,13 @@ fn unique_group_realloc_seats_user_over_assistant() {
     // empty-group assistant.
     let mut list = vec![0usize, 1, 4, 6, 7, 2];
     let t_scene = vec![1.0f32, 1.0, 0.7, 0.3, 0.2, 0.2, 0.2, 0.2];
-    assert!(!apply_c2_source_superset_realloc(&ix, &plan, &mut list, &t_scene));
+    assert!(!apply_c2_source_superset_realloc(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 6, 7, 2]);
-    assert!(apply_c2_unique_group_realloc(&ix, &plan, &mut list, &t_scene));
+    assert!(apply_c2_unique_group_realloc(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 4, 6, 7, 1]);
     // Below the 50% scene share: no swap.
     let mut list = vec![0usize, 1, 4, 6, 7, 2];
@@ -588,7 +789,9 @@ fn unique_group_realloc_seats_user_over_assistant() {
     ));
     // Outside the retrieved window: no swap (membership must stay the same).
     let mut list = vec![0usize, 1, 4, 6, 7];
-    assert!(!apply_c2_unique_group_realloc(&ix, &plan, &mut list, &t_scene));
+    assert!(!apply_c2_unique_group_realloc(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 6, 7]);
     // No unique group: leftover only restates "festival".
     let ix2 = build_index(
@@ -609,7 +812,9 @@ fn unique_group_realloc_seats_user_over_assistant() {
     );
     let plan2 = plan_query(&ix2, &q, &Params::default());
     let mut list = vec![0usize, 1, 4, 6, 7, 2];
-    assert!(!apply_c2_unique_group_realloc(&ix2, &plan2, &mut list, &t_scene));
+    assert!(!apply_c2_unique_group_realloc(
+        &ix2, &plan2, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 6, 7, 2]);
     // Named-speaker sessions are left alone.
     let ix = build_index(
@@ -625,7 +830,12 @@ fn unique_group_realloc_seats_user_over_assistant() {
     );
     let plan = plan_query(&ix, &q, &Params::default());
     let mut list = vec![0usize, 1, 2];
-    assert!(!apply_c2_unique_group_realloc(&ix, &plan, &mut list, &[1.0, 1.0, 0.7]));
+    assert!(!apply_c2_unique_group_realloc(
+        &ix,
+        &plan,
+        &mut list,
+        &[1.0, 1.0, 0.7]
+    ));
 }
 
 #[test]
@@ -638,14 +848,20 @@ fn subsequent_answer_seat_promotes_next_user_over_mid_session_question() {
                 ("assistant", "Nice."),
                 ("user", "By the way, do you know any good yoga apps?"),
                 ("assistant", "There are several good ones."),
-                ("user", "I've been using Down Dog, especially when I can't make it to Serenity Yoga."),
+                (
+                    "user",
+                    "I've been using Down Dog, especially when I can't make it to Serenity Yoga.",
+                ),
                 ("user", "Unrelated note about cooking dinner."),
                 ("assistant", "Sounds good."),
             ],
         )],
         &Params::default(),
     );
-    let q = Query { text: "Where do I take yoga classes?".into(), date: String::new() };
+    let q = Query {
+        text: "Where do I take yoga classes?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.temporal);
     assert!(ix.turns[2].is_question);
@@ -654,7 +870,9 @@ fn subsequent_answer_seat_promotes_next_user_over_mid_session_question() {
     // user turn (turn 4) is already in the top 5 and is declarative.
     let mut list = vec![2usize, 3, 4, 5, 6];
     let t_scene = vec![0.5f32, 0.4, 1.0, 0.8, 0.64, 0.3, 0.2];
-    assert!(apply_c2_subsequent_answer_seat(&ix, &plan, &mut list, &t_scene));
+    assert!(apply_c2_subsequent_answer_seat(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![4, 2, 3, 5, 6]);
     // Below the 50% scene share: no swap.
     let mut list = vec![2usize, 3, 4, 5, 6];
@@ -667,18 +885,27 @@ fn subsequent_answer_seat_promotes_next_user_over_mid_session_question() {
     assert_eq!(list, vec![2, 3, 4, 5, 6]);
     // Session opener at slot 1: no swap.
     let mut list = vec![0usize, 1, 4, 5, 6];
-    assert!(!apply_c2_subsequent_answer_seat(&ix, &plan, &mut list, &t_scene));
+    assert!(!apply_c2_subsequent_answer_seat(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 6]);
     // Next user not already in the top 5: membership must not change.
     let mut list = vec![2usize, 3, 5, 6, 1];
-    assert!(!apply_c2_subsequent_answer_seat(&ix, &plan, &mut list, &t_scene));
+    assert!(!apply_c2_subsequent_answer_seat(
+        &ix, &plan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 5, 6, 1]);
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When do I take yoga classes?".into(), date: String::new() };
+    let tq = Query {
+        text: "When do I take yoga classes?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![2usize, 3, 4, 5, 6];
-    assert!(!apply_c2_subsequent_answer_seat(&ix, &tplan, &mut list, &t_scene));
+    assert!(!apply_c2_subsequent_answer_seat(
+        &ix, &tplan, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 4, 5, 6]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
@@ -696,7 +923,12 @@ fn subsequent_answer_seat_promotes_next_user_over_mid_session_question() {
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![2usize, 3, 4];
-    assert!(!apply_c2_subsequent_answer_seat(&ixn, &plann, &mut list, &[0.5, 0.4, 1.0, 0.8, 0.64]));
+    assert!(!apply_c2_subsequent_answer_seat(
+        &ixn,
+        &plann,
+        &mut list,
+        &[0.5, 0.4, 1.0, 0.8, 0.64]
+    ));
     assert_eq!(list, vec![2, 3, 4]);
 }
 
@@ -706,59 +938,89 @@ fn preference_source_seat_promotes_prev_user_on_can_you_recommend() {
         &[sess(
             "s",
             &[
-                ("user", "I'm trying to learn more about video editing with Premiere, which I enjoy to use."),
-                ("assistant", "Adobe Premiere Pro is a powerful video editing software with many resources."),
+                (
+                    "user",
+                    "I'm trying to learn more about video editing with Premiere, which I enjoy to use.",
+                ),
+                (
+                    "assistant",
+                    "Adobe Premiere Pro is a powerful video editing software with many resources.",
+                ),
                 ("user", "What about color grading?"),
                 ("assistant", "For color grading, start with a simple LUT."),
             ],
         )],
         &Params::default(),
     );
-    let q = Query { text: "Can you recommend some resources where I can learn more about video editing?".into(), date: String::new() };
+    let q = Query {
+        text: "Can you recommend some resources where I can learn more about video editing?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
-    assert!(! plan.intent.preference);
-    assert!(! plan.intent.assistant_attribution);
+    assert!(!plan.intent.preference);
+    assert!(!plan.intent.assistant_attribution);
     assert!(!c2_retrospective_attribution(&q.text));
     // Assistant at slot 1; previous user already in the top 5.
     let mut list = vec![1usize, 2, 0, 3];
     // "can you recommend" is not a preference route anymore.
-    assert!(!apply_c2_preference_source_seat(&ix, &plan, &q.text, &mut list));
+    assert!(!apply_c2_preference_source_seat(
+        &ix, &plan, &q.text, &mut list
+    ));
     assert_eq!(list, vec![1, 2, 0, 3]);
     // Previous user not already in the top 5: membership must not change.
     let mut list = vec![1usize, 2, 3];
-    assert!(!apply_c2_preference_source_seat(&ix, &plan, &q.text, &mut list));
+    assert!(!apply_c2_preference_source_seat(
+        &ix, &plan, &q.text, &mut list
+    ));
     assert_eq!(list, vec![1, 2, 3]);
     // Retrospective "remind me / you recommended": no swap (SSA path).
-    let rq = Query { text: "Can you remind me of the resources you recommended for video editing?".into(), date: String::new() };
+    let rq = Query {
+        text: "Can you remind me of the resources you recommended for video editing?".into(),
+        date: String::new(),
+    };
     let rplan = plan_query(&ix, &rq, &Params::default());
     assert!(!c2_retrospective_attribution(&rq.text));
     let mut list = vec![1usize, 2, 0, 3];
-    assert!(!apply_c2_preference_source_seat(&ix, &rplan, &rq.text, &mut list));
+    assert!(!apply_c2_preference_source_seat(
+        &ix, &rplan, &rq.text, &mut list
+    ));
     assert_eq!(list, vec![1, 2, 0, 3]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[sess(
             "D1",
             &[
-                ("Caroline", "I'm trying to learn more about video editing with Premiere."),
-                ("Melanie", "Adobe Premiere Pro is a powerful video editing software."),
+                (
+                    "Caroline",
+                    "I'm trying to learn more about video editing with Premiere.",
+                ),
+                (
+                    "Melanie",
+                    "Adobe Premiere Pro is a powerful video editing software.",
+                ),
             ],
         )],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_preference_source_seat(&ixn, &plann, &q.text, &mut list));
+    assert!(!apply_c2_preference_source_seat(
+        &ixn, &plann, &q.text, &mut list
+    ));
     assert_eq!(list, vec![1, 0]);
     // Non-preference query: no swap.
-    let nq = Query { text: "What degree did I graduate with?".into(), date: String::new() };
+    let nq = Query {
+        text: "What degree did I graduate with?".into(),
+        date: String::new(),
+    };
     let nplan = plan_query(&ix, &nq, &Params::default());
     assert!(!nplan.intent.preference);
     let mut list = vec![1usize, 2, 0, 3];
-    assert!(!apply_c2_preference_source_seat(&ix, &nplan, &nq.text, &mut list));
+    assert!(!apply_c2_preference_source_seat(
+        &ix, &nplan, &nq.text, &mut list
+    ));
     assert_eq!(list, vec![1, 2, 0, 3]);
 }
-
 
 #[test]
 fn elaboration_seat_promotes_next_user_over_mid_session_overview() {
@@ -768,16 +1030,25 @@ fn elaboration_seat_promotes_next_user_over_mid_session_overview() {
             &[
                 ("user", "I'm planning gifts this year."),
                 ("assistant", "Nice."),
-                ("user", "Here's a start - I've bought gifts for my sister's birthday, my mom, and my neighbor."),
+                (
+                    "user",
+                    "Here's a start - I've bought gifts for my sister's birthday, my mom, and my neighbor.",
+                ),
                 ("assistant", "That's a good list."),
-                ("user", "For my sister's birthday, I got her a yellow dress and a pair of earrings to match."),
+                (
+                    "user",
+                    "For my sister's birthday, I got her a yellow dress and a pair of earrings to match.",
+                ),
                 ("user", "I also got mom some flowers."),
                 ("assistant", "Lovely."),
             ],
         )],
         &Params::default(),
     );
-    let q = Query { text: "What did I buy for my sister's birthday gift?".into(), date: String::new() };
+    let q = Query {
+        text: "What did I buy for my sister's birthday gift?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.temporal);
     assert!(!plan.intent.preference);
@@ -787,11 +1058,19 @@ fn elaboration_seat_promotes_next_user_over_mid_session_overview() {
     // is already in the top 5, declarative, and at least as on-scene.
     let mut list = vec![2usize, 3, 4, 5, 6];
     let t_scene = vec![0.5f32, 0.4, 1.0, 0.8, 1.05, 0.9, 0.2];
-    assert!(apply_c2_elaboration_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_elaboration_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![4, 2, 3, 5, 6]);
     // Equal scene is enough (at least as on-scene as the head).
     let mut list = vec![2usize, 3, 4, 5, 6];
-    assert!(apply_c2_elaboration_seat(&ix, &plan, &q.text, &mut list, &[0.5, 0.4, 1.0, 0.8, 1.0, 0.9, 0.2]));
+    assert!(apply_c2_elaboration_seat(
+        &ix,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.5, 0.4, 1.0, 0.8, 1.0, 0.9, 0.2]
+    ));
     assert_eq!(list, vec![4, 2, 3, 5, 6]);
     // Below the head's scene score: no swap.
     let mut list = vec![2usize, 3, 4, 5, 6];
@@ -805,24 +1084,38 @@ fn elaboration_seat_promotes_next_user_over_mid_session_overview() {
     assert_eq!(list, vec![2, 3, 4, 5, 6]);
     // Session opener at slot 1: no swap.
     let mut list = vec![0usize, 1, 4, 5, 6];
-    assert!(!apply_c2_elaboration_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_elaboration_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 6]);
     // Next user not already in the top 5: membership must not change.
     let mut list = vec![2usize, 3, 5, 6, 1];
-    assert!(!apply_c2_elaboration_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_elaboration_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 5, 6, 1]);
     // Preference query: no swap.
-    let pq = Query { text: "Can you recommend a birthday gift for my sister?".into(), date: String::new() };
+    let pq = Query {
+        text: "Can you recommend a birthday gift for my sister?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![2usize, 3, 4, 5, 6];
-    assert!(apply_c2_elaboration_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_elaboration_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When did I buy my sister's birthday gift?".into(), date: String::new() };
+    let tq = Query {
+        text: "When did I buy my sister's birthday gift?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![2usize, 3, 4, 5, 6];
-    assert!(!apply_c2_elaboration_seat(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_elaboration_seat(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 4, 5, 6]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
@@ -831,19 +1124,30 @@ fn elaboration_seat_promotes_next_user_over_mid_session_overview() {
             &[
                 ("Caroline", "I'm planning gifts this year."),
                 ("Melanie", "Nice."),
-                ("Caroline", "Here's a start - I've bought gifts for my sister's birthday, my mom, and my neighbor."),
+                (
+                    "Caroline",
+                    "Here's a start - I've bought gifts for my sister's birthday, my mom, and my neighbor.",
+                ),
                 ("Melanie", "That's a good list."),
-                ("Caroline", "For my sister's birthday, I got her a yellow dress and a pair of earrings to match."),
+                (
+                    "Caroline",
+                    "For my sister's birthday, I got her a yellow dress and a pair of earrings to match.",
+                ),
             ],
         )],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![2usize, 3, 4];
-    assert!(!apply_c2_elaboration_seat(&ixn, &plann, &q.text, &mut list, &[0.5, 0.4, 1.0, 0.8, 1.05]));
+    assert!(!apply_c2_elaboration_seat(
+        &ixn,
+        &plann,
+        &q.text,
+        &mut list,
+        &[0.5, 0.4, 1.0, 0.8, 1.05]
+    ));
     assert_eq!(list, vec![2, 3, 4]);
 }
-
 
 #[test]
 fn cross_opener_seat_promotes_sibling_session_opener() {
@@ -854,13 +1158,19 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
                 &[
                     ("user", "I'm looking for cocktail ideas."),
                     ("assistant", "A gimlet is a classic."),
-                    ("user", "I like the sound of the whiskey sour. Can you tell me more about honey syrup?"),
+                    (
+                        "user",
+                        "I like the sound of the whiskey sour. Can you tell me more about honey syrup?",
+                    ),
                 ],
             ),
             sess(
                 "b",
                 &[
-                    ("user", "I'm looking for a refreshing summer cocktail that pairs well with paella. I recently made a cucumber gimlet."),
+                    (
+                        "user",
+                        "I'm looking for a refreshing summer cocktail that pairs well with paella. I recently made a cucumber gimlet.",
+                    ),
                     ("assistant", "A cucumber gimlet is a great start."),
                 ],
             ),
@@ -868,7 +1178,8 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
         &Params::default(),
     );
     let q = Query {
-        text: "How many different types of citrus fruits have I used in my cocktail recipes?".into(),
+        text: "How many different types of citrus fruits have I used in my cocktail recipes?"
+            .into(),
         date: String::new(),
     };
     let plan = plan_query(&ix, &q, &Params::default());
@@ -878,7 +1189,9 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
     // a#2 is mid-session; b#0 is a user opener already in the top 5.
     let mut list = vec![2usize, 0, 1, 3, 4];
     let t_scene = vec![0.8f32, 0.7, 1.0, 0.75, 0.6];
-    assert!(apply_c2_cross_opener_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_opener_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![3, 2, 0, 1, 4]);
     // Below the 70% share: no seat.
     let mut list = vec![2usize, 0, 1, 3, 4];
@@ -892,11 +1205,23 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
     assert_eq!(list, vec![2, 0, 1, 3, 4]);
     // Session opener at slot 1: no seat.
     let mut list = vec![0usize, 2, 3];
-    assert!(!apply_c2_cross_opener_seat(&ix, &plan, &q.text, &mut list, &[1.0, 0.9, 0.9]));
+    assert!(!apply_c2_cross_opener_seat(
+        &ix,
+        &plan,
+        &q.text,
+        &mut list,
+        &[1.0, 0.9, 0.9]
+    ));
     assert_eq!(list, vec![0, 2, 3]);
     // Same-session only: no seat.
     let mut list = vec![2usize, 0, 1];
-    assert!(!apply_c2_cross_opener_seat(&ix, &plan, &q.text, &mut list, &[0.8, 0.7, 1.0]));
+    assert!(!apply_c2_cross_opener_seat(
+        &ix,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.8, 0.7, 1.0]
+    ));
     assert_eq!(list, vec![2, 0, 1]);
     // Digit-bearing head, digit-free opener: keep form, no seat.
     let ixd = build_index(
@@ -906,12 +1231,18 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
                 &[
                     ("user", "I'm looking for cocktail ideas."),
                     ("assistant", "A gimlet is a classic."),
-                    ("user", "I spent 45 dollars on citrus for the whiskey sour. Can you tell me more about honey syrup?"),
+                    (
+                        "user",
+                        "I spent 45 dollars on citrus for the whiskey sour. Can you tell me more about honey syrup?",
+                    ),
                 ],
             ),
             sess(
                 "b",
-                &[("user", "I'm looking for a refreshing summer cocktail that pairs well with paella.")],
+                &[(
+                    "user",
+                    "I'm looking for a refreshing summer cocktail that pairs well with paella.",
+                )],
             ),
         ],
         &Params::default(),
@@ -932,16 +1263,23 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
         text: "Can you summarize what I learned about cocktail recipes?".into(),
         date: String::new(),
     };
-    assert!(! c2_summary_request(&sq.text));
+    assert!(!c2_summary_request(&sq.text));
     let splan = plan_query(&ix, &sq, &Params::default());
     let mut list = vec![2usize, 0, 1, 3, 4];
-    assert!(apply_c2_cross_opener_seat(&ix, &splan, &sq.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_opener_seat(
+        &ix, &splan, &sq.text, &mut list, &t_scene
+    ));
     // Preference query: no seat.
-    let pq = Query { text: "Can you recommend a cocktail recipe?".into(), date: String::new() };
+    let pq = Query {
+        text: "Can you recommend a cocktail recipe?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![2usize, 0, 1, 3, 4];
-    assert!(apply_c2_cross_opener_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_opener_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
@@ -950,19 +1288,31 @@ fn cross_opener_seat_promotes_sibling_session_opener() {
                 &[
                     ("Caroline", "I'm looking for cocktail ideas."),
                     ("Melanie", "A gimlet is a classic."),
-                    ("Caroline", "I like the sound of the whiskey sour. Can you tell me more about honey syrup?"),
+                    (
+                        "Caroline",
+                        "I like the sound of the whiskey sour. Can you tell me more about honey syrup?",
+                    ),
                 ],
             ),
             sess(
                 "D2",
-                &[("Caroline", "I'm looking for a refreshing summer cocktail that pairs well with paella.")],
+                &[(
+                    "Caroline",
+                    "I'm looking for a refreshing summer cocktail that pairs well with paella.",
+                )],
             ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![2usize, 0, 1, 3];
-    assert!(!apply_c2_cross_opener_seat(&ixn, &plann, &q.text, &mut list, &[0.8, 0.7, 1.0, 0.75]));
+    assert!(!apply_c2_cross_opener_seat(
+        &ixn,
+        &plann,
+        &q.text,
+        &mut list,
+        &[0.8, 0.7, 1.0, 0.75]
+    ));
     assert_eq!(list, vec![2, 0, 1, 3]);
 }
 
@@ -973,9 +1323,15 @@ fn same_opener_seat_promotes_same_session_opener() {
             sess(
                 "a",
                 &[
-                    ("user", "Last Wednesday I took a taxi that cost $12, and the train fare was $5."),
+                    (
+                        "user",
+                        "Last Wednesday I took a taxi that cost $12, and the train fare was $5.",
+                    ),
                     ("assistant", "That's a big difference for a daily commute."),
-                    ("user", "I'd rather not talk about the book I bought. Last Wednesday's taxi cost me $12, which was more than the train."),
+                    (
+                        "user",
+                        "I'd rather not talk about the book I bought. Last Wednesday's taxi cost me $12, which was more than the train.",
+                    ),
                 ],
             ),
             sess(
@@ -998,7 +1354,9 @@ fn same_opener_seat_promotes_same_session_opener() {
     // a#2 is mid-session declarative; a#0 is the same-session opener already in the top 5.
     let mut list = vec![2usize, 0, 1, 3];
     let t_scene = vec![0.85f32, 0.5, 1.0, 0.7];
-    assert!(apply_c2_same_opener_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_same_opener_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 1, 3]);
     // Below the 70% share: no seat.
     let mut list = vec![2usize, 0, 1, 3];
@@ -1012,27 +1370,51 @@ fn same_opener_seat_promotes_same_session_opener() {
     assert_eq!(list, vec![2, 0, 1, 3]);
     // Session opener at slot 1: no seat.
     let mut list = vec![0usize, 2, 1];
-    assert!(!apply_c2_same_opener_seat(&ix, &plan, &q.text, &mut list, &[1.0, 0.5, 0.9]));
+    assert!(!apply_c2_same_opener_seat(
+        &ix,
+        &plan,
+        &q.text,
+        &mut list,
+        &[1.0, 0.5, 0.9]
+    ));
     assert_eq!(list, vec![0, 2, 1]);
     // Cross-session opener only: no seat.
     let mut list = vec![2usize, 3, 1];
-    assert!(!apply_c2_same_opener_seat(&ix, &plan, &q.text, &mut list, &[0.7, 0.85, 1.0]));
+    assert!(!apply_c2_same_opener_seat(
+        &ix,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.7, 0.85, 1.0]
+    ));
     assert_eq!(list, vec![2, 3, 1]);
     // Question head: no seat.
     let ixq = build_index(
         &[sess(
             "a",
             &[
-                ("user", "Last Wednesday I took a taxi that cost $12, and the train fare was $5."),
+                (
+                    "user",
+                    "Last Wednesday I took a taxi that cost $12, and the train fare was $5.",
+                ),
                 ("assistant", "That's a big difference for a daily commute."),
-                ("user", "How much did last Wednesday's $12 taxi cost compared to the train?"),
+                (
+                    "user",
+                    "How much did last Wednesday's $12 taxi cost compared to the train?",
+                ),
             ],
         )],
         &Params::default(),
     );
     assert!(ixq.turns[2].is_question);
     let mut list = vec![2usize, 0, 1];
-    assert!(!apply_c2_same_opener_seat(&ixq, &plan, &q.text, &mut list, &[0.85, 0.5, 1.0]));
+    assert!(!apply_c2_same_opener_seat(
+        &ixq,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.85, 0.5, 1.0]
+    ));
     assert_eq!(list, vec![2, 0, 1]);
     // Question opener: no seat. A later named declarative (WH-person shape)
     // must not yield to an opening question.
@@ -1040,9 +1422,15 @@ fn same_opener_seat_promotes_same_session_opener() {
         &[sess(
             "a",
             &[
-                ("user", "Did you say we could work on the design project at the studio tomorrow?"),
+                (
+                    "user",
+                    "Did you say we could work on the design project at the studio tomorrow?",
+                ),
                 ("assistant", "Yes, we can."),
-                ("user", "I planned to work on the design project with Elena Morales at the studio."),
+                (
+                    "user",
+                    "I planned to work on the design project with Elena Morales at the studio.",
+                ),
             ],
         )],
         &Params::default(),
@@ -1050,16 +1438,28 @@ fn same_opener_seat_promotes_same_session_opener() {
     assert!(ixo.turns[0].is_question);
     assert!(!ixo.turns[2].is_question);
     let mut list = vec![2usize, 0, 1];
-    assert!(!apply_c2_same_opener_seat(&ixo, &plan, &q.text, &mut list, &[0.85, 0.5, 1.0]));
+    assert!(!apply_c2_same_opener_seat(
+        &ixo,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.85, 0.5, 1.0]
+    ));
     assert_eq!(list, vec![2, 0, 1]);
     // Digit-bearing head, digit-free opener: keep form, no seat.
     let ixd = build_index(
         &[sess(
             "a",
             &[
-                ("user", "Last Wednesday I took a taxi, and the train fare was cheaper."),
+                (
+                    "user",
+                    "Last Wednesday I took a taxi, and the train fare was cheaper.",
+                ),
                 ("assistant", "That's a big difference for a daily commute."),
-                ("user", "I'd rather not talk about the book I bought. Last Wednesday's taxi cost me $12, which was more than the train."),
+                (
+                    "user",
+                    "I'd rather not talk about the book I bought. Last Wednesday's taxi cost me $12, which was more than the train.",
+                ),
             ],
         )],
         &Params::default(),
@@ -1067,38 +1467,63 @@ fn same_opener_seat_promotes_same_session_opener() {
     assert!(ixd.turns[2].form_digit);
     assert!(!ixd.turns[0].form_digit);
     let mut list = vec![2usize, 0, 1];
-    assert!(!apply_c2_same_opener_seat(&ixd, &plan, &q.text, &mut list, &[0.85, 0.5, 1.0]));
+    assert!(!apply_c2_same_opener_seat(
+        &ixd,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.85, 0.5, 1.0]
+    ));
     assert_eq!(list, vec![2, 0, 1]);
     // Summary request: no seat.
     let sq = Query {
         text: "Can you summarize what I learned about my commute costs?".into(),
         date: String::new(),
     };
-    assert!(! c2_summary_request(&sq.text));
+    assert!(!c2_summary_request(&sq.text));
     let splan = plan_query(&ix, &sq, &Params::default());
     let mut list = vec![2usize, 0, 1, 3];
-    assert!(apply_c2_same_opener_seat(&ix, &splan, &sq.text, &mut list, &t_scene));
+    assert!(apply_c2_same_opener_seat(
+        &ix, &splan, &sq.text, &mut list, &t_scene
+    ));
     // Preference query: no seat.
-    let pq = Query { text: "Can you recommend a cheaper commute?".into(), date: String::new() };
+    let pq = Query {
+        text: "Can you recommend a cheaper commute?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![2usize, 0, 1, 3];
-    assert!(apply_c2_same_opener_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_same_opener_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[sess(
             "D1",
             &[
-                ("Caroline", "Last Wednesday I took a taxi that cost $12, and the train fare was $5."),
+                (
+                    "Caroline",
+                    "Last Wednesday I took a taxi that cost $12, and the train fare was $5.",
+                ),
                 ("Melanie", "That's a big difference for a daily commute."),
-                ("Caroline", "I'd rather not talk about the book I bought. Last Wednesday's taxi cost me $12, which was more than the train."),
+                (
+                    "Caroline",
+                    "I'd rather not talk about the book I bought. Last Wednesday's taxi cost me $12, which was more than the train.",
+                ),
             ],
         )],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![2usize, 0, 1];
-    assert!(!apply_c2_same_opener_seat(&ixn, &plann, &q.text, &mut list, &[0.85, 0.5, 1.0]));
+    assert!(!apply_c2_same_opener_seat(
+        &ixn,
+        &plann,
+        &q.text,
+        &mut list,
+        &[0.85, 0.5, 1.0]
+    ));
     assert_eq!(list, vec![2, 0, 1]);
 }
 
@@ -1115,7 +1540,10 @@ fn queried_speaker_seat_promotes_named_speakers_next_reply() {
         )],
         &Params::default(),
     );
-    let q = Query { text: "What are Melanie's pets' names?".into(), date: String::new() };
+    let q = Query {
+        text: "What are Melanie's pets' names?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.preference);
     assert!(!plan.intent.temporal);
@@ -1125,7 +1553,9 @@ fn queried_speaker_seat_promotes_named_speakers_next_reply() {
     assert!(q.text.contains("Melanie's"));
     let mut list = vec![0usize, 1, 2];
     let t_scene = vec![1.0f32, 0.8, 0.5];
-    assert!(apply_c2_queried_speaker_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0, 2]);
     // Declarative head: no seat.
     let ixd = build_index(
@@ -1140,13 +1570,24 @@ fn queried_speaker_seat_promotes_named_speakers_next_reply() {
     );
     assert!(!ixd.turns[0].is_question);
     let mut list = vec![0usize, 1];
-    assert!(!apply_c2_queried_speaker_seat(&ixd, &plan, &q.text, &mut list, &[1.0, 0.8]));
+    assert!(!apply_c2_queried_speaker_seat(
+        &ixd,
+        &plan,
+        &q.text,
+        &mut list,
+        &[1.0, 0.8]
+    ));
     assert_eq!(list, vec![0, 1]);
     // Head speaker is already named in the query: no seat.
-    let hq = Query { text: "What did Caroline ask about Melanie's pets?".into(), date: String::new() };
+    let hq = Query {
+        text: "What did Caroline ask about Melanie's pets?".into(),
+        date: String::new(),
+    };
     let hplan = plan_query(&ix, &hq, &Params::default());
     let mut list = vec![0usize, 1, 2];
-    assert!(!apply_c2_queried_speaker_seat(&ix, &hplan, &hq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_seat(
+        &ix, &hplan, &hq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2]);
     // Conjoined speaker ("X and Y"): no seat.
     let aq = Query {
@@ -1156,20 +1597,32 @@ fn queried_speaker_seat_promotes_named_speakers_next_reply() {
     assert!(c2_speaker_conjoined(&aq.text, "melanie"));
     let aplan = plan_query(&ix, &aq, &Params::default());
     let mut list = vec![0usize, 1, 2];
-    assert!(!apply_c2_queried_speaker_seat(&ix, &aplan, &aq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_seat(
+        &ix, &aplan, &aq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2]);
     // Preference query: no seat.
-    let pq = Query { text: "What is Melanie's favorite pet?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is Melanie's favorite pet?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![0usize, 1, 2];
-    assert!(apply_c2_queried_speaker_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // WH-person: no seat.
-    let wq = Query { text: "Who told Melanie about the pets?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who told Melanie about the pets?".into(),
+        date: String::new(),
+    };
     assert!(wh_slots(&wq.text) & WH_PERSON != 0);
     let wplan = plan_query(&ix, &wq, &Params::default());
     let mut list = vec![0usize, 1, 2];
-    assert!(!apply_c2_queried_speaker_seat(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_seat(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2]);
     // user/assistant chats are left alone.
     let ixu = build_index(
@@ -1182,14 +1635,25 @@ fn queried_speaker_seat_promotes_named_speakers_next_reply() {
         )],
         &Params::default(),
     );
-    let uq = Query { text: "What are Melanie's pets' names?".into(), date: String::new() };
+    let uq = Query {
+        text: "What are Melanie's pets' names?".into(),
+        date: String::new(),
+    };
     let uplan = plan_query(&ixu, &uq, &Params::default());
     let mut list = vec![0usize, 1];
-    assert!(!apply_c2_queried_speaker_seat(&ixu, &uplan, &uq.text, &mut list, &[1.0, 0.8]));
+    assert!(!apply_c2_queried_speaker_seat(
+        &ixu,
+        &uplan,
+        &uq.text,
+        &mut list,
+        &[1.0, 0.8]
+    ));
     assert_eq!(list, vec![0, 1]);
     // Next turn not in the top 5: no seat.
     let mut list = vec![0usize, 2];
-    assert!(!apply_c2_queried_speaker_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2]);
 }
 
@@ -1199,7 +1663,10 @@ fn queried_speaker_prev_seat_promotes_named_speakers_previous_statement() {
         &[sess(
             "D3",
             &[
-                ("gina", "I really care about creating an experience for my customers."),
+                (
+                    "gina",
+                    "I really care about creating an experience for my customers.",
+                ),
                 ("jon", "That's a thoughtful approach to running the store."),
                 ("gina", "Thanks, I try to keep that in mind every day."),
             ],
@@ -1220,29 +1687,46 @@ fn queried_speaker_prev_seat_promotes_named_speakers_previous_statement() {
     // jon#1 is a declarative follow-up; gina#0 is the previous named statement already in the top 5.
     let mut list = vec![1usize, 0, 2];
     let t_scene = vec![0.9f32, 1.0, 0.5];
-    assert!(apply_c2_queried_speaker_prev_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_prev_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2]);
     // Question head: no seat (that's #15's next-reply shape).
     let ixq = build_index(
         &[sess(
             "D3",
             &[
-                ("gina", "I really care about creating an experience for my customers."),
-                ("jon", "What did you mean about creating an experience for customers?"),
+                (
+                    "gina",
+                    "I really care about creating an experience for my customers.",
+                ),
+                (
+                    "jon",
+                    "What did you mean about creating an experience for customers?",
+                ),
             ],
         )],
         &Params::default(),
     );
     assert!(ixq.turns[1].is_question);
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ixq, &plan, &q.text, &mut list, &[0.9, 1.0]));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ixq,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.9, 1.0]
+    ));
     assert_eq!(list, vec![1, 0]);
     // Previous turn is a question: no seat.
     let ixp = build_index(
         &[sess(
             "D3",
             &[
-                ("gina", "What would it take to create an experience for my customers?"),
+                (
+                    "gina",
+                    "What would it take to create an experience for my customers?",
+                ),
                 ("jon", "That's a thoughtful approach to running the store."),
             ],
         )],
@@ -1251,13 +1735,24 @@ fn queried_speaker_prev_seat_promotes_named_speakers_previous_statement() {
     assert!(ixp.turns[0].is_question);
     assert!(!ixp.turns[1].is_question);
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ixp, &plan, &q.text, &mut list, &[0.9, 1.0]));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ixp,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.9, 1.0]
+    ));
     assert_eq!(list, vec![1, 0]);
     // Head speaker is already named in the query: no seat.
-    let hq = Query { text: "What did Jon say after Gina talked about customers?".into(), date: String::new() };
+    let hq = Query {
+        text: "What did Jon say after Gina talked about customers?".into(),
+        date: String::new(),
+    };
     let hplan = plan_query(&ix, &hq, &Params::default());
     let mut list = vec![1usize, 0, 2];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ix, &hplan, &hq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ix, &hplan, &hq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0, 2]);
     // Conjoined speaker ("X and Y"): no seat.
     let aq = Query {
@@ -1267,40 +1762,69 @@ fn queried_speaker_prev_seat_promotes_named_speakers_previous_statement() {
     assert!(c2_speaker_conjoined(&aq.text, "gina"));
     let aplan = plan_query(&ix, &aq, &Params::default());
     let mut list = vec![1usize, 0, 2];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ix, &aplan, &aq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ix, &aplan, &aq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0, 2]);
     // Preference query: no seat.
-    let pq = Query { text: "What is Gina's favorite way to create an experience for customers?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is Gina's favorite way to create an experience for customers?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![1usize, 0, 2];
-    assert!(apply_c2_queried_speaker_prev_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_prev_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // WH-person: no seat.
-    let wq = Query { text: "Who told Gina about creating an experience for customers?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who told Gina about creating an experience for customers?".into(),
+        date: String::new(),
+    };
     assert!(wh_slots(&wq.text) & WH_PERSON != 0);
     let wplan = plan_query(&ix, &wq, &Params::default());
     let mut list = vec![1usize, 0, 2];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0, 2]);
     // user/assistant chats are left alone.
     let ixu = build_index(
         &[sess(
             "s",
             &[
-                ("user", "I really care about creating an experience for my customers."),
-                ("assistant", "That's a thoughtful approach to running the store."),
+                (
+                    "user",
+                    "I really care about creating an experience for my customers.",
+                ),
+                (
+                    "assistant",
+                    "That's a thoughtful approach to running the store.",
+                ),
             ],
         )],
         &Params::default(),
     );
-    let uq = Query { text: "What did Gina say about creating an experience for her customers?".into(), date: String::new() };
+    let uq = Query {
+        text: "What did Gina say about creating an experience for her customers?".into(),
+        date: String::new(),
+    };
     let uplan = plan_query(&ixu, &uq, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ixu, &uplan, &uq.text, &mut list, &[0.9, 1.0]));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ixu,
+        &uplan,
+        &uq.text,
+        &mut list,
+        &[0.9, 1.0]
+    ));
     assert_eq!(list, vec![1, 0]);
     // Previous turn not in the top 5: no seat.
     let mut list = vec![1usize, 2];
-    assert!(!apply_c2_queried_speaker_prev_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_prev_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 2]);
 }
 
@@ -1311,16 +1835,28 @@ fn queried_speaker_t5_entry_swaps_declarative_mentioned_into_top5() {
             sess(
                 "D7",
                 &[
-                    ("john", "I have been thinking about public service for a long time."),
+                    (
+                        "john",
+                        "I have been thinking about public service for a long time.",
+                    ),
                     ("maria", "What made you want to run for office again?"),
-                    ("john", "I decided to run for office again after seeing the impact I could make in the community through politics."),
+                    (
+                        "john",
+                        "I decided to run for office again after seeing the impact I could make in the community through politics.",
+                    ),
                 ],
             ),
             sess(
                 "D14",
                 &[
-                    ("maria", "Running for office takes a lot of work in any community."),
-                    ("john", "The last campaign taught me so much about politics."),
+                    (
+                        "maria",
+                        "Running for office takes a lot of work in any community.",
+                    ),
+                    (
+                        "john",
+                        "The last campaign taught me so much about politics.",
+                    ),
                 ],
             ),
             sess(
@@ -1345,51 +1881,78 @@ fn queried_speaker_t5_entry_swaps_declarative_mentioned_into_top5() {
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
     let t_scene = vec![1.0f32, 0.9, 0.85, 0.8, 0.5, 0.4];
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
-    assert!(apply_c2_queried_speaker_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 4, 5, 3]);
     let after: std::collections::HashSet<usize> = list.iter().copied().collect();
     assert_eq!(before, after);
 
     // A mentioned speaker's question in official k is not pulled (4:74).
     let ixq = build_index(
-        &[
-            sess(
-                "D1",
-                &[
-                    ("john", "My fan project will cover many sides of that universe."),
-                    ("tim", "Which aspects will you discuss in the collaborations?"),
-                    ("tim", "We will discuss characters, spells, and magical creatures."),
-                    ("john", "Which aspects of the universe should the fan project cover?"),
-                    ("john", "I have loved this universe since I was a kid."),
-                    ("tim", "The project is going to be a lot of fun."),
-                ],
-            ),
-        ],
+        &[sess(
+            "D1",
+            &[
+                (
+                    "john",
+                    "My fan project will cover many sides of that universe.",
+                ),
+                (
+                    "tim",
+                    "Which aspects will you discuss in the collaborations?",
+                ),
+                (
+                    "tim",
+                    "We will discuss characters, spells, and magical creatures.",
+                ),
+                (
+                    "john",
+                    "Which aspects of the universe should the fan project cover?",
+                ),
+                ("john", "I have loved this universe since I was a kid."),
+                ("tim", "The project is going to be a lot of fun."),
+            ],
+        )],
         &Params::default(),
     );
     assert!(ixq.turns[3].is_question);
     assert!(!ixq.turns[2].is_question);
     let qhp = Query {
-        text: "What aspects of the universe will be discussed in John's fan project collaborations?".into(),
+        text:
+            "What aspects of the universe will be discussed in John's fan project collaborations?"
+                .into(),
         date: String::new(),
     };
     let qplan = plan_query(&ixq, &qhp, &Params::default());
     let mut list = vec![0usize, 1, 2, 4, 5, 3];
     let qsc = vec![1.0f32, 0.9, 1.0, 0.95, 0.4, 0.3];
-    assert!(!apply_c2_queried_speaker_t5_entry(&ixq, &qplan, &qhp.text, &mut list, &qsc));
+    assert!(!apply_c2_queried_speaker_t5_entry(
+        &ixq, &qplan, &qhp.text, &mut list, &qsc
+    ));
     assert_eq!(list, vec![0, 1, 2, 4, 5, 3]);
 
     // Below the reused 70% share: no entry.
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
-    assert!(!apply_c2_queried_speaker_t5_entry(&ix, &plan, &q.text, &mut list, &[1.0, 0.9, 0.5, 0.8, 0.5, 0.4]));
+    assert!(!apply_c2_queried_speaker_t5_entry(
+        &ix,
+        &plan,
+        &q.text,
+        &mut list,
+        &[1.0, 0.9, 0.5, 0.8, 0.5, 0.4]
+    ));
     assert_eq!(list, vec![0, 1, 3, 4, 5, 2]);
 
     // Preference query: no entry.
-    let pq = Query { text: "What is John's favorite reason to run for office again?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is John's favorite reason to run for office again?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
-    assert!(apply_c2_queried_speaker_t5_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_t5_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
 
     // Conjoined speaker: no entry.
     let aq = Query {
@@ -1399,55 +1962,94 @@ fn queried_speaker_t5_entry_swaps_declarative_mentioned_into_top5() {
     assert!(c2_speaker_conjoined(&aq.text, "john"));
     let aplan = plan_query(&ix, &aq, &Params::default());
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
-    assert!(!apply_c2_queried_speaker_t5_entry(&ix, &aplan, &aq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_t5_entry(
+        &ix, &aplan, &aq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 3, 4, 5, 2]);
 
     // WH-person: no entry.
-    let wq = Query { text: "Who decided to run for office again after seeing the impact?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who decided to run for office again after seeing the impact?".into(),
+        date: String::new(),
+    };
     assert!(wh_slots(&wq.text) & WH_PERSON != 0);
     let wplan = plan_query(&ix, &wq, &Params::default());
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
-    assert!(!apply_c2_queried_speaker_t5_entry(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_t5_entry(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 3, 4, 5, 2]);
 
     // user/assistant chats are left alone.
     let ixu = build_index(
-        &[
-            sess(
-                "s",
-                &[
-                    ("user", "I have been thinking about public service for a long time."),
-                    ("assistant", "What made you want to run for office again?"),
-                    ("user", "I decided to run for office again after seeing the impact I could make."),
-                    ("assistant", "Running for office takes a lot of work."),
-                    ("user", "The last campaign taught me so much."),
-                    ("user", "I used to volunteer in the community a lot."),
-                ],
-            ),
-        ],
+        &[sess(
+            "s",
+            &[
+                (
+                    "user",
+                    "I have been thinking about public service for a long time.",
+                ),
+                ("assistant", "What made you want to run for office again?"),
+                (
+                    "user",
+                    "I decided to run for office again after seeing the impact I could make.",
+                ),
+                ("assistant", "Running for office takes a lot of work."),
+                ("user", "The last campaign taught me so much."),
+                ("user", "I used to volunteer in the community a lot."),
+            ],
+        )],
         &Params::default(),
     );
-    let uq = Query { text: "Why did John decide to run for office again?".into(), date: String::new() };
+    let uq = Query {
+        text: "Why did John decide to run for office again?".into(),
+        date: String::new(),
+    };
     let uplan = plan_query(&ixu, &uq, &Params::default());
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
-    assert!(!apply_c2_queried_speaker_t5_entry(&ixu, &uplan, &uq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_t5_entry(
+        &ixu, &uplan, &uq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 3, 4, 5, 2]);
 
     // Swap that would push a session out of the first 5 unique slots: no entry.
     let ixs = build_index(
         &[
-            sess("A", &[("john", "I keep notes from every campaign stop I make.")]),
-            sess("B", &[("john", "The community meeting last week was packed.")]),
-            sess("C", &[("john", "I knocked on doors in every neighborhood.")]),
-            sess("D", &[("john", "The debate prep took most of the afternoon.")]),
-            sess("E", &[("maria", "Campaigning in that district is always hard work.")]),
-            sess("F", &[("john", "I decided to run for office again after seeing the impact I could make in the community through politics.")]),
+            sess(
+                "A",
+                &[("john", "I keep notes from every campaign stop I make.")],
+            ),
+            sess(
+                "B",
+                &[("john", "The community meeting last week was packed.")],
+            ),
+            sess(
+                "C",
+                &[("john", "I knocked on doors in every neighborhood.")],
+            ),
+            sess(
+                "D",
+                &[("john", "The debate prep took most of the afternoon.")],
+            ),
+            sess(
+                "E",
+                &[("maria", "Campaigning in that district is always hard work.")],
+            ),
+            sess(
+                "F",
+                &[(
+                    "john",
+                    "I decided to run for office again after seeing the impact I could make in the community through politics.",
+                )],
+            ),
         ],
         &Params::default(),
     );
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
     let ssc = vec![1.0f32, 0.9, 0.9, 0.9, 0.8, 0.85];
-    assert!(!apply_c2_queried_speaker_t5_entry(&ixs, &plan, &q.text, &mut list, &ssc));
+    assert!(!apply_c2_queried_speaker_t5_entry(
+        &ixs, &plan, &q.text, &mut list, &ssc
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5]);
 }
 
@@ -1458,8 +2060,14 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
         &[sess(
             "D1",
             &[
-                ("deborah", "My mother, my father, and my friend Karlie have passed away."),
-                ("jolene", "Which of your family and friends have passed away?"),
+                (
+                    "deborah",
+                    "My mother, my father, and my friend Karlie have passed away.",
+                ),
+                (
+                    "jolene",
+                    "Which of your family and friends have passed away?",
+                ),
                 ("deborah", "It has been a hard season for the family."),
             ],
         )],
@@ -1480,7 +2088,9 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
     assert!(!c2_query_mentions_speaker(&q.text, "jolene"));
     let mut list = vec![1usize, 2, 0];
     let t_scene = vec![0.7f32, 1.0, 0.5];
-    assert!(apply_c2_queried_speaker_qhead_prev_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_qhead_prev_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2]);
 
     // Question previous turn (5:27 shape) also seats.
@@ -1497,10 +2107,19 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
     );
     assert!(ixq.turns[0].is_question);
     assert!(ixq.turns[1].is_question);
-    let aqry = Query { text: "How does Andrew feel about his current work?".into(), date: String::new() };
+    let aqry = Query {
+        text: "How does Andrew feel about his current work?".into(),
+        date: String::new(),
+    };
     let aplan = plan_query(&ixq, &aqry, &Params::default());
     let mut list = vec![1usize, 2, 0];
-    assert!(apply_c2_queried_speaker_qhead_prev_seat(&ixq, &aplan, &aqry.text, &mut list, &[0.7, 1.0, 0.5]));
+    assert!(apply_c2_queried_speaker_qhead_prev_seat(
+        &ixq,
+        &aplan,
+        &aqry.text,
+        &mut list,
+        &[0.7, 1.0, 0.5]
+    ));
     assert_eq!(list, vec![0, 1, 2]);
 
     // Declarative head: no seat (that's #16's both-declarative shape).
@@ -1508,7 +2127,10 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
         &[sess(
             "D1",
             &[
-                ("deborah", "My mother, my father, and my friend Karlie have passed away."),
+                (
+                    "deborah",
+                    "My mother, my father, and my friend Karlie have passed away.",
+                ),
                 ("jolene", "That is a hard season for any family."),
             ],
         )],
@@ -1516,14 +2138,25 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
     );
     assert!(!ixd.turns[1].is_question);
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_qhead_prev_seat(&ixd, &plan, &q.text, &mut list, &[0.7, 1.0]));
+    assert!(!apply_c2_queried_speaker_qhead_prev_seat(
+        &ixd,
+        &plan,
+        &q.text,
+        &mut list,
+        &[0.7, 1.0]
+    ));
     assert_eq!(list, vec![1, 0]);
 
     // Head speaker is already named in the query: no seat.
-    let hq = Query { text: "Which of Jolene's questions about family came before Deborah spoke?".into(), date: String::new() };
+    let hq = Query {
+        text: "Which of Jolene's questions about family came before Deborah spoke?".into(),
+        date: String::new(),
+    };
     let hplan = plan_query(&ix, &hq, &Params::default());
     let mut list = vec![1usize, 2, 0];
-    assert!(!apply_c2_queried_speaker_qhead_prev_seat(&ix, &hplan, &hq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_qhead_prev_seat(
+        &ix, &hplan, &hq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 2, 0]);
 
     // Conjoined speaker ("X and Y"): no seat.
@@ -1534,22 +2167,34 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
     assert!(c2_speaker_conjoined(&cq.text, "deborah"));
     let cplan = plan_query(&ix, &cq, &Params::default());
     let mut list = vec![1usize, 2, 0];
-    assert!(!apply_c2_queried_speaker_qhead_prev_seat(&ix, &cplan, &cq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_qhead_prev_seat(
+        &ix, &cplan, &cq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 2, 0]);
 
     // Preference query: no seat.
-    let pq = Query { text: "What is Deborah's favorite memory of her family and friends?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is Deborah's favorite memory of her family and friends?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![1usize, 2, 0];
-    assert!(apply_c2_queried_speaker_qhead_prev_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_qhead_prev_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
 
     // WH-person: no seat.
-    let wq = Query { text: "Who in Deborah's family and friends have passed away?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who in Deborah's family and friends have passed away?".into(),
+        date: String::new(),
+    };
     assert!(wh_slots(&wq.text) & WH_PERSON != 0);
     let wplan = plan_query(&ix, &wq, &Params::default());
     let mut list = vec![1usize, 2, 0];
-    assert!(!apply_c2_queried_speaker_qhead_prev_seat(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_qhead_prev_seat(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 2, 0]);
 
     // user/assistant chats are left alone.
@@ -1557,21 +2202,38 @@ fn queried_speaker_qhead_prev_seat_promotes_named_speakers_previous_turn() {
         &[sess(
             "s",
             &[
-                ("user", "My mother, my father, and my friend Karlie have passed away."),
-                ("assistant", "Which of your family and friends have passed away?"),
+                (
+                    "user",
+                    "My mother, my father, and my friend Karlie have passed away.",
+                ),
+                (
+                    "assistant",
+                    "Which of your family and friends have passed away?",
+                ),
             ],
         )],
         &Params::default(),
     );
-    let uq = Query { text: "Which of Deborah`s family and friends have passed away?".into(), date: String::new() };
+    let uq = Query {
+        text: "Which of Deborah`s family and friends have passed away?".into(),
+        date: String::new(),
+    };
     let uplan = plan_query(&ixu, &uq, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_qhead_prev_seat(&ixu, &uplan, &uq.text, &mut list, &[0.7, 1.0]));
+    assert!(!apply_c2_queried_speaker_qhead_prev_seat(
+        &ixu,
+        &uplan,
+        &uq.text,
+        &mut list,
+        &[0.7, 1.0]
+    ));
     assert_eq!(list, vec![1, 0]);
 
     // Previous turn not in the top 5: no seat.
     let mut list = vec![1usize, 2];
-    assert!(!apply_c2_queried_speaker_qhead_prev_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_qhead_prev_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 2]);
 }
 
@@ -1584,7 +2246,7 @@ fn c2_text_preference_matches_classify_not_constraint_upgrade() {
         "What are the classes that Audrey took for her dogs to?",
     ));
     assert!(!c2_text_preference("Where do I take yoga classes?"));
-    assert!(! c2_text_preference(
+    assert!(!c2_text_preference(
         "Can you recommend a birthday gift for my sister?",
     ));
 }
@@ -1595,8 +2257,20 @@ fn queried_speaker_first_seat_still_fires_when_only_constraint_upgrade_sets_pref
     // constraint-object upgrade; the query itself is not a PREF_QUERY.
     let ix = build_index(
         &[
-            sess("D8", &[("andrew", "I walked the dogs today."), ("andrew", "The park was muddy.")]),
-            sess("D22", &[("audrey", "I couldn't walk the dogs because of my ankle."), ("andrew", "Sorry to hear that.")]),
+            sess(
+                "D8",
+                &[
+                    ("andrew", "I walked the dogs today."),
+                    ("andrew", "The park was muddy."),
+                ],
+            ),
+            sess(
+                "D22",
+                &[
+                    ("audrey", "I couldn't walk the dogs because of my ankle."),
+                    ("andrew", "Sorry to hear that."),
+                ],
+            ),
         ],
         &Params::default(),
     );
@@ -1610,7 +2284,9 @@ fn queried_speaker_first_seat_still_fires_when_only_constraint_upgrade_sets_pref
     // D8: unmentioned andrew at slot 1. D22's first Audrey turn is already in the top 5.
     let mut list = vec![0usize, 1, 2, 3];
     let t_scene = vec![1.0f32, 0.8, 0.7, 0.5];
-    assert!(apply_c2_queried_speaker_first_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_first_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 1, 3]);
 }
 
@@ -1628,7 +2304,10 @@ fn queried_speaker_first_seat_promotes_named_speakers_first_in_session_turn() {
         )],
         &Params::default(),
     );
-    let q = Query { text: "What did James adopt?".into(), date: String::new() };
+    let q = Query {
+        text: "What did James adopt?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.preference);
     assert!(!plan.intent.temporal);
@@ -1638,7 +2317,9 @@ fn queried_speaker_first_seat_promotes_named_speakers_first_in_session_turn() {
     assert!(!c2_query_mentions_speaker(&q.text, "john"));
     let mut list = vec![1usize, 0];
     let t_scene = vec![0.9f32, 1.0];
-    assert!(apply_c2_queried_speaker_first_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_first_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1]);
 
     // Non-adjacent first-in-session turn already in the top 5 (5:100 shape).
@@ -1681,7 +2362,9 @@ fn queried_speaker_first_seat_promotes_named_speakers_first_in_session_turn() {
     // is not first-in-session; D22 Audrey first (5) is in the top 5.
     let mut list = vec![3usize, 2, 1, 5, 4];
     let sc = vec![0.5f32, 1.0, 0.9, 1.1, 0.8, 0.4, 0.3];
-    assert!(apply_c2_queried_speaker_first_seat(&ix2, &p2, &q2.text, &mut list, &sc));
+    assert!(apply_c2_queried_speaker_first_seat(
+        &ix2, &p2, &q2.text, &mut list, &sc
+    ));
     assert_eq!(list, vec![5, 3, 2, 1, 4]);
 
     // A later turn by the mentioned speaker, even if previous, does not seat.
@@ -1698,37 +2381,63 @@ fn queried_speaker_first_seat_promotes_named_speakers_first_in_session_turn() {
         &Params::default(),
     );
     let mut list = vec![3usize, 2];
-    assert!(!apply_c2_queried_speaker_first_seat(&ixl, &plan, &q.text, &mut list, &[1.0, 0.9, 0.8, 0.7]));
+    assert!(!apply_c2_queried_speaker_first_seat(
+        &ixl,
+        &plan,
+        &q.text,
+        &mut list,
+        &[1.0, 0.9, 0.8, 0.7]
+    ));
     assert_eq!(list, vec![3, 2]);
 
     // Head speaker is already named in the query: no seat.
-    let hq = Query { text: "What did John say James should adopt?".into(), date: String::new() };
+    let hq = Query {
+        text: "What did John say James should adopt?".into(),
+        date: String::new(),
+    };
     let hplan = plan_query(&ix, &hq, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_first_seat(&ix, &hplan, &hq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_seat(
+        &ix, &hplan, &hq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0]);
 
     // Conjoined speaker ("X and Y"): no seat.
-    let cq = Query { text: "What did James and John adopt?".into(), date: String::new() };
+    let cq = Query {
+        text: "What did James and John adopt?".into(),
+        date: String::new(),
+    };
     assert!(c2_speaker_conjoined(&cq.text, "james"));
     let cplan = plan_query(&ix, &cq, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_first_seat(&ix, &cplan, &cq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_seat(
+        &ix, &cplan, &cq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0]);
 
     // Preference query: no seat.
-    let pq = Query { text: "What is James's favorite rescue breed to adopt?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is James's favorite rescue breed to adopt?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![1usize, 0];
-    assert!(apply_c2_queried_speaker_first_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_first_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
 
     // WH-person: no seat.
-    let wq = Query { text: "Who did James adopt?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who did James adopt?".into(),
+        date: String::new(),
+    };
     assert!(wh_slots(&wq.text) & WH_PERSON != 0);
     let wplan = plan_query(&ix, &wq, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_first_seat(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_seat(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 0]);
 
     // user/assistant chats are left alone.
@@ -1742,18 +2451,28 @@ fn queried_speaker_first_seat_promotes_named_speakers_first_in_session_turn() {
         )],
         &Params::default(),
     );
-    let uq = Query { text: "What did James adopt?".into(), date: String::new() };
+    let uq = Query {
+        text: "What did James adopt?".into(),
+        date: String::new(),
+    };
     let uplan = plan_query(&ixu, &uq, &Params::default());
     let mut list = vec![1usize, 0];
-    assert!(!apply_c2_queried_speaker_first_seat(&ixu, &uplan, &uq.text, &mut list, &[0.9, 1.0]));
+    assert!(!apply_c2_queried_speaker_first_seat(
+        &ixu,
+        &uplan,
+        &uq.text,
+        &mut list,
+        &[0.9, 1.0]
+    ));
     assert_eq!(list, vec![1, 0]);
 
     // First-in-session turn not in the top 5: no seat.
     let mut list = vec![1usize];
-    assert!(!apply_c2_queried_speaker_first_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1]);
 }
-
 
 #[test]
 fn queried_speaker_first_seat_after_t5_entry_promotes_the_entered_turn() {
@@ -1793,10 +2512,17 @@ fn queried_speaker_first_seat_after_t5_entry_promotes_the_entered_turn() {
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
     let t_scene = vec![1.0f32, 0.9, 0.8, 0.7, 0.6, 0.4];
     assert_eq!(c2_first_same_speaker(&ix, 5), Some(5));
-    assert!(apply_c2_queried_speaker_first_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
-    assert!(list[..5].contains(&5), "t5 entry should admit turn 5 into the top 5: {list:?}");
+    assert!(apply_c2_queried_speaker_first_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
+    assert!(
+        list[..5].contains(&5),
+        "t5 entry should admit turn 5 into the top 5: {list:?}"
+    );
     assert_ne!(list[0], 5, "entry alone should not take slot 1");
-    assert!(apply_c2_queried_speaker_first_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_first_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list[0], 5);
 }
 
@@ -1819,7 +2545,10 @@ fn cross_opener_pair_seat_promotes_other_session_opener_with_reply_in_top5() {
             sess(
                 "s2",
                 &[
-                    ("user", "I want to submit my peer-reviewed draft to the local writing group by Friday."),
+                    (
+                        "user",
+                        "I want to submit my peer-reviewed draft to the local writing group by Friday.",
+                    ),
                     ("assistant", "Friday is a solid deadline for that group."),
                     ("user", "I will also send a copy to my advisor."),
                 ],
@@ -1837,11 +2566,15 @@ fn cross_opener_pair_seat_promotes_other_session_opener_with_reply_in_top5() {
     // Turns: 0-1 session s1, 2-4 session s2. Candidate opener is 2, reply is 3.
     let mut list = vec![0usize, 3, 2, 4];
     let t_scene = vec![0.8f32, 0.7, 1.45, 1.6, 0.5];
-    assert!(apply_c2_cross_opener_pair_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_opener_pair_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 3, 4]);
     // Reply not already in the top 5: no seat.
     let mut list = vec![0usize, 2, 4];
-    assert!(!apply_c2_cross_opener_pair_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_opener_pair_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 4]);
     // Candidate below the head's scene score: no seat. This is the
     // 6:information_extraction:0 shape (lone opener at r=0.91).
@@ -1856,20 +2589,32 @@ fn cross_opener_pair_seat_promotes_other_session_opener_with_reply_in_top5() {
     assert_eq!(list, vec![0, 3, 2, 4]);
     // Mid-session head: no seat (#13's territory, not this one).
     let mut list = vec![4usize, 3, 2, 0];
-    assert!(!apply_c2_cross_opener_pair_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_opener_pair_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![4, 3, 2, 0]);
     // Preference questions are skipped.
-    let pq = Query { text: "What is my favorite writing group deadline?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite writing group deadline?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut list = vec![0usize, 3, 2, 4];
-    assert!(apply_c2_cross_opener_pair_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_opener_pair_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When do I submit my peer-reviewed draft to the local writing group?".into(), date: String::new() };
+    let tq = Query {
+        text: "When do I submit my peer-reviewed draft to the local writing group?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![0usize, 3, 2, 4];
-    assert!(!apply_c2_cross_opener_pair_seat(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_opener_pair_seat(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 3, 2, 4]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
@@ -1884,7 +2629,10 @@ fn cross_opener_pair_seat_promotes_other_session_opener_with_reply_in_top5() {
             sess(
                 "D2",
                 &[
-                    ("caroline", "I want to submit my peer-reviewed draft by Friday."),
+                    (
+                        "caroline",
+                        "I want to submit my peer-reviewed draft by Friday.",
+                    ),
                     ("melanie", "Friday is a solid deadline."),
                 ],
             ),
@@ -1893,7 +2641,9 @@ fn cross_opener_pair_seat_promotes_other_session_opener_with_reply_in_top5() {
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 3, 2, 1];
-    assert!(!apply_c2_cross_opener_pair_seat(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_opener_pair_seat(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 3, 2, 1]);
 }
 
@@ -1909,15 +2659,27 @@ fn answered_opener_decl_seat_promotes_declarative_opener_over_answered_question(
             sess(
                 "s1",
                 &[
-                    ("user", "I've never approved any holiday medical supply budgets, can you explain why?"),
-                    ("assistant", "It may be relevant to current financial planning."),
+                    (
+                        "user",
+                        "I've never approved any holiday medical supply budgets, can you explain why?",
+                    ),
+                    (
+                        "assistant",
+                        "It may be relevant to current financial planning.",
+                    ),
                 ],
             ),
             sess(
                 "s2",
                 &[
-                    ("user", "Always confirm budget caps when I ask about holiday spending."),
-                    ("assistant", "The holiday spending cap is four hundred dollars."),
+                    (
+                        "user",
+                        "Always confirm budget caps when I ask about holiday spending.",
+                    ),
+                    (
+                        "assistant",
+                        "The holiday spending cap is four hundred dollars.",
+                    ),
                 ],
             ),
         ],
@@ -1935,11 +2697,15 @@ fn answered_opener_decl_seat_promotes_declarative_opener_over_answered_question(
     // Turns: 0-1 session s1, 2-3 session s2. Head 0, reply 1, cand 2.
     let mut list = vec![0usize, 2, 1, 3];
     let t_scene = vec![0.9f32, 1.0, 1.05, 0.7];
-    assert!(apply_c2_answered_opener_decl_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_answered_opener_decl_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 1, 3]);
     // Head reply not already in the top 5: no seat.
     let mut list = vec![0usize, 2, 3];
-    assert!(!apply_c2_answered_opener_decl_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_answered_opener_decl_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 3]);
     // Candidate below the head's scene score: no seat.
     let mut list = vec![0usize, 2, 1, 3];
@@ -1953,20 +2719,32 @@ fn answered_opener_decl_seat_promotes_declarative_opener_over_answered_question(
     assert_eq!(list, vec![0, 2, 1, 3]);
     // Declarative head: no seat (this rule needs an answered question).
     let mut list = vec![2usize, 0, 1, 3];
-    assert!(!apply_c2_answered_opener_decl_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_answered_opener_decl_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 1, 3]);
     // Preference questions are skipped.
-    let pq = Query { text: "What is my favorite holiday spending cap?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite holiday spending cap?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut list = vec![0usize, 2, 1, 3];
-    assert!(apply_c2_answered_opener_decl_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_answered_opener_decl_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When do I spend on my holiday plans?".into(), date: String::new() };
+    let tq = Query {
+        text: "When do I spend on my holiday plans?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![0usize, 2, 1, 3];
-    assert!(!apply_c2_answered_opener_decl_seat(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_answered_opener_decl_seat(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 1, 3]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
@@ -1974,15 +2752,27 @@ fn answered_opener_decl_seat_promotes_declarative_opener_over_answered_question(
             sess(
                 "D1",
                 &[
-                    ("caroline", "I've never approved any holiday medical supply budgets, can you explain why?"),
-                    ("melanie", "It may be relevant to current financial planning."),
+                    (
+                        "caroline",
+                        "I've never approved any holiday medical supply budgets, can you explain why?",
+                    ),
+                    (
+                        "melanie",
+                        "It may be relevant to current financial planning.",
+                    ),
                 ],
             ),
             sess(
                 "D2",
                 &[
-                    ("caroline", "Always confirm budget caps when I ask about holiday spending."),
-                    ("melanie", "The holiday spending cap is four hundred dollars."),
+                    (
+                        "caroline",
+                        "Always confirm budget caps when I ask about holiday spending.",
+                    ),
+                    (
+                        "melanie",
+                        "The holiday spending cap is four hundred dollars.",
+                    ),
                 ],
             ),
         ],
@@ -1990,7 +2780,9 @@ fn answered_opener_decl_seat_promotes_declarative_opener_over_answered_question(
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 2, 1, 3];
-    assert!(!apply_c2_answered_opener_decl_seat(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_answered_opener_decl_seat(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 1, 3]);
 }
 
@@ -2012,7 +2804,10 @@ fn solo_earlier_opener_seat_promotes_earlier_opener_over_lone_head() {
     let mut earlier = sess(
         "s1",
         &[
-            ("user", "I've been studying probability basics, including dice roll problems, for hours."),
+            (
+                "user",
+                "I've been studying probability basics, including dice roll problems, for hours.",
+            ),
             ("assistant", "Keep a running total of those hours."),
         ],
     );
@@ -2028,11 +2823,15 @@ fn solo_earlier_opener_seat_promotes_earlier_opener_over_lone_head() {
     // Turns: 0-1 later session s2, 2-3 earlier session s1. Head 0 is solo.
     let mut list = vec![0usize, 2, 3];
     let t_scene = vec![0.9f32, 0.5, 1.05, 0.7];
-    assert!(apply_c2_solo_earlier_opener_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_solo_earlier_opener_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 3]);
     // Head is not solo (its assistant reply is already in the top 5): no seat.
     let mut list = vec![0usize, 2, 1, 3];
-    assert!(!apply_c2_solo_earlier_opener_seat(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_solo_earlier_opener_seat(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 1, 3]);
     // Candidate is later, not earlier: no seat.
     let mut later_cand = sess(
@@ -2054,7 +2853,9 @@ fn solo_earlier_opener_seat_promotes_earlier_opener_over_lone_head() {
     let ixl = build_index(&[later, later_cand], &Params::default());
     let planl = plan_query(&ixl, &q, &Params::default());
     let mut list = vec![0usize, 2, 3];
-    assert!(!apply_c2_solo_earlier_opener_seat(&ixl, &planl, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_solo_earlier_opener_seat(
+        &ixl, &planl, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 3]);
     // Candidate below the head's scene score: no seat.
     let mut list = vec![0usize, 2, 3];
@@ -2067,23 +2868,36 @@ fn solo_earlier_opener_seat_promotes_earlier_opener_over_lone_head() {
     ));
     assert_eq!(list, vec![0, 2, 3]);
     // Preference questions are skipped.
-    let pq = Query { text: "What is my favorite probability study schedule?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite probability study schedule?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut list = vec![0usize, 2, 3];
-    assert!(apply_c2_solo_earlier_opener_seat(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_solo_earlier_opener_seat(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When do I study probability basics?".into(), date: String::new() };
+    let tq = Query {
+        text: "When do I study probability basics?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![0usize, 2, 3];
-    assert!(!apply_c2_solo_earlier_opener_seat(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_solo_earlier_opener_seat(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 3]);
     // Named-speaker sessions are left alone.
     let mut later_n = sess(
         "D2",
         &[
-            ("caroline", "I just started a new practice schedule this month."),
+            (
+                "caroline",
+                "I just started a new practice schedule this month.",
+            ),
             ("melanie", "Noted, I will keep that in mind."),
         ],
     );
@@ -2091,7 +2905,10 @@ fn solo_earlier_opener_seat_promotes_earlier_opener_over_lone_head() {
     let mut earlier_n = sess(
         "D1",
         &[
-            ("caroline", "I've been studying probability basics, including dice roll problems, for hours."),
+            (
+                "caroline",
+                "I've been studying probability basics, including dice roll problems, for hours.",
+            ),
             ("melanie", "Keep a running total of those hours."),
         ],
     );
@@ -2099,7 +2916,9 @@ fn solo_earlier_opener_seat_promotes_earlier_opener_over_lone_head() {
     let ixn = build_index(&[later_n, earlier_n], &Params::default());
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 2, 3];
-    assert!(!apply_c2_solo_earlier_opener_seat(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_solo_earlier_opener_seat(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 3]);
 }
 
@@ -2113,12 +2932,51 @@ fn pool_opener_t10_entry_replaces_tail_assistant_with_pool_opener() {
     // top 5 is unchanged.
     let ix = build_index(
         &[
-            sess("s0", &[("user", "I am starting a new practice project this month."), ("assistant", "Noted, I will keep that in mind.")]),
-            sess("s1", &[("user", "I also sketched a second practice project."), ("assistant", "I recorded that sketch.")]),
-            sess("s2", &[("user", "A third note is already in the log."), ("assistant", "The third note is stored.")]),
-            sess("s3", &[("user", "I logged a fourth practice reminder."), ("assistant", "I stored the fourth reminder.")]),
-            sess("s4", &[("user", "I keep a running total of API error types."), ("assistant", "I recorded those error types.")]),
-            sess("s5", &[("user", "Always confirm typical REST API errors when I build an application."), ("assistant", "Timeouts, 404s, and 500s are typical.")]),
+            sess(
+                "s0",
+                &[
+                    ("user", "I am starting a new practice project this month."),
+                    ("assistant", "Noted, I will keep that in mind."),
+                ],
+            ),
+            sess(
+                "s1",
+                &[
+                    ("user", "I also sketched a second practice project."),
+                    ("assistant", "I recorded that sketch."),
+                ],
+            ),
+            sess(
+                "s2",
+                &[
+                    ("user", "A third note is already in the log."),
+                    ("assistant", "The third note is stored."),
+                ],
+            ),
+            sess(
+                "s3",
+                &[
+                    ("user", "I logged a fourth practice reminder."),
+                    ("assistant", "I stored the fourth reminder."),
+                ],
+            ),
+            sess(
+                "s4",
+                &[
+                    ("user", "I keep a running total of API error types."),
+                    ("assistant", "I recorded those error types."),
+                ],
+            ),
+            sess(
+                "s5",
+                &[
+                    (
+                        "user",
+                        "Always confirm typical REST API errors when I build an application.",
+                    ),
+                    ("assistant", "Timeouts, 404s, and 500s are typical."),
+                ],
+            ),
         ],
         &Params::default(),
     );
@@ -2133,9 +2991,13 @@ fn pool_opener_t10_entry_replaces_tail_assistant_with_pool_opener() {
     // Turns: 0-1 s0, 2-3 s1, 4-5 s2, 6-7 s3, 8-9 s4, 10-11 s5 (pool opener).
     // Official k of 10; tail last evictable assistant is 9 (s4).
     let mut list = vec![0usize, 1, 2, 3, 5, 6, 8, 4, 7, 9];
-    let t_scene = vec![1.0f32, 0.9, 0.8, 0.7, 0.6, 0.5, 0.45, 0.4, 0.35, 0.3, 0.5, 0.2];
+    let t_scene = vec![
+        1.0f32, 0.9, 0.8, 0.7, 0.6, 0.5, 0.45, 0.4, 0.35, 0.3, 0.5, 0.2,
+    ];
     let top5 = list[..5].to_vec();
-    assert!(apply_c2_pool_opener_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_pool_opener_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(&list[..5], &top5[..]);
     assert_eq!(list[9], 10);
     assert!(!list.contains(&9));
@@ -2146,49 +3008,112 @@ fn pool_opener_t10_entry_replaces_tail_assistant_with_pool_opener() {
         &plan,
         &q.text,
         &mut list,
-        &[1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.45, 0.4, 0.35, 0.55, 0.5, 0.2]
+        &[
+            1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.45, 0.4, 0.35, 0.55, 0.5, 0.2
+        ]
     ));
     assert_eq!(list, vec![0, 1, 2, 3, 5, 6, 8, 4, 7, 9]);
     // Only evictable assistants are in the top 5; the tail assistant
     // is unique and has no user in the official k: no entry.
     let mut list = vec![0usize, 1, 3, 5, 7, 2, 4, 6, 8, 11];
-    assert!(!apply_c2_pool_opener_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_opener_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 3, 5, 7, 2, 4, 6, 8, 11]);
     // Preference questions are skipped.
-    let pq = Query { text: "What is my favorite way to handle REST API errors?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite way to handle REST API errors?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut list = vec![0usize, 1, 2, 3, 5, 6, 8, 4, 7, 9];
-    assert!(apply_c2_pool_opener_t10_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_pool_opener_t10_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When do I handle REST API errors?".into(), date: String::new() };
+    let tq = Query {
+        text: "When do I handle REST API errors?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![0usize, 1, 2, 3, 5, 6, 8, 4, 7, 9];
-    assert!(!apply_c2_pool_opener_t10_entry(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_opener_t10_entry(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 5, 6, 8, 4, 7, 9]);
     // WH-person questions are left to the existing midcap path.
-    let wq = Query { text: "Who handled the REST API errors?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who handled the REST API errors?".into(),
+        date: String::new(),
+    };
     let wplan = plan_query(&ix, &wq, &Params::default());
     assert_ne!(wh_slots(&wq.text) & WH_PERSON, 0);
     let mut list = vec![0usize, 1, 2, 3, 5, 6, 8, 4, 7, 9];
-    assert!(!apply_c2_pool_opener_t10_entry(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_opener_t10_entry(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 5, 6, 8, 4, 7, 9]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
-            sess("D0", &[("caroline", "I am starting a new practice project this month."), ("melanie", "Noted, I will keep that in mind.")]),
-            sess("D1", &[("caroline", "I also sketched a second practice project."), ("melanie", "I recorded that sketch.")]),
-            sess("D2", &[("caroline", "A third note is already in the log."), ("melanie", "The third note is stored.")]),
-            sess("D3", &[("caroline", "I logged a fourth practice reminder."), ("melanie", "I stored the fourth reminder.")]),
-            sess("D4", &[("caroline", "I keep a running total of API error types."), ("melanie", "I recorded those error types.")]),
-            sess("D5", &[("caroline", "Always confirm typical REST API errors when I build an application."), ("melanie", "Timeouts, 404s, and 500s are typical.")]),
+            sess(
+                "D0",
+                &[
+                    (
+                        "caroline",
+                        "I am starting a new practice project this month.",
+                    ),
+                    ("melanie", "Noted, I will keep that in mind."),
+                ],
+            ),
+            sess(
+                "D1",
+                &[
+                    ("caroline", "I also sketched a second practice project."),
+                    ("melanie", "I recorded that sketch."),
+                ],
+            ),
+            sess(
+                "D2",
+                &[
+                    ("caroline", "A third note is already in the log."),
+                    ("melanie", "The third note is stored."),
+                ],
+            ),
+            sess(
+                "D3",
+                &[
+                    ("caroline", "I logged a fourth practice reminder."),
+                    ("melanie", "I stored the fourth reminder."),
+                ],
+            ),
+            sess(
+                "D4",
+                &[
+                    ("caroline", "I keep a running total of API error types."),
+                    ("melanie", "I recorded those error types."),
+                ],
+            ),
+            sess(
+                "D5",
+                &[
+                    (
+                        "caroline",
+                        "Always confirm typical REST API errors when I build an application.",
+                    ),
+                    ("melanie", "Timeouts, 404s, and 500s are typical."),
+                ],
+            ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 1, 2, 3, 5, 6, 8, 4, 7, 9];
-    assert!(!apply_c2_pool_opener_t10_entry(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_opener_t10_entry(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 5, 6, 8, 4, 7, 9]);
 }
 
@@ -2201,15 +3126,30 @@ fn same_session_opener_t5_entry_swaps_opener_for_same_session_top5_assistant() {
     // assistant in the top 5. The victim stays in official k.
     let ix = build_index(
         &[
-            sess("s0", &[("user", "I am starting a new practice project this month."), ("assistant", "Noted, I will keep that in mind.")]),
+            sess(
+                "s0",
+                &[
+                    ("user", "I am starting a new practice project this month."),
+                    ("assistant", "Noted, I will keep that in mind."),
+                ],
+            ),
             sess(
                 "s1",
                 &[
-                    ("user", "Always confirm typical REST API errors when I build an application."),
+                    (
+                        "user",
+                        "Always confirm typical REST API errors when I build an application.",
+                    ),
                     ("assistant", "Timeouts, 404s, and 500s are typical."),
                 ],
             ),
-            sess("s2", &[("user", "A third note is already in the log."), ("assistant", "The third note is stored.")]),
+            sess(
+                "s2",
+                &[
+                    ("user", "A third note is already in the log."),
+                    ("assistant", "The third note is stored."),
+                ],
+            ),
         ],
         &Params::default(),
     );
@@ -2225,22 +3165,39 @@ fn same_session_opener_t5_entry_swaps_opener_for_same_session_top5_assistant() {
     // Official k of 6; s1 assistant is in the top 5, s1 opener is not.
     let mut list = vec![0usize, 1, 4, 5, 3, 2];
     let t_scene = vec![1.0f32, 0.9, 0.7, 0.8, 0.6, 0.5];
-    assert!(apply_c2_same_session_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_same_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 2, 3]);
     // Later same-session user (not an opener) is not seated: that
     // is the #20 clause this structure drops.
     let ix_l = build_index(
         &[
-            sess("s0", &[("user", "I am starting a new practice project this month."), ("assistant", "Noted, I will keep that in mind.")]),
+            sess(
+                "s0",
+                &[
+                    ("user", "I am starting a new practice project this month."),
+                    ("assistant", "Noted, I will keep that in mind."),
+                ],
+            ),
             sess(
                 "s1",
                 &[
                     ("user", "I opened a log of API errors last month."),
                     ("assistant", "I recorded that log."),
-                    ("user", "I later listed timeouts, 404s, and 500s as typical REST API errors."),
+                    (
+                        "user",
+                        "I later listed timeouts, 404s, and 500s as typical REST API errors.",
+                    ),
                 ],
             ),
-            sess("s2", &[("user", "A third note is already in the log."), ("assistant", "The third note is stored.")]),
+            sess(
+                "s2",
+                &[
+                    ("user", "A third note is already in the log."),
+                    ("assistant", "The third note is stored."),
+                ],
+            ),
         ],
         &Params::default(),
     );
@@ -2249,50 +3206,89 @@ fn same_session_opener_t5_entry_swaps_opener_for_same_session_top5_assistant() {
     // Top 5 has s1 assistant 3; official-k slot 6 is later user 4, not the opener.
     let mut list = vec![0usize, 1, 5, 6, 3, 4];
     let t_scene_l = vec![1.0f32, 0.9, 0.5, 0.8, 0.7, 0.6, 0.4];
-    assert!(!apply_c2_same_session_opener_t5_entry(&ix_l, &plan_l, &q.text, &mut list, &t_scene_l));
+    assert!(!apply_c2_same_session_opener_t5_entry(
+        &ix_l, &plan_l, &q.text, &mut list, &t_scene_l
+    ));
     assert_eq!(list, vec![0, 1, 5, 6, 3, 4]);
     // No same-session assistant in the top 5: no entry.
     let mut list = vec![0usize, 1, 4, 5, 2, 3];
-    assert!(!apply_c2_same_session_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 2, 3]);
     // Preference questions are skipped.
-    let pq = Query { text: "What is my favorite way to handle REST API errors?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite way to handle REST API errors?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut list = vec![0usize, 1, 4, 5, 3, 2];
-    assert!(apply_c2_same_session_opener_t5_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_same_session_opener_t5_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When do I handle REST API errors?".into(), date: String::new() };
+    let tq = Query {
+        text: "When do I handle REST API errors?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![0usize, 1, 4, 5, 3, 2];
-    assert!(!apply_c2_same_session_opener_t5_entry(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_opener_t5_entry(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 3, 2]);
     // WH-person questions are left to the existing midcap path.
-    let wq = Query { text: "Who handled the REST API errors?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who handled the REST API errors?".into(),
+        date: String::new(),
+    };
     let wplan = plan_query(&ix, &wq, &Params::default());
     assert_ne!(wh_slots(&wq.text) & WH_PERSON, 0);
     let mut list = vec![0usize, 1, 4, 5, 3, 2];
-    assert!(!apply_c2_same_session_opener_t5_entry(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_opener_t5_entry(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 3, 2]);
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
-            sess("D0", &[("caroline", "I am starting a new practice project this month."), ("melanie", "Noted, I will keep that in mind.")]),
+            sess(
+                "D0",
+                &[
+                    (
+                        "caroline",
+                        "I am starting a new practice project this month.",
+                    ),
+                    ("melanie", "Noted, I will keep that in mind."),
+                ],
+            ),
             sess(
                 "D1",
                 &[
-                    ("caroline", "Always confirm typical REST API errors when I build an application."),
+                    (
+                        "caroline",
+                        "Always confirm typical REST API errors when I build an application.",
+                    ),
                     ("melanie", "Timeouts, 404s, and 500s are typical."),
                 ],
             ),
-            sess("D2", &[("caroline", "A third note is already in the log."), ("melanie", "The third note is stored.")]),
+            sess(
+                "D2",
+                &[
+                    ("caroline", "A third note is already in the log."),
+                    ("melanie", "The third note is stored."),
+                ],
+            ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 1, 4, 5, 3, 2];
-    assert!(!apply_c2_same_session_opener_t5_entry(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_opener_t5_entry(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 4, 5, 3, 2]);
 }
 
@@ -2320,11 +3316,20 @@ fn late_opener_t5_entry_swaps_opener_for_any_session_top5_assistant() {
                     ("user", "The bus was late again today."),
                 ],
             ),
-            sess("s2", &[("user", "A third note is already in the log."), ("assistant", "The third note is stored.")]),
+            sess(
+                "s2",
+                &[
+                    ("user", "A third note is already in the log."),
+                    ("assistant", "The third note is stored."),
+                ],
+            ),
         ],
         &Params::default(),
     );
-    let q = Query { text: "Which mode of transport did I use, a bus or a train?".into(), date: String::new() };
+    let q = Query {
+        text: "Which mode of transport did I use, a bus or a train?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2335,44 +3340,78 @@ fn late_opener_t5_entry_swaps_opener_for_any_session_top5_assistant() {
     let t_scene = vec![0.5f32, 0.9, 0.6, 0.4, 0.3, 1.0, 0.7, 0.2];
     // #31 refuses: no s1 assistant in the top 5.
     let mut l31 = list.clone();
-    assert!(!apply_c2_same_session_opener_t5_entry(&ix, &plan, &q.text, &mut l31, &t_scene));
-    assert!(apply_c2_late_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut l31, &t_scene
+    ));
+    assert!(apply_c2_late_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![5, 1, 2, 6, 3, 7]);
     // A later (non-opener) user in the tail is not seated.
     let mut list = vec![0usize, 1, 6, 7, 3, 2];
-    assert!(!apply_c2_late_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_late_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 6, 7, 3, 2]);
     // An opener from a session outside the top 5 is not seated.
     let mut list = vec![5usize, 4, 2, 1, 0, 6];
-    assert!(!apply_c2_late_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_late_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![5, 4, 2, 1, 0, 6]);
     // The victim is the last top-5 assistant, of any session.
     let mut list = vec![5usize, 2, 4, 6, 7, 3, 0];
-    assert!(apply_c2_late_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_late_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![5, 2, 4, 6, 3, 7, 0]);
     // Preference, temporal, and WH-person questions are skipped.
     for text in [
         "When did I use a bus or a train?",
         "Who drove the bus or the train?",
     ] {
-        let tq = Query { text: text.into(), date: String::new() };
+        let tq = Query {
+            text: text.into(),
+            date: String::new(),
+        };
         let tplan = plan_query(&ix, &tq, &Params::default());
         let mut list = vec![5usize, 1, 2, 6, 7, 3];
-        assert!(!apply_c2_late_opener_t5_entry(&ix, &tplan, &tq.text, &mut list, &t_scene));
+        assert!(!apply_c2_late_opener_t5_entry(
+            &ix, &tplan, &tq.text, &mut list, &t_scene
+        ));
         assert_eq!(list, vec![5, 1, 2, 6, 7, 3]);
     }
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
-            sess("D0", &[("caroline", "I took a train to the city."), ("melanie", "Train noted."), ("caroline", "Fare logged.")]),
-            sess("D1", &[("caroline", "I rode the bus to work."), ("melanie", "Bus noted."), ("caroline", "The bus was late.")]),
-            sess("D2", &[("caroline", "A third note."), ("melanie", "Stored.")]),
+            sess(
+                "D0",
+                &[
+                    ("caroline", "I took a train to the city."),
+                    ("melanie", "Train noted."),
+                    ("caroline", "Fare logged."),
+                ],
+            ),
+            sess(
+                "D1",
+                &[
+                    ("caroline", "I rode the bus to work."),
+                    ("melanie", "Bus noted."),
+                    ("caroline", "The bus was late."),
+                ],
+            ),
+            sess(
+                "D2",
+                &[("caroline", "A third note."), ("melanie", "Stored.")],
+            ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![5usize, 1, 2, 6, 7, 3];
-    assert!(!apply_c2_late_opener_t5_entry(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_late_opener_t5_entry(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![5, 1, 2, 6, 7, 3]);
 }
 
@@ -2392,13 +3431,35 @@ fn head_session_opener_t5_entry_swaps_opener_for_weakest_foreign_user() {
                     ("assistant", "Four terabytes is common."),
                 ],
             ),
-            sess("s1", &[("user", "I am cleaning the garage this week."), ("assistant", "Good luck with it.")]),
-            sess("s2", &[("user", "I logged a new recipe."), ("assistant", "Recipe stored.")]),
-            sess("s3", &[("user", "A fourth note about my week."), ("assistant", "Stored.")]),
+            sess(
+                "s1",
+                &[
+                    ("user", "I am cleaning the garage this week."),
+                    ("assistant", "Good luck with it."),
+                ],
+            ),
+            sess(
+                "s2",
+                &[
+                    ("user", "I logged a new recipe."),
+                    ("assistant", "Recipe stored."),
+                ],
+            ),
+            sess(
+                "s3",
+                &[
+                    ("user", "A fourth note about my week."),
+                    ("assistant", "Stored."),
+                ],
+            ),
         ],
         &Params::default(),
     );
-    let q = Query { text: "I'm trying to decide whether to buy a NAS device now or wait. What do you think?".into(), date: String::new() };
+    let q = Query {
+        text: "I'm trying to decide whether to buy a NAS device now or wait. What do you think?"
+            .into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2407,46 +3468,72 @@ fn head_session_opener_t5_entry_swaps_opener_for_weakest_foreign_user() {
     // Top 5: s0 user 2 (head), s1 user 4, s2 user 6, s3 user 8, s0 asst 3; s0 opener 0 at slot 6.
     let t_scene = vec![0.8f32, 0.3, 1.0, 0.9, 0.2, 0.1, 0.4, 0.1, 0.3, 0.1];
     let mut list = vec![2usize, 4, 6, 8, 3, 0];
-    assert!(apply_c2_head_session_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_head_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     // The weakest foreign-session user (4, scene 0.2) is evicted.
     assert_eq!(list, vec![2, 0, 6, 8, 3, 4]);
     // An opener weaker than every foreign-session user does not enter.
     let t_low = vec![0.05f32, 0.3, 1.0, 0.9, 0.2, 0.1, 0.4, 0.1, 0.3, 0.1];
     let mut list = vec![2usize, 4, 6, 8, 3, 0];
-    assert!(!apply_c2_head_session_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_low));
+    assert!(!apply_c2_head_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_low
+    ));
     assert_eq!(list, vec![2, 4, 6, 8, 3, 0]);
     // Another session's opener does not enter.
     let mut list = vec![2usize, 4, 1, 8, 3, 6];
-    assert!(!apply_c2_head_session_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_head_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 4, 1, 8, 3, 6]);
     // Assistants are never the victim.
     let mut list = vec![2usize, 3, 5, 7, 9, 0];
-    assert!(!apply_c2_head_session_opener_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_head_session_opener_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 5, 7, 9, 0]);
     // Preference, temporal, and WH-person questions are skipped.
     for text in [
         "When should I buy a NAS device?",
         "Who sold me the NAS device?",
     ] {
-        let tq = Query { text: text.into(), date: String::new() };
+        let tq = Query {
+            text: text.into(),
+            date: String::new(),
+        };
         let tplan = plan_query(&ix, &tq, &Params::default());
         let mut list = vec![2usize, 4, 6, 8, 3, 0];
-        assert!(!apply_c2_head_session_opener_t5_entry(&ix, &tplan, &tq.text, &mut list, &t_scene));
+        assert!(!apply_c2_head_session_opener_t5_entry(
+            &ix, &tplan, &tq.text, &mut list, &t_scene
+        ));
         assert_eq!(list, vec![2, 4, 6, 8, 3, 0]);
     }
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
-            sess("D0", &[("caroline", "Should I buy a NAS now?"), ("melanie", "Depends."), ("caroline", "How much storage?"), ("melanie", "Four.")]),
+            sess(
+                "D0",
+                &[
+                    ("caroline", "Should I buy a NAS now?"),
+                    ("melanie", "Depends."),
+                    ("caroline", "How much storage?"),
+                    ("melanie", "Four."),
+                ],
+            ),
             sess("D1", &[("caroline", "Garage week."), ("melanie", "Luck.")]),
             sess("D2", &[("caroline", "New recipe."), ("melanie", "Stored.")]),
-            sess("D3", &[("caroline", "Fourth note."), ("melanie", "Stored.")]),
+            sess(
+                "D3",
+                &[("caroline", "Fourth note."), ("melanie", "Stored.")],
+            ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![2usize, 4, 6, 8, 3, 0];
-    assert!(!apply_c2_head_session_opener_t5_entry(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_head_session_opener_t5_entry(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 4, 6, 8, 3, 0]);
 }
 
@@ -2457,16 +3544,61 @@ fn session_substitution_t5_entry_swaps_strong_outside_session_for_weakest_declar
     // the top 5 left out sits at slot 7.
     let ix = build_index(
         &[
-            sess("s0", &[("user", "I set up two-factor authentication for the admin console."), ("assistant", "Good.")]),
-            sess("s1", &[("user", "Did I ever enable login alerts?"), ("assistant", "Yes.")]),
-            sess("s2", &[("user", "I moved the platform to a new region."), ("assistant", "Noted.")]),
-            sess("s3", &[("user", "I rotated the access keys this week."), ("assistant", "Noted.")]),
-            sess("s4", &[("user", "Can you review my access policy?"), ("assistant", "Sure.")]),
-            sess("s5", &[("user", "I implemented two-factor authentication for platform access."), ("assistant", "Logged.")]),
+            sess(
+                "s0",
+                &[
+                    (
+                        "user",
+                        "I set up two-factor authentication for the admin console.",
+                    ),
+                    ("assistant", "Good."),
+                ],
+            ),
+            sess(
+                "s1",
+                &[
+                    ("user", "Did I ever enable login alerts?"),
+                    ("assistant", "Yes."),
+                ],
+            ),
+            sess(
+                "s2",
+                &[
+                    ("user", "I moved the platform to a new region."),
+                    ("assistant", "Noted."),
+                ],
+            ),
+            sess(
+                "s3",
+                &[
+                    ("user", "I rotated the access keys this week."),
+                    ("assistant", "Noted."),
+                ],
+            ),
+            sess(
+                "s4",
+                &[
+                    ("user", "Can you review my access policy?"),
+                    ("assistant", "Sure."),
+                ],
+            ),
+            sess(
+                "s5",
+                &[
+                    (
+                        "user",
+                        "I implemented two-factor authentication for platform access.",
+                    ),
+                    ("assistant", "Logged."),
+                ],
+            ),
         ],
         &Params::default(),
     );
-    let q = Query { text: "Have I ever implemented two-factor authentication for platform access?".into(), date: String::new() };
+    let q = Query {
+        text: "Have I ever implemented two-factor authentication for platform access?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2482,53 +3614,83 @@ fn session_substitution_t5_entry_swaps_strong_outside_session_for_weakest_declar
     t_scene[1] = 0.5;
     t_scene[10] = 1.3;
     let mut list = vec![0usize, 2, 4, 6, 8, 1, 10];
-    assert!(apply_c2_session_substitution_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_session_substitution_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 10, 6, 8, 1, 4]);
     // The weakest top-5 user is a question: no swap.
     let mut tq = t_scene.clone();
     tq[4] = 1.9;
     tq[8] = 0.8;
     let mut list = vec![0usize, 2, 4, 6, 8, 1, 10];
-    assert!(!apply_c2_session_substitution_t5_entry(&ix, &plan, &q.text, &mut list, &tq));
+    assert!(!apply_c2_session_substitution_t5_entry(
+        &ix, &plan, &q.text, &mut list, &tq
+    ));
     assert_eq!(list, vec![0, 2, 4, 6, 8, 1, 10]);
     // The candidate does not dominate the weakest user by the ratio.
     let mut tr = t_scene.clone();
     tr[10] = 1.0;
     let mut list = vec![0usize, 2, 4, 6, 8, 1, 10];
-    assert!(!apply_c2_session_substitution_t5_entry(&ix, &plan, &q.text, &mut list, &tr));
+    assert!(!apply_c2_session_substitution_t5_entry(
+        &ix, &plan, &q.text, &mut list, &tr
+    ));
     assert_eq!(list, vec![0, 2, 4, 6, 8, 1, 10]);
     // Only users enter: an assistant tail turn is not a candidate.
     let mut list = vec![0usize, 2, 4, 6, 8, 11];
     let mut ta = t_scene.clone();
     ta[11] = 2.0;
-    assert!(!apply_c2_session_substitution_t5_entry(&ix, &plan, &q.text, &mut list, &ta));
+    assert!(!apply_c2_session_substitution_t5_entry(
+        &ix, &plan, &q.text, &mut list, &ta
+    ));
     assert_eq!(list, vec![0, 2, 4, 6, 8, 11]);
     // Preference, temporal, and WH-person questions are skipped.
     for text in [
         "When did I implement two-factor authentication?",
         "Who implemented two-factor authentication for platform access?",
     ] {
-        let sq = Query { text: text.into(), date: String::new() };
+        let sq = Query {
+            text: text.into(),
+            date: String::new(),
+        };
         let splan = plan_query(&ix, &sq, &Params::default());
         let mut list = vec![0usize, 2, 4, 6, 8, 1, 10];
-        assert!(!apply_c2_session_substitution_t5_entry(&ix, &splan, &sq.text, &mut list, &t_scene));
+        assert!(!apply_c2_session_substitution_t5_entry(
+            &ix, &splan, &sq.text, &mut list, &t_scene
+        ));
         assert_eq!(list, vec![0, 2, 4, 6, 8, 1, 10]);
     }
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
-            sess("D0", &[("caroline", "Two-factor for admin."), ("melanie", "Good.")]),
+            sess(
+                "D0",
+                &[("caroline", "Two-factor for admin."), ("melanie", "Good.")],
+            ),
             sess("D1", &[("caroline", "Login alerts?"), ("melanie", "Yes.")]),
             sess("D2", &[("caroline", "New region."), ("melanie", "Noted.")]),
-            sess("D3", &[("caroline", "Rotated keys."), ("melanie", "Noted.")]),
-            sess("D4", &[("caroline", "Review my policy?"), ("melanie", "Sure.")]),
-            sess("D5", &[("caroline", "Implemented two-factor authentication."), ("melanie", "Logged.")]),
+            sess(
+                "D3",
+                &[("caroline", "Rotated keys."), ("melanie", "Noted.")],
+            ),
+            sess(
+                "D4",
+                &[("caroline", "Review my policy?"), ("melanie", "Sure.")],
+            ),
+            sess(
+                "D5",
+                &[
+                    ("caroline", "Implemented two-factor authentication."),
+                    ("melanie", "Logged."),
+                ],
+            ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 2, 4, 6, 8, 1, 10];
-    assert!(!apply_c2_session_substitution_t5_entry(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_session_substitution_t5_entry(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 2, 4, 6, 8, 1, 10]);
 }
 
@@ -2539,14 +3701,41 @@ fn pool_session_substitution_t10_entry_replaces_weakest_declarative_tail() {
     // official-k tail turn, a declarative.
     let ix = build_index(
         &[
-            sess("s0", &[("user", "Please always format code answers with comments."), ("assistant", "I will add comments.")]),
-            sess("s1", &[("user", "I started a new parser module."), ("assistant", "The parser module is noted.")]),
-            sess("s2", &[("user", "I added a lexer test."), ("assistant", "The lexer test is noted.")]),
-            sess("s3", &[("user", "Always include comments when you format my code."), ("assistant", "Understood.")]),
+            sess(
+                "s0",
+                &[
+                    ("user", "Please always format code answers with comments."),
+                    ("assistant", "I will add comments."),
+                ],
+            ),
+            sess(
+                "s1",
+                &[
+                    ("user", "I started a new parser module."),
+                    ("assistant", "The parser module is noted."),
+                ],
+            ),
+            sess(
+                "s2",
+                &[
+                    ("user", "I added a lexer test."),
+                    ("assistant", "The lexer test is noted."),
+                ],
+            ),
+            sess(
+                "s3",
+                &[
+                    ("user", "Always include comments when you format my code."),
+                    ("assistant", "Understood."),
+                ],
+            ),
         ],
         &Params::default(),
     );
-    let q = Query { text: "How should you format code answers for me?".into(), date: String::new() };
+    let q = Query {
+        text: "How should you format code answers for me?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2555,21 +3744,55 @@ fn pool_session_substitution_t10_entry_replaces_weakest_declarative_tail() {
     // Turns: s0 0-1, s1 2-3, s2 4-5, s3 6-7. Official k: 0,1,2,3,4,5 (s3 absent).
     let mut t_scene = vec![2.0f32, 1.8, 1.0, 0.9, 0.8, 0.3, 1.5, 0.2];
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
-    assert!(apply_c2_pool_session_substitution_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_pool_session_substitution_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 6]);
     // #38: the session substitution T@5 entry, run again after #37,
     // pulls the just-seated pool user into the top 5 over the weakest
     // top-5 declarative user.
-    assert!(apply_c2_session_substitution_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_session_substitution_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 6, 4]);
     // Exact scene ties go to the earliest session: a later session
     // repeating the same turn does not take the seat.
     let mut s_dup = vec![
-        sess("s0", &[("user", "Please always format code answers with comments."), ("assistant", "I will add comments.")]),
-        sess("s1", &[("user", "I started a new parser module."), ("assistant", "The parser module is noted.")]),
-        sess("s2", &[("user", "I added a lexer test."), ("assistant", "The lexer test is noted.")]),
-        sess("s3", &[("user", "Always include comments when you format my code."), ("assistant", "Understood.")]),
-        sess("s4", &[("user", "Always include comments when you format my code."), ("assistant", "Understood.")]),
+        sess(
+            "s0",
+            &[
+                ("user", "Please always format code answers with comments."),
+                ("assistant", "I will add comments."),
+            ],
+        ),
+        sess(
+            "s1",
+            &[
+                ("user", "I started a new parser module."),
+                ("assistant", "The parser module is noted."),
+            ],
+        ),
+        sess(
+            "s2",
+            &[
+                ("user", "I added a lexer test."),
+                ("assistant", "The lexer test is noted."),
+            ],
+        ),
+        sess(
+            "s3",
+            &[
+                ("user", "Always include comments when you format my code."),
+                ("assistant", "Understood."),
+            ],
+        ),
+        sess(
+            "s4",
+            &[
+                ("user", "Always include comments when you format my code."),
+                ("assistant", "Understood."),
+            ],
+        ),
     ];
     for (i, se) in s_dup.iter_mut().enumerate() {
         se.timestamp = 1_000 + i as i64;
@@ -2578,12 +3801,16 @@ fn pool_session_substitution_t10_entry_replaces_weakest_declarative_tail() {
     let pland = plan_query(&ixd, &q, &Params::default());
     let td = vec![2.0f32, 1.8, 1.0, 0.9, 0.8, 0.3, 1.5, 0.2, 1.5, 0.2];
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
-    assert!(apply_c2_pool_session_substitution_t10_entry(&ixd, &pland, &q.text, &mut list, &td));
+    assert!(apply_c2_pool_session_substitution_t10_entry(
+        &ixd, &pland, &q.text, &mut list, &td
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 6]);
     // The weakest tail turn is not dominated by the ratio: no entry.
     t_scene[6] = 0.4;
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
-    assert!(!apply_c2_pool_session_substitution_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_session_substitution_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5]);
     t_scene[6] = 1.5;
     // A pool user whose session already has an official-k seat does not enter.
@@ -2591,32 +3818,59 @@ fn pool_session_substitution_t10_entry_replaces_weakest_declarative_tail() {
     let mut ts = t_scene.clone();
     ts[4] = 1.4;
     ts[6] = 0.0;
-    assert!(!apply_c2_pool_session_substitution_t10_entry(&ix, &plan, &q.text, &mut list, &ts));
+    assert!(!apply_c2_pool_session_substitution_t10_entry(
+        &ix, &plan, &q.text, &mut list, &ts
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 7, 5]);
     // Preference, temporal, and WH-person questions are skipped.
     for text in [
         "When did I ask you to format code answers?",
         "Who asked you to format code answers?",
     ] {
-        let sq = Query { text: text.into(), date: String::new() };
+        let sq = Query {
+            text: text.into(),
+            date: String::new(),
+        };
         let splan = plan_query(&ix, &sq, &Params::default());
         let mut list = vec![0usize, 1, 2, 3, 4, 5];
-        assert!(!apply_c2_pool_session_substitution_t10_entry(&ix, &splan, &sq.text, &mut list, &t_scene));
+        assert!(!apply_c2_pool_session_substitution_t10_entry(
+            &ix, &splan, &sq.text, &mut list, &t_scene
+        ));
         assert_eq!(list, vec![0, 1, 2, 3, 4, 5]);
     }
     // Named-speaker sessions are left alone.
     let ixn = build_index(
         &[
-            sess("D0", &[("caroline", "Format code with comments."), ("melanie", "Will do.")]),
-            sess("D1", &[("caroline", "New parser module."), ("melanie", "Noted.")]),
-            sess("D2", &[("caroline", "Added a lexer test."), ("melanie", "Noted.")]),
-            sess("D3", &[("caroline", "Always include comments in code."), ("melanie", "Understood.")]),
+            sess(
+                "D0",
+                &[
+                    ("caroline", "Format code with comments."),
+                    ("melanie", "Will do."),
+                ],
+            ),
+            sess(
+                "D1",
+                &[("caroline", "New parser module."), ("melanie", "Noted.")],
+            ),
+            sess(
+                "D2",
+                &[("caroline", "Added a lexer test."), ("melanie", "Noted.")],
+            ),
+            sess(
+                "D3",
+                &[
+                    ("caroline", "Always include comments in code."),
+                    ("melanie", "Understood."),
+                ],
+            ),
         ],
         &Params::default(),
     );
     let plann = plan_query(&ixn, &q, &Params::default());
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
-    assert!(!apply_c2_pool_session_substitution_t10_entry(&ixn, &plann, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_session_substitution_t10_entry(
+        &ixn, &plann, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5]);
 }
 
@@ -2626,16 +3880,40 @@ fn mentioned_session_mate_t5_entry_evicts_weakest_later_declarative() {
     // a top-5 session sits in the official-k tail; the weakest top-5
     // turn is a later-session declarative well below it.
     let mut ss = vec![
-        sess("D1", &[("john", "My teammates gave me a signed jersey when we met."), ("tim", "That is a great gift.")]),
-        sess("D2", &[("john", "I practiced free throws today."), ("tim", "Nice work.")]),
-        sess("D3", &[("john", "We met the team again on Aug 15th."), ("tim", "Fun.")]),
-        sess("D4", &[("john", "I watched a game on TV."), ("tim", "Which one?")]),
+        sess(
+            "D1",
+            &[
+                ("john", "My teammates gave me a signed jersey when we met."),
+                ("tim", "That is a great gift."),
+            ],
+        ),
+        sess(
+            "D2",
+            &[
+                ("john", "I practiced free throws today."),
+                ("tim", "Nice work."),
+            ],
+        ),
+        sess(
+            "D3",
+            &[
+                ("john", "We met the team again on Aug 15th."),
+                ("tim", "Fun."),
+            ],
+        ),
+        sess(
+            "D4",
+            &[("john", "I watched a game on TV."), ("tim", "Which one?")],
+        ),
     ];
     for (i, se) in ss.iter_mut().enumerate() {
         se.timestamp = 1_000 + i as i64;
     }
     let ix = build_index(&ss, &Params::default());
-    let q = Query { text: "What did John's teammates give him when they met?".into(), date: String::new() };
+    let q = Query {
+        text: "What did John's teammates give him when they met?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2645,53 +3923,88 @@ fn mentioned_session_mate_t5_entry_evicts_weakest_later_declarative() {
     // Top 5: 4 (head, D3), 1 (D1 tim), 2 (D2), 5 (D3 tim), 6 (D4 john, weakest); tail: 0 (D1 john), 3.
     let t_scene = vec![1.0f32, 0.9, 0.8, 0.2, 2.0, 0.7, 0.5, 0.3];
     let mut list = vec![4usize, 1, 2, 5, 6, 0, 3];
-    assert!(apply_c2_mentioned_session_mate_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_mentioned_session_mate_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![4, 1, 2, 5, 0, 6, 3]);
     // An earlier-session weakest turn is never evicted for a later candidate.
     // Candidate 6 (D4 john) in the tail, weakest top-5 turn 0 (D1 john).
     let t2 = vec![0.3f32, 0.9, 0.8, 0.2, 2.0, 0.7, 1.0, 0.1];
     let mut list = vec![4usize, 1, 2, 7, 0, 6, 3];
-    assert!(!apply_c2_mentioned_session_mate_t5_entry(&ix, &plan, &q.text, &mut list, &t2));
+    assert!(!apply_c2_mentioned_session_mate_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t2
+    ));
     assert_eq!(list, vec![4, 1, 2, 7, 0, 6, 3]);
     // The weakest top-5 turn is a question: no swap.
     let t3 = vec![1.0f32, 0.9, 0.8, 0.2, 2.0, 0.7, 0.6, 0.3];
     let mut list = vec![4usize, 1, 2, 5, 7, 0, 3];
-    assert!(!apply_c2_mentioned_session_mate_t5_entry(&ix, &plan, &q.text, &mut list, &t3));
+    assert!(!apply_c2_mentioned_session_mate_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t3
+    ));
     assert_eq!(list, vec![4, 1, 2, 5, 7, 0, 3]);
     // A candidate not dominating by the ratio does not enter.
     let t4 = vec![0.6f32, 0.9, 0.8, 0.2, 2.0, 0.7, 0.5, 0.3];
     let mut list = vec![4usize, 1, 2, 5, 6, 0, 3];
-    assert!(!apply_c2_mentioned_session_mate_t5_entry(&ix, &plan, &q.text, &mut list, &t4));
+    assert!(!apply_c2_mentioned_session_mate_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t4
+    ));
     // Unmentioned-speaker candidates do not enter.
     let t5 = vec![0.1f32, 0.9, 0.8, 0.2, 2.0, 0.7, 0.5, 0.3];
     let mut list = vec![4usize, 0, 2, 5, 6, 1, 3];
     let mut t5b = t5.clone();
     t5b[1] = 1.0;
-    assert!(!apply_c2_mentioned_session_mate_t5_entry(&ix, &plan, &q.text, &mut list, &t5b));
+    assert!(!apply_c2_mentioned_session_mate_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t5b
+    ));
     // Preference, temporal, and WH-person questions are skipped.
     for text in [
         "When did John's teammates give him a gift?",
         "Who gave John a gift when they met?",
     ] {
-        let sq = Query { text: text.into(), date: String::new() };
+        let sq = Query {
+            text: text.into(),
+            date: String::new(),
+        };
         let splan = plan_query(&ix, &sq, &Params::default());
         let mut list = vec![4usize, 1, 2, 5, 6, 0, 3];
-        assert!(!apply_c2_mentioned_session_mate_t5_entry(&ix, &splan, &sq.text, &mut list, &t_scene));
+        assert!(!apply_c2_mentioned_session_mate_t5_entry(
+            &ix, &splan, &sq.text, &mut list, &t_scene
+        ));
         assert_eq!(list, vec![4, 1, 2, 5, 6, 0, 3]);
     }
     // User/assistant chats are left alone.
     let ixu = build_index(
         &[
-            sess("s1", &[("user", "My teammates gave me a signed jersey."), ("assistant", "Great gift.")]),
-            sess("s2", &[("user", "I practiced free throws."), ("assistant", "Nice.")]),
-            sess("s3", &[("user", "We met the team on Aug 15th."), ("assistant", "Fun.")]),
-            sess("s4", &[("user", "I watched a game."), ("assistant", "Which one?")]),
+            sess(
+                "s1",
+                &[
+                    ("user", "My teammates gave me a signed jersey."),
+                    ("assistant", "Great gift."),
+                ],
+            ),
+            sess(
+                "s2",
+                &[("user", "I practiced free throws."), ("assistant", "Nice.")],
+            ),
+            sess(
+                "s3",
+                &[
+                    ("user", "We met the team on Aug 15th."),
+                    ("assistant", "Fun."),
+                ],
+            ),
+            sess(
+                "s4",
+                &[("user", "I watched a game."), ("assistant", "Which one?")],
+            ),
         ],
         &Params::default(),
     );
     let planu = plan_query(&ixu, &q, &Params::default());
     let mut list = vec![4usize, 1, 2, 5, 6, 0, 3];
-    assert!(!apply_c2_mentioned_session_mate_t5_entry(&ixu, &planu, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_mentioned_session_mate_t5_entry(
+        &ixu, &planu, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![4, 1, 2, 5, 6, 0, 3]);
 }
 
@@ -2701,16 +4014,33 @@ fn episode_run_edge_t10_entry_seats_run_edge_over_isolated_tail() {
     // mentioned speaker's declarative just before them is pool-only, and
     // the weakest tail turn is the lone official-k turn of a later session.
     let mut ss = vec![
-        sess("D1", &[("john", "I bought a new guitar."), ("tim", "Cool.")]),
+        sess(
+            "D1",
+            &[("john", "I bought a new guitar."), ("tim", "Cool.")],
+        ),
         sess("D2", &[("john", "I went hiking."), ("tim", "Where?")]),
-        sess("D3", &[("tim", "Hi."), ("john", "I own a Ferrari and I am proud of it."), ("tim", "Nice car!"), ("john", "Thanks, it is red.")]),
-        sess("D4", &[("john", "I watched a movie."), ("tim", "Which one?")]),
+        sess(
+            "D3",
+            &[
+                ("tim", "Hi."),
+                ("john", "I own a Ferrari and I am proud of it."),
+                ("tim", "Nice car!"),
+                ("john", "Thanks, it is red."),
+            ],
+        ),
+        sess(
+            "D4",
+            &[("john", "I watched a movie."), ("tim", "Which one?")],
+        ),
     ];
     for (i, se) in ss.iter_mut().enumerate() {
         se.timestamp = 1_000 + i as i64;
     }
     let ix = build_index(&ss, &Params::default());
-    let q = Query { text: "What car does John own that he is proud of?".into(), date: String::new() };
+    let q = Query {
+        text: "What car does John own that he is proud of?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2722,32 +4052,53 @@ fn episode_run_edge_t10_entry_seats_run_edge_over_isolated_tail() {
     let mut list = vec![0usize, 1, 2, 3, 8, 6, 7, 9];
     // Tail 6, 7, 9: D3 and D4 (8 and 9) each hold two official-k turns,
     // so there is no lone-session victim.
-    assert!(!apply_c2_episode_run_edge_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_episode_run_edge_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     // Tail 6, 7, 9 with 8 out of the list: turn 9 is D4's lone official-k
     // turn, later than D3, and less on-scene than edge 5.
     let mut list = vec![0usize, 1, 2, 3, 4, 6, 7, 9];
-    assert!(apply_c2_episode_run_edge_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_episode_run_edge_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 6, 7, 5]);
     // Primacy: an earlier lone witness is not evicted for a later episode.
     let mut list = vec![8usize, 9, 2, 3, 6, 7, 1, 4];
     let t2 = vec![3.0f32, 0.5, 2.8, 2.7, 2.6, 2.0, 1.5, 1.4, 2.5, 1.0];
     // Tail 7, 1, 4: the only lone-session turn is 1 (D1, earlier than D3).
-    assert!(!apply_c2_episode_run_edge_t10_entry(&ix, &plan, &q.text, &mut list, &t2));
+    assert!(!apply_c2_episode_run_edge_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t2
+    ));
     // An edge less on-scene than the isolated turn does not enter.
     let t3 = vec![3.0f32, 2.9, 2.8, 2.7, 2.6, 0.5, 1.5, 1.4, 2.5, 1.0];
     let mut list = vec![0usize, 1, 2, 3, 4, 6, 7, 9];
-    assert!(!apply_c2_episode_run_edge_t10_entry(&ix, &plan, &q.text, &mut list, &t3));
+    assert!(!apply_c2_episode_run_edge_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t3
+    ));
     // The edge's speaker is not the one the query names: no entry.
-    let qn = Query { text: "What car does Mike own that he is proud of?".into(), date: String::new() };
+    let qn = Query {
+        text: "What car does Mike own that he is proud of?".into(),
+        date: String::new(),
+    };
     let plann = plan_query(&ix, &qn, &Params::default());
     let mut list = vec![0usize, 1, 2, 3, 4, 6, 7, 9];
-    assert!(!apply_c2_episode_run_edge_t10_entry(&ix, &plann, &qn.text, &mut list, &t_scene));
+    assert!(!apply_c2_episode_run_edge_t10_entry(
+        &ix, &plann, &qn.text, &mut list, &t_scene
+    ));
     // Temporal and WH-person questions are skipped.
-    for text in ["When did John buy the car he is proud of?", "Who owns the car John is proud of?"] {
-        let sq = Query { text: text.into(), date: String::new() };
+    for text in [
+        "When did John buy the car he is proud of?",
+        "Who owns the car John is proud of?",
+    ] {
+        let sq = Query {
+            text: text.into(),
+            date: String::new(),
+        };
         let splan = plan_query(&ix, &sq, &Params::default());
         let mut list = vec![0usize, 1, 2, 3, 4, 6, 7, 9];
-        assert!(!apply_c2_episode_run_edge_t10_entry(&ix, &splan, &sq.text, &mut list, &t_scene));
+        assert!(!apply_c2_episode_run_edge_t10_entry(
+            &ix, &splan, &sq.text, &mut list, &t_scene
+        ));
     }
 }
 
@@ -2758,16 +4109,33 @@ fn episode_run_edge_t5_entry_seats_top5_run_edge_over_lone_top5_turn() {
     // official-k tail, and a weaker top-5 turn is the only top-5 turn of
     // a later session (not its opener).
     let mut ss = vec![
-        sess("D1", &[("john", "I bought a new guitar."), ("tim", "Cool.")]),
+        sess(
+            "D1",
+            &[("john", "I bought a new guitar."), ("tim", "Cool.")],
+        ),
         sess("D2", &[("john", "I went hiking."), ("tim", "Where?")]),
-        sess("D3", &[("tim", "Hi."), ("john", "I designed a game character."), ("tim", "Why?"), ("john", "A novel I loved inspired the character.")]),
-        sess("D4", &[("john", "I watched a movie."), ("tim", "Which one?")]),
+        sess(
+            "D3",
+            &[
+                ("tim", "Hi."),
+                ("john", "I designed a game character."),
+                ("tim", "Why?"),
+                ("john", "A novel I loved inspired the character."),
+            ],
+        ),
+        sess(
+            "D4",
+            &[("john", "I watched a movie."), ("tim", "Which one?")],
+        ),
     ];
     for (i, se) in ss.iter_mut().enumerate() {
         se.timestamp = 1_000 + i as i64;
     }
     let ix = build_index(&ss, &Params::default());
-    let q = Query { text: "What inspired John to create the game character?".into(), date: String::new() };
+    let q = Query {
+        text: "What inspired John to create the game character?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2778,45 +4146,77 @@ fn episode_run_edge_t5_entry_seats_top5_run_edge_over_lone_top5_turn() {
     // only top-5 turn and not its opener.
     let t_scene = vec![1.0f32, 0.5, 2.8, 0.4, 0.3, 3.0, 2.9, 2.0, 0.2, 1.5];
     let mut list = vec![5usize, 6, 2, 9, 0, 7, 1, 3];
-    assert!(apply_c2_episode_run_edge_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_episode_run_edge_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![5, 6, 2, 7, 0, 9, 1, 3]);
     // Session openers are not evicted: with 9 replaced by opener 8, the
     // only other lone candidates are 2 (D2 position 0) and 0 (D1 opener).
     let mut list = vec![5usize, 6, 2, 8, 0, 7, 1, 3];
-    assert!(!apply_c2_episode_run_edge_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_episode_run_edge_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     // Primacy: an earlier-session lone turn is not evicted. Turn 1 is D1's
     // only top-5 turn (position 1), earlier than D3.
     let mut list = vec![5usize, 6, 2, 1, 0, 7, 9, 3];
     let t2 = vec![1.0f32, 0.5, 2.8, 0.4, 0.3, 3.0, 2.9, 2.0, 0.2, 2.5];
-    assert!(!apply_c2_episode_run_edge_t5_entry(&ix, &plan, &q.text, &mut list, &t2));
+    assert!(!apply_c2_episode_run_edge_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t2
+    ));
     // A pool edge takes the victim's seat.
     let mut list = vec![5usize, 6, 2, 9, 0, 1, 3, 8];
-    assert!(apply_c2_episode_run_edge_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_episode_run_edge_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![5, 6, 2, 7, 0, 1, 3, 8]);
     // An edge less on-scene than every lone non-opener top-5 turn does not enter.
     let t3 = vec![1.0f32, 0.5, 2.8, 0.4, 0.3, 3.0, 2.9, 1.0, 0.2, 1.5];
     let mut list = vec![5usize, 6, 2, 9, 0, 7, 1, 3];
-    assert!(!apply_c2_episode_run_edge_t5_entry(&ix, &plan, &q.text, &mut list, &t3));
+    assert!(!apply_c2_episode_run_edge_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t3
+    ));
     // The edge's speaker is not the one the query names: no entry.
-    let qn = Query { text: "What inspired Mike to create the game character?".into(), date: String::new() };
+    let qn = Query {
+        text: "What inspired Mike to create the game character?".into(),
+        date: String::new(),
+    };
     let plann = plan_query(&ix, &qn, &Params::default());
     let mut list = vec![5usize, 6, 2, 9, 0, 7, 1, 3];
-    assert!(!apply_c2_episode_run_edge_t5_entry(&ix, &plann, &qn.text, &mut list, &t_scene));
+    assert!(!apply_c2_episode_run_edge_t5_entry(
+        &ix, &plann, &qn.text, &mut list, &t_scene
+    ));
 }
 
 #[test]
 fn neighbor_pair_t5_entry_swaps_tail_neighbor_for_lone_top5_turn() {
     let mut ss = vec![
-        sess("D1", &[("john", "I bought a new guitar."), ("tim", "Cool.")]),
+        sess(
+            "D1",
+            &[("john", "I bought a new guitar."), ("tim", "Cool.")],
+        ),
         sess("D2", &[("john", "I went hiking."), ("tim", "Where?")]),
-        sess("D3", &[("tim", "Hi."), ("john", "I designed a game character."), ("tim", "Why?"), ("john", "A novel I loved inspired the character.")]),
-        sess("D4", &[("john", "I watched a movie."), ("tim", "Which one?")]),
+        sess(
+            "D3",
+            &[
+                ("tim", "Hi."),
+                ("john", "I designed a game character."),
+                ("tim", "Why?"),
+                ("john", "A novel I loved inspired the character."),
+            ],
+        ),
+        sess(
+            "D4",
+            &[("john", "I watched a movie."), ("tim", "Which one?")],
+        ),
     ];
     for (i, se) in ss.iter_mut().enumerate() {
         se.timestamp = 1_000 + i as i64;
     }
     let ix = build_index(&ss, &Params::default());
-    let q = Query { text: "What inspired John to create the game character?".into(), date: String::new() };
+    let q = Query {
+        text: "What inspired John to create the game character?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!c2_text_preference(&q.text));
     assert!(!plan.intent.temporal);
@@ -2826,33 +4226,60 @@ fn neighbor_pair_t5_entry_swaps_tail_neighbor_for_lone_top5_turn() {
     // only top-5 turn and not its opener.
     let t_scene = vec![1.0f32, 0.5, 2.8, 0.4, 0.3, 0.2, 2.9, 2.0, 0.2, 1.5];
     let mut list = vec![6usize, 2, 9, 0, 3, 7, 1, 5];
-    assert!(apply_c2_neighbor_pair_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_neighbor_pair_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![6, 2, 7, 0, 3, 9, 1, 5]);
     // A pool neighbor (not in the official k) does not enter.
     let mut list = vec![6usize, 2, 9, 0, 3, 1, 5, 8];
-    assert!(!apply_c2_neighbor_pair_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_neighbor_pair_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     // Primacy: the only lone non-opener victim, turn 1 (D1), is earlier than D3.
     let mut list = vec![6usize, 2, 1, 0, 8, 7, 9, 3];
     let t2 = vec![1.0f32, 0.5, 2.8, 0.4, 0.3, 0.2, 2.9, 2.0, 2.5, 1.5];
-    assert!(!apply_c2_neighbor_pair_t5_entry(&ix, &plan, &q.text, &mut list, &t2));
+    assert!(!apply_c2_neighbor_pair_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t2
+    ));
     // The neighbor's speaker is not the one the query names: no entry.
-    let qn = Query { text: "What inspired Mike to create the game character?".into(), date: String::new() };
+    let qn = Query {
+        text: "What inspired Mike to create the game character?".into(),
+        date: String::new(),
+    };
     let plann = plan_query(&ix, &qn, &Params::default());
     let mut list = vec![6usize, 2, 9, 0, 3, 7, 1, 5];
-    assert!(!apply_c2_neighbor_pair_t5_entry(&ix, &plann, &qn.text, &mut list, &t_scene));
+    assert!(!apply_c2_neighbor_pair_t5_entry(
+        &ix, &plann, &qn.text, &mut list, &t_scene
+    ));
     // User/assistant chats are left alone.
     let ixu = build_index(
         &[
-            sess("s1", &[("user", "I bought a new guitar."), ("assistant", "Cool.")]),
+            sess(
+                "s1",
+                &[("user", "I bought a new guitar."), ("assistant", "Cool.")],
+            ),
             sess("s2", &[("user", "I went hiking."), ("assistant", "Where?")]),
-            sess("s3", &[("user", "Hi."), ("assistant", "I designed a game character."), ("user", "Why?"), ("assistant", "A novel inspired the character.")]),
-            sess("s4", &[("user", "I watched a movie."), ("assistant", "Which one?")]),
+            sess(
+                "s3",
+                &[
+                    ("user", "Hi."),
+                    ("assistant", "I designed a game character."),
+                    ("user", "Why?"),
+                    ("assistant", "A novel inspired the character."),
+                ],
+            ),
+            sess(
+                "s4",
+                &[("user", "I watched a movie."), ("assistant", "Which one?")],
+            ),
         ],
         &Params::default(),
     );
     let planu = plan_query(&ixu, &q, &Params::default());
     let mut list = vec![6usize, 2, 9, 0, 3, 7, 1, 5];
-    assert!(!apply_c2_neighbor_pair_t5_entry(&ixu, &planu, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_neighbor_pair_t5_entry(
+        &ixu, &planu, &q.text, &mut list, &t_scene
+    ));
 }
 
 #[test]
@@ -2861,9 +4288,27 @@ fn assistant_reply_t5_entry_swaps_reply_for_weakest_later_user() {
     // in the official-k tail; the weakest top-5 user turn from an
     // earlier session is protected, the next weakest (later) is evicted.
     let mut ss = vec![
-        sess("s1", &[("user", "I am setting up a garden shed."), ("assistant", "Sounds fun.")]),
-        sess("s2", &[("user", "I am building a cocktail bar at home."), ("assistant", "Buy gin, rum, tequila, vodka and bourbon.")]),
-        sess("s3", &[("user", "Which glasses do I need?"), ("assistant", "Highball and rocks glasses.")]),
+        sess(
+            "s1",
+            &[
+                ("user", "I am setting up a garden shed."),
+                ("assistant", "Sounds fun."),
+            ],
+        ),
+        sess(
+            "s2",
+            &[
+                ("user", "I am building a cocktail bar at home."),
+                ("assistant", "Buy gin, rum, tequila, vodka and bourbon."),
+            ],
+        ),
+        sess(
+            "s3",
+            &[
+                ("user", "Which glasses do I need?"),
+                ("assistant", "Highball and rocks glasses."),
+            ],
+        ),
     ];
     for (i, se) in ss.iter_mut().enumerate() {
         se.timestamp = 1_000 + i as i64;
@@ -2881,21 +4326,32 @@ fn assistant_reply_t5_entry_swaps_reply_for_weakest_later_user() {
     // 0 (s1 user, earlier, weakest), 5, 1; tail: 3 (reply to 2).
     let t_scene = vec![0.5f32, 0.4, 3.0, 2.5, 0.8, 0.9, 0.0];
     let mut list = vec![2usize, 4, 0, 5, 1, 3];
-    assert!(apply_c2_assistant_reply_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_assistant_reply_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 0, 5, 1, 4]);
     // The reply's own user neighbor (the anchor) is never the victim.
     let mut list = vec![4usize, 2, 5, 0, 1, 3];
     let t2 = vec![2.6f32, 0.4, 0.3, 2.5, 3.0, 0.9];
-    assert!(!apply_c2_assistant_reply_t5_entry(&ix, &plan, &q.text, &mut list, &t2));
+    assert!(!apply_c2_assistant_reply_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t2
+    ));
     // A reply less on-scene than every eligible user does not enter.
     let t3 = vec![0.5f32, 0.4, 3.0, 0.6, 0.8, 0.9];
     let mut list = vec![2usize, 4, 0, 5, 1, 3];
-    assert!(!apply_c2_assistant_reply_t5_entry(&ix, &plan, &q.text, &mut list, &t3));
+    assert!(!apply_c2_assistant_reply_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t3
+    ));
     // Temporal questions are left alone.
-    let qt = Query { text: "When did you recommend bottles for my cocktail bar?".into(), date: String::new() };
+    let qt = Query {
+        text: "When did you recommend bottles for my cocktail bar?".into(),
+        date: String::new(),
+    };
     let plant = plan_query(&ix, &qt, &Params::default());
     let mut list = vec![2usize, 4, 0, 5, 1, 3];
-    assert!(!apply_c2_assistant_reply_t5_entry(&ix, &plant, &qt.text, &mut list, &t_scene));
+    assert!(!apply_c2_assistant_reply_t5_entry(
+        &ix, &plant, &qt.text, &mut list, &t_scene
+    ));
 }
 
 #[test]
@@ -2904,9 +4360,31 @@ fn attribution_unseated_opener_t10_entry_seats_opener_of_unseated_session() {
     // no official-k seat outscores the lone-session last tail turn.
     let mk = |ts: [i64; 3]| {
         let mut ss = vec![
-            sess("s1", &[("user", "I love sci-fi films like Interstellar."), ("assistant", "Great taste.")]),
-            sess("s2", &[("user", "Recommend a movie?"), ("assistant", "Try Arrival."), ("user", "More?"), ("assistant", "Try Contact."), ("user", "Thanks."), ("assistant", "Enjoy.")]),
-            sess("s3", &[("user", "What about series?"), ("assistant", "Try The Expanse.")]),
+            sess(
+                "s1",
+                &[
+                    ("user", "I love sci-fi films like Interstellar."),
+                    ("assistant", "Great taste."),
+                ],
+            ),
+            sess(
+                "s2",
+                &[
+                    ("user", "Recommend a movie?"),
+                    ("assistant", "Try Arrival."),
+                    ("user", "More?"),
+                    ("assistant", "Try Contact."),
+                    ("user", "Thanks."),
+                    ("assistant", "Enjoy."),
+                ],
+            ),
+            sess(
+                "s3",
+                &[
+                    ("user", "What about series?"),
+                    ("assistant", "Try The Expanse."),
+                ],
+            ),
         ];
         for (se, t) in ss.iter_mut().zip(ts) {
             se.timestamp = t;
@@ -2914,7 +4392,10 @@ fn attribution_unseated_opener_t10_entry_seats_opener_of_unseated_session() {
         build_index(&ss, &Params::default())
     };
     let ix = mk([1_000, 1_001, 1_002]);
-    let q = Query { text: "What movies would you recommend for me to watch?".into(), date: String::new() };
+    let q = Query {
+        text: "What movies would you recommend for me to watch?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.temporal);
     assert_eq!(wh_slots(&q.text) & WH_PERSON, 0);
@@ -2923,25 +4404,38 @@ fn attribution_unseated_opener_t10_entry_seats_opener_of_unseated_session() {
     // lone k turn, later than s1). Opener 0 (s1) has no k seat.
     let t_scene = vec![2.0f32, 0.1, 3.0, 2.9, 2.8, 2.7, 2.6, 0.5, 0.0, 1.5];
     let mut list = vec![2usize, 3, 4, 5, 6, 9];
-    assert!(apply_c2_attribution_unseated_opener_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_attribution_unseated_opener_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 4, 5, 6, 0]);
     // Primacy: the lone tail turn's session is earlier than the opener's.
     let ixe = mk([1_005, 1_001, 1_002]);
     let plane = plan_query(&ixe, &q, &Params::default());
     let mut list = vec![2usize, 3, 4, 5, 6, 9];
-    assert!(!apply_c2_attribution_unseated_opener_t10_entry(&ixe, &plane, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_attribution_unseated_opener_t10_entry(
+        &ixe, &plane, &q.text, &mut list, &t_scene
+    ));
     // An opener less on-scene than the lone tail turn does not enter.
     let t2 = vec![1.0f32, 0.1, 3.0, 2.9, 2.8, 2.7, 2.6, 0.5, 0.0, 1.5];
     let mut list = vec![2usize, 3, 4, 5, 6, 9];
-    assert!(!apply_c2_attribution_unseated_opener_t10_entry(&ix, &plan, &q.text, &mut list, &t2));
+    assert!(!apply_c2_attribution_unseated_opener_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t2
+    ));
     // No lone-session tail turn: 8 and 9 both from s3.
     let mut list = vec![2usize, 3, 4, 5, 8, 9];
-    assert!(!apply_c2_attribution_unseated_opener_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_attribution_unseated_opener_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     // Temporal questions are left alone.
-    let qt = Query { text: "When did you recommend movies for me to watch?".into(), date: String::new() };
+    let qt = Query {
+        text: "When did you recommend movies for me to watch?".into(),
+        date: String::new(),
+    };
     let plant = plan_query(&ix, &qt, &Params::default());
     let mut list = vec![2usize, 3, 4, 5, 6, 9];
-    assert!(!apply_c2_attribution_unseated_opener_t10_entry(&ix, &plant, &qt.text, &mut list, &t_scene));
+    assert!(!apply_c2_attribution_unseated_opener_t10_entry(
+        &ix, &plant, &qt.text, &mut list, &t_scene
+    ));
 }
 
 #[test]
@@ -2953,8 +4447,23 @@ fn pool_mentioned_t10_entry_replaces_unmentioned_tail_with_mentioned_pool_turn()
     // top 5 is unchanged; the victim stays out of the top 5.
     let ix = build_index(
         &[
-            sess("D0", &[("melanie", "I started a new practice project this month."), ("caroline", "I noted that project in the log.")]),
-            sess("D1", &[("melanie", "I asked about typical REST API errors yesterday."), ("caroline", "Timeouts, 404s, and 500s are typical.")]),
+            sess(
+                "D0",
+                &[
+                    ("melanie", "I started a new practice project this month."),
+                    ("caroline", "I noted that project in the log."),
+                ],
+            ),
+            sess(
+                "D1",
+                &[
+                    (
+                        "melanie",
+                        "I asked about typical REST API errors yesterday.",
+                    ),
+                    ("caroline", "Timeouts, 404s, and 500s are typical."),
+                ],
+            ),
             sess(
                 "D2",
                 &[
@@ -2965,7 +4474,10 @@ fn pool_mentioned_t10_entry_replaces_unmentioned_tail_with_mentioned_pool_turn()
             ),
             sess(
                 "D3",
-                &[("caroline", "Always confirm typical REST API errors when I build an application.")],
+                &[(
+                    "caroline",
+                    "Always confirm typical REST API errors when I build an application.",
+                )],
             ),
         ],
         &Params::default(),
@@ -2984,18 +4496,34 @@ fn pool_mentioned_t10_entry_replaces_unmentioned_tail_with_mentioned_pool_turn()
     // Official k of 7; tail slot 7 (index 6) is unmentioned Melanie.
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
     let t_scene = vec![1.0f32, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.55];
-    assert!(apply_c2_pool_mentioned_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_pool_mentioned_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 7]);
     // Below the victim's scene: no entry.
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
     let t_low = vec![1.0f32, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3];
-    assert!(!apply_c2_pool_mentioned_t10_entry(&ix, &plan, &q.text, &mut list, &t_low));
+    assert!(!apply_c2_pool_mentioned_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_low
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 6]);
     // User/assistant chats are left alone.
     let ixu = build_index(
         &[
-            sess("s0", &[("user", "I started a new practice project this month."), ("assistant", "I noted that project in the log.")]),
-            sess("s1", &[("user", "I asked about typical REST API errors yesterday."), ("assistant", "Timeouts, 404s, and 500s are typical.")]),
+            sess(
+                "s0",
+                &[
+                    ("user", "I started a new practice project this month."),
+                    ("assistant", "I noted that project in the log."),
+                ],
+            ),
+            sess(
+                "s1",
+                &[
+                    ("user", "I asked about typical REST API errors yesterday."),
+                    ("assistant", "Timeouts, 404s, and 500s are typical."),
+                ],
+            ),
             sess(
                 "s2",
                 &[
@@ -3004,40 +4532,68 @@ fn pool_mentioned_t10_entry_replaces_unmentioned_tail_with_mentioned_pool_turn()
                     ("user", "I later asked about a leftover topic."),
                 ],
             ),
-            sess("s3", &[("user", "Always confirm typical REST API errors when I build an application.")]),
+            sess(
+                "s3",
+                &[(
+                    "user",
+                    "Always confirm typical REST API errors when I build an application.",
+                )],
+            ),
         ],
         &Params::default(),
     );
     let planu = plan_query(&ixu, &q, &Params::default());
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
-    assert!(!apply_c2_pool_mentioned_t10_entry(&ixu, &planu, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_mentioned_t10_entry(
+        &ixu, &planu, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 6]);
     // Preference questions are skipped.
-    let pq = Query { text: "What is Caroline's favorite way to handle REST API errors?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is Caroline's favorite way to handle REST API errors?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
-    assert!(apply_c2_pool_mentioned_t10_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_pool_mentioned_t10_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     // Temporal questions keep the timeline path.
-    let tq = Query { text: "When does Caroline handle REST API errors?".into(), date: String::new() };
+    let tq = Query {
+        text: "When does Caroline handle REST API errors?".into(),
+        date: String::new(),
+    };
     let tplan = plan_query(&ix, &tq, &Params::default());
     assert!(tplan.intent.temporal);
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
-    assert!(!apply_c2_pool_mentioned_t10_entry(&ix, &tplan, &tq.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_mentioned_t10_entry(
+        &ix, &tplan, &tq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 6]);
     // WH-person questions are left to the existing midcap path.
-    let wq = Query { text: "Who handled the REST API errors?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who handled the REST API errors?".into(),
+        date: String::new(),
+    };
     let wplan = plan_query(&ix, &wq, &Params::default());
     assert_ne!(wh_slots(&wq.text) & WH_PERSON, 0);
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
-    assert!(!apply_c2_pool_mentioned_t10_entry(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_mentioned_t10_entry(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 6]);
     // Conjoined "X and Y" mentions are left alone.
-    let cq = Query { text: "What typical errors should Caroline and Melanie handle with a REST API?".into(), date: String::new() };
+    let cq = Query {
+        text: "What typical errors should Caroline and Melanie handle with a REST API?".into(),
+        date: String::new(),
+    };
     let cplan = plan_query(&ix, &cq, &Params::default());
     assert!(c2_speaker_conjoined(&cq.text, "caroline"));
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
-    assert!(!apply_c2_pool_mentioned_t10_entry(&ix, &cplan, &cq.text, &mut list, &t_scene));
+    assert!(!apply_c2_pool_mentioned_t10_entry(
+        &ix, &cplan, &cq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 6]);
 }
 
@@ -3050,8 +4606,23 @@ fn queried_speaker_t5_entry_after_pool_mentioned_seats_new_official_k_turn() {
     // into the top 5 in place of the last unmentioned named speaker.
     let ix = build_index(
         &[
-            sess("D0", &[("melanie", "I started a new practice project this month."), ("caroline", "I noted that project in the log.")]),
-            sess("D1", &[("melanie", "I asked about typical REST API errors yesterday."), ("caroline", "Timeouts, 404s, and 500s are typical.")]),
+            sess(
+                "D0",
+                &[
+                    ("melanie", "I started a new practice project this month."),
+                    ("caroline", "I noted that project in the log."),
+                ],
+            ),
+            sess(
+                "D1",
+                &[
+                    (
+                        "melanie",
+                        "I asked about typical REST API errors yesterday.",
+                    ),
+                    ("caroline", "Timeouts, 404s, and 500s are typical."),
+                ],
+            ),
             sess(
                 "D2",
                 &[
@@ -3062,7 +4633,10 @@ fn queried_speaker_t5_entry_after_pool_mentioned_seats_new_official_k_turn() {
             ),
             sess(
                 "D3",
-                &[("caroline", "Always confirm typical REST API errors when I build an application.")],
+                &[(
+                    "caroline",
+                    "Always confirm typical REST API errors when I build an application.",
+                )],
             ),
         ],
         &Params::default(),
@@ -3082,9 +4656,13 @@ fn queried_speaker_t5_entry_after_pool_mentioned_seats_new_official_k_turn() {
     // of the head's scene.
     let mut list = vec![0usize, 1, 2, 3, 4, 5, 6];
     let t_scene = vec![1.0f32, 0.9, 0.8, 0.75, 0.6, 0.50, 0.4, 0.80];
-    assert!(apply_c2_pool_mentioned_t10_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_pool_mentioned_t10_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5, 7]);
-    assert!(apply_c2_queried_speaker_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     // Last unmentioned in the top 5 is slot 5 (turn 4, Melanie);
     // the just-seated Caroline leftover takes that seat.
     assert_eq!(list, vec![0, 1, 2, 3, 7, 5, 4]);
@@ -3101,7 +4679,10 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
                 &[
                     ("nate", "I also saw some friends at a later show."),
                     ("joanna", "That later show sounded crowded."),
-                    ("nate", "I have been meeting new people at concerts this year."),
+                    (
+                        "nate",
+                        "I have been meeting new people at concerts this year.",
+                    ),
                     ("joanna", "Concerts are a good place to meet people."),
                 ],
             ),
@@ -3115,7 +4696,10 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
         ],
         &Params::default(),
     );
-    let q = Query { text: "What places has Nate met new people?".into(), date: String::new() };
+    let q = Query {
+        text: "What places has Nate met new people?".into(),
+        date: String::new(),
+    };
     let plan = plan_query(&ix, &q, &Params::default());
     assert!(!plan.intent.preference);
     assert!(!plan.intent.temporal);
@@ -3129,7 +4713,9 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
     let mut list = vec![2usize, 0, 1, 3, 5, 4];
     let t_scene = vec![0.8f32, 0.7, 1.0, 0.6, 0.3, 0.4];
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
-    assert!(apply_c2_queried_speaker_first_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_first_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 1, 3, 4, 5]);
     let after: std::collections::HashSet<usize> = list.iter().copied().collect();
     assert_eq!(before, after);
@@ -3137,7 +4723,9 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
     // A later mentioned declarative, already in official k, is not pulled.
     assert_eq!(c2_first_same_speaker(&ix, 2), Some(0));
     let mut list = vec![1usize, 3, 5, 4, 0, 2];
-    assert!(!apply_c2_queried_speaker_first_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![1, 3, 5, 4, 0, 2]);
 
     // Question first-in-session at r>=0.7 is pulled (0:32 shape).
@@ -3146,7 +4734,10 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
             sess(
                 "D10",
                 &[
-                    ("caroline", "I have been going to more community events this year."),
+                    (
+                        "caroline",
+                        "I have been going to more community events this year.",
+                    ),
                     ("melanie", "Those events have been a lot of fun."),
                     ("caroline", "The last one ran late into the evening."),
                     ("melanie", "I had to leave a little early."),
@@ -3164,7 +4755,10 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
     );
     assert!(ixq.turns[4].is_question);
     assert_eq!(c2_first_same_speaker(&ixq, 4), Some(4));
-    let qq = Query { text: "What LGBTQ+ events has Caroline participated in?".into(), date: String::new() };
+    let qq = Query {
+        text: "What LGBTQ+ events has Caroline participated in?".into(),
+        date: String::new(),
+    };
     let qplan = plan_query(&ixq, &qq, &Params::default());
     assert!(!qplan.intent.preference);
     assert!(!qplan.intent.temporal);
@@ -3172,13 +4766,17 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
     assert!(!c2_query_mentions_speaker(&qq.text, "melanie"));
     let mut list = vec![0usize, 2, 1, 3, 5, 4];
     let qsc = vec![1.0f32, 0.8, 0.9, 0.7, 0.85, 0.5];
-    assert!(apply_c2_queried_speaker_first_t5_entry(&ixq, &qplan, &qq.text, &mut list, &qsc));
+    assert!(apply_c2_queried_speaker_first_t5_entry(
+        &ixq, &qplan, &qq.text, &mut list, &qsc
+    ));
     assert_eq!(list, vec![0, 2, 1, 3, 4, 5]);
 
     // Same question first-in-session below the reused 70% floor: no entry.
     let mut list = vec![0usize, 2, 1, 3, 5, 4];
     let qsc_low = vec![1.0f32, 0.8, 0.9, 0.7, 0.5, 0.4];
-    assert!(!apply_c2_queried_speaker_first_t5_entry(&ixq, &qplan, &qq.text, &mut list, &qsc_low));
+    assert!(!apply_c2_queried_speaker_first_t5_entry(
+        &ixq, &qplan, &qq.text, &mut list, &qsc_low
+    ));
     assert_eq!(list, vec![0, 2, 1, 3, 5, 4]);
 
     // A later mentioned question at high r is not pulled (4:74 shape).
@@ -3186,10 +4784,22 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
         &[sess(
             "D1",
             &[
-                ("john", "My fan project will cover many sides of that universe."),
-                ("tim", "Which aspects will you discuss in the collaborations?"),
-                ("tim", "We will discuss characters, spells, and magical creatures."),
-                ("john", "Which aspects of the universe should the fan project cover?"),
+                (
+                    "john",
+                    "My fan project will cover many sides of that universe.",
+                ),
+                (
+                    "tim",
+                    "Which aspects will you discuss in the collaborations?",
+                ),
+                (
+                    "tim",
+                    "We will discuss characters, spells, and magical creatures.",
+                ),
+                (
+                    "john",
+                    "Which aspects of the universe should the fan project cover?",
+                ),
                 ("john", "I have loved this universe since I was a kid."),
                 ("tim", "The project is going to be a lot of fun."),
             ],
@@ -3199,28 +4809,42 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
     assert!(ixl.turns[3].is_question);
     assert_eq!(c2_first_same_speaker(&ixl, 3), Some(0));
     let qhp = Query {
-        text: "What aspects of the universe will be discussed in John's fan project collaborations?".into(),
+        text:
+            "What aspects of the universe will be discussed in John's fan project collaborations?"
+                .into(),
         date: String::new(),
     };
     let qplan2 = plan_query(&ixl, &qhp, &Params::default());
     let mut list = vec![0usize, 1, 2, 4, 5, 3];
     let qsc2 = vec![1.0f32, 0.9, 1.0, 0.95, 0.4, 0.3];
-    assert!(!apply_c2_queried_speaker_first_t5_entry(&ixl, &qplan2, &qhp.text, &mut list, &qsc2));
+    assert!(!apply_c2_queried_speaker_first_t5_entry(
+        &ixl, &qplan2, &qhp.text, &mut list, &qsc2
+    ));
     assert_eq!(list, vec![0, 1, 2, 4, 5, 3]);
 
     // Preference query: no entry.
-    let pq = Query { text: "What is Nate's favorite place to meet new people?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is Nate's favorite place to meet new people?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![2usize, 0, 1, 3, 5, 4];
-    assert!(apply_c2_queried_speaker_first_t5_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_queried_speaker_first_t5_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
 
     // WH-person: no entry.
-    let wq = Query { text: "Who has Nate met at new places?".into(), date: String::new() };
+    let wq = Query {
+        text: "Who has Nate met at new places?".into(),
+        date: String::new(),
+    };
     assert!(wh_slots(&wq.text) & WH_PERSON != 0);
     let wplan = plan_query(&ix, &wq, &Params::default());
     let mut list = vec![2usize, 0, 1, 3, 5, 4];
-    assert!(!apply_c2_queried_speaker_first_t5_entry(&ix, &wplan, &wq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_t5_entry(
+        &ix, &wplan, &wq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 1, 3, 5, 4]);
 
     // user/assistant chats are left alone.
@@ -3229,7 +4853,10 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
             sess(
                 "s1",
                 &[
-                    ("user", "I have been meeting new people at concerts this year."),
+                    (
+                        "user",
+                        "I have been meeting new people at concerts this year.",
+                    ),
                     ("assistant", "Concerts are a good place to meet people."),
                     ("user", "I also saw some friends at a later show."),
                     ("assistant", "That later show sounded crowded."),
@@ -3245,10 +4872,15 @@ fn queried_speaker_first_t5_entry_swaps_first_in_session_mentioned_into_top5() {
         ],
         &Params::default(),
     );
-    let uq = Query { text: "What places has Nate met new people?".into(), date: String::new() };
+    let uq = Query {
+        text: "What places has Nate met new people?".into(),
+        date: String::new(),
+    };
     let uplan = plan_query(&ixu, &uq, &Params::default());
     let mut list = vec![2usize, 0, 1, 3, 5, 4];
-    assert!(!apply_c2_queried_speaker_first_t5_entry(&ixu, &uplan, &uq.text, &mut list, &t_scene));
+    assert!(!apply_c2_queried_speaker_first_t5_entry(
+        &ixu, &uplan, &uq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 0, 1, 3, 5, 4]);
 }
 
@@ -3259,9 +4891,18 @@ fn same_session_user_t5_entry_swaps_later_or_opener_user_for_assistant() {
             sess(
                 "s1",
                 &[
-                    ("user", "I went on a week-long trip with my family last year."),
-                    ("assistant", "That sounds like a great trip with your family."),
-                    ("user", "We went to Hawaii on a week-long trip with my family."),
+                    (
+                        "user",
+                        "I went on a week-long trip with my family last year.",
+                    ),
+                    (
+                        "assistant",
+                        "That sounds like a great trip with your family.",
+                    ),
+                    (
+                        "user",
+                        "We went to Hawaii on a week-long trip with my family.",
+                    ),
                 ],
             ),
             sess(
@@ -3273,7 +4914,10 @@ fn same_session_user_t5_entry_swaps_later_or_opener_user_for_assistant() {
             ),
             sess(
                 "s3",
-                &[("user", "Travel planning takes a lot of time for any family trip.")],
+                &[(
+                    "user",
+                    "Travel planning takes a lot of time for any family trip.",
+                )],
             ),
         ],
         &Params::default(),
@@ -3290,7 +4934,9 @@ fn same_session_user_t5_entry_swaps_later_or_opener_user_for_assistant() {
     let mut list = vec![0usize, 3, 5, 1, 4, 2];
     let t_scene = vec![1.0f32, 0.8, 0.6, 0.9, 0.7, 0.4];
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
-    assert!(apply_c2_same_session_user_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_same_session_user_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 3, 5, 1, 2, 4]);
     let after: std::collections::HashSet<usize> = list.iter().copied().collect();
     assert_eq!(before, after);
@@ -3320,59 +4966,102 @@ fn same_session_user_t5_entry_swaps_later_or_opener_user_for_assistant() {
         ],
         &Params::default(),
     );
-    let oq = Query { text: "How many movie festivals that I attended?".into(), date: String::new() };
+    let oq = Query {
+        text: "How many movie festivals that I attended?".into(),
+        date: String::new(),
+    };
     let oplan = plan_query(&ixo, &oq, &Params::default());
     // Head is the later same-session question (idx 2); opener (idx 0) is at slot 6.
     let mut list = vec![2usize, 3, 5, 1, 4, 0];
     let osc = vec![0.8f32, 0.7, 1.0, 0.9, 0.6, 0.4];
-    assert!(apply_c2_same_session_user_t5_entry(&ixo, &oplan, &oq.text, &mut list, &osc));
+    assert!(apply_c2_same_session_user_t5_entry(
+        &ixo, &oplan, &oq.text, &mut list, &osc
+    ));
     assert_eq!(list, vec![2, 3, 5, 1, 0, 4]);
 
     // Different-session user in official k: no entry.
     let ixd = build_index(
         &[
-            sess("s1", &[("user", "I went to three movie festivals this year."), ("assistant", "Nice."), ("user", "How many movie festivals have I attended so far?")]),
-            sess("s2", &[("user", "I also watched a lot of films at home."), ("assistant", "Okay.")]),
-            sess("s3", &[("user", "Festival season always keeps me busy every year.")]),
-            sess("s4", &[("user", "I booked a train ticket to another city today.")]),
+            sess(
+                "s1",
+                &[
+                    ("user", "I went to three movie festivals this year."),
+                    ("assistant", "Nice."),
+                    ("user", "How many movie festivals have I attended so far?"),
+                ],
+            ),
+            sess(
+                "s2",
+                &[
+                    ("user", "I also watched a lot of films at home."),
+                    ("assistant", "Okay."),
+                ],
+            ),
+            sess(
+                "s3",
+                &[("user", "Festival season always keeps me busy every year.")],
+            ),
+            sess(
+                "s4",
+                &[("user", "I booked a train ticket to another city today.")],
+            ),
         ],
         &Params::default(),
     );
     let mut list = vec![2usize, 3, 5, 1, 4, 6];
     let dsc = vec![0.8f32, 0.7, 1.0, 0.9, 0.6, 0.4, 0.5];
-    assert!(!apply_c2_same_session_user_t5_entry(&ixd, &oplan, &oq.text, &mut list, &dsc));
+    assert!(!apply_c2_same_session_user_t5_entry(
+        &ixd, &oplan, &oq.text, &mut list, &dsc
+    ));
     assert_eq!(list, vec![2, 3, 5, 1, 4, 6]);
 
     // "week" makes this temporal, so the seat does not enter.
-    let pq = Query { text: "What is my favorite week-long trip with my family?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite week-long trip with my family?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     assert!(pplan.intent.temporal);
     let mut list = vec![0usize, 3, 5, 1, 4, 2];
-    assert!(!apply_c2_same_session_user_t5_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_user_t5_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 3, 5, 1, 4, 2]);
 
     // Named-speaker session: no entry.
     let ixn = build_index(
-        &[
-            sess(
-                "D1",
-                &[
-                    ("john", "I went on a week-long trip with my family last year."),
-                    ("maria", "That sounds like a great trip with your family."),
-                    ("john", "We went to Hawaii on a week-long trip with my family."),
-                    ("maria", "I also took a short weekend trip last month."),
-                    ("john", "Weekend trips can be a nice break too."),
-                    ("maria", "Travel planning takes a lot of time for any family trip."),
-                ],
-            ),
-        ],
+        &[sess(
+            "D1",
+            &[
+                (
+                    "john",
+                    "I went on a week-long trip with my family last year.",
+                ),
+                ("maria", "That sounds like a great trip with your family."),
+                (
+                    "john",
+                    "We went to Hawaii on a week-long trip with my family.",
+                ),
+                ("maria", "I also took a short weekend trip last month."),
+                ("john", "Weekend trips can be a nice break too."),
+                (
+                    "maria",
+                    "Travel planning takes a lot of time for any family trip.",
+                ),
+            ],
+        )],
         &Params::default(),
     );
-    let nq = Query { text: "Where did I go on a week-long trip with my family?".into(), date: String::new() };
+    let nq = Query {
+        text: "Where did I go on a week-long trip with my family?".into(),
+        date: String::new(),
+    };
     let nplan = plan_query(&ixn, &nq, &Params::default());
     let mut list = vec![0usize, 1, 3, 4, 5, 2];
-    assert!(!apply_c2_same_session_user_t5_entry(&ixn, &nplan, &nq.text, &mut list, &t_scene));
+    assert!(!apply_c2_same_session_user_t5_entry(
+        &ixn, &nplan, &nq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 3, 4, 5, 2]);
 }
 
@@ -3383,28 +5072,46 @@ fn cross_session_user_t5_entry_swaps_opener_for_non_head_assistant() {
             sess(
                 "s1",
                 &[
-                    ("user", "I have been tracking my family size for a genealogy project."),
-                    ("assistant", "That is a useful way to organize family records."),
+                    (
+                        "user",
+                        "I have been tracking my family size for a genealogy project.",
+                    ),
+                    (
+                        "assistant",
+                        "That is a useful way to organize family records.",
+                    ),
                     ("user", "I also wrote down the cousins on my mother's side."),
                 ],
             ),
             sess(
                 "s2",
                 &[
-                    ("user", "I have been cataloging recipes from different relatives."),
-                    ("assistant", "Recipes can be a nice complement to a family archive."),
+                    (
+                        "user",
+                        "I have been cataloging recipes from different relatives.",
+                    ),
+                    (
+                        "assistant",
+                        "Recipes can be a nice complement to a family archive.",
+                    ),
                 ],
             ),
             sess(
                 "s3",
                 &[
-                    ("user", "I have two siblings, one older brother and one younger sister."),
+                    (
+                        "user",
+                        "I have two siblings, one older brother and one younger sister.",
+                    ),
                     ("assistant", "So you have two siblings in total."),
                 ],
             ),
             sess(
                 "s4",
-                &[("user", "I have been thinking about printing the family book next year.")],
+                &[(
+                    "user",
+                    "I have been thinking about printing the family book next year.",
+                )],
             ),
         ],
         &Params::default(),
@@ -3424,14 +5131,18 @@ fn cross_session_user_t5_entry_swaps_opener_for_non_head_assistant() {
     let mut list = vec![0usize, 1, 3, 4, 7, 5];
     let t_scene = vec![1.0f32, 0.9, 0.5, 0.8, 0.7, 0.4, 0.3, 0.6];
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
-    assert!(apply_c2_cross_session_user_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_session_user_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 3, 5, 7, 4]);
     let after: std::collections::HashSet<usize> = list.iter().copied().collect();
     assert_eq!(before, after);
 
     // Only evictable assistant is the head's next turn: no entry.
     let mut list = vec![0usize, 1, 7, 2, 3, 5];
-    assert!(!apply_c2_cross_session_user_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_session_user_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 7, 2, 3, 5]);
 
     // Mid-session cross-session user in official k: no entry.
@@ -3440,15 +5151,27 @@ fn cross_session_user_t5_entry_swaps_opener_for_non_head_assistant() {
             sess(
                 "s1",
                 &[
-                    ("user", "I have been tracking my family size for a genealogy project."),
-                    ("assistant", "That is a useful way to organize family records."),
+                    (
+                        "user",
+                        "I have been tracking my family size for a genealogy project.",
+                    ),
+                    (
+                        "assistant",
+                        "That is a useful way to organize family records.",
+                    ),
                 ],
             ),
             sess(
                 "s2",
                 &[
-                    ("user", "I have been cataloging recipes from different relatives."),
-                    ("assistant", "Recipes can be a nice complement to a family archive."),
+                    (
+                        "user",
+                        "I have been cataloging recipes from different relatives.",
+                    ),
+                    (
+                        "assistant",
+                        "Recipes can be a nice complement to a family archive.",
+                    ),
                 ],
             ),
             sess(
@@ -3456,12 +5179,18 @@ fn cross_session_user_t5_entry_swaps_opener_for_non_head_assistant() {
                 &[
                     ("user", "I started a diary last year about my relatives."),
                     ("assistant", "A diary is a good place to keep family notes."),
-                    ("user", "I have two siblings, one older brother and one younger sister."),
+                    (
+                        "user",
+                        "I have two siblings, one older brother and one younger sister.",
+                    ),
                 ],
             ),
             sess(
                 "s4",
-                &[("user", "I have been thinking about printing the family book next year.")],
+                &[(
+                    "user",
+                    "I have been thinking about printing the family book next year.",
+                )],
             ),
         ],
         &Params::default(),
@@ -3469,43 +5198,67 @@ fn cross_session_user_t5_entry_swaps_opener_for_non_head_assistant() {
     // ids: s1 u=0 a=1; s2 u=2 a=3; s3 u=4 a=5 u=6; s4 u=7. Mid user (6) at slot 6.
     let mut list = vec![0usize, 1, 2, 3, 7, 6];
     let msc = vec![1.0f32, 0.9, 0.8, 0.7, 0.4, 0.3, 0.5, 0.6];
-    assert!(!apply_c2_cross_session_user_t5_entry(&ixm, &plan, &q.text, &mut list, &msc));
+    assert!(!apply_c2_cross_session_user_t5_entry(
+        &ixm, &plan, &q.text, &mut list, &msc
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 7, 6]);
 
     // Same-session opener already represented in the top 5: no entry (that is #20).
     // ids: 0,1,2 s1; 3,4 s2; 5,6 s3; 7 s4. Head is s1 later user; s1 opener at slot 6.
     let mut list = vec![2usize, 3, 1, 7, 4, 0];
-    assert!(!apply_c2_cross_session_user_t5_entry(&ix, &plan, &q.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_session_user_t5_entry(
+        &ix, &plan, &q.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![2, 3, 1, 7, 4, 0]);
 
     // Preference query: no entry.
-    let pq = Query { text: "What is my favorite way to record the total number of siblings I have?".into(), date: String::new() };
+    let pq = Query {
+        text: "What is my favorite way to record the total number of siblings I have?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![0usize, 1, 3, 4, 7, 5];
-    assert!(apply_c2_cross_session_user_t5_entry(&ix, &pplan, &pq.text, &mut list, &t_scene));
+    assert!(apply_c2_cross_session_user_t5_entry(
+        &ix, &pplan, &pq.text, &mut list, &t_scene
+    ));
 
     // Named-speaker session: no entry.
     let ixn = build_index(
-        &[
-            sess(
-                "D1",
-                &[
-                    ("john", "I have been tracking my family size for a genealogy project."),
-                    ("maria", "That is a useful way to organize family records."),
-                    ("john", "I also wrote down the cousins on my mother's side."),
-                    ("maria", "I have been cataloging recipes from different relatives."),
-                    ("john", "Recipes can be a nice complement to a family archive."),
-                    ("maria", "I have two siblings, one older brother and one younger sister."),
-                ],
-            ),
-        ],
+        &[sess(
+            "D1",
+            &[
+                (
+                    "john",
+                    "I have been tracking my family size for a genealogy project.",
+                ),
+                ("maria", "That is a useful way to organize family records."),
+                ("john", "I also wrote down the cousins on my mother's side."),
+                (
+                    "maria",
+                    "I have been cataloging recipes from different relatives.",
+                ),
+                (
+                    "john",
+                    "Recipes can be a nice complement to a family archive.",
+                ),
+                (
+                    "maria",
+                    "I have two siblings, one older brother and one younger sister.",
+                ),
+            ],
+        )],
         &Params::default(),
     );
-    let nq = Query { text: "What is the total number of siblings I have?".into(), date: String::new() };
+    let nq = Query {
+        text: "What is the total number of siblings I have?".into(),
+        date: String::new(),
+    };
     let nplan = plan_query(&ixn, &nq, &Params::default());
     let mut list = vec![0usize, 1, 2, 3, 4, 5];
-    assert!(!apply_c2_cross_session_user_t5_entry(&ixn, &nplan, &nq.text, &mut list, &t_scene));
+    assert!(!apply_c2_cross_session_user_t5_entry(
+        &ixn, &nplan, &nq.text, &mut list, &t_scene
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4, 5]);
 }
 
@@ -3522,8 +5275,14 @@ fn exchequer_split_seats_complementary_assistant_over_echo() {
                 ("assistant", "Use 3 eggs and whisk them."),
                 ("user", "Any tips to keep the omelette fluffy?"),
                 ("assistant", "Whisk the eggs for a French omelette."),
-                ("user", "I want to make a classic French omelette with eggs tonight."),
-                ("assistant", "A classic French omelette with eggs can take cheese or ham."),
+                (
+                    "user",
+                    "I want to make a classic French omelette with eggs tonight.",
+                ),
+                (
+                    "assistant",
+                    "A classic French omelette with eggs can take cheese or ham.",
+                ),
             ],
         )],
         &Params::default(),
@@ -3533,13 +5292,15 @@ fn exchequer_split_seats_complementary_assistant_over_echo() {
         date: String::new(),
     };
     let plan = plan_query(&ix, &q, &Params::default());
-    assert!(! plan.intent.assistant_attribution);
+    assert!(!plan.intent.assistant_attribution);
     assert!(!plan.intent.preference);
     assert!(!plan.intent.temporal);
     let mut list = vec![5usize, 3, 4, 2, 1, 0];
     let scene = vec![0.4f32, 0.9, 0.3, 0.8, 0.5, 1.0];
     // "did you say" no longer sets assistant attribution, so the split does not fire.
-    assert!(!apply_c2_step31_exchequer_split(&ix, &plan, &q.text, &mut list, &scene));
+    assert!(!apply_c2_step31_exchequer_split(
+        &ix, &plan, &q.text, &mut list, &scene
+    ));
     assert_eq!(list, vec![5, 3, 4, 2, 1, 0]);
 
     // Same groups on both halves: not a split, no seat.
@@ -3556,15 +5317,26 @@ fn exchequer_split_seats_complementary_assistant_over_echo() {
         &Params::default(),
     );
     let mut echo = vec![1usize, 3, 2, 0];
-    assert!(!apply_c2_step31_exchequer_split(&ix_echo, &plan, &q.text, &mut echo, &[1.0, 0.5, 0.4, 0.8]));
+    assert!(!apply_c2_step31_exchequer_split(
+        &ix_echo,
+        &plan,
+        &q.text,
+        &mut echo,
+        &[1.0, 0.5, 0.4, 0.8]
+    ));
     assert_eq!(echo, vec![1, 3, 2, 0]);
 
     // Preference request: no seat.
-    let pq = Query { text: "Can you recommend a classic French omelette recipe with eggs?".into(), date: String::new() };
+    let pq = Query {
+        text: "Can you recommend a classic French omelette recipe with eggs?".into(),
+        date: String::new(),
+    };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! pplan.intent.preference);
+    assert!(!pplan.intent.preference);
     let mut list = vec![5usize, 3, 4, 2, 1, 0];
-    assert!(!apply_c2_step31_exchequer_split(&ix, &pplan, &pq.text, &mut list, &scene));
+    assert!(!apply_c2_step31_exchequer_split(
+        &ix, &pplan, &pq.text, &mut list, &scene
+    ));
 
     // Named speakers: no seat.
     let ixn = build_index(
@@ -3575,14 +5347,22 @@ fn exchequer_split_seats_complementary_assistant_over_echo() {
                 ("melanie", "Use 3 eggs and whisk them."),
                 ("caroline", "Any tips to keep the omelette fluffy?"),
                 ("melanie", "Whisk the eggs for a French omelette."),
-                ("caroline", "I want to make a classic French omelette with eggs tonight."),
-                ("melanie", "A classic French omelette with eggs can take cheese or ham."),
+                (
+                    "caroline",
+                    "I want to make a classic French omelette with eggs tonight.",
+                ),
+                (
+                    "melanie",
+                    "A classic French omelette with eggs can take cheese or ham.",
+                ),
             ],
         )],
         &Params::default(),
     );
     let mut list = vec![5usize, 3, 4, 2, 1, 0];
-    assert!(!apply_c2_step31_exchequer_split(&ixn, &plan, &q.text, &mut list, &scene));
+    assert!(!apply_c2_step31_exchequer_split(
+        &ixn, &plan, &q.text, &mut list, &scene
+    ));
     assert_eq!(list, vec![5, 3, 4, 2, 1, 0]);
 }
 
@@ -3638,7 +5418,9 @@ fn triangulation_seats_dual_best_richer_mark_in_named_dialogue() {
     assert!(cand_hit.iter().any(|id| !head_hit.contains(id)));
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
     let top5_before: std::collections::HashSet<usize> = list[..5].iter().copied().collect();
-    assert!(apply_c2_step33_triangulation(&ix, &plan, &mut list, &t_own, &s_score, &bridge));
+    assert!(apply_c2_step33_triangulation(
+        &ix, &plan, &mut list, &t_own, &s_score, &bridge
+    ));
     assert_eq!(list[0], 2);
     let after: std::collections::HashSet<usize> = list.iter().copied().collect();
     assert_eq!(before, after);
@@ -3647,12 +5429,21 @@ fn triangulation_seats_dual_best_richer_mark_in_named_dialogue() {
 
     // Already best on both: turn 2 is slot 1. Do not move it.
     let mut seated = vec![2usize, 0, 1, 4, 5];
-    assert!(!apply_c2_step33_triangulation(&ix, &plan, &mut seated, &t_own, &s_score, &bridge));
+    assert!(!apply_c2_step33_triangulation(
+        &ix,
+        &plan,
+        &mut seated,
+        &t_own,
+        &s_score,
+        &bridge
+    ));
     assert_eq!(seated, vec![2, 0, 1, 4, 5]);
 
     // Two turns share the winning session score: no unique session sightline.
     let mut tied = vec![0usize, 1, 4, 2, 3];
-    assert!(!apply_c2_step33_triangulation(&ix, &plan, &mut tied, &t_own, &s_score, &bridge));
+    assert!(!apply_c2_step33_triangulation(
+        &ix, &plan, &mut tied, &t_own, &s_score, &bridge
+    ));
     assert_eq!(tied, vec![0, 1, 4, 2, 3]);
 
     // User/assistant chat: named-speaker sightline does not apply.
@@ -3916,7 +5707,10 @@ fn step34_bertillonage_yields_to_the_richer_same_session_card() {
         &[
             sess(
                 "other",
-                &[("user", "I listen to music streaming lately on a different service.")],
+                &[(
+                    "user",
+                    "I listen to music streaming lately on a different service.",
+                )],
             ),
             sess(
                 "home",
@@ -3944,7 +5738,10 @@ fn step34_bertillonage_yields_to_the_richer_same_session_card() {
     scene[head] = 1.0;
     scene[gold] = 2.0;
     scene[other] = 5.0;
-    assert_ne!(step34_leader_session(&ix, &scene), Some(ix.turns[head].session));
+    assert_ne!(
+        step34_leader_session(&ix, &scene),
+        Some(ix.turns[head].session)
+    );
     assert!(apply_c2_step34_bertillonage(&ix, q, &mut list, &scene));
     assert_eq!(list[0], gold);
     assert_eq!(list.len(), 3);
@@ -3958,11 +5755,20 @@ fn step34_bertillonage_yields_to_the_richer_same_session_card() {
             sess(
                 "D1",
                 &[
-                    ("jon", "What dance piece did the team perform to win first place?"),
+                    (
+                        "jon",
+                        "What dance piece did the team perform to win first place?",
+                    ),
                     ("gina", "Our piece was a contemporary solo."),
                 ],
             ),
-            sess("D2", &[("gina", "The dance piece our team performed won first place.")]),
+            sess(
+                "D2",
+                &[(
+                    "gina",
+                    "The dance piece our team performed won first place.",
+                )],
+            ),
         ],
         &Params::default(),
     );
@@ -4004,7 +5810,10 @@ fn step34_bertillonage_yields_to_the_richer_same_session_card() {
             "s",
             &[
                 ("user", "What should we do this weekend?"),
-                ("assistant", "You mentioned musical instruments you currently own."),
+                (
+                    "assistant",
+                    "You mentioned musical instruments you currently own.",
+                ),
                 ("user", "The catalog is on the shelf."),
             ],
         )],
@@ -4023,7 +5832,10 @@ fn step34_bertillonage_yields_to_the_richer_same_session_card() {
     scene[head] = 2.0;
     scene[echo] = 4.0;
     scene[2] = 6.0;
-    assert_eq!(step34_leader_session(&ix, &scene), Some(ix.turns[head].session));
+    assert_eq!(
+        step34_leader_session(&ix, &scene),
+        Some(ix.turns[head].session)
+    );
     assert!(!apply_c2_step34_bertillonage(&ix, q, &mut list, &scene));
     assert_eq!(list, vec![head, echo, 2]);
 
@@ -4035,7 +5847,10 @@ fn step34_bertillonage_yields_to_the_richer_same_session_card() {
             &[
                 ("user", "What playlist should we start?"),
                 ("user", "I have been using that service lately."),
-                ("user", "The music streaming service is the one I use lately."),
+                (
+                    "user",
+                    "The music streaming service is the one I use lately.",
+                ),
             ],
         )],
         &Params::default(),
@@ -4068,7 +5883,10 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
             sess_at(
                 "hd",
                 20,
-                &[("user", "The widget is blue and heavy."), ("assistant", "Blue widget.")],
+                &[
+                    ("user", "The widget is blue and heavy."),
+                    ("assistant", "Blue widget."),
+                ],
             ),
             sess_at(
                 "ot",
@@ -4089,14 +5907,21 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     let scene = vec![0.9f32, 0.4, 1.0, 0.3, 0.5, 0.2];
     let mut list = vec![2usize, 0, 4, 3, 1];
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
-    assert!(apply_c2_step35_mill_agreement(&ix, &plan, &mut list, &scene));
+    assert!(apply_c2_step35_mill_agreement(
+        &ix, &plan, &mut list, &scene
+    ));
     assert_eq!(list[0], 0);
     let after: std::collections::HashSet<usize> = list.iter().copied().collect();
     assert_eq!(before, after);
 
     // Head already inside the agreement session: do not move it.
     let mut inside = vec![0usize, 2, 4, 3, 1];
-    assert!(!apply_c2_step35_mill_agreement(&ix, &plan, &mut inside, &scene));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ix,
+        &plan,
+        &mut inside,
+        &scene
+    ));
     assert_eq!(inside, vec![0, 2, 4, 3, 1]);
 
     // Two top-5 turns of the agreement session both cover the head: tie.
@@ -4118,23 +5943,35 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     let plant = plan_query(&ixt, &q, &Params::default());
     let scenet = vec![0.9f32, 0.8, 1.0, 0.5];
     let mut tie = vec![2usize, 0, 1, 3];
-    assert!(!apply_c2_step35_mill_agreement(&ixt, &plant, &mut tie, &scenet));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ixt, &plant, &mut tie, &scenet
+    ));
     assert_eq!(tie, vec![2, 0, 1, 3]);
 
     // A second session that also posts both anchors: several common sessions.
     let ix2 = build_index(
         &[
-            sess_at("ag", 10, &[("user", "The zynth widget sits in the cedar drawer.")]),
+            sess_at(
+                "ag",
+                10,
+                &[("user", "The zynth widget sits in the cedar drawer.")],
+            ),
             sess_at("hd", 20, &[("user", "The widget is blue and heavy.")]),
             sess_at("ot", 30, &[("user", "The zynth is shiny.")]),
-            sess_at("also", 40, &[("user", "Another zynth widget is on the shelf.")]),
+            sess_at(
+                "also",
+                40,
+                &[("user", "Another zynth widget is on the shelf.")],
+            ),
         ],
         &Params::default(),
     );
     let plan2 = plan_query(&ix2, &q, &Params::default());
     let scene2 = vec![0.9f32, 1.0, 0.5, 0.8];
     let mut many = vec![1usize, 0, 2, 3];
-    assert!(!apply_c2_step35_mill_agreement(&ix2, &plan2, &mut many, &scene2));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ix2, &plan2, &mut many, &scene2
+    ));
     assert_eq!(many, vec![1, 0, 2, 3]);
 
     // The only top-5 agreement turn misses an anchor the head posts.
@@ -4161,13 +5998,19 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     // 0 ag zynth (top 5), 1 ag widget+cedar (pool only, not top 5), 2 hd widget+cedar, 3 ot zynth.
     let scene3 = vec![0.4f32, 0.2, 1.0, 0.5];
     let mut thin = vec![2usize, 0, 3];
-    assert!(!apply_c2_step35_mill_agreement(&ix3, &plan3, &mut thin, &scene3));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ix3, &plan3, &mut thin, &scene3
+    ));
     assert_eq!(thin, vec![2, 0, 3]);
 
     // A stem does not post the surface anchor, so "widgets" is not "widget".
     let ix4 = build_index(
         &[
-            sess_at("ag", 10, &[("user", "The zynth widgets sit in the drawer.")]),
+            sess_at(
+                "ag",
+                10,
+                &[("user", "The zynth widgets sit in the drawer.")],
+            ),
             sess_at("hd", 20, &[("user", "The widget is blue.")]),
             sess_at("ot", 30, &[("user", "The zynth is shiny.")]),
         ],
@@ -4176,7 +6019,12 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     let plan4 = plan_query(&ix4, &q, &Params::default());
     let scene4 = vec![0.9f32, 1.0, 0.5];
     let mut stemmed = vec![1usize, 0, 2];
-    assert!(!apply_c2_step35_mill_agreement(&ix4, &plan4, &mut stemmed, &scene4));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ix4,
+        &plan4,
+        &mut stemmed,
+        &scene4
+    ));
     assert_eq!(stemmed, vec![1, 0, 2]);
 
     // A complete instance by the other speaker does not displace the head.
@@ -4195,7 +6043,9 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     let plann = plan_query(&ixn, &q, &Params::default());
     let scenen = vec![0.9f32, 1.0, 0.5];
     let mut named = vec![1usize, 0, 2];
-    assert!(!apply_c2_step35_mill_agreement(&ixn, &plann, &mut named, &scenen));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ixn, &plann, &mut named, &scenen
+    ));
     assert_eq!(named, vec![1, 0, 2]);
 
     // Same speaker: the complete instance takes slot 1.
@@ -4213,7 +6063,9 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     );
     let plans = plan_query(&ixs, &q, &Params::default());
     let mut same = vec![1usize, 0, 2];
-    assert!(apply_c2_step35_mill_agreement(&ixs, &plans, &mut same, &scenen));
+    assert!(apply_c2_step35_mill_agreement(
+        &ixs, &plans, &mut same, &scenen
+    ));
     assert_eq!(same[0], 0);
 
     // Non-instance head: it posts no anchor. The unique top-5 instance of
@@ -4221,7 +6073,11 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     // to match, because the head is not a witness.
     let ix0 = build_index(
         &[
-            sess_at("ag", 10, &[("user", "The zynth widget sits in the cedar drawer.")]),
+            sess_at(
+                "ag",
+                10,
+                &[("user", "The zynth widget sits in the cedar drawer.")],
+            ),
             sess_at("hd", 20, &[("user", "The drawer is blue and heavy.")]),
             sess_at("ot", 30, &[("user", "The zynth is shiny.")]),
         ],
@@ -4229,7 +6085,12 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     );
     let plan0 = plan_query(&ix0, &q, &Params::default());
     let mut none = vec![1usize, 0, 2];
-    assert!(apply_c2_step35_mill_agreement(&ix0, &plan0, &mut none, &[0.9, 1.0, 0.5]));
+    assert!(apply_c2_step35_mill_agreement(
+        &ix0,
+        &plan0,
+        &mut none,
+        &[0.9, 1.0, 0.5]
+    ));
     assert_eq!(none[0], 0);
 
     // Other-role echo that posts every anchor does not displace a partial user head.
@@ -4247,7 +6108,12 @@ fn step35_mill_agreement_seats_the_unique_common_session() {
     );
     let plane = plan_query(&ixe, &q, &Params::default());
     let mut echo = vec![1usize, 0, 2];
-    assert!(!apply_c2_step35_mill_agreement(&ixe, &plane, &mut echo, &[0.9, 1.0, 0.5]));
+    assert!(!apply_c2_step35_mill_agreement(
+        &ixe,
+        &plane,
+        &mut echo,
+        &[0.9, 1.0, 0.5]
+    ));
     assert_eq!(echo, vec![1, 0, 2]);
 }
 
@@ -4327,9 +6193,15 @@ fn step37_kalevala_seats_the_richer_parallel_line() {
         &[sess(
             "s",
             &[
-                ("user", "I am also thinking of exploring more genres and discovering new artists."),
+                (
+                    "user",
+                    "I am also thinking of exploring more genres and discovering new artists.",
+                ),
                 ("assistant", "Try a different style."),
-                ("user", "I am also interested in exploring different genres and discovering new artists. I started a bluegrass band today."),
+                (
+                    "user",
+                    "I am also interested in exploring different genres and discovering new artists. I started a bluegrass band today.",
+                ),
             ],
         )],
         &Params::default(),
@@ -4344,9 +6216,15 @@ fn step37_kalevala_seats_the_richer_parallel_line() {
             sess(
                 "s",
                 &[
-                    ("user", "I am also thinking of exploring more genres and discovering new artists."),
+                    (
+                        "user",
+                        "I am also thinking of exploring more genres and discovering new artists.",
+                    ),
                     ("assistant", "Try a different style."),
-                    ("user", "I am also interested in exploring different genres and discovering new artists. I started a bluegrass band today."),
+                    (
+                        "user",
+                        "I am also interested in exploring different genres and discovering new artists. I started a bluegrass band today.",
+                    ),
                 ],
             ),
             sess(
@@ -4370,9 +6248,15 @@ fn step37_kalevala_seats_the_richer_parallel_line() {
         &[sess(
             "s",
             &[
-                ("user", "I am also thinking of exploring 3 genres and discovering new artists."),
+                (
+                    "user",
+                    "I am also thinking of exploring 3 genres and discovering new artists.",
+                ),
                 ("assistant", "Try a different style."),
-                ("user", "I am also interested in exploring different genres and discovering new artists. I started a bluegrass band today."),
+                (
+                    "user",
+                    "I am also interested in exploring different genres and discovering new artists. I started a bluegrass band today.",
+                ),
             ],
         )],
         &Params::default(),
@@ -4430,7 +6314,10 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
             sess(
                 "D26",
                 &[
-                    ("james", "Have you heard about Cyberpunk 2077? Do you think this game is worthy?"),
+                    (
+                        "james",
+                        "Have you heard about Cyberpunk 2077? Do you think this game is worthy?",
+                    ),
                     ("john", "James already played it yesterday."),
                 ],
             ),
@@ -4438,7 +6325,10 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
                 "D28",
                 &[
                     ("john", "James should try the setup before buying."),
-                    ("james", "Yesterday I tried Cyberpunk 2077. Great game, so addictive."),
+                    (
+                        "james",
+                        "Yesterday I tried Cyberpunk 2077. Great game, so addictive.",
+                    ),
                 ],
             ),
         ],
@@ -4453,10 +6343,13 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
     assert_eq!(hit(0), hit(3), "the two parts post the same anchors");
     assert!(hit(0).iter().any(|h| *h) && hit(0).iter().any(|h| !*h));
     // "try" is in the completing session and absent from the question's session.
-    let try_ids = anchors.iter().find(|ids| {
-        !posts(0, ids) && !posts(1, ids) && posts(2, ids)
-    });
-    assert!(try_ids.is_some(), "the rest anchor lives only in the other session");
+    let try_ids = anchors
+        .iter()
+        .find(|ids| !posts(0, ids) && !posts(1, ids) && posts(2, ids));
+    assert!(
+        try_ids.is_some(),
+        "the rest anchor lives only in the other session"
+    );
     let t_own = vec![1.0f32, 0.2, 0.4, 2.0];
     let mut list = vec![0usize, 1, 3, 2];
     let before: std::collections::HashSet<usize> = list.iter().copied().collect();
@@ -4467,7 +6360,12 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
 
     // A weaker own score is not the part the whole confirms.
     let mut list = vec![0usize, 1, 3, 2];
-    assert!(!apply_c2_step38_hermeneutic(&ix, q, &mut list, &[1.0, 0.2, 0.4, 0.5]));
+    assert!(!apply_c2_step38_hermeneutic(
+        &ix,
+        q,
+        &mut list,
+        &[1.0, 0.2, 0.4, 0.5]
+    ));
     assert_eq!(list, vec![0, 1, 3, 2]);
 
     // The question's own session already covers every rest anchor.
@@ -4476,7 +6374,10 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
             sess(
                 "D26",
                 &[
-                    ("james", "Have you heard about Cyberpunk 2077? Do you think this game is worthy?"),
+                    (
+                        "james",
+                        "Have you heard about Cyberpunk 2077? Do you think this game is worthy?",
+                    ),
                     ("john", "James should try it."),
                 ],
             ),
@@ -4484,7 +6385,10 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
                 "D28",
                 &[
                     ("john", "James should try the setup before buying."),
-                    ("james", "Yesterday I tried Cyberpunk 2077. Great game, so addictive."),
+                    (
+                        "james",
+                        "Yesterday I tried Cyberpunk 2077. Great game, so addictive.",
+                    ),
                 ],
             ),
         ],
@@ -4496,7 +6400,12 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
 
     // A different part (the turn itself posts the rest) is not a near-tie.
     let mut list = vec![0usize, 2];
-    assert!(!apply_c2_step38_hermeneutic(&ix, q, &mut list, &[1.0, 0.2, 3.0, 2.0]));
+    assert!(!apply_c2_step38_hermeneutic(
+        &ix,
+        q,
+        &mut list,
+        &[1.0, 0.2, 3.0, 2.0]
+    ));
     assert_eq!(list, vec![0, 2]);
 
     // Two completing sessions are not one reading.
@@ -4504,7 +6413,10 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
         &[
             sess(
                 "D26",
-                &[("james", "Have you heard about Cyberpunk 2077? Do you think this game is worthy?")],
+                &[(
+                    "james",
+                    "Have you heard about Cyberpunk 2077? Do you think this game is worthy?",
+                )],
             ),
             sess(
                 "D28",
@@ -4524,12 +6436,22 @@ fn hermeneutic_circle_seats_the_part_its_session_completes() {
         &Params::default(),
     );
     let mut list = vec![0usize, 2, 4];
-    assert!(!apply_c2_step38_hermeneutic(&tied, q, &mut list, &[1.0, 0.1, 2.0, 0.1, 3.0]));
+    assert!(!apply_c2_step38_hermeneutic(
+        &tied,
+        q,
+        &mut list,
+        &[1.0, 0.1, 2.0, 0.1, 3.0]
+    ));
     assert_eq!(list, vec![0, 2, 4]);
 
     // A declarative incumbent is already a statement. It does not yield.
     let mut list = vec![3usize, 0, 2, 1];
-    assert!(!apply_c2_step38_hermeneutic(&ix, q, &mut list, &[0.2, 0.1, 0.4, 4.0]));
+    assert!(!apply_c2_step38_hermeneutic(
+        &ix,
+        q,
+        &mut list,
+        &[0.2, 0.1, 0.4, 4.0]
+    ));
     assert_eq!(list[0], 3);
 }
 
@@ -4541,7 +6463,10 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
                 "sun",
                 &[
                     ("user", "I baked rye loaves for the picnic on Sunday."),
-                    ("assistant", "You baked rye loaves for the picnic on Sunday."),
+                    (
+                        "assistant",
+                        "You baked rye loaves for the picnic on Sunday.",
+                    ),
                     ("user", "The picnic rye loaves were a hit on Sunday."),
                 ],
             ),
@@ -4549,7 +6474,10 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
                 "mon",
                 &[
                     ("user", "I baked rye loaves for the picnic on Monday."),
-                    ("assistant", "You baked rye loaves for the picnic on Monday."),
+                    (
+                        "assistant",
+                        "You baked rye loaves for the picnic on Monday.",
+                    ),
                 ],
             ),
             sess(
@@ -4580,7 +6508,9 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
     scene[6] = 2.0;
     scene[0] = 1.5;
     scene[3] = 1.2;
-    assert!(apply_c2_pool_c_session_opener_seat(&ix, &plan, &q.text, &mut list, &scene));
+    assert!(apply_c2_pool_c_session_opener_seat(
+        &ix, &plan, &q.text, &mut list, &scene
+    ));
     assert_eq!(list[0], 2, "slot 0 stays");
     assert!(list[..5].contains(&0), "sunday opener enters the top 5");
     assert!(list[..5].contains(&3), "monday opener enters the top 5");
@@ -4608,7 +6538,11 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
     let mut scene_n = vec![1.0f32; ix_n.turns.len()];
     scene_n[0] = 0.4;
     assert!(!apply_c2_pool_c_session_opener_seat(
-        &ix_n, &plan_n, &q.text, &mut listed, &scene_n
+        &ix_n,
+        &plan_n,
+        &q.text,
+        &mut listed,
+        &scene_n
     ));
 
     // One session in the window. A neighbour may post the term; the seat
@@ -4655,7 +6589,10 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
                 "mon",
                 &[
                     ("user", "I baked rye loaves for the picnic on Monday."),
-                    ("assistant", "You baked rye loaves for the picnic on Monday."),
+                    (
+                        "assistant",
+                        "You baked rye loaves for the picnic on Monday.",
+                    ),
                 ],
             ),
         ],
@@ -4670,7 +6607,10 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
     assert!(apply_c2_pool_c_session_opener_seat(
         &ix_m, &plan_m, &uq.text, &mut mlist, &mscene
     ));
-    assert!(mlist[..5].contains(&0), "opener enters when a staying turn covers the term");
+    assert!(
+        mlist[..5].contains(&0),
+        "opener enters when a staying turn covers the term"
+    );
     assert!(!mlist[..5].contains(&1), "echo assistant leaves");
 
     // Two sessions, and nobody but the assistant posts the term. Keep it.
@@ -4688,7 +6628,10 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
                 "mon",
                 &[
                     ("user", "I baked rye loaves for the picnic on Monday."),
-                    ("assistant", "You baked rye loaves for the picnic on Monday."),
+                    (
+                        "assistant",
+                        "You baked rye loaves for the picnic on Monday.",
+                    ),
                 ],
             ),
             sess(
@@ -4746,9 +6689,11 @@ fn pool_c_session_opener_replaces_same_session_assistant_echo() {
         date: String::new(),
     };
     let pplan = plan_query(&ix, &pq, &Params::default());
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let mut pref = vec![2usize, 1, 5, 4, 6];
-    assert!(apply_c2_pool_c_session_opener_seat(&ix, &pplan, &pq.text, &mut pref, &scene));
+    assert!(apply_c2_pool_c_session_opener_seat(
+        &ix, &pplan, &pq.text, &mut pref, &scene
+    ));
 }
 
 #[test]
@@ -4794,10 +6739,15 @@ fn pool_c_absent_session_key_takes_a_redundant_minority_assistant() {
         scene[t] = 1.0;
     }
     scene[6] = 1.4;
-    assert!(apply_c2_pool_c_absent_session_key(&ix, &plan, &q.text, &mut list, &scene));
+    assert!(apply_c2_pool_c_absent_session_key(
+        &ix, &plan, &q.text, &mut list, &scene
+    ));
     assert_eq!(list[0], 0, "slot 0 stays");
     assert!(list[..5].contains(&6), "absent opener enters");
-    assert!(!list[..5].contains(&5), "redundant minority assistant leaves");
+    assert!(
+        !list[..5].contains(&5),
+        "redundant minority assistant leaves"
+    );
     assert!(list[..5].contains(&1), "dominant-session assistant stays");
 
     let ix_d = build_index(
@@ -4868,7 +6818,7 @@ fn pool_b_standing_seat_promotes_zero_own_opener_on_task_question() {
         date: String::new(),
     };
     let plan = plan_query(&ix, &q, &Params::default());
-    assert!(! plan.intent.task_under_rules);
+    assert!(!plan.intent.task_under_rules);
     assert!(!plan.intent.temporal);
     assert!(!c2_text_preference(&q.text));
     assert!(!c2_summary_request(&q.text));
@@ -4916,7 +6866,7 @@ fn pool_b_standing_seat_promotes_zero_own_opener_on_task_question() {
         text: "What movies would you recommend for me to watch?".into(),
         date: String::new(),
     };
-    assert!(! c2_text_preference(&pq.text));
+    assert!(!c2_text_preference(&pq.text));
     let pplan = plan_query(&ix, &pq, &Params::default());
     let mut list = vec![1usize, 0];
     assert!(!apply_c2_pool_b_standing_seat(
@@ -4950,7 +6900,7 @@ fn pool_b_standing_seat_promotes_zero_own_opener_on_task_question() {
         date: String::new(),
     };
     let dplan = plan_query(&ix, &dq, &Params::default());
-    assert!(! dplan.intent.task_under_rules);
+    assert!(!dplan.intent.task_under_rules);
     let standing = vec![RankedItem {
         id: ix.turns[0].id.clone(),
         session_id: "s1".into(),
@@ -4997,7 +6947,9 @@ fn buried_lexical_peak_seats_the_unique_unpooled_declarative() {
     own[1] = 0.2;
     own[5] = 5.0;
     let ts = vec![0i64; ix.turns.len()];
-    assert!(apply_c2_buried_lexical_peak(&ix, &mut list, &scene, &own, &ts, 10));
+    assert!(apply_c2_buried_lexical_peak(
+        &ix, &mut list, &scene, &own, &ts, 10
+    ));
     assert_eq!(list, vec![0, 5, 2, 3, 4, 1]);
 
     // Two unpooled declaratives above the pool max: not unique, no move.
@@ -5026,7 +6978,9 @@ fn buried_lexical_peak_seats_the_unique_unpooled_declarative() {
     own[5] = 5.0;
     own[6] = 4.0;
     let ts = vec![0i64; ix.turns.len()];
-    assert!(!apply_c2_buried_lexical_peak(&ix, &mut list, &scene, &own, &ts, 10));
+    assert!(!apply_c2_buried_lexical_peak(
+        &ix, &mut list, &scene, &own, &ts, 10
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4]);
 
     // User/assistant transcripts are not named-speaker sessions.
@@ -5051,7 +7005,9 @@ fn buried_lexical_peak_seats_the_unique_unpooled_declarative() {
     own[1] = 0.2;
     own[5] = 9.0;
     let ts = vec![0i64; ix.turns.len()];
-    assert!(!apply_c2_buried_lexical_peak(&ix, &mut list, &scene, &own, &ts, 10));
+    assert!(!apply_c2_buried_lexical_peak(
+        &ix, &mut list, &scene, &own, &ts, 10
+    ));
     assert_eq!(list, vec![0, 1, 2, 3, 4]);
 }
 

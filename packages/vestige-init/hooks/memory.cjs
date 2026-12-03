@@ -291,8 +291,11 @@ function loadFactEngine() {
   // COMMON, IRREGULAR, GIVEN_NAMES, WORD_NAMES, NICKNAMES, fold, tokens, forms.
   // No sound(), no edit distance. Identity stays exact.
   const COMMON = ["a", "about", "after", "all", "am", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do", "does", "for", "from", "get", "got", "had", "has", "have", "he", "her", "hers", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no", "not", "of", "on", "or", "our", "she", "so", "some", "that", "the", "their", "them", "then", "they", "this", "to", "was", "we", "well", "were", "what", "when", "who", "why", "with", "you", "ok", "okay", "yeah", "yes", "nope", "hey", "hi", "hello", "like", "really", "again", "still", "now", "though", "please", "one"];
+  const COMMON_SET = new Set(COMMON);
   const GIVEN_NAMES = ["aaron", "abigail", "adam", "aiden", "alice", "amanda", "amelia", "amy", "andrew", "angela", "anna", "anthony", "ashley", "ava", "barbara", "benjamin", "betty", "brandon", "brian", "carol", "caroline", "charles", "charlotte", "chloe", "christopher", "daniel", "david", "deborah", "donna", "dorothy", "dylan", "edward", "elijah", "elizabeth", "ella", "ellie", "emily", "emma", "eric", "ethan", "evelyn", "gabriel", "grace", "hannah", "harper", "helen", "henry", "isaac", "isabella", "jack", "jacob", "james", "jason", "jennifer", "jessica", "john", "jonathan", "joseph", "joshua", "julia", "justin", "karen", "kevin", "kimberly", "laura", "leo", "liam", "lily", "linda", "logan", "lucas", "lucy", "luke", "madison", "maria", "mark", "mary", "mason", "matthew", "maya", "megan", "melissa", "mia", "michael", "michelle", "nancy", "natalie", "nathan", "nicole", "noah", "olivia", "oliver", "patricia", "paul", "rachel", "rebecca", "richard", "robert", "ryan", "samantha", "samuel", "sandra", "sara", "sarah", "scarlett", "sophia", "stephanie", "steven", "susan", "thomas", "tyler", "victoria", "william", "zoe"];
+  const GIVEN_NAMES_SET = new Set(GIVEN_NAMES);
   const WORD_NAMES = ["will", "may", "june", "april", "august", "rose", "grace", "hope", "faith", "joy", "bill", "rob", "pat", "art", "mark", "drew", "chase", "sunny", "rich", "frank", "jack", "max", "summer", "autumn", "dawn", "skye", "river", "storm", "ray", "rocky", "harmony", "page"];
+  const WORD_NAMES_SET = new Set(WORD_NAMES);
   const NICKNAMES = [["abby", "abigail"], ["alex", "alexander|alexandra"], ["andy", "andrew"], ["ben", "benjamin"], ["beth", "elizabeth"], ["bill", "william"], ["bob", "robert"], ["cathy", "catherine|katherine"], ["charlie", "charles|charlotte"], ["chris", "christopher|christina|christine"], ["dan", "daniel"], ["danny", "daniel"], ["dave", "david"], ["ellie", "eleanor|elizabeth|elena"], ["jen", "jennifer"], ["jenny", "jennifer"], ["jim", "james"], ["jimmy", "james"], ["joe", "joseph"], ["josh", "joshua"], ["kate", "katherine|catherine|kaitlyn"], ["katie", "katherine|catherine|kaitlyn"], ["liz", "elizabeth"], ["lizzie", "elizabeth"], ["maddie", "madison|madeline"], ["maddy", "madison|madeline"], ["matt", "matthew"], ["meg", "megan|margaret"], ["maggie", "margaret"], ["peggy", "margaret"], ["mike", "michael"], ["mikey", "michael"], ["nick", "nicholas"], ["rob", "robert"], ["sam", "samuel|samantha"], ["steve", "steven|stephen"], ["tom", "thomas"], ["tommy", "thomas"], ["tony", "anthony"], ["will", "william"], ["zach", "zachary"], ["izzy", "isabella|isabel"], ["bella", "isabella"], ["sophie", "sophia"]];
   const IRREGULAR = [["children", "child"], ["people", "person"], ["mice", "mouse"], ["teeth", "tooth"], ["feet", "foot"], ["men", "man"], ["women", "woman"], ["geese", "goose"], ["ran", "run"], ["swam", "swim"], ["won", "win"], ["went", "go"], ["ate", "eat"], ["bought", "buy"], ["made", "make"], ["wrote", "write"], ["sang", "sing"], ["drew", "draw"], ["flew", "fly"], ["rode", "ride"], ["taught", "teach"], ["brought", "bring"], ["allergic", "allergy"], ["fought", "fight"], ["angry", "mad"]];
   const NICK = new Map();
@@ -346,7 +349,7 @@ function loadFactEngine() {
     const out = [word];
     const n = [...word].length;
     for (const [a, b] of IRREGULAR) { if (word === a) out.push(b); else if (word === b) out.push(a); }
-    if (!/^[\x00-\x7f]*$/.test(word) || n < 4 || COMMON.includes(word)) return [...new Set(out)].sort();
+    if (!/^[\x00-\x7f]*$/.test(word) || n < 4 || COMMON_SET.has(word)) return [...new Set(out)].sort();
     const cut = k => word.slice(0, word.length - k);
     const undouble = base => (base.length > 2 && base.at(-1) === base.at(-2) && 'bdgmnprt'.includes(base.at(-1))) ? base.slice(0, -1) : null;
     if (word.endsWith('s') && !word.endsWith('ss')) {
@@ -369,8 +372,8 @@ function loadFactEngine() {
   }
   function knownName(word, atStart) {
     const folded = fold(word);
-    if (WORD_NAMES.includes(folded)) return !atStart && /^\p{Lu}/u.test(word);
-    return GIVEN_NAMES.includes(folded) || NICK.has(folded);
+    if (WORD_NAMES_SET.has(folded)) return !atStart && /^\p{Lu}/u.test(word);
+    return GIVEN_NAMES_SET.has(folded) || NICK.has(folded);
   }
   function situations(text) {
     const hit = new Set();
@@ -379,7 +382,7 @@ function loadFactEngine() {
   }
   function phraseKeys(value) {
     let words = tokens(value);
-    if (words.some(word => !COMMON.includes(word))) words = words.filter(word => !COMMON.includes(word));
+    if (words.some(word => !COMMON_SET.has(word))) words = words.filter(word => !COMMON_SET.has(word));
     if (!words.length) return [];
     const headForms = forms(words[words.length - 1]);
     return [words.join(''), ...headForms.map(head => [...words.slice(0, -1), head].join(''))];
@@ -476,7 +479,7 @@ function loadFactEngine() {
     if ((match = NAME.exec(sentence)) && !STOP_CAPS.has(match[1].split(/\s+/)[0])) {
       const rest = sentence.slice(match[0].length).trim();
       const first = match[1].split(/\s+/)[0];
-      if (COMMON.includes(fold(first))) return null;
+      if (COMMON_SET.has(fold(first))) return null;
       if (!(knownName(first, atStart) && /^(?:is|was|has|had|and|'s|will|just|got|[a-z]+(?:s|ed))\b/.test(rest)) && !PERSON_ONLY.test(rest)) return null;
       return { who: match[1], rest, named: true };
     }
@@ -586,6 +589,7 @@ function loadFactEngine() {
     let lastPerson = ctx.lastPerson || null;
     let speaker = null;
     const known = ctx.known || [];
+    const knownSet = new Set(known);
     const quoted = /^([\p{Lu}][\p{L}\p{M}'-]+(?:\s+[\p{Lu}][\p{L}\p{M}'-]+)?)\s+(?:said|says|wrote|writes|told me|asked)[,:]?\s*["\u201c]([\s\S]*?)["\u201d]?\s*$/u.exec(prompt.trim());
     if (quoted && !STOP_CAPS.has(quoted[1].split(/\s+/)[0])) { speaker = quoted[1]; prompt = quoted[2]; }
     let first = true;
@@ -642,7 +646,7 @@ function loadFactEngine() {
       const slotKey = (hit.single || change || negated) ? `slot:${slug(who)}:${keyed[0] ? slug(keyed[0].slice('preference:'.length)) : hit.slot}` : null;
       for (const tag of attributes) {
         const value = tag.includes('=') ? tag.split('=').slice(1).join('=') : tag.split(':').slice(1).join(':');
-        if (value && !known.includes(value)) known.push(value);
+        if (value && !knownSet.has(value)) { knownSet.add(value); known.push(value); }
       }
       const situationTags = situations(sentence).map(name => `situation:${name}`);
       facts.push({

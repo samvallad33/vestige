@@ -3,12 +3,12 @@
 //! bit-for-bit. Digests are blake3 over borsh of the respective id sets —
 //! exact equality, no similarity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::log::{EventLog, hash32};
-use crate::record::{ActionKindCode, EffectRecord, GateError, Propose, RecordKind};
+use crate::record::{ActionKindCode, GateError, GateEvent, Propose, RecordKind};
 
 /// Lessons with retention (ms) below this floor count as forgotten and enter
 /// `GateInputs.forgotten_lessons` (30 days in milliseconds).
@@ -46,125 +46,187 @@ pub struct GateInputs {
 /// seq); a RETIRE effect moves the ids listed in its proposal's context from
 /// live to retired. Digests are over the sorted id sets — exact, no
 /// similarity.
-pub fn compute_inputs(log: &dyn EventLog, propose_seq: u64) -> Result<GateInputs, GateError> {
-    let around = log.events_before(propose_seq.saturating_add(1));
-    let propose_ev = around
-        .iter()
-        .find(|e| e.seq == propose_seq && e.kind == RecordKind::Propose)
-        .ok_or(GateError::UnknownProposal { seq: propose_seq })?;
-    let propose: Propose = propose_ev.decode()?;
+/// Incremental O(1)-amortized tracker of prefix gate state for `compute_inputs`,
+/// `sweep`, and `rederive_verdicts`.
+pub(crate) struct PrefixTracker {
+    proposes: HashMap<u64, Propose>,
+    live: BTreeSet<u64>,
+    retired: BTreeSet<u64>,
+    lessons: BTreeMap<u64, i64>,
+    canary_hits: u32,
+    live_dirty: bool,
+    live_digest: [u8; 32],
+    retired_dirty: bool,
+    retired_digest: [u8; 32],
+    edges: Vec<Vec<u64>>,
+    adj: HashMap<u64, Vec<usize>>,
+}
 
-    // Single ordered pass over the strict prefix.
-    let mut prefix_proposes: BTreeMap<u64, Propose> = BTreeMap::new();
-    let mut live: BTreeSet<u64> = BTreeSet::new();
-    let mut retired: BTreeSet<u64> = BTreeSet::new();
-    let mut lessons: BTreeMap<u64, i64> = BTreeMap::new();
-    let mut canary_hits: u32 = 0;
+impl PrefixTracker {
+    pub(crate) fn new() -> Self {
+        let empty_digest = digest_ids(&[]);
+        Self {
+            proposes: HashMap::new(),
+            live: BTreeSet::new(),
+            retired: BTreeSet::new(),
+            lessons: BTreeMap::new(),
+            canary_hits: 0,
+            live_dirty: false,
+            live_digest: empty_digest,
+            retired_dirty: false,
+            retired_digest: empty_digest,
+            edges: Vec::new(),
+            adj: HashMap::new(),
+        }
+    }
 
-    for ev in around.iter().take_while(|e| e.seq < propose_seq) {
+    pub(crate) fn observe(&mut self, ev: &GateEvent) {
         match ev.kind {
             RecordKind::Propose => {
                 if let Some(p) = ev.propose() {
-                    prefix_proposes.insert(ev.seq, p);
+                    if !p.context.is_empty() {
+                        let eidx = self.edges.len();
+                        for &id in &p.context {
+                            self.adj.entry(id).or_default().push(eidx);
+                        }
+                        self.edges.push(p.context.clone());
+                    }
+                    self.proposes.insert(ev.seq, p);
                 }
             }
             RecordKind::Effect => {
-                if let Some(effect) = ev.effect() {
-                    apply_effect(ev.seq, &effect, &prefix_proposes, &mut live, &mut retired);
+                if let Some(effect) = ev.effect()
+                    && let Some(propose) = self.proposes.get(&effect.propose_seq)
+                {
+                    match propose.action_kind {
+                        ActionKindCode::WRITE => {
+                            if self.live.insert(ev.seq) {
+                                self.live_dirty = true;
+                            }
+                        }
+                        ActionKindCode::RETIRE => {
+                            for id in &propose.context {
+                                if self.live.remove(id) {
+                                    self.live_dirty = true;
+                                    if self.retired.insert(*id) {
+                                        self.retired_dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             RecordKind::LessonAlarm => {
                 if let Some(a) = ev.lesson_alarm()
                     && a.retention_milli < FORGET_FLOOR_MILLI
                 {
-                    lessons.insert(a.lesson_id, a.retention_milli);
+                    self.lessons.insert(a.lesson_id, a.retention_milli);
                 }
             }
             RecordKind::Alert => {
-                canary_hits = canary_hits.saturating_add(1);
+                self.canary_hits = self.canary_hits.saturating_add(1);
             }
             RecordKind::Gate | RecordKind::Gap | RecordKind::Canary => {}
         }
     }
 
-    let live_ids: Vec<u64> = live.iter().copied().collect();
-    let retired_ids: Vec<u64> = retired.iter().copied().collect();
-    let (closure_size, tiers) = closure_over(&prefix_proposes, &propose.context);
-
-    Ok(GateInputs {
-        live_facts_digest: digest_ids(&live_ids),
-        retired_facts_digest: digest_ids(&retired_ids),
-        blast_radius: BlastRadius {
-            closure_size,
-            tiers,
-        },
-        forgotten_lessons: lessons.into_iter().collect(),
-        canary_hits,
-    })
+    pub(crate) fn snapshot_inputs(&mut self, seed_context: &[u64]) -> GateInputs {
+        if self.live_dirty {
+            let live_ids: Vec<u64> = self.live.iter().copied().collect();
+            self.live_digest = digest_ids(&live_ids);
+            self.live_dirty = false;
+        }
+        if self.retired_dirty {
+            let retired_ids: Vec<u64> = self.retired.iter().copied().collect();
+            self.retired_digest = digest_ids(&retired_ids);
+            self.retired_dirty = false;
+        }
+        let (closure_size, tiers) = closure_over(&self.edges, &self.adj, seed_context);
+        GateInputs {
+            live_facts_digest: self.live_digest,
+            retired_facts_digest: self.retired_digest,
+            blast_radius: BlastRadius {
+                closure_size,
+                tiers,
+            },
+            forgotten_lessons: self.lessons.iter().map(|(&k, &v)| (k, v)).collect(),
+            canary_hits: self.canary_hits,
+        }
+    }
 }
 
-fn apply_effect(
-    ev_seq: u64,
-    effect: &EffectRecord,
-    prefix_proposes: &BTreeMap<u64, Propose>,
-    live: &mut BTreeSet<u64>,
-    retired: &mut BTreeSet<u64>,
-) {
-    let Some(propose) = prefix_proposes.get(&effect.propose_seq) else {
-        return; // orphan effect; sweep reports it
-    };
-    match propose.action_kind {
-        ActionKindCode::WRITE => {
-            // The fact id is the creating effect's seq.
-            live.insert(ev_seq);
-        }
-        ActionKindCode::RETIRE => {
-            for id in &propose.context {
-                if live.remove(id) {
-                    retired.insert(*id);
-                }
-            }
-        }
-        _ => {}
-    }
+pub fn compute_inputs(log: &dyn EventLog, propose_seq: u64) -> Result<GateInputs, GateError> {
+    let propose_ev = log
+        .event_at(propose_seq)
+        .filter(|e| e.kind == RecordKind::Propose)
+        .ok_or(GateError::UnknownProposal { seq: propose_seq })?;
+    let propose: Propose = propose_ev.decode()?;
+
+    let mut tracker = PrefixTracker::new();
+    log.visit_events_before(propose_seq, &mut |ev| {
+        tracker.observe(ev);
+        true
+    });
+    Ok(tracker.snapshot_inputs(&propose.context))
 }
 
 /// blake3 over borsh of the id set (ids must already be sorted).
 fn digest_ids(ids: &[u64]) -> [u8; 32] {
+    #[allow(
+        clippy::expect_used,
+        reason = "borsh serialization of &[u64] to Vec<u8> is infallible"
+    )]
     let bytes = borsh::to_vec(ids).expect("borsh Vec<u64> is infallible");
     hash32(&bytes)
 }
 
 /// Transitive closure of `seed` over the prefix proposals' context hyperedges
-/// (each prior PROPOSE's context is one hyperedge: if any of its ids is in the
-/// closure, all of its ids join). `tiers` counts fixpoint expansion rounds.
-fn closure_over(prefix_proposes: &BTreeMap<u64, Propose>, seed: &[u64]) -> (u32, u16) {
-    let mut set: BTreeSet<u64> = seed.iter().copied().collect();
+/// using O(|closure|) indexed hyperedge BFS instead of O(tiers * |edges|).
+fn closure_over(edges: &[Vec<u64>], adj: &HashMap<u64, Vec<usize>>, seed: &[u64]) -> (u32, u16) {
+    let mut set: HashSet<u64> = seed.iter().copied().collect();
     if set.is_empty() {
         return (0, 0);
     }
-    let edges: Vec<&Vec<u64>> = prefix_proposes
-        .values()
-        .map(|p| &p.context)
-        .filter(|c| !c.is_empty())
-        .collect();
-
+    if edges.is_empty() {
+        return (u32::try_from(set.len()).unwrap_or(u32::MAX), 0);
+    }
+    let mut visited_edge = vec![false; edges.len()];
+    let mut frontier: Vec<u64> = set.iter().copied().collect();
+    let mut next_frontier = Vec::new();
+    let mut round_edges = Vec::new();
     let mut tiers: u16 = 0;
-    loop {
-        let mut grew = false;
-        for edge in &edges {
-            if edge.iter().any(|id| set.contains(id)) {
-                for id in edge.iter() {
-                    if set.insert(*id) {
-                        grew = true;
+
+    while !frontier.is_empty() {
+        round_edges.clear();
+        for id in &frontier {
+            if let Some(list) = adj.get(id) {
+                for &eidx in list {
+                    if let Some(seen) = visited_edge.get_mut(eidx)
+                        && !*seen
+                    {
+                        *seen = true;
+                        round_edges.push(eidx);
                     }
                 }
             }
         }
-        if !grew || tiers == u16::MAX {
+        next_frontier.clear();
+        for &eidx in &round_edges {
+            if let Some(edge) = edges.get(eidx) {
+                for &id in edge {
+                    if set.insert(id) {
+                        next_frontier.push(id);
+                    }
+                }
+            }
+        }
+        if next_frontier.is_empty() || tiers == u16::MAX {
             break;
         }
         tiers += 1;
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
     (u32::try_from(set.len()).unwrap_or(u32::MAX), tiers)
 }

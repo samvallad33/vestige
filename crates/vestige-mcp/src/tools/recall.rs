@@ -241,11 +241,7 @@ const DEFAULT_TAG_LIMIT: usize = 20;
 /// key (legacy mode dispatch proceeds unchanged); otherwise the complete
 /// handle-mode response.
 /// Rank nodes in storage using the Total-Recall deterministic lexical retrieval engine.
-pub fn rank_nodes_lexical(
-    storage: &Storage,
-    query: &str,
-    top_k: usize,
-) -> Vec<(String, f32)> {
+pub fn rank_nodes_lexical(storage: &Storage, query: &str, top_k: usize) -> Vec<(String, f32)> {
     rank_nodes_lexical_scoped(storage, None, false, None, query, top_k)
 }
 
@@ -262,7 +258,9 @@ pub fn rank_nodes_lexical_scoped(
     top_k: usize,
 ) -> Vec<(String, f32)> {
     let mut nodes = match scope {
-        Some(sc) => storage.get_all_nodes_in_scope(sc, i32::MAX, 0).unwrap_or_default(),
+        Some(sc) => storage
+            .get_all_nodes_in_scope(sc, i32::MAX, 0)
+            .unwrap_or_default(),
         None => storage.get_all_nodes(i32::MAX, 0).unwrap_or_default(),
     };
     if nodes.is_empty() || query.trim().is_empty() {
@@ -273,16 +271,16 @@ pub fn rank_nodes_lexical_scoped(
     }
     if let Some(check_ts) = valid_at {
         nodes.retain(|n| {
-            n.valid_from.is_none_or(|t| t <= check_ts)
-                && n.valid_until.is_none_or(|t| t > check_ts)
+            n.valid_from.is_none_or(|t| t <= check_ts) && n.valid_until.is_none_or(|t| t > check_ts)
         });
         if nodes.is_empty() {
             return Vec::new();
         }
         return rank_loaded_nodes_total_recall(storage, &nodes, query, top_k);
     }
-    let (active_nodes, inactive_nodes): (Vec<KnowledgeNode>, Vec<KnowledgeNode>) =
-        nodes.into_iter().partition(KnowledgeNode::is_currently_valid);
+    let (active_nodes, inactive_nodes): (Vec<KnowledgeNode>, Vec<KnowledgeNode>) = nodes
+        .into_iter()
+        .partition(KnowledgeNode::is_currently_valid);
     let mut out = if active_nodes.is_empty() {
         Vec::new()
     } else {
@@ -290,10 +288,7 @@ pub fn rank_nodes_lexical_scoped(
     };
     if out.len() < top_k && !inactive_nodes.is_empty() {
         let rem = top_k - out.len();
-        let min_active = out
-            .iter()
-            .map(|&(_, sc)| sc)
-            .fold(f32::INFINITY, f32::min);
+        let min_active = out.iter().map(|&(_, sc)| sc).fold(f32::INFINITY, f32::min);
         let cap = if min_active.is_finite() {
             (min_active * 0.5).max(1e-6)
         } else {
@@ -334,7 +329,9 @@ pub(crate) fn rank_loaded_nodes_total_recall(
 /// per-query disk scans across hot `CircuitIndex` / `memory_packet` hook paths.
 pub(crate) fn rank_loaded_nodes_preloaded(
     raw_nodes: &[KnowledgeNode],
-    preloaded_links: Option<&std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>>>,
+    preloaded_links: Option<
+        &std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>>,
+    >,
     receipts: &[Value],
     storage_fallback: Option<&Storage>,
     query: &str,
@@ -349,14 +346,22 @@ pub(crate) fn rank_loaded_nodes_preloaded(
     let penalty_by_id: std::collections::HashMap<&str, f32> = nodes
         .iter()
         .filter(|n| n.suppression_count > 0)
-        .map(|n| (n.id.as_str(), forgetting.retrieval_penalty(n.suppression_count) as f32))
+        .map(|n| {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "retrieval penalty is bounded in [0, 1]"
+            )]
+            let p = forgetting.retrieval_penalty(n.suppression_count) as f32;
+            (n.id.as_str(), p)
+        })
         .collect();
 
     // Exact edges the ranker can follow: recorded graph links, backfill receipts,
     // and typed tags (`person:`, `place:`). Built from ids, not from words.
     let mut links_of: std::collections::HashMap<String, Vec<vestige_core::retrieval::TurnLink>> =
         std::collections::HashMap::new();
-    let mut tag_members: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let mut tag_members: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
     for node in &nodes {
         if let Some(pre) = preloaded_links {
             if let Some(conns) = pre.get(&node.id)
@@ -389,7 +394,10 @@ pub(crate) fn rank_loaded_nodes_preloaded(
         }
         for tag in &node.tags {
             if tag.contains(':') {
-                tag_members.entry(tag.clone()).or_default().push(node.id.clone());
+                tag_members
+                    .entry(tag.as_str())
+                    .or_default()
+                    .push(node.id.as_str());
             }
         }
     }
@@ -428,29 +436,34 @@ pub(crate) fn rank_loaded_nodes_preloaded(
         }
     }
     for ids in tag_members.values_mut() {
-        ids.sort();
+        ids.sort_unstable();
         ids.dedup();
         if ids.len() < 2 {
             continue;
         }
-        let degree = ids.len() as u32;
-        let canonical = ids[0].clone();
-        for id in ids.iter().skip(1) {
-            links_of.entry(id.clone()).or_default().push(
-                vestige_core::retrieval::TurnLink {
+        let degree = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let Some(&canonical) = ids.first() else {
+            continue;
+        };
+        for &id in ids.iter().skip(1) {
+            links_of
+                .entry(id.to_string())
+                .or_default()
+                .push(vestige_core::retrieval::TurnLink {
                     kind: "tag".into(),
-                    to: canonical.clone(),
+                    to: canonical.to_string(),
                     degree,
-                },
-            );
+                });
         }
     }
 
     // One session per UTC day. Same-day turns stay a micro-scene; distinct
     // days are the sessions the chrono-lasso and event-sequence diversity
     // penalties actually separate.
-    let mut by_day: std::collections::BTreeMap<String, (i64, String, Vec<vestige_core::retrieval::Turn>)> =
-        std::collections::BTreeMap::new();
+    let mut by_day: std::collections::BTreeMap<
+        String,
+        (i64, String, Vec<vestige_core::retrieval::Turn>),
+    > = std::collections::BTreeMap::new();
     for node in nodes {
         let day = node.created_at.format("%Y-%m-%d").to_string();
         let role = if node.tags.iter().any(|t| t == "assistant" || t == "system") {
@@ -477,17 +490,23 @@ pub(crate) fn rank_loaded_nodes_preloaded(
             role,
             content: format!("{} {}", node.content, node.tags.join(" ")),
             links,
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "FSRS stability fits in f32"
+            )]
             stability: node.stability as f32,
         });
     }
     let sessions = by_day
         .into_iter()
-        .map(|(day, (timestamp, date, turns))| vestige_core::retrieval::Session {
-            id: day,
-            date,
-            timestamp,
-            turns,
-        })
+        .map(
+            |(day, (timestamp, date, turns))| vestige_core::retrieval::Session {
+                id: day,
+                date,
+                timestamp,
+                turns,
+            },
+        )
         .collect();
 
     let now = chrono::Utc::now();
@@ -503,33 +522,29 @@ pub(crate) fn rank_loaded_nodes_preloaded(
 
     let resp = vestige_core::retrieval::rank(&req);
     let has_penalties = !penalty_by_id.is_empty();
-    let mut scored: Vec<(String, f32)> = resp
-        .results
-        .into_iter()
-        .next()
-        .map(|q_res| {
-            let top_raw = q_res
-                .turns
-                .iter()
-                .map(|h| h.score)
-                .fold(0.0f32, f32::max)
-                .max(1e-4);
-            q_res
-                .turns
-                .into_iter()
-                .enumerate()
-                .filter_map(|(rk, hit)| {
-                    if hit.score <= 0.0 {
-                        return None;
-                    }
-                    let rank_preserving = top_raw / (1.0 + 0.05 * (rk as f32));
-                    let mult = 1.0 - penalty_by_id.get(hit.id.as_str()).copied().unwrap_or(0.0);
-                    let adj = rank_preserving * mult;
-                    (adj > 0.0).then_some((hit.id, adj))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut scored: Vec<(String, f32)> = resp.results.into_iter().next().map_or_default(|q_res| {
+        let top_raw = q_res
+            .turns
+            .iter()
+            .map(|h| h.score)
+            .fold(0.0f32, f32::max)
+            .max(1e-4);
+        q_res
+            .turns
+            .into_iter()
+            .enumerate()
+            .filter_map(|(rk, hit)| {
+                if hit.score <= 0.0 {
+                    return None;
+                }
+                #[allow(clippy::cast_precision_loss, reason = "rank index fits in f32")]
+                let rank_preserving = top_raw / (1.0 + 0.05 * (rk as f32));
+                let mult = 1.0 - penalty_by_id.get(hit.id.as_str()).copied().unwrap_or(0.0);
+                let adj = rank_preserving * mult;
+                (adj > 0.0).then_some((hit.id, adj))
+            })
+            .collect()
+    });
     if has_penalties {
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     }
@@ -566,20 +581,24 @@ struct ResolutionOptions<'a> {
     valid_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+#[allow(
+    clippy::ref_option,
+    reason = "callers hold Option<Value> from execute()"
+)]
 fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Value, String>> {
     let object = args.as_ref()?.as_object()?;
     let limit = object
         .get("limit")
-        .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).max(1));
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(1));
     let detail_level = object
         .get("detail_level")
         .or_else(|| object.get("detailLevel"))
         .and_then(|v| v.as_str());
     let offset = object
         .get("offset")
-        .and_then(|v| v.as_u64())
-        .map_or(0, |n| n as usize);
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let include_cross_scope = object
         .get("includeCrossScope")
         .or_else(|| object.get("include_cross_scope"))
@@ -622,8 +641,11 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
         if let Some(id) = object.get("id").and_then(|v| v.as_str()).map(str::trim)
             && !id.is_empty()
         {
-            let resolution =
-                filter_resolution_scope(storage.as_ref(), storage.resolve_handle(id), explicit_scope);
+            let resolution = filter_resolution_scope(
+                storage.as_ref(),
+                storage.resolve_handle(id),
+                explicit_scope,
+            );
             return Some(Ok(handle_resolution_payload(storage, id, resolution, opts)));
         }
         // A Strata log has no free-text search, so a `query` there can only be
@@ -632,23 +654,26 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
         let query = object
             .get("query")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
+            .map_or("", str::trim);
         if query.is_empty() || !crate::strata_memory::is_strata_backend(storage.as_ref()) {
             return None;
         }
-        let resolution =
-            filter_resolution_scope(storage.as_ref(), storage.resolve_handle(query), explicit_scope);
+        let resolution = filter_resolution_scope(
+            storage.as_ref(),
+            storage.resolve_handle(query),
+            explicit_scope,
+        );
         if resolution.ids.is_empty() && resolution.candidates.is_empty() {
             return Some(Ok(handle_required_payload(storage, query, explicit_scope)));
         }
-        return Some(Ok(handle_resolution_payload(storage, query, resolution, opts)));
+        return Some(Ok(handle_resolution_payload(
+            storage, query, resolution, opts,
+        )));
     }
     let handle = object
         .get("handle")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+        .map_or("", str::trim);
     if !handle.is_empty() {
         let mut resolved_handle = handle.to_string();
         let mut resolution = filter_resolution_scope(
@@ -693,7 +718,11 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
         .get("query")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    Some(Ok(handle_required_payload(storage, free_text, explicit_scope)))
+    Some(Ok(handle_required_payload(
+        storage,
+        free_text,
+        explicit_scope,
+    )))
 }
 
 /// Response payload for a resolved (or ambiguous, or unresolved) handle.
@@ -709,7 +738,9 @@ fn handle_resolution_payload(
     let detail_level = opts
         .detail_level
         .unwrap_or(if single { "full" } else { "summary" });
-    let limit = opts.limit.or((!single).then_some(DEFAULT_TAG_LIMIT));
+    let limit = opts
+        .limit
+        .or_else(|| (!single).then_some(DEFAULT_TAG_LIMIT));
     let offset = opts.offset;
     let scope = opts.scope;
     let valid_at = opts.valid_at;
@@ -750,7 +781,7 @@ fn handle_resolution_payload(
         let active_ids: Vec<String> = indexed_nodes.iter().map(|(_, id, _)| id.clone()).collect();
         let nodes: Vec<Value> = indexed_nodes
             .into_iter()
-            .map(|(_, _, n)| node_payload_with_detail(n, detail_level))
+            .map(|(_, _, n)| node_payload_with_detail(&n, detail_level))
             .collect();
         let neighbors = one_hop_neighbors(storage, &active_ids, detail_level, scope);
         let mut out = serde_json::json!({
@@ -760,20 +791,25 @@ fn handle_resolution_payload(
             "nodes": nodes,
             "neighbors": neighbors,
         });
-        if nodes.len() < total_nodes {
-            out["totalNodes"] = serde_json::json!(total_nodes);
-            let shown_through = offset + nodes.len();
-            if shown_through < total_nodes {
-                out["next"] = serde_json::json!({
-                    "handle": handle,
-                    "offset": shown_through,
-                    "limit": limit,
-                    "detail_level": detail_level,
-                });
+        if let Some(obj) = out.as_object_mut() {
+            if nodes.len() < total_nodes {
+                obj.insert("totalNodes".to_string(), serde_json::json!(total_nodes));
+                let shown_through = offset + nodes.len();
+                if shown_through < total_nodes {
+                    obj.insert(
+                        "next".to_string(),
+                        serde_json::json!({
+                            "handle": handle,
+                            "offset": shown_through,
+                            "limit": limit,
+                            "detail_level": detail_level,
+                        }),
+                    );
+                }
             }
-        }
-        if !single && detail_level == "summary" {
-            out["detailLevel"] = serde_json::json!("summary");
+            if !single && detail_level == "summary" {
+                obj.insert("detailLevel".to_string(), serde_json::json!("summary"));
+            }
         }
         return out;
     }
@@ -888,7 +924,7 @@ fn truncate_content(text: &str, max_chars: usize) -> String {
 
 /// Lean node payload for handle responses. `createdAt` lets a caller order
 /// what one tag returns (the SessionStart rules hook lists newest first).
-fn node_payload_with_detail(node: KnowledgeNode, detail_level: &str) -> Value {
+fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
     let currently_valid = node.is_currently_valid();
     let mut v = match detail_level {
         "brief" => serde_json::json!({
@@ -956,9 +992,8 @@ fn one_hop_neighbors(
     let mut seen_nodes: std::collections::HashSet<String> = ids.iter().cloned().collect();
     let full_neighbors = detail_level == "full_neighbors";
     for id in ids {
-        let connections = match storage.get_connections_for_memory(id) {
-            Ok(conns) => conns,
-            Err(_) => continue,
+        let Ok(connections) = storage.get_connections_for_memory(id) else {
+            continue;
         };
         for edge in connections {
             if out.len() >= MAX_NEIGHBOR_EDGES {
@@ -1004,10 +1039,17 @@ fn one_hop_neighbors(
     }
     // Also surface active (non-undone) Retroactive Salience Backfill edges on handle lookup
     // so inspecting either the later trigger or the earlier memory reveals the causal RSB bond.
-    if out.len() < MAX_NEIGHBOR_EDGES && let Ok(receipts) = storage.salience_receipts() {
+    if out.len() < MAX_NEIGHBOR_EDGES
+        && let Ok(receipts) = storage.salience_receipts()
+    {
         let undone: std::collections::HashSet<String> = receipts
             .iter()
-            .filter_map(|r| r.get("undo_of").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+            .filter_map(|r| {
+                r.get("undo_of")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .collect();
         let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
         for row in receipts {
@@ -1017,7 +1059,11 @@ fn one_hop_neighbors(
             if row.get("undo_of").is_some_and(|v| !v.is_null()) {
                 continue;
             }
-            if row.get("receipt_id").and_then(Value::as_str).is_some_and(|rid| undone.contains(rid)) {
+            if row
+                .get("receipt_id")
+                .and_then(Value::as_str)
+                .is_some_and(|rid| undone.contains(rid))
+            {
                 continue;
             }
             let mem = row.get("memory_id").and_then(Value::as_str).unwrap_or("");
@@ -1143,7 +1189,12 @@ mod strata_query {
         .expect("a query on Strata stays in handle mode");
         let wrong_case = wrong_case.expect("case mismatch is a structured refusal");
         assert_eq!(wrong_case["error"], "handle_required", "{wrong_case}");
-        assert!(wrong_case["nodes"].as_array().is_none_or(|nodes| nodes.is_empty()), "{wrong_case}");
+        assert!(
+            wrong_case["nodes"]
+                .as_array()
+                .is_none_or(|nodes| nodes.is_empty()),
+            "{wrong_case}"
+        );
     }
 
     #[tokio::test]
@@ -1214,7 +1265,10 @@ mod strata_query {
             !text.to_lowercase().contains("initialization error"),
             "{text}"
         );
-        assert!(text.contains("pass a memory id") || text.contains("exact tag"), "{text}");
+        assert!(
+            text.contains("pass a memory id") || text.contains("exact tag"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1362,7 +1416,10 @@ mod strata_query {
             3,
             "top hits collapsed onto one UTC day: {days:?} ranked={ranked:?}"
         );
-        let january = ranked.iter().filter(|(id, _)| id == &jan_a || id == &jan_b).count();
+        let january = ranked
+            .iter()
+            .filter(|(id, _)| id == &jan_a || id == &jan_b)
+            .count();
         assert_eq!(january, 1, "same-day pair both survived top-3: {ranked:?}");
     }
 
@@ -1491,9 +1548,18 @@ mod strata_query {
         assert_eq!(nodes[1]["id"], expired_id, "{tag_out}");
         assert_eq!(nodes[1]["currentlyValid"], false, "{tag_out}");
 
-        let ranked = rank_nodes_lexical_scoped(storage.as_ref(), Some("user"), false, None, "live", 5);
-        assert_eq!(ranked.first().map(|(id, _)| id.as_str()), Some(current_id.as_str()), "{ranked:?}");
-        assert_eq!(ranked.get(1).map(|(id, _)| id.as_str()), Some(expired_id.as_str()), "{ranked:?}");
+        let ranked =
+            rank_nodes_lexical_scoped(storage.as_ref(), Some("user"), false, None, "live", 5);
+        assert_eq!(
+            ranked.first().map(|(id, _)| id.as_str()),
+            Some(current_id.as_str()),
+            "{ranked:?}"
+        );
+        assert_eq!(
+            ranked.get(1).map(|(id, _)| id.as_str()),
+            Some(expired_id.as_str()),
+            "{ranked:?}"
+        );
     }
 
     #[tokio::test]
@@ -1542,7 +1608,10 @@ mod strata_query {
         .unwrap();
         let paged_nodes = paged["nodes"].as_array().unwrap();
         assert_eq!(paged_nodes.len(), 1, "{paged}");
-        assert_ne!(paged_nodes[0]["id"], second_id, "offset=1 must skip top valid node: {paged}");
+        assert_ne!(
+            paged_nodes[0]["id"], second_id,
+            "offset=1 must skip top valid node: {paged}"
+        );
         assert_eq!(paged_nodes[0]["id"], first_id, "{paged}");
 
         let at_2000 = recall(
@@ -1553,7 +1622,10 @@ mod strata_query {
         .unwrap();
         let valid_nodes = at_2000["nodes"].as_array().unwrap();
         assert_eq!(valid_nodes.len(), 1, "{at_2000}");
-        assert_eq!(valid_nodes[0]["id"], first_id, "valid_at must filter to historical window: {at_2000}");
+        assert_eq!(
+            valid_nodes[0]["id"], first_id,
+            "valid_at must filter to historical window: {at_2000}"
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Cross-session opener seat. When slot 1 is a mid-session user turn, a
 /// user session-opener from a different user/assistant session already in
 /// the top 5, that keeps slot 1's digit form and holds >= 70% of slot 1's
@@ -24,15 +23,15 @@ pub(in crate::retrieval) fn apply_c2_cross_opener_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2 || c2_text_preference(query) || plan.intent.temporal || c2_summary_request(query)
+    if list.len() < 2
+        || c2_text_preference(query)
+        || plan.intent.temporal
+        || c2_summary_request(query)
     {
         return false;
     }
     let top = list[0];
-    if ix.turns[top].speaker != "user"
-        || c2_named_session(ix, top)
-        || c2_session_pos(ix, top) < 1
-    {
+    if ix.turns[top].speaker != "user" || c2_named_session(ix, top) || c2_session_pos(ix, top) < 1 {
         return false;
     }
     let sc_top = t_scene.get(top).copied().unwrap_or(0.0);
@@ -63,7 +62,6 @@ pub(in crate::retrieval) fn apply_c2_cross_opener_seat(
     false
 }
 
-
 /// Same-session opener seat. A mid-session declarative user turn at
 /// slot 1 is often a later aside that still mentions the fact; the same
 /// session's user opener already in the top 5, that keeps slot 1's
@@ -87,7 +85,10 @@ pub(in crate::retrieval) fn apply_c2_same_opener_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2 || c2_text_preference(query) || plan.intent.temporal || c2_summary_request(query)
+    if list.len() < 2
+        || c2_text_preference(query)
+        || plan.intent.temporal
+        || c2_summary_request(query)
     {
         return false;
     }
@@ -128,7 +129,6 @@ pub(in crate::retrieval) fn apply_c2_same_opener_seat(
     false
 }
 
-
 /// Cross-session opener-pair seat. A user session-opener at slot 1 is
 /// often a sibling conversation start that still shares topic words; a
 /// user opener from a different user/assistant session already in the
@@ -154,14 +154,15 @@ pub(in crate::retrieval) fn apply_c2_cross_opener_pair_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2 || c2_text_preference(query) || plan.intent.temporal || c2_summary_request(query)
+    if list.len() < 2
+        || c2_text_preference(query)
+        || plan.intent.temporal
+        || c2_summary_request(query)
     {
         return false;
     }
     let top = list[0];
-    if ix.turns[top].speaker != "user"
-        || c2_named_session(ix, top)
-        || c2_session_pos(ix, top) != 0
+    if ix.turns[top].speaker != "user" || c2_named_session(ix, top) || c2_session_pos(ix, top) != 0
     {
         return false;
     }
@@ -202,7 +203,6 @@ pub(in crate::retrieval) fn apply_c2_cross_opener_pair_seat(
     false
 }
 
-
 /// Answered-opener declarative seat. A user question opener at slot 1
 /// whose immediately following assistant reply is already in the top 5
 /// is a retrieved Q-A pair; a declarative user opener from a different
@@ -229,7 +229,10 @@ pub(in crate::retrieval) fn apply_c2_answered_opener_decl_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2 || c2_text_preference(query) || plan.intent.temporal || c2_summary_request(query)
+    if list.len() < 2
+        || c2_text_preference(query)
+        || plan.intent.temporal
+        || c2_summary_request(query)
     {
         return false;
     }
@@ -276,7 +279,6 @@ pub(in crate::retrieval) fn apply_c2_answered_opener_decl_seat(
     false
 }
 
-
 /// Solo earlier-opener seat. A lone user opener at slot 1 — no other
 /// turn from that session is already in the top 5 — yields to an
 /// earlier user opener from a different user/assistant session already
@@ -302,14 +304,15 @@ pub(in crate::retrieval) fn apply_c2_solo_earlier_opener_seat(
     list: &mut Vec<usize>,
     t_scene: &[f32],
 ) -> bool {
-    if list.len() < 2 || c2_text_preference(query) || plan.intent.temporal || c2_summary_request(query)
+    if list.len() < 2
+        || c2_text_preference(query)
+        || plan.intent.temporal
+        || c2_summary_request(query)
     {
         return false;
     }
     let top = list[0];
-    if ix.turns[top].speaker != "user"
-        || c2_named_session(ix, top)
-        || c2_session_pos(ix, top) != 0
+    if ix.turns[top].speaker != "user" || c2_named_session(ix, top) || c2_session_pos(ix, top) != 0
     {
         return false;
     }
@@ -317,13 +320,20 @@ pub(in crate::retrieval) fn apply_c2_solo_earlier_opener_seat(
     if sc_top <= 0.0 {
         return false;
     }
-    let ts_top = ix.session_ts.get(ix.turns[top].session).copied().unwrap_or(0);
+    let ts_top = ix
+        .session_ts
+        .get(ix.turns[top].session)
+        .copied()
+        .unwrap_or(0);
     if ts_top <= 0 {
         return false;
     }
     let window = list.len().min(C2_BULLAE_WINDOW);
     let top_sess = ix.turns[top].session;
-    if list[1..window].iter().any(|&t| ix.turns[t].session == top_sess) {
+    if list[1..window]
+        .iter()
+        .any(|&t| ix.turns[t].session == top_sess)
+    {
         return false;
     }
     for i in 1..window {
@@ -349,7 +359,6 @@ pub(in crate::retrieval) fn apply_c2_solo_earlier_opener_seat(
     }
     false
 }
-
 
 /// Pool opener T@10 entry. A user session opener that is in the
 /// scene-ranked retrieval pool but not yet in the official k takes the
@@ -404,7 +413,12 @@ pub(in crate::retrieval) fn apply_c2_pool_opener_t10_entry(
             continue;
         }
         let sess = ix.turns[tid].session;
-        if list.iter().filter(|&&u| ix.turns[u].session == sess).count() < 2 {
+        if list
+            .iter()
+            .filter(|&&u| ix.turns[u].session == sess)
+            .count()
+            < 2
+        {
             continue;
         }
         if sess == head_sess && c2_session_pos(ix, tid) == head_pos + 1 {
@@ -449,7 +463,6 @@ pub(in crate::retrieval) fn apply_c2_pool_opener_t10_entry(
     }
     false
 }
-
 
 /// Same-session opener T@5 entry. A user session opener already in the
 /// official k but outside the top 5, from a session already represented
@@ -537,7 +550,6 @@ pub(in crate::retrieval) fn apply_c2_same_session_opener_t5_entry(
     true
 }
 
-
 /// Late opener T@5 entry. A user session opener already in the official k
 /// but outside the top 5, from a session already represented in the top 5
 /// (by any turn), swaps into the top 5 in place of the last assistant in
@@ -578,7 +590,10 @@ pub(in crate::retrieval) fn apply_c2_late_opener_t5_entry(
         return false;
     }
     let window = list.len().min(C2_BULLAE_WINDOW);
-    let top5_sessions: Vec<usize> = list[..window].iter().map(|&t| ix.turns[t].session).collect();
+    let top5_sessions: Vec<usize> = list[..window]
+        .iter()
+        .map(|&t| ix.turns[t].session)
+        .collect();
     let mut cand_slot = None;
     for i in window..list.len() {
         let cand = list[i];
@@ -612,7 +627,6 @@ pub(in crate::retrieval) fn apply_c2_late_opener_t5_entry(
     list.swap(vs, ci);
     true
 }
-
 
 /// Head-session opener T@5 entry. The user opener of the session that holds
 /// slot 1, already in the official k but outside the top 5, swaps into the

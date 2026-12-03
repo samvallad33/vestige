@@ -74,6 +74,10 @@ const WITHHELD_CODES: [&str; 3] = [
 const NOT_IMPLEMENTED_SUFFIX: &str = " is not implemented by this backend";
 
 impl ApiError {
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "callers pass owned String into serde_json::json!"
+    )]
     fn reason(status: StatusCode, code: &str, error: String) -> Self {
         Self {
             status,
@@ -96,9 +100,10 @@ impl ApiError {
         }
         let method = message.strip_suffix(NOT_IMPLEMENTED_SUFFIX)?;
         let method = method.rsplit(": ").next().unwrap_or(method);
-        let what = withheld_what(method)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{method} is not available on a Strata log"));
+        let what = withheld_what(method).map_or_else(
+            || format!("{method} is not available on a Strata log"),
+            str::to_string,
+        );
         Some(Self::reason(
             StatusCode::NOT_IMPLEMENTED,
             "unavailable_in_4_0",
@@ -131,6 +136,10 @@ fn withheld_what(method: &str) -> Option<&'static str> {
 }
 
 /// Map a store error to the answer the page shows.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "passed directly as Result::map_err(storage_error) callback"
+)]
 fn storage_error(err: StorageError) -> ApiError {
     match &err {
         StorageError::NotFound(what) => ApiError::reason(
@@ -271,7 +280,12 @@ pub async fn list_memories(
             })
             .map(|r| {
                 let mut row = memory_list_row(&r.node);
-                row["combinedScore"] = serde_json::json!(r.combined_score);
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert(
+                        "combinedScore".to_string(),
+                        serde_json::json!(r.combined_score),
+                    );
+                }
                 row
             })
             .collect();
@@ -299,11 +313,11 @@ pub async fn list_memories(
         if let Some(min_ret) = params.min_retention {
             nodes.retain(|n| n.retention_strength >= min_ret);
         }
-        let total = nodes.len() as i64;
+        let total = i64::try_from(nodes.len()).unwrap_or(i64::MAX);
         let page = nodes
             .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
+            .skip(usize::try_from(offset.max(0)).unwrap_or(0))
+            .take(usize::try_from(limit.max(0)).unwrap_or(0))
             .collect::<Vec<_>>();
         (page, total)
     } else {
@@ -350,7 +364,11 @@ fn resolve_memory_handle(
         Vec::new()
     };
     let mut memories = Vec::new();
-    for id in ids.iter().skip(offset as usize).take(limit as usize) {
+    for id in ids
+        .iter()
+        .skip(usize::try_from(offset.max(0)).unwrap_or(0))
+        .take(usize::try_from(limit.max(0)).unwrap_or(0))
+    {
         if let Some(node) = state.storage.get_node(id).map_err(storage_error)? {
             memories.push(memory_list_row(&node));
         }
@@ -510,8 +528,7 @@ pub async fn suppress_memory(
         .storage
         .get_node(&id)
         .map_err(storage_error)?
-        .map(|n| n.suppression_count)
-        .unwrap_or(0);
+        .map_or(0, |n| n.suppression_count);
 
     let node = state.storage.suppress_memory(&id).map_err(storage_error)?;
 
@@ -520,15 +537,13 @@ pub async fn suppress_memory(
     let estimated_cascade = state
         .storage
         .get_connections_for_memory(&id)
-        .map(|edges| edges.len().min(100))
-        .unwrap_or(0);
+        .map_or(0, |edges| edges.len().min(100));
 
     // A Strata suppression is a retirement: no labile window to undo it in.
     let reversible = !crate::strata_memory::is_strata_backend(state.storage.as_ref());
     let reversible_until = node
         .suppressed_at
-        .map(|t| sys.reversible_until(t))
-        .unwrap_or_else(chrono::Utc::now);
+        .map_or_else(chrono::Utc::now, |t| sys.reversible_until(t));
     let retrieval_penalty = sys.retrieval_penalty(node.suppression_count);
 
     tracing::info!(
@@ -645,13 +660,14 @@ pub async fn get_sanhedrin_telemetry(
 ) -> Result<Json<Value>, ApiError> {
     let state_dir = sanhedrin_state_dir();
     let days = params.days.unwrap_or(7).clamp(1, 90);
-    let telemetry = tokio::task::spawn_blocking(move || build_sanhedrin_telemetry(state_dir, days))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let telemetry =
+        tokio::task::spawn_blocking(move || build_sanhedrin_telemetry(&state_dir, days))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(telemetry))
 }
 
-fn build_sanhedrin_telemetry(state_dir: PathBuf, days: i64) -> Result<Value, StatusCode> {
+fn build_sanhedrin_telemetry(state_dir: &FsPath, days: i64) -> Value {
     let cutoff = Utc::now() - Duration::days(days);
     let receipts_dir = state_dir.join("receipts");
     let mut by_verdict = serde_json::Map::new();
@@ -662,77 +678,75 @@ fn build_sanhedrin_telemetry(state_dir: PathBuf, days: i64) -> Result<Value, Sta
     let mut daily: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
     let mut total_runs = 0i64;
     let mut last_run_at: Option<DateTime<Utc>> = None;
-    let mut truncated = false;
 
-    if let Ok(entries) = bounded_receipt_entries(&receipts_dir, cutoff) {
-        for path in entries {
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let Some(created_at) = parse_sanhedrin_timestamp(&receipt["createdAt"]) else {
-                continue;
-            };
-            if created_at < cutoff {
-                continue;
-            }
-            total_runs += 1;
-            if last_run_at.map(|last| created_at > last).unwrap_or(true) {
-                last_run_at = Some(created_at);
-            }
-            let verdict = receipt
-                .get("verdictBar")
-                .and_then(Value::as_str)
-                .unwrap_or("NOTE")
-                .to_ascii_uppercase();
-            increment_json_counter(&mut by_verdict, &verdict);
-            let day = created_at.date_naive().to_string();
-            let bucket = daily.entry(day).or_insert_with(|| {
-                let mut map = serde_json::Map::new();
-                map.insert("date".to_string(), Value::String(String::new()));
-                map.insert("total".to_string(), Value::from(0));
-                map.insert("pass".to_string(), Value::from(0));
-                map.insert("note".to_string(), Value::from(0));
-                map.insert("caution".to_string(), Value::from(0));
-                map.insert("veto".to_string(), Value::from(0));
-                map.insert("appealed".to_string(), Value::from(0));
-                map.insert("failOpen".to_string(), Value::from(0));
-                map
-            });
-            increment_json_counter(bucket, "total");
-            match verdict.as_str() {
-                "PASS" => increment_json_counter(bucket, "pass"),
-                "NOTE" => increment_json_counter(bucket, "note"),
-                "CAUTION" => increment_json_counter(bucket, "caution"),
-                "VETO" => increment_json_counter(bucket, "veto"),
-                "APPEALED" => increment_json_counter(bucket, "appealed"),
-                _ => increment_json_counter(bucket, "note"),
-            }
+    for path in bounded_receipt_entries(&receipts_dir, cutoff) {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(created_at) =
+            parse_sanhedrin_timestamp(receipt.get("createdAt").unwrap_or(&Value::Null))
+        else {
+            continue;
+        };
+        if created_at < cutoff {
+            continue;
+        }
+        total_runs += 1;
+        if last_run_at.is_none_or(|last| created_at > last) {
+            last_run_at = Some(created_at);
+        }
+        let verdict = receipt
+            .get("verdictBar")
+            .and_then(Value::as_str)
+            .unwrap_or("NOTE")
+            .to_ascii_uppercase();
+        increment_json_counter(&mut by_verdict, &verdict);
+        let day = created_at.date_naive().to_string();
+        let bucket = daily.entry(day).or_insert_with(|| {
+            let mut map = serde_json::Map::new();
+            map.insert("date".to_string(), Value::String(String::new()));
+            map.insert("total".to_string(), Value::from(0));
+            map.insert("pass".to_string(), Value::from(0));
+            map.insert("note".to_string(), Value::from(0));
+            map.insert("caution".to_string(), Value::from(0));
+            map.insert("veto".to_string(), Value::from(0));
+            map.insert("appealed".to_string(), Value::from(0));
+            map.insert("failOpen".to_string(), Value::from(0));
+            map
+        });
+        increment_json_counter(bucket, "total");
+        match verdict.as_str() {
+            "PASS" => increment_json_counter(bucket, "pass"),
+            "CAUTION" => increment_json_counter(bucket, "caution"),
+            "VETO" => increment_json_counter(bucket, "veto"),
+            "APPEALED" => increment_json_counter(bucket, "appealed"),
+            _ => increment_json_counter(bucket, "note"),
+        }
 
-            if let Some(claims) = receipt.get("claims").and_then(Value::as_array) {
-                for claim in claims {
-                    let class = known_sanhedrin_class(
-                        claim
-                            .get("class")
-                            .and_then(Value::as_str)
-                            .unwrap_or("UNKNOWN"),
-                    );
-                    *by_class.entry(class).or_insert(0) += 1;
-                }
+        if let Some(claims) = receipt.get("claims").and_then(Value::as_array) {
+            for claim in claims {
+                let class = known_sanhedrin_class(
+                    claim
+                        .get("class")
+                        .and_then(Value::as_str)
+                        .unwrap_or("UNKNOWN"),
+                );
+                *by_class.entry(class).or_insert(0) += 1;
             }
         }
-        truncated = total_runs >= 5_000;
     }
+    let truncated = total_runs >= 5_000;
 
     let appeals = count_jsonl_since(&state_dir.join("appeals.jsonl"), cutoff, false);
     let fail_open = count_jsonl_since(&state_dir.join("fail-open.jsonl"), cutoff, true);
-    for (date, bucket) in daily.iter_mut() {
+    for (date, bucket) in &mut daily {
         bucket.insert("date".to_string(), Value::String(date.clone()));
     }
 
-    Ok(serde_json::json!({
+    serde_json::json!({
         "days": days,
         "stateDir": state_dir,
         "totalRuns": total_runs,
@@ -743,7 +757,7 @@ fn build_sanhedrin_telemetry(state_dir: PathBuf, days: i64) -> Result<Value, Sta
         "truncated": truncated,
         "lastRunAt": last_run_at.map(|dt| dt.to_rfc3339()),
         "daily": daily.into_values().map(Value::Object).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 /// Record feedback that a Sanhedrin veto was stale, wrong, or too strict.
@@ -782,12 +796,7 @@ pub async fn appeal_sanhedrin(
     if expected_receipt_id != receipt_id_ref {
         return Err(StatusCode::CONFLICT.into());
     }
-    if receipt
-        .get("verdictBar")
-        .and_then(Value::as_str)
-        .map(|v| v != "VETO")
-        .unwrap_or(true)
-    {
+    if receipt.get("verdictBar").and_then(Value::as_str) != Some("VETO") {
         return Err(StatusCode::CONFLICT.into());
     }
     let claim = mark_sanhedrin_claim(&mut receipt, &reason, &note, req.claim_id.as_deref())?;
@@ -805,7 +814,7 @@ pub async fn appeal_sanhedrin(
 
     set_json_field(&mut receipt, "overall", "appealed");
     set_json_field(&mut receipt, "verdictBar", "APPEALED");
-    set_json_field(&mut receipt, "summary", &format!("Appealed as {}.", reason));
+    set_json_field(&mut receipt, "summary", &format!("Appealed as {reason}."));
     save_sanhedrin_receipt(&state_dir, &receipt)?;
     if let Err(err) = append_sanhedrin_appeal(&state_dir, &appeal) {
         let _ = save_sanhedrin_receipt(&state_dir, &original_receipt);
@@ -842,8 +851,7 @@ fn sanhedrin_schema_warning(receipt: &Value) -> Option<String> {
         None
     } else {
         Some(format!(
-            "Unsupported Sanhedrin receipt schema '{}'; dashboard expects vestige.sanhedrin.receipt.v1",
-            schema
+            "Unsupported Sanhedrin receipt schema '{schema}'; dashboard expects vestige.sanhedrin.receipt.v1"
         ))
     }
 }
@@ -855,16 +863,13 @@ fn parse_sanhedrin_timestamp(value: &Value) -> Option<DateTime<Utc>> {
         .ok()
 }
 
-fn bounded_receipt_entries(
-    receipts_dir: &FsPath,
-    cutoff: DateTime<Utc>,
-) -> Result<Vec<PathBuf>, StatusCode> {
+fn bounded_receipt_entries(receipts_dir: &FsPath, cutoff: DateTime<Utc>) -> Vec<PathBuf> {
     const MAX_RECEIPTS: usize = 5_000;
     const MAX_RECEIPT_BYTES: u64 = 256 * 1024;
 
     let mut entries: Vec<(Option<DateTime<Utc>>, PathBuf)> = Vec::new();
     let Ok(read_dir) = fs::read_dir(receipts_dir) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
 
     for entry in read_dir.flatten() {
@@ -882,18 +887,18 @@ fn bounded_receipt_entries(
             continue;
         }
         let modified = metadata.modified().ok().map(DateTime::<Utc>::from);
-        if modified.map(|mtime| mtime < cutoff).unwrap_or(false) {
+        if modified.is_some_and(|mtime| mtime < cutoff) {
             continue;
         }
         entries.push((modified, path));
     }
 
     entries.sort_by(|(left_time, _), (right_time, _)| right_time.cmp(left_time));
-    Ok(entries
+    entries
         .into_iter()
         .take(MAX_RECEIPTS)
         .map(|(_, path)| path)
-        .collect())
+        .collect()
 }
 
 fn increment_json_counter(map: &mut serde_json::Map<String, Value>, key: &str) {
@@ -919,7 +924,9 @@ fn count_jsonl_since(path: &FsPath, cutoff: DateTime<Utc>, distinct_run: bool) -
         let Ok(item) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let Some(timestamp) = parse_sanhedrin_timestamp(&item["timestamp"]) else {
+        let Some(timestamp) =
+            parse_sanhedrin_timestamp(item.get("timestamp").unwrap_or(&Value::Null))
+        else {
             continue;
         };
         if timestamp < cutoff {
@@ -1033,11 +1040,11 @@ fn save_sanhedrin_receipt(state_dir: &FsPath, receipt: &Value) -> Result<(), Sta
 
     if let Some(safe_id) = safe_id {
         write_atomic(
-            &state_dir.join("receipts").join(format!("{}.json", safe_id)),
+            &state_dir.join("receipts").join(format!("{safe_id}.json")),
             pretty.as_bytes(),
         )?;
         write_atomic(
-            &state_dir.join("receipts").join(format!("{}.html", safe_id)),
+            &state_dir.join("receipts").join(format!("{safe_id}.html")),
             rendered.as_bytes(),
         )?;
     }
@@ -1054,7 +1061,7 @@ fn append_sanhedrin_appeal(state_dir: &FsPath, appeal: &Value) -> Result<(), Sta
         .append(true)
         .open(state_dir.join("appeals.jsonl"))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    writeln!(appeals, "{}", appeal).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    writeln!(appeals, "{appeal}").map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 fn sanitize_receipt_id(id: &str) -> Result<&str, StatusCode> {
@@ -1117,13 +1124,18 @@ fn render_sanhedrin_receipt_html(receipt: &Value) -> String {
                         .get("summary")
                         .and_then(Value::as_str)
                         .unwrap_or("Precedent recorded.");
-                    precedents.push_str(&format!("<li>{}</li>", escape_html(summary)));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut precedents,
+                        format_args!("<li>{}</li>", escape_html(summary)),
+                    );
                 }
             }
-            claims_html.push_str(&format!(
-                "<section class='claim'><div class='meta'>{} / {}</div><h2>{}</h2><p><strong>Fix:</strong> {}</p><p><strong>Appeal:</strong> stale | wrong | too_strict</p><ul>{}</ul></section>",
-                decision, evidence_state, text, fix, precedents
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut claims_html,
+                format_args!(
+                    "<section class='claim'><div class='meta'>{decision} / {evidence_state}</div><h2>{text}</h2><p><strong>Fix:</strong> {fix}</p><p><strong>Appeal:</strong> stale | wrong | too_strict</p><ul>{precedents}</ul></section>"
+                ),
+            );
         }
     }
 
@@ -1138,10 +1150,9 @@ body{{margin:0;background:#050509;color:#e7e7f4;font-family:Inter,ui-sans-serif,
 .meta{{font-size:12px;color:#a8a8c8;text-transform:uppercase;letter-spacing:.08em}}
 h1{{font-size:24px;margin:18px 0 4px}} h2{{font-size:16px;line-height:1.4}} p,li{{color:#c7c7dd}}
 </style></head><body>
-<div class="bar"><span>Verdict</span><span class="status">{}</span></div>
-<h1>Veto Receipt</h1><p>{}</p>{}
-</body></html>"#,
-        verdict, summary, claims_html
+<div class="bar"><span>Verdict</span><span class="status">{verdict}</span></div>
+<h1>Veto Receipt</h1><p>{summary}</p>{claims_html}
+</body></html>"#
     )
 }
 
@@ -1161,16 +1172,24 @@ pub async fn get_stats(State(state): State<AppState>) -> Result<Json<Value>, Api
     Ok(Json(dashboard_stats_response(&stats)))
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "node counts for percentage telemetry fit comfortably within f64 52-bit mantissa"
+)]
+fn count_pct(part: i64, total: i64) -> f64 {
+    if total > 0 {
+        (part as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    }
+}
+
 fn dashboard_stats_response(stats: &vestige_core::memory::MemoryStats) -> Value {
     // Coverage must describe the profile currently serving semantic retrieval.
     // Qwen profile vectors intentionally stay out of the legacy
     // `node_embeddings` mirror, so using `nodes_with_embeddings` here would
     // falsely report zero coverage after a complete Qwen migration.
-    let embedding_coverage = if stats.total_nodes > 0 {
-        (stats.nodes_with_active_embeddings as f64 / stats.total_nodes as f64) * 100.0
-    } else {
-        0.0
-    };
+    let embedding_coverage = count_pct(stats.nodes_with_active_embeddings, stats.total_nodes);
 
     serde_json::json!({
         "totalMemories": stats.total_nodes,
@@ -1224,7 +1243,7 @@ pub async fn get_timeline(
         .query_time_range(Some(start), Some(now), i32::MAX, None, None)
         .map_err(storage_error)?;
     let window_total = nodes.len();
-    nodes.truncate(limit as usize);
+    nodes.truncate(usize::try_from(limit).unwrap_or(200));
 
     // Group by day
     let mut by_day: std::collections::BTreeMap<String, Vec<Value>> =
@@ -1234,7 +1253,7 @@ pub async fn get_timeline(
         let content_preview: String = {
             let preview: String = node.content.chars().take(100).collect();
             if preview.len() < node.content.len() {
-                format!("{}...", preview)
+                format!("{preview}...")
             } else {
                 preview
             }
@@ -1305,7 +1324,7 @@ pub async fn get_changelog(
     // endpoint is polled once per wake and must stay cheap on a large graph.
     let connections = state
         .storage
-        .get_recent_connections(fetch_limit as usize)
+        .get_recent_connections(usize::try_from(fetch_limit.max(0)).unwrap_or(0))
         .map_err(storage_error)?;
     for conn in connections {
         if changelog_window_contains(conn.created_at, start.as_ref(), end.as_ref()) {
@@ -1314,7 +1333,7 @@ pub async fn get_changelog(
     }
 
     events.sort_by_key(|event| Reverse(event.0));
-    events.truncate(limit as usize);
+    events.truncate(usize::try_from(limit.max(0)).unwrap_or(0));
     let formatted_events: Vec<Value> = events.into_iter().map(|(_, event)| event).collect();
     let total_events = formatted_events.len();
 
@@ -1551,7 +1570,7 @@ fn default_center_id(
             recent
                 .first()
                 .map(|n| n.id.clone())
-                .ok_or(StatusCode::NOT_FOUND.into())
+                .ok_or_else(|| StatusCode::NOT_FOUND.into())
         }
         GraphSort::Connected => {
             let most_connected = storage.get_most_connected_memory().map_err(storage_error)?;
@@ -1565,7 +1584,7 @@ fn default_center_id(
                 recent
                     .first()
                     .map(|n| n.id.clone())
-                    .ok_or(StatusCode::NOT_FOUND.into())
+                    .ok_or_else(|| StatusCode::NOT_FOUND.into())
             }
         }
     }
@@ -1595,7 +1614,7 @@ pub async fn search_memories(
         .hybrid_search(&params.q, limit, 0.3, 0.7)
         .map_err(storage_error)?;
 
-    let duration_ms = start.elapsed().as_millis() as u64;
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let result_ids: Vec<String> = results.iter().map(|r| r.node.id.clone()).collect();
 
@@ -1603,7 +1622,7 @@ pub async fn search_memories(
     state.emit(VestigeEvent::SearchPerformed {
         query: params.q.clone(),
         result_count: results.len(),
-        result_ids: result_ids.clone(),
+        result_ids,
         duration_ms,
         timestamp: Utc::now(),
     });
@@ -1647,12 +1666,12 @@ pub async fn trigger_dream(State(state): State<AppState>) -> Result<Json<Value>,
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let start = std::time::Instant::now();
-    let memory_count: usize = 50;
+    let memory_count: i32 = 50;
 
     // Load memories for dreaming
     let all_nodes = state
         .storage
-        .get_all_nodes(memory_count as i32, 0)
+        .get_all_nodes(memory_count, 0)
         .map_err(storage_error)?;
 
     if all_nodes.len() < 5 {
@@ -1679,7 +1698,7 @@ pub async fn trigger_dream(State(state): State<AppState>) -> Result<Json<Value>,
             embedding: None,
             tags: n.tags.clone(),
             created_at: n.created_at,
-            access_count: n.reps as u32,
+            access_count: n.reps.max(0).cast_unsigned(),
         })
         .collect();
 
@@ -1734,7 +1753,7 @@ pub async fn trigger_dream(State(state): State<AppState>) -> Result<Json<Value>,
         });
     }
 
-    let duration_ms = start.elapsed().as_millis() as u64;
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let completed_at = Utc::now();
     let insights_generated = insights.len();
 
@@ -1742,12 +1761,14 @@ pub async fn trigger_dream(State(state): State<AppState>) -> Result<Json<Value>,
         .storage
         .save_dream_history(&vestige_core::DreamHistoryRecord {
             dreamed_at: completed_at,
-            duration_ms: duration_ms as i64,
-            memories_replayed: dream_memories.len() as i32,
-            connections_found: connections_persisted as i32,
-            insights_generated: insights_generated as i32,
-            memories_strengthened: dream_result.memories_strengthened as i32,
-            memories_compressed: dream_result.memories_compressed as i32,
+            duration_ms: i64::try_from(duration_ms).unwrap_or(i64::MAX),
+            memories_replayed: i32::try_from(dream_memories.len()).unwrap_or(i32::MAX),
+            connections_found: i32::try_from(connections_persisted).unwrap_or(i32::MAX),
+            insights_generated: i32::try_from(insights_generated).unwrap_or(i32::MAX),
+            memories_strengthened: i32::try_from(dream_result.memories_strengthened)
+                .unwrap_or(i32::MAX),
+            memories_compressed: i32::try_from(dream_result.memories_compressed)
+                .unwrap_or(i32::MAX),
             phase_nrem1_ms: None,
             phase_nrem3_ms: None,
             phase_rem_ms: None,
@@ -1763,7 +1784,7 @@ pub async fn trigger_dream(State(state): State<AppState>) -> Result<Json<Value>,
     // Emit completion event
     state.emit(VestigeEvent::DreamCompleted {
         memories_replayed: dream_memories.len(),
-        connections_found: connections_persisted as usize,
+        connections_found: usize::try_from(connections_persisted).unwrap_or(usize::MAX),
         insights_generated,
         duration_ms,
         timestamp: completed_at,
@@ -1819,7 +1840,12 @@ pub async fn explore_connections(
             // Use hybrid search with source content to find associated memories
             let results = state
                 .storage
-                .hybrid_search(&source_node.content, limit as i32, 0.3, 0.7)
+                .hybrid_search(
+                    &source_node.content,
+                    i32::try_from(limit).unwrap_or(i32::MAX),
+                    0.3,
+                    0.7,
+                )
                 .map_err(storage_error)?;
 
             let formatted: Vec<Value> = results
@@ -1991,12 +2017,12 @@ pub async fn trigger_consolidation(State(state): State<AppState>) -> Result<Json
 
     let result = state.storage.run_consolidation().map_err(storage_error)?;
 
-    let duration_ms = start.elapsed().as_millis() as u64;
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     state.emit(VestigeEvent::ConsolidationCompleted {
-        nodes_processed: result.nodes_processed as usize,
-        decay_applied: result.decay_applied as usize,
-        embeddings_generated: result.embeddings_generated as usize,
+        nodes_processed: usize::try_from(result.nodes_processed.max(0)).unwrap_or(0),
+        decay_applied: usize::try_from(result.decay_applied.max(0)).unwrap_or(0),
+        embeddings_generated: usize::try_from(result.embeddings_generated.max(0)).unwrap_or(0),
         duration_ms,
         timestamp: Utc::now(),
     });
@@ -2012,6 +2038,18 @@ pub async fn trigger_consolidation(State(state): State<AppState>) -> Result<Json
 }
 
 /// Get retention distribution (for histogram visualization)
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped [0.0, 9.0] floor fits exactly in usize 0..=9"
+)]
+fn retention_bucket_idx(strength: f64) -> usize {
+    if !strength.is_finite() {
+        return 0;
+    }
+    (strength * 10.0).floor().clamp(0.0, 9.0) as usize
+}
+
 pub async fn retention_distribution(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
@@ -2025,8 +2063,10 @@ pub async fn retention_distribution(
     let mut endangered = Vec::new();
 
     for node in &nodes {
-        let bucket = ((node.retention_strength * 10.0).floor() as usize).min(9);
-        buckets[bucket] += 1;
+        let bucket = retention_bucket_idx(node.retention_strength);
+        if let Some(slot) = buckets.get_mut(bucket) {
+            *slot += 1;
+        }
         *by_type.entry(node.node_type.clone()).or_default() += 1;
 
         // Endangered: retention below 30%
@@ -2174,7 +2214,7 @@ pub async fn deep_reference_query(
         crate::tools::cross_reference::execute(&state.storage, cognitive, Some(args))
             .await
             .map_err(tool_error)?;
-    let duration_ms = start.elapsed().as_millis() as u64;
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     // Pull evidence IDs out for the WebSocket event so Graph3D can glide,
     // pulse, and arc. We intentionally read from the serialized JSON rather
@@ -2189,7 +2229,7 @@ pub async fn deep_reference_query(
     let supporting_ids: Vec<String> = response
         .get("evidence")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|e| {
                     let role = e.get("role").and_then(|r| r.as_str()).unwrap_or("");
@@ -2200,13 +2240,12 @@ pub async fn deep_reference_query(
                     }
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let contradicting_ids: Vec<String> = response
         .get("evidence")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|e| {
                     let role = e.get("role").and_then(|r| r.as_str()).unwrap_or("");
@@ -2217,13 +2256,12 @@ pub async fn deep_reference_query(
                     }
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let contradiction_pairs: Vec<(String, String)> = response
         .get("contradictions")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|c| {
                     let a = c.get("a_id").and_then(|v| v.as_str())?.to_string();
@@ -2231,17 +2269,17 @@ pub async fn deep_reference_query(
                     Some((a, b))
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let memories_analyzed = response
         .get("memoriesAnalyzed")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
 
     let confidence = response
         .get("confidence")
-        .and_then(|v| v.as_f64())
+        .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.0);
 
     let intent = response
@@ -2387,7 +2425,7 @@ pub async fn backfill_query(
     }
     // Preserve the dashboard's preview-first default. Its dry path bypasses
     // all trace/receipt/event writes, just like the MCP and CLI dry paths.
-    let dry_run = body.dry_run.unwrap_or(body.promote != Some(true));
+    let dry_run = body.dry_run.unwrap_or_else(|| body.promote != Some(true));
     let call_args = serde_json::json!({
         "action":action,"trigger_id":body.trigger_id,"receipt_id":body.receipt_id,
         "scope":body.scope,"dry_run":dry_run,"scan_limit":body.scan_limit,
@@ -2484,18 +2522,17 @@ pub async fn backfill_query(
         let promoted = candidates.iter().any(|candidate| {
             candidate
                 .get("promoted")
-                .and_then(|value| value.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
         });
         let path_ids: Vec<String> = proof
             .get("path_ids")
             .and_then(|value| value.as_array())
-            .map(|ids| {
+            .map_or_default(|ids| {
                 ids.iter()
                     .filter_map(|id| id.as_str().map(ToString::to_string))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         // A live scene is only allowed to animate a receipt-authored route.
         // Do not manufacture candidate -> failure topology in this adapter.
         if path_ids.len() >= 2 {
@@ -2817,8 +2854,7 @@ pub async fn call_tool(
         let message = structured
             .get("error")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| structured.to_string());
+            .map_or_else(|| structured.to_string(), str::to_string);
         return Err(ApiError::withheld(&message).unwrap_or_else(|| {
             ApiError::reason(StatusCode::UNPROCESSABLE_ENTITY, "tool_error", message)
         }));
@@ -3010,7 +3046,7 @@ pub async fn act_on_memory_pr(
     }
 
     if let Some(effect) = pending_effect {
-        use vestige_core::PendingMemoryMutationEffect::*;
+        use vestige_core::PendingMemoryMutationEffect::{Kept, Purged, Suppressed};
         match effect {
             Kept => {}
             Purged => state.emit(VestigeEvent::MemoryDeleted {
@@ -3027,8 +3063,7 @@ pub async fn act_on_memory_pr(
                         estimated_cascade: 0,
                         reversible_until: node
                             .suppressed_at
-                            .map(|at| at + Duration::hours(24))
-                            .unwrap_or_else(Utc::now),
+                            .map_or_else(Utc::now, |at| at + Duration::hours(24)),
                         timestamp: Utc::now(),
                     });
                 }
@@ -3067,7 +3102,9 @@ pub async fn act_on_memory_pr(
 
 /// Short label for a Memory PR action, for log lines.
 fn action_label(action: vestige_core::MemoryPrAction) -> &'static str {
-    use vestige_core::MemoryPrAction::*;
+    use vestige_core::MemoryPrAction::{
+        AskAgentWhy, Forget, Merge, Promote, Quarantine, Supersede,
+    };
     match action {
         Promote => "promote",
         Merge => "merge",
@@ -3158,6 +3195,10 @@ pub struct DuplicatesApplyBody {
 
 /// Map a `dedup` tool error onto an HTTP status with the message kept, so the
 /// dashboard can show the same words the MCP caller would see.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "passed directly to Result::map_err(dedup_tool_error)"
+)]
 fn dedup_tool_error(message: String) -> (StatusCode, Json<Value>) {
     let lower = message.to_ascii_lowercase();
     let status = if lower.contains("not found") {
@@ -3301,17 +3342,25 @@ pub struct ContradictionsParams {
 /// heuristics, trust gate), but built directly against the nodes so the
 /// response carries nodeType/createdAt and chronological a→b ordering
 /// (a = older, b = newer — b is the memory that supersedes a).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "word overlap counts fit comfortably within f32 24-bit mantissa"
+)]
+fn ratio_f32(num: usize, den: usize) -> f32 {
+    num as f32 / den as f32
+}
+
 pub async fn list_contradictions(
     State(state): State<AppState>,
     Query(params): Query<ContradictionsParams>,
 ) -> Result<Json<Value>, ApiError> {
-    use crate::tools::cross_reference::{appears_contradictory, compute_trust, topic_overlap};
+    use crate::tools::cross_reference::{appears_contradictory, compute_trust};
 
     let limit = params.limit.unwrap_or(50).clamp(2, 200);
     let min_trust = params.min_trust.unwrap_or(0.3).clamp(0.0, 1.0);
     // A Strata log pairs nothing by wording: tension is what the log recorded.
     if crate::strata_memory::is_strata_backend(state.storage.as_ref()) {
-        return recorded_tension_pairs(&state, limit as usize);
+        return recorded_tension_pairs(&state, usize::try_from(limit).unwrap_or(50));
     }
     let topic_param = params
         .topic
@@ -3335,19 +3384,83 @@ pub async fn list_contradictions(
             .map_err(storage_error)?
     };
 
+    let trusts: Vec<f64> = memories
+        .iter()
+        .map(|m| compute_trust(m.retention_strength, m.stability, m.reps, m.lapses))
+        .collect();
+    let lowers: Vec<String> = memories.iter().map(|m| m.content.to_lowercase()).collect();
+    let word_sets: Vec<HashSet<&str>> = lowers
+        .iter()
+        .map(|s| s.split_whitespace().filter(|w| w.len() > 3).collect())
+        .collect();
+    let mut postings: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, words) in word_sets.iter().enumerate() {
+        if trusts.get(idx).copied().unwrap_or(0.0) < min_trust || words.is_empty() {
+            continue;
+        }
+        for &w in words {
+            postings.entry(w).or_default().push(idx);
+        }
+    }
+
     let mut pairs: Vec<(f32, Value)> = Vec::new();
+    let mut hit_counts = vec![0usize; memories.len()];
+    let mut touched: Vec<usize> = Vec::new();
     for i in 0..memories.len() {
-        for j in (i + 1)..memories.len() {
-            let x = &memories[i];
-            let y = &memories[j];
-            let overlap = topic_overlap(&x.content, &y.content);
-            if overlap < 0.4 || !appears_contradictory(&x.content, &y.content) {
+        let Some(words_i) = word_sets.get(i) else {
+            continue;
+        };
+        let len_i = words_i.len();
+        let Some(&x_trust) = trusts.get(i) else {
+            continue;
+        };
+        if x_trust < min_trust || len_i == 0 {
+            continue;
+        }
+        for &w in words_i {
+            if let Some(list) = postings.get(w) {
+                for &j in list.iter().rev() {
+                    if j <= i {
+                        break;
+                    }
+                    if let Some(slot) = hit_counts.get_mut(j) {
+                        if *slot == 0 {
+                            touched.push(j);
+                        }
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        if touched.is_empty() {
+            continue;
+        }
+        if touched.len() > 1 {
+            touched.sort_unstable();
+        }
+        let Some(x) = memories.get(i) else {
+            continue;
+        };
+        for &j in &touched {
+            let Some(slot) = hit_counts.get_mut(j) else {
+                continue;
+            };
+            let intersection = *slot;
+            *slot = 0;
+            let len_j = word_sets.get(j).map_or(0, HashSet::len);
+            let union = len_i + len_j - intersection;
+            if union == 0 {
                 continue;
             }
-
-            let x_trust = compute_trust(x.retention_strength, x.stability, x.reps, x.lapses);
-            let y_trust = compute_trust(y.retention_strength, y.stability, y.reps, y.lapses);
-            if x_trust.min(y_trust) < min_trust {
+            let overlap = ratio_f32(intersection, union);
+            if overlap < 0.4 {
+                continue;
+            }
+            let (Some(y), Some(&y_trust)) = (memories.get(j), trusts.get(j)) else {
+                continue;
+            };
+            if !appears_contradictory(&x.content, &y.content) {
                 continue;
             }
 
@@ -3383,6 +3496,7 @@ pub async fn list_contradictions(
                 }),
             ));
         }
+        touched.clear();
     }
 
     pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -3751,7 +3865,6 @@ fn audit_action_for(reason_type: &str, from_state: &str, to_state: &str) -> Opti
         _ => {
             let rank = |s: &str| match s {
                 "active" => 3,
-                "dormant" => 2,
                 "silent" => 1,
                 "unavailable" => 0,
                 _ => 2,

@@ -46,10 +46,12 @@ pub const NOTES_REF: &str = "refs/notes/vestige-proof";
 
 /// Lowercase hex SHA-256.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    sha2::Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in sha2::Sha256::digest(bytes) {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// A git object id: 40 lowercase hex (SHA-1) or 64 (SHA-256).

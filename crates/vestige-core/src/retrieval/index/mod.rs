@@ -2,6 +2,8 @@
 
 use crate::retrieval::*;
 
+pub(in crate::retrieval) mod epoch_seg_q16;
+pub(in crate::retrieval) mod fluent_compiler;
 pub(in crate::retrieval) mod kite_typed;
 pub(in crate::retrieval) mod normalize;
 pub(in crate::retrieval) mod policy;
@@ -118,6 +120,12 @@ pub(in crate::retrieval) struct TurnIx {
     pub(in crate::retrieval) is_personal_constraint: bool,
     /// Closed-class 1st-person prose personal state/disclosure flag (preserves `is_personal_constraint` contract).
     pub(in crate::retrieval) has_prose_disclosure: bool,
+    /// Clause-level preference/constraint flag (`DIH-PCE`: detects preferences even in compound `?` turns).
+    pub(in crate::retrieval) has_pref_clause: bool,
+    /// Closed-class formatting/output standing policy flag (separates format directives from personal preferences).
+    pub(in crate::retrieval) is_meta_format_rule: bool,
+    /// Typed Event Calculus Fluent Ledger (`ECFL`) atoms extracted at ingest time.
+    pub(in crate::retrieval) fluent_atoms: Vec<fluent_compiler::FluentAtom>,
     pub(in crate::retrieval) has_temporal: bool,
     pub(in crate::retrieval) has_numeric: bool,
     pub(in crate::retrieval) has_spatial: bool,
@@ -284,11 +292,20 @@ pub(in crate::retrieval) struct Index {
     pub(in crate::retrieval) fellegi_aliases: OnceLock<Vec<(u32, u32)>>,
     /// Per-speaker standing trait bag (`speaker_lower -> top high-IC (term_id, weight_q16)`),
     /// gathered from first-person turns with 2x weight on habitual aspect turns.
-    pub(in crate::retrieval) speaker_trait_bags: std::collections::BTreeMap<String, Vec<(u32, u64)>>,
+    pub(in crate::retrieval) speaker_trait_bags:
+        std::collections::BTreeMap<String, Vec<(u32, u64)>>,
     /// True iff at least one indexed turn contains a structured `[tool_call ...]` receipt.
     pub(in crate::retrieval) has_tool_calls: bool,
     /// Lazy KITE upward-cone typed facet index (WordNet 3.1 synsets + Wikidata containers).
     pub(in crate::retrieval) kite: OnceLock<kite_typed::KiteTypedIndex>,
+    /// Unsupervised LCseg-PELT epoch index per session (handles timestamp-free longitudinal corpora).
+    pub(in crate::retrieval) session_epoch: Vec<u16>,
+    /// Start session indices of each PELT-detected thematic epoch.
+    pub(in crate::retrieval) epoch_bounds: Vec<(usize, usize)>,
+    /// TDT First-Story Detection novelty flux per session in `Q16.16`.
+    pub(in crate::retrieval) session_novelty_q16: Vec<u64>,
+    /// Compiled Event Calculus Fluent Ledger (`ECFL`) mutual-exclusion state transitions.
+    pub(in crate::retrieval) fluent_transitions: Vec<fluent_compiler::FluentTransition>,
 }
 
 impl Index {
@@ -334,8 +351,12 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
     let mut header_dict: DetHashMap<u64, Vec<HeaderKey>> = DetHashMap::default();
     let mut header_max_words = 0usize;
     for (si, s) in sessions.iter().enumerate() {
-        let Some(first) = s.turns.first() else { continue };
-        let Some((full_h, core_h)) = extract_header_titles(&first.content) else { continue };
+        let Some(first) = s.turns.first() else {
+            continue;
+        };
+        let Some((full_h, core_h)) = extract_header_titles(&first.content) else {
+            continue;
+        };
         for (span_str, mult) in [(full_h, 1.0f32), (core_h, 0.88f32)] {
             let htoks = norm_span_tokens(span_str);
             if htoks.is_empty() || htoks.len() > 10 {
@@ -355,7 +376,10 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     existing.sessions.push((si, mult));
                 }
             } else {
-                bucket.push(HeaderKey { tokens: hids, sessions: vec![(si, mult)] });
+                bucket.push(HeaderKey {
+                    tokens: hids,
+                    sessions: vec![(si, mult)],
+                });
             }
         }
     }
@@ -372,7 +396,10 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let sp = t.role.trim().to_lowercase();
             if !sp.is_empty() && sp != "user" && sp != "assistant" {
                 for w in raw_tokens(&sp) {
-                    if w.len() >= 3 && !STARTER_STOP.contains(&w.as_str()) && !stopwords().contains(w.as_str()) {
+                    if w.len() >= 3
+                        && !STARTER_STOP.contains(&w.as_str())
+                        && !stopwords().contains(w.as_str())
+                    {
                         known_proper.insert(w);
                     }
                 }
@@ -391,11 +418,22 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
     }
 
     for (si, s) in sessions.iter().enumerate() {
-        let ts = if s.date.is_empty() { s.timestamp } else { match parse_date(&s.date) { 0 => s.timestamp, t => t } };
+        let ts = if s.date.is_empty() {
+            s.timestamp
+        } else {
+            match parse_date(&s.date) {
+                0 => s.timestamp,
+                t => t,
+            }
+        };
         session_ids.push(s.id.clone());
         session_ts.push(ts);
         session_ep_keys.push(session_episode_key(&s.id, &s.date));
-        let date_toks = if p.enable_deictic && ts != 0 { calendar_tokens(ts) } else { Vec::new() };
+        let date_toks = if p.enable_deictic && ts != 0 {
+            calendar_tokens(ts)
+        } else {
+            Vec::new()
+        };
         let mut members = Vec::new();
         let mut s_ents = DetHashSet::default();
         let mut s_cont = DetHashSet::default();
@@ -414,7 +452,8 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         }
         // Collect named speakers in this session keyed by speaker string (O(S^2) instead of O(T^2))
         // so vocative address ("Thanks, Caroline!") is capped at speaker identity parity (0.72).
-        let mut other_speakers_by_role: DetHashMap<String, DetHashSet<String>> = DetHashMap::default();
+        let mut other_speakers_by_role: DetHashMap<String, DetHashSet<String>> =
+            DetHashMap::default();
         if !named_roles_in_sess.is_empty() {
             for spa in &named_roles_in_sess {
                 let mut others = DetHashSet::default();
@@ -460,7 +499,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let vocative_partners = if named_roles_in_sess.is_empty() {
                 None
             } else {
-                other_speakers_by_role.get(&speaker).or(Some(&all_named_speakers_set))
+                other_speakers_by_role
+                    .get(&speaker)
+                    .or(Some(&all_named_speakers_set))
             };
             let field = usize::from(p.enable_roles && role.eq_ignore_ascii_case("assistant"));
             let mut feats = Vec::new();
@@ -470,15 +511,23 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let mut entities = DetHashSet::default();
             let mut tech_handles: Vec<u32> = Vec::new();
             for w in raw.iter().filter(|w| is_content(w)) {
-                let is_vocative_partner = vocative_partners.is_some_and(|vp| vp.contains(w.as_str()));
+                let is_vocative_partner =
+                    vocative_partners.is_some_and(|vp| vp.contains(w.as_str()));
                 let e = vocab.intern(w);
                 let tok_w = if is_vocative_partner { 0.72 } else { 1.0 };
-                feats.push(Feat { id: e, w: tok_w, counts_len: true, inheritable: !is_vocative_partner });
+                feats.push(Feat {
+                    id: e,
+                    w: tok_w,
+                    counts_len: true,
+                    inheritable: !is_vocative_partner,
+                });
                 content.insert(e);
                 s_cont.insert(e);
                 if let Some(full) = nick_bound.get(w.as_str()) {
                     if !raw_set.contains(full.as_str()) {
-                        let voc = vocative_partners.is_some_and(|vp| vp.contains(full.as_str()) || vp.contains(w.as_str()));
+                        let voc = vocative_partners.is_some_and(|vp| {
+                            vp.contains(full.as_str()) || vp.contains(w.as_str())
+                        });
                         let fid = vocab.intern(full);
                         feats.push(Feat {
                             id: fid,
@@ -489,9 +538,18 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     }
                 }
                 let st = stem(w);
-                let sid = if p.enable_stemming { vocab.intern(&stem_term(&st)) } else { e };
+                let sid = if p.enable_stemming {
+                    vocab.intern(&stem_term(&st))
+                } else {
+                    e
+                };
                 if p.enable_stemming && !is_vocative_partner {
-                    feats.push(Feat { id: sid, w: 1.0, counts_len: false, inheritable: true });
+                    feats.push(Feat {
+                        id: sid,
+                        w: 1.0,
+                        counts_len: false,
+                        inheritable: true,
+                    });
                 }
                 seq.push((e, sid));
                 if known_proper.contains(w) && !is_vocative_partner {
@@ -509,12 +567,22 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
                 for bw in raw_tokens(cap).into_iter().filter(|w| is_content(w)) {
                     let bid = vocab.intern(&bw);
-                    blip_feats.push(Feat { id: bid, w: 1.0, counts_len: false, inheritable: false });
+                    blip_feats.push(Feat {
+                        id: bid,
+                        w: 1.0,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                     content.insert(bid);
                     let bsid = if p.enable_stemming {
                         let bst = stem(&bw);
                         let id = vocab.intern(&stem_term(&bst));
-                        blip_feats.push(Feat { id, w: 0.75, counts_len: false, inheritable: false });
+                        blip_feats.push(Feat {
+                            id,
+                            w: 0.75,
+                            counts_len: false,
+                            inheritable: false,
+                        });
                         id
                     } else {
                         bid
@@ -523,7 +591,12 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
                 for bent in proper_entity_tokens(cap) {
                     let eid = vocab.intern(&bent);
-                    blip_feats.push(Feat { id: eid, w: 0.85, counts_len: false, inheritable: false });
+                    blip_feats.push(Feat {
+                        id: eid,
+                        w: 0.85,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                     entities.insert(eid);
                 }
             }
@@ -538,16 +611,37 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 while let Some(pos) = rest.find("[tool_call ") {
                     let after = &rest[pos + "[tool_call ".len()..];
                     let end = after
-                        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+                        .find(|c: char| {
+                            !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.'
+                        })
                         .unwrap_or(after.len());
                     if end > 0 {
                         let fname = after[..end].to_ascii_lowercase();
                         // hardcode-scan: closed-class (CRUD state-mutating verb prefixes for tool protocols)
                         let is_mut = [
-                            "add_", "update_", "process_", "create_", "cancel_", "delete_",
-                            "remove_", "modify_", "edit_", "set_", "change_", "submit_",
-                            "place_", "apply_", "issue_", "refund_", "exchange_", "book_",
-                            "rebook_", "patch_", "post_", "put_", "write_",
+                            "add_",
+                            "update_",
+                            "process_",
+                            "create_",
+                            "cancel_",
+                            "delete_",
+                            "remove_",
+                            "modify_",
+                            "edit_",
+                            "set_",
+                            "change_",
+                            "submit_",
+                            "place_",
+                            "apply_",
+                            "issue_",
+                            "refund_",
+                            "exchange_",
+                            "book_",
+                            "rebook_",
+                            "patch_",
+                            "post_",
+                            "put_",
+                            "write_",
                         ]
                         .iter()
                         .any(|p| fname.starts_with(p));
@@ -639,11 +733,21 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             if let Some(core_title) = extract_header_title(prose_body) {
                 for hw in raw_tokens(core_title).into_iter().filter(|w| is_content(w)) {
                     let hid = vocab.intern(&hw);
-                    feats.push(Feat { id: hid, w: 1.5, counts_len: true, inheritable: false });
+                    feats.push(Feat {
+                        id: hid,
+                        w: 1.5,
+                        counts_len: true,
+                        inheritable: false,
+                    });
                     if p.enable_stemming {
                         let hst = stem(&hw);
                         let hsid = vocab.intern(&stem_term(&hst));
-                        feats.push(Feat { id: hsid, w: 1.0, counts_len: false, inheritable: false });
+                        feats.push(Feat {
+                            id: hsid,
+                            w: 1.0,
+                            counts_len: false,
+                            inheritable: false,
+                        });
                     }
                 }
             }
@@ -667,12 +771,18 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     }
                 }
                 let eid = vocab.intern(&ent);
-                feats.push(Feat { id: eid, w: 1.0, counts_len: false, inheritable: true });
+                feats.push(Feat {
+                    id: eid,
+                    w: 1.0,
+                    counts_len: false,
+                    inheritable: true,
+                });
                 entities.insert(eid);
                 s_ents.insert(eid);
             }
             for raw_word in prose_body.split_whitespace() {
-                let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                let word =
+                    raw_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
                 if word.is_empty() {
                     continue;
                 }
@@ -681,7 +791,12 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                         continue;
                     }
                     let id = vocab.intern(&part);
-                    feats.push(Feat { id, w: aux_w, counts_len: false, inheritable: false });
+                    feats.push(Feat {
+                        id,
+                        w: aux_w,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                     if is_content(&part) {
                         content.insert(id);
                         s_cont.insert(id);
@@ -695,20 +810,40 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let is_personal_constraint = field == 0 && !slots.is_empty();
             if p.enable_deictic {
                 for (d, w) in deictic_weighted_tokens(&raw, ts) {
-                    feats.push(Feat { id: vocab.intern(&d), w, counts_len: false, inheritable: false });
+                    feats.push(Feat {
+                        id: vocab.intern(&d),
+                        w,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                 }
                 for d in inline_date_tokens(prose_body) {
-                    feats.push(Feat { id: vocab.intern(&d), w: 0.9, counts_len: false, inheritable: false });
+                    feats.push(Feat {
+                        id: vocab.intern(&d),
+                        w: 0.9,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                 }
                 for d in &date_toks {
-                    feats.push(Feat { id: vocab.intern(d), w: p.date_weight, counts_len: false, inheritable: false });
+                    feats.push(Feat {
+                        id: vocab.intern(d),
+                        w: p.date_weight,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                 }
             }
             if !speaker.is_empty() && speaker != "user" && speaker != "assistant" {
                 for w in raw_tokens(&speaker) {
                     let id = vocab.intern(&w);
                     // Speaker identity edge: own speech carries full parity (1.05) over vocative address.
-                    feats.push(Feat { id, w: 1.05, counts_len: false, inheritable: false });
+                    feats.push(Feat {
+                        id,
+                        w: 1.05,
+                        counts_len: false,
+                        inheritable: false,
+                    });
                     let eid = vocab.intern(&format!("\u{1}ent:{w}"));
                     entities.insert(eid);
                     s_ents.insert(eid);
@@ -718,9 +853,24 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 let slot_ent = vocab.intern(&format!("\u{1}slot:{slot_key}"));
                 let kid = vocab.intern(&slot_key);
                 let vid = vocab.intern(&slot_val);
-                feats.push(Feat { id: kid, w: 0.5, counts_len: false, inheritable: false });
-                feats.push(Feat { id: vid, w: 1.6, counts_len: false, inheritable: true });
-                feats.push(Feat { id: slot_ent, w: 0.8, counts_len: false, inheritable: false });
+                feats.push(Feat {
+                    id: kid,
+                    w: 0.5,
+                    counts_len: false,
+                    inheritable: false,
+                });
+                feats.push(Feat {
+                    id: vid,
+                    w: 1.6,
+                    counts_len: false,
+                    inheritable: true,
+                });
+                feats.push(Feat {
+                    id: slot_ent,
+                    w: 0.8,
+                    counts_len: false,
+                    inheritable: false,
+                });
                 content.insert(vid);
                 s_cont.insert(vid);
                 constraint_terms.insert(vid);
@@ -730,13 +880,24 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             }
             for h_str in extract_exact_technical_handles(prose_body) {
                 let hid = vocab.intern(&h_str);
-                feats.push(Feat { id: hid, w: 1.25, counts_len: false, inheritable: true });
+                feats.push(Feat {
+                    id: hid,
+                    w: 1.25,
+                    counts_len: false,
+                    inheritable: true,
+                });
                 entities.insert(hid);
                 s_ents.insert(hid);
                 tech_handles.push(hid);
             }
             let (is_question, is_short_question) = detect_question(prose_body, raw.len());
-            let qshape = analyze_question(&mut vocab, prose_body, is_question, p.enable_stemming, &speaker_names);
+            let qshape = analyze_question(
+                &mut vocab,
+                prose_body,
+                is_question,
+                p.enable_stemming,
+                &speaker_names,
+            );
             let is_pure_info_question = qshape.is_pure;
             let anaphoric = raw.iter().take(12).any(|w| ANAPHORS.contains(&w.as_str()));
             let raw_refs_idx: Vec<&str> = raw.iter().map(String::as_str).collect();
@@ -754,8 +915,21 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 let has_neg_m = raw.iter().any(|w| {
                     matches!(
                         w.as_str(),
-                        "not" | "never" | "no" | "none" | "neither" | "dont" | "didnt" | "wasnt"
-                            | "werent" | "cant" | "cannot" | "wont" | "havent" | "hasnt" | "hadnt"
+                        "not"
+                            | "never"
+                            | "no"
+                            | "none"
+                            | "neither"
+                            | "dont"
+                            | "didnt"
+                            | "wasnt"
+                            | "werent"
+                            | "cant"
+                            | "cannot"
+                            | "wont"
+                            | "havent"
+                            | "hasnt"
+                            | "hadnt"
                     )
                 });
                 if has_neg_m {
@@ -839,8 +1013,7 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     let (ry, rm, _) =
                         crate::retrieval::graph::bitemporal_heideltime::epoch_ts_to_ymd_tokens(mid);
                     let y_str = ry.to_string();
-                    if (ry != sess_y || span <= 45 * 86_400)
-                        && seen_timex_tok.insert(y_str.clone())
+                    if (ry != sess_y || span <= 45 * 86_400) && seen_timex_tok.insert(y_str.clone())
                     {
                         let yid = vocab.intern(&y_str);
                         feats.push(Feat {
@@ -873,10 +1046,23 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     }
                     // hardcode-scan: closed-class (1SG and 2SG personal pronouns only)
                     let has_1sg_c = c_toks.iter().any(|w| {
-                        matches!(w.as_str(), "i" | "my" | "me" | "myself" | "im" | "ive" | "id" | "we" | "our")
+                        matches!(
+                            w.as_str(),
+                            "i" | "my" | "me" | "myself" | "im" | "ive" | "id" | "we" | "our"
+                        )
                     });
                     let has_2sg_c = c_toks.iter().any(|w| {
-                        matches!(w.as_str(), "you" | "your" | "yours" | "yourself" | "youre" | "youve" | "youd" | "youll")
+                        matches!(
+                            w.as_str(),
+                            "you"
+                                | "your"
+                                | "yours"
+                                | "yourself"
+                                | "youre"
+                                | "youve"
+                                | "youd"
+                                | "youll"
+                        )
                     });
                     if has_2sg_c && !has_1sg_c {
                         for w in &c_toks {
@@ -918,32 +1104,29 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             // A short turn with no date, digit, or proper name is a backchannel
             // by shape — EXCEPT concise 1st-person declarative identity/diagnosis/status
             // statements ("I've been diagnosed with asthma.", "I'm pregnant now.", "I am a veteran.").
-            let is_1p_state_decl = field == 0
-                && !is_question
-                && !content.is_empty()
-                && {
-                    let pl = prose_body.trim_start().to_ascii_lowercase();
-                    // hardcode-scan: closed-class (1st-person copula/perfective disclosure openings vs courtesy backchannels)
-                    let opens_1p_state = pl.starts_with("i am ")
-                        || pl.starts_with("i'm ")
-                        || pl.starts_with("i\u{2019}m ")
-                        || pl.starts_with("i've been ")
-                        || pl.starts_with("i\u{2019}ve been ")
-                        || pl.starts_with("i have ")
-                        || pl.starts_with("i recently ")
-                        || pl.starts_with("my ");
-                    let is_courtesy_short = pl.starts_with("i'm good")
-                        || pl.starts_with("i\u{2019}m good")
-                        || pl.starts_with("i am good")
-                        || pl.starts_with("i'm fine")
-                        || pl.starts_with("i\u{2019}m fine")
-                        || pl.starts_with("i am fine")
-                        || pl.starts_with("i'm ok")
-                        || pl.starts_with("i'm sorry")
-                        || pl.starts_with("i'm ready")
-                        || pl.starts_with("i'm done");
-                    opens_1p_state && !is_courtesy_short && !prose_body.contains('?')
-                };
+            let is_1p_state_decl = field == 0 && !is_question && !content.is_empty() && {
+                let pl = prose_body.trim_start().to_ascii_lowercase();
+                // hardcode-scan: closed-class (1st-person copula/perfective disclosure openings vs courtesy backchannels)
+                let opens_1p_state = pl.starts_with("i am ")
+                    || pl.starts_with("i'm ")
+                    || pl.starts_with("i\u{2019}m ")
+                    || pl.starts_with("i've been ")
+                    || pl.starts_with("i\u{2019}ve been ")
+                    || pl.starts_with("i have ")
+                    || pl.starts_with("i recently ")
+                    || pl.starts_with("my ");
+                let is_courtesy_short = pl.starts_with("i'm good")
+                    || pl.starts_with("i\u{2019}m good")
+                    || pl.starts_with("i am good")
+                    || pl.starts_with("i'm fine")
+                    || pl.starts_with("i\u{2019}m fine")
+                    || pl.starts_with("i am fine")
+                    || pl.starts_with("i'm ok")
+                    || pl.starts_with("i'm sorry")
+                    || pl.starts_with("i'm ready")
+                    || pl.starts_with("i'm done");
+                opens_1p_state && !is_courtesy_short && !prose_body.contains('?')
+            };
             let is_backchannel = !is_question
                 && content.len() <= 2
                 && !has_temporal
@@ -979,13 +1162,38 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     || (raw_refs_idx.iter().take(8).any(|&w| {
                         matches!(
                             w,
-                            "i" | "im" | "i'm" | "ive" | "i've" | "id" | "i'd" | "my" | "our" | "we" | "we're" | "we've"
+                            "i" | "im"
+                                | "i'm"
+                                | "ive"
+                                | "i've"
+                                | "id"
+                                | "i'd"
+                                | "my"
+                                | "our"
+                                | "we"
+                                | "we're"
+                                | "we've"
                         )
                     }) && raw_refs_idx.iter().any(|&w| {
                         matches!(
                             w,
-                            "am" | "im" | "i'm" | "have" | "ive" | "i've" | "had" | "got" | "my" | "our"
-                                | "cant" | "can't" | "cannot" | "dont" | "don't" | "never" | "avoid" | "without"
+                            "am" | "im"
+                                | "i'm"
+                                | "have"
+                                | "ive"
+                                | "i've"
+                                | "had"
+                                | "got"
+                                | "my"
+                                | "our"
+                                | "cant"
+                                | "can't"
+                                | "cannot"
+                                | "dont"
+                                | "don't"
+                                | "never"
+                                | "avoid"
+                                | "without"
                         )
                     }) && content.len() >= 2));
             let is_initiative = field == 0
@@ -1003,7 +1211,11 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             {
                 preference_directive_turns.push(turn_idx);
             }
-            if field == 0 && (is_standing_policy || is_personal_constraint || is_durable_user_directive(prose_body)) {
+            if field == 0
+                && (is_standing_policy
+                    || is_personal_constraint
+                    || is_durable_user_directive(prose_body))
+            {
                 for &cid in &content {
                     standing_register |= 1u64 << (cid % 64);
                 }
@@ -1021,9 +1233,16 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     extract_rule_condition(prose_body),
                 ));
             }
-            let id = if t.id.is_empty() { format!("{}#{}", s.id, ti) } else { t.id.clone() };
+            let id = if t.id.is_empty() {
+                format!("{}#{}", s.id, ti)
+            } else {
+                t.id.clone()
+            };
             let body_for_headers = if extract_header_titles(prose_body).is_some() {
-                prose_body.split_once('\n').map(|(_, rest)| rest).unwrap_or(prose_body)
+                prose_body
+                    .split_once('\n')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(prose_body)
             } else {
                 prose_body
             }
@@ -1060,6 +1279,26 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 anaphoric,
                 is_personal_constraint,
                 has_prose_disclosure,
+                has_pref_clause: field == 0
+                    && crate::retrieval::query::pref_clauses::extract_pref_clause_profile(
+                        prose_body,
+                        is_personal_constraint,
+                        is_standing_policy,
+                    )
+                    .has_pref_clause,
+                is_meta_format_rule: field == 0
+                    && crate::retrieval::query::pref_clauses::extract_pref_clause_profile(
+                        prose_body,
+                        is_personal_constraint,
+                        is_standing_policy,
+                    )
+                    .is_meta_format_rule,
+                fluent_atoms: fluent_compiler::extract_turn_fluents(
+                    turn_idx,
+                    prose_body,
+                    is_standing_policy,
+                    &vocab,
+                ),
                 has_temporal,
                 has_numeric,
                 has_spatial,
@@ -1140,7 +1379,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         let pending = std::mem::take(&mut turns[ti].raw_links);
         let from_id = turns[ti].id.clone();
         for link in pending {
-            let Some(&target) = id_at.get(&link.to) else { continue };
+            let Some(&target) = id_at.get(&link.to) else {
+                continue;
+            };
             if target == ti {
                 continue;
             }
@@ -1168,7 +1409,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                     None
                 };
             if let Some((otype, rcpt)) = parsed_outcome {
-                turns[ti].outcome_edges.push((target, otype.clone(), rcpt.clone()));
+                turns[ti]
+                    .outcome_edges
+                    .push((target, otype.clone(), rcpt.clone()));
                 turns[target].outcome_edges.push((ti, otype, rcpt));
             } else {
                 turns[ti].exact_edges.push((link.degree.max(2), target));
@@ -1272,7 +1515,12 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
             }
             // Third-position uptake: a concise value-bearing turn inherits light context from pos + 1.
-            if p.enable_carry && !t.is_backchannel && !t.is_question && t.content.len() <= 4 && pos + 1 < members.len() {
+            if p.enable_carry
+                && !t.is_backchannel
+                && !t.is_question
+                && t.content.len() <= 4
+                && pos + 1 < members.len()
+            {
                 let nxt = &turns[members[pos + 1]];
                 for &f in nxt.feats.iter().filter(|f| f.inheritable) {
                     turn_bags[ti].add_inherited(t.field, f, 0.25);
@@ -1339,7 +1587,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         u32::MAX
     };
     let mut standing_rules = Vec::with_capacity(raw_standing_rules.len());
-    for (policy_key, turn_idx, sess_idx, ts, has_explicit_scope, scope_words, condition_words) in raw_standing_rules {
+    for (policy_key, turn_idx, sess_idx, ts, has_explicit_scope, scope_words, condition_words) in
+        raw_standing_rules
+    {
         let mut condition = DetHashSet::default();
         for w in &condition_words {
             if let Some(id) = vocab.get(w.as_str()) {
@@ -1433,7 +1683,10 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             .take(16)
             .any(|t| !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant");
     let (torrens_records, torrens_superseded, spatial_events) =
-        crate::retrieval::graph::torrens::build_torrens_and_spatial_index(&turn_prose_cache, &turns);
+        crate::retrieval::graph::torrens::build_torrens_and_spatial_index(
+            &turn_prose_cache,
+            &turns,
+        );
 
     let mut turn_superseded = if is_monologue_stream {
         torrens_superseded.clone()
@@ -1459,8 +1712,10 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
     {
         let ns_u32 = (session_turns.len() as u32).max(1);
         let trait_df_cap = (ns_u32 * 2 / 3).clamp(3, 28);
-        let mut raw_traits: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, u64>> =
-            std::collections::BTreeMap::new();
+        let mut raw_traits: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<u32, u64>,
+        > = std::collections::BTreeMap::new();
         for (ti, tr) in turns.iter().enumerate() {
             if tr.is_question
                 || tr.is_backchannel
@@ -1475,7 +1730,10 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
             let toks = raw_tokens(&turn_prose_cache[ti]);
             // hardcode-scan: closed-class (1SG personal pronouns only)
             let has_1sg = toks.iter().any(|w| {
-                matches!(w.as_str(), "i" | "my" | "me" | "myself" | "im" | "ive" | "id" | "we" | "our")
+                matches!(
+                    w.as_str(),
+                    "i" | "my" | "me" | "myself" | "im" | "ive" | "id" | "we" | "our"
+                )
             });
             if !has_1sg && !tr.is_habitual {
                 continue;
@@ -1488,7 +1746,8 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 }
                 let df = s_stats.df.get(&cid).copied().unwrap_or(0);
                 if (1..=trait_df_cap).contains(&df) {
-                    let ic = crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16(df, ns_u32);
+                    let ic =
+                        crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16(df, ns_u32);
                     *entry.entry(cid).or_insert(0) += ic.saturating_mul(mult);
                 }
             }
@@ -1509,7 +1768,10 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         for pos in 1..members.len() {
             let ti = members[pos];
             let needs_coref = turns[ti].anaphoric
-                || turns[ti].body_for_headers.to_ascii_lowercase().contains(" the ");
+                || turns[ti]
+                    .body_for_headers
+                    .to_ascii_lowercase()
+                    .contains(" the ");
             if !needs_coref {
                 continue;
             }
@@ -1530,6 +1792,31 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 cands.sort_by_key(|&(id, df)| (df, id));
                 cands.truncate(4);
                 turns[ti].coref_entities = cands.into_iter().map(|(id, _)| id).collect();
+            }
+        }
+    }
+
+    // Compile LCseg-PELT epochs + TDT novelty flux (zero-vector, timestamp-free longitudinal spine).
+    let epoch_seg = epoch_seg_q16::compute_unsupervised_epochs(
+        &session_turns,
+        &turns,
+        &session_content,
+        &s_stats.df,
+    );
+    let session_epoch = epoch_seg.session_epoch;
+    let epoch_bounds = epoch_seg.epoch_bounds;
+    let session_novelty_q16 = epoch_seg.session_novelty_q16;
+    // Compile Event Calculus Fluent Ledger (`ECFL`) mutual-exclusion transitions.
+    let fluent_transitions = fluent_compiler::compile_fluent_transitions(&turns, &t_own_stats.df);
+    for ft in &fluent_transitions {
+        if ft.explicit_replace
+            && ft.from < turns.len()
+            && ft.terminates < turns.len()
+            && !turns[ft.from].supersedes_turns.contains(&ft.terminates)
+        {
+            turns[ft.from].supersedes_turns.push(ft.terminates);
+            if ft.terminates < turn_superseded.len() {
+                turn_superseded[ft.terminates] = true;
             }
         }
     }
@@ -1582,5 +1869,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         speaker_trait_bags,
         has_tool_calls,
         kite: OnceLock::new(),
+        session_epoch,
+        epoch_bounds,
+        session_novelty_q16,
+        fluent_transitions,
     }
 }

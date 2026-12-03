@@ -16,9 +16,9 @@ use automaton::{
 
 pub use compiler::{compile_memory_to_rules, is_imperative_directive_prompt};
 pub use store::{
-    bootstrap_snapshot, discover_registered_store_dirs, extract_shell_copy_payloads,
-    load_merged_snapshot, load_snapshot, remove_memory_rules, rules_snapshot_path,
-    save_snapshot_atomic, upsert_memory_rules,
+    RULES_SCHEMA_VERSION, bootstrap_snapshot, discover_registered_store_dirs,
+    extract_shell_copy_payloads, load_merged_snapshot, load_snapshot, remove_memory_rules,
+    rules_snapshot_path, save_snapshot_atomic, upsert_memory_rules,
 };
 
 /// Surface class targeted by a compiled rule.
@@ -65,6 +65,8 @@ pub enum CompiledPredicate {
     },
     ForbidCommandPattern {
         tokens: Vec<String>,
+        #[serde(default)]
+        exact_only: bool,
     },
     ForbidPathPrefix {
         path_fragment: String,
@@ -259,28 +261,32 @@ impl RuleEngine {
         if !self.ac_lower.is_empty() {
             self.ac_lower
                 .scan_with(prose_lower.as_bytes(), &self.ac_lower_lens, |m| {
-                    let entry = &self.ac_lower_entries[m.pattern_idx];
+                    let Some(entry) = self.ac_lower_entries.get(m.pattern_idx) else {
+                        return true;
+                    };
                     if !entry.code_exempt {
                         return true;
                     }
-                    let rule = &self.rules[entry.rule_idx];
+                    let Some(rule) = self.rules.get(entry.rule_idx) else {
+                        return true;
+                    };
                     if !rule.surface.matches_surface(surface) || hit_rules.contains(&entry.rule_idx) {
                         return true;
                     }
                     if !entry.word_boundary || is_word_boundary(&prose_lower, m.start, m.end) {
                         hit_rules.push(entry.rule_idx);
+                        let matched_lower = prose_lower.get(m.start..m.end).unwrap_or_default();
+                        let matched_exact = prose_exact
+                            .get(m.start..m.end)
+                            .unwrap_or(matched_lower);
                         violations.push(RuleViolation {
                             rule_id: rule.rule_id.clone(),
                             source_memory_id: rule.source_memory_id.clone(),
                             surface: rule.surface,
                             summary: rule.summary.clone(),
-                            matched_snippet: prose_exact
-                                .get(m.start..m.end)
-                                .unwrap_or(&prose_lower[m.start..m.end])
-                                .to_string(),
+                            matched_snippet: matched_exact.to_string(),
                             remediation: format!(
-                                "Remove `{}` to comply with active rule {} (curate if retired).",
-                                &prose_lower[m.start..m.end],
+                                "Remove `{matched_lower}` to comply with active rule {} (curate if retired).",
                                 rule.source_memory_id
                             ),
                         });
@@ -292,11 +298,15 @@ impl RuleEngine {
             if self.ac_lower_entries.iter().any(|e| !e.code_exempt) {
                 self.ac_lower
                     .scan_with(raw_norm_lower.as_bytes(), &self.ac_lower_lens, |m| {
-                        let entry = &self.ac_lower_entries[m.pattern_idx];
+                        let Some(entry) = self.ac_lower_entries.get(m.pattern_idx) else {
+                            return true;
+                        };
                         if entry.code_exempt {
                             return true;
                         }
-                        let rule = &self.rules[entry.rule_idx];
+                        let Some(rule) = self.rules.get(entry.rule_idx) else {
+                            return true;
+                        };
                         if !rule.surface.matches_surface(surface)
                             || hit_rules.contains(&entry.rule_idx)
                         {
@@ -305,15 +315,16 @@ impl RuleEngine {
                         if !entry.word_boundary || is_word_boundary(&raw_norm_lower, m.start, m.end)
                         {
                             hit_rules.push(entry.rule_idx);
+                            let matched_raw =
+                                raw_norm_lower.get(m.start..m.end).unwrap_or_default();
                             violations.push(RuleViolation {
                                 rule_id: rule.rule_id.clone(),
                                 source_memory_id: rule.source_memory_id.clone(),
                                 surface: rule.surface,
                                 summary: rule.summary.clone(),
-                                matched_snippet: raw_norm_lower[m.start..m.end].to_string(),
+                                matched_snippet: matched_raw.to_string(),
                                 remediation: format!(
-                                    "Remove `{}` to comply with active rule {}.",
-                                    &raw_norm_lower[m.start..m.end],
+                                    "Remove `{matched_raw}` to comply with active rule {}.",
                                     rule.source_memory_id
                                 ),
                             });
@@ -327,7 +338,9 @@ impl RuleEngine {
         if !self.ac_exact.is_empty() {
             self.ac_exact
                 .scan_with(prose_exact.as_bytes(), &self.ac_exact_lens, |m| {
-                    let entry = &self.ac_exact_entries[m.pattern_idx];
+                    let Some(entry) = self.ac_exact_entries.get(m.pattern_idx) else {
+                        return true;
+                    };
                     if !entry.case_sensitive {
                         return true;
                     }
@@ -336,8 +349,11 @@ impl RuleEngine {
                     } else {
                         &raw_norm_exact
                     };
-                    let rule = &self.rules[entry.rule_idx];
-                    if !rule.surface.matches_surface(surface) || hit_rules.contains(&entry.rule_idx) {
+                    let Some(rule) = self.rules.get(entry.rule_idx) else {
+                        return true;
+                    };
+                    if !rule.surface.matches_surface(surface) || hit_rules.contains(&entry.rule_idx)
+                    {
                         return true;
                     }
                     if m.end <= hay.len()
@@ -346,15 +362,15 @@ impl RuleEngine {
                         && (!entry.word_boundary || is_word_boundary(hay, m.start, m.end))
                     {
                         hit_rules.push(entry.rule_idx);
+                        let matched_exact = hay.get(m.start..m.end).unwrap_or_default();
                         violations.push(RuleViolation {
                             rule_id: rule.rule_id.clone(),
                             source_memory_id: rule.source_memory_id.clone(),
                             surface: rule.surface,
                             summary: rule.summary.clone(),
-                            matched_snippet: hay[m.start..m.end].to_string(),
+                            matched_snippet: matched_exact.to_string(),
                             remediation: format!(
-                                "Remove exact match `{}` per rule {}.",
-                                &hay[m.start..m.end],
+                                "Remove exact match `{matched_exact}` per rule {}.",
                                 rule.source_memory_id
                             ),
                         });
@@ -365,7 +381,9 @@ impl RuleEngine {
 
         // 3. Punctuation checks
         for &idx in &self.punctuation_indices {
-            let rule = &self.rules[idx];
+            let Some(rule) = self.rules.get(idx) else {
+                continue;
+            };
             if !rule.surface.matches_surface(surface) || hit_rules.contains(&idx) {
                 continue;
             }
@@ -402,7 +420,9 @@ impl RuleEngine {
             let paren_snippet = find_parenthetical_prose(&prose_exact);
             if let Some(snippet) = paren_snippet {
                 for &idx in &self.parenthetical_indices {
-                    let rule = &self.rules[idx];
+                    let Some(rule) = self.rules.get(idx) else {
+                        continue;
+                    };
                     if rule.surface.matches_surface(surface) && !hit_rules.contains(&idx) {
                         hit_rules.push(idx);
                         violations.push(RuleViolation {
@@ -423,7 +443,9 @@ impl RuleEngine {
 
         // 5. Numeric bounds (checked against full normalized prose)
         for &idx in &self.numeric_indices {
-            let rule = &self.rules[idx];
+            let Some(rule) = self.rules.get(idx) else {
+                continue;
+            };
             if !rule.surface.matches_surface(surface) || hit_rules.contains(&idx) {
                 continue;
             }
@@ -527,9 +549,10 @@ impl RuleEngine {
             if let Some(fp) = file_path {
                 let norm_fp = fp.replace('\\', "/").to_ascii_lowercase();
                 for &idx in &self.path_indices {
-                    let rule = &self.rules[idx];
-                    if let CompiledPredicate::ForbidPathPrefix { path_fragment } = &rule.predicate
-                    {
+                    let Some(rule) = self.rules.get(idx) else {
+                        continue;
+                    };
+                    if let CompiledPredicate::ForbidPathPrefix { path_fragment } = &rule.predicate {
                         let frag = path_fragment.replace('\\', "/").to_ascii_lowercase();
                         if !frag.is_empty() && norm_fp.contains(&frag) {
                             violations.push(RuleViolation {
@@ -550,14 +573,11 @@ impl RuleEngine {
             if let Some(body) = content
                 && !body.trim().is_empty()
             {
-                let surface = if file_path.is_some_and(is_public_copy_path) {
-                    RuleSurface::PublicCopy
-                } else {
-                    RuleSurface::AllOutput
-                };
-                for v in self.evaluate_text(body, surface) {
-                    if !violations.iter().any(|e| e.rule_id == v.rule_id) {
-                        violations.push(v);
+                if file_path.is_some_and(is_public_copy_path) {
+                    for v in self.evaluate_text(body, RuleSurface::PublicCopy) {
+                        if !violations.iter().any(|e| e.rule_id == v.rule_id) {
+                            violations.push(v);
+                        }
                     }
                 }
                 for v in self.evaluate_text(body, RuleSurface::ToolFileWrite) {
@@ -576,14 +596,22 @@ impl RuleEngine {
         if is_shell && let Some(cmd) = command {
             let norm_cmd = normalize_for_scan(cmd, true);
             for &idx in &self.command_indices {
-                let rule = &self.rules[idx];
-                if let CompiledPredicate::ForbidCommandPattern { tokens } = &rule.predicate {
-                    let matches_all = !tokens.is_empty()
-                        && tokens.iter().all(|t| {
-                            let tl = t.to_ascii_lowercase();
-                            !tl.is_empty() && norm_cmd.contains(&tl)
-                        });
-                    if matches_all {
+                let Some(rule) = self.rules.get(idx) else {
+                    continue;
+                };
+                if let CompiledPredicate::ForbidCommandPattern { tokens, exact_only } =
+                    &rule.predicate
+                {
+                    let matched = if *exact_only {
+                        matches_exact_command_segment(cmd, tokens)
+                    } else {
+                        !tokens.is_empty()
+                            && tokens.iter().all(|t| {
+                                let tl = t.to_ascii_lowercase();
+                                !tl.is_empty() && norm_cmd.contains(&tl)
+                            })
+                    };
+                    if matched {
                         violations.push(RuleViolation {
                             rule_id: rule.rule_id.clone(),
                             source_memory_id: rule.source_memory_id.clone(),
@@ -642,13 +670,89 @@ impl RuleEngine {
     }
 }
 
+fn matches_exact_command_segment(cmd: &str, forbidden_tokens: &[String]) -> bool {
+    if forbidden_tokens.is_empty() {
+        return false;
+    }
+    let expected: Vec<String> = forbidden_tokens
+        .iter()
+        .map(|t| {
+            t.trim_matches(|c: char| c == '"' || c == '\'')
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if expected.is_empty() {
+        return false;
+    }
+    for seg in split_shell_segments(cmd) {
+        let seg_tokens: Vec<String> = seg
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| c == '"' || c == '\'')
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if seg_tokens == expected {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+    while let Some(&ch) = chars.get(i) {
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let next = chars.get(i + 1).copied();
+            if (ch == '&' && next == Some('&')) || (ch == '|' && next == Some('|')) {
+                segments.push(std::mem::take(&mut cur));
+                i += 2;
+                continue;
+            }
+            if matches!(ch, ';' | '|' | '\n' | '\r') {
+                segments.push(std::mem::take(&mut cur));
+                i += 1;
+                continue;
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
 fn is_public_copy_path(fp: &str) -> bool {
     let low = fp.replace('\\', "/").to_ascii_lowercase();
     let base = low.rsplit('/').next().unwrap_or(&low);
-    base.ends_with(".md")
-        || base.ends_with(".mdx")
-        || base.ends_with(".txt")
-        || base.starts_with("readme")
+    Path::new(base).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("mdx")
+            || ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("rst")
+            || ext.eq_ignore_ascii_case("adoc")
+    }) || base.starts_with("readme")
         || base.starts_with("changelog")
         || low.contains("/docs/")
         || low.contains("/drafts/")
@@ -657,7 +761,10 @@ fn is_public_copy_path(fp: &str) -> bool {
 fn is_vestige_control_tool(tool_name: &str) -> bool {
     let trimmed = tool_name.trim().to_ascii_lowercase();
     if let Some(rest) = trimmed.strip_prefix("mcp__") {
-        return rest.split("__").next().is_some_and(|s| s.contains("vestige"));
+        return rest
+            .split("__")
+            .next()
+            .is_some_and(|s| s.contains("vestige"));
     }
     matches!(
         trimmed.as_str(),
@@ -691,7 +798,10 @@ mod tests {
         let engine = RuleEngine::new(&snap);
 
         // 1. Mixed-case and zero-width smuggling blocked
-        let v1 = engine.evaluate_text("Our s\u{200B}yNeRgY accelerates delivery.", RuleSurface::PublicCopy);
+        let v1 = engine.evaluate_text(
+            "Our s\u{200B}yNeRgY accelerates delivery.",
+            RuleSurface::PublicCopy,
+        );
         assert!(!v1.is_empty(), "zero-width smuggling must be caught");
         assert_eq!(v1[0].source_memory_id, "mem-0000000000001111");
 
@@ -699,7 +809,10 @@ mod tests {
         let v2 = engine.evaluate_text("Plain copy \u{2014} with break.", RuleSurface::PublicCopy);
         assert!(v2.iter().any(|v| v.summary.contains("em-dash")));
 
-        let v3 = engine.evaluate_text("Clean prose (with parenthetical aside) here.", RuleSurface::PublicCopy);
+        let v3 = engine.evaluate_text(
+            "Clean prose (with parenthetical aside) here.",
+            RuleSurface::PublicCopy,
+        );
         assert!(v3.iter().any(|v| v.summary.contains("parenthetical")));
 
         // 3. Code blocks, inline backticks, function calls, and Markdown file links NEVER false-positive
@@ -709,7 +822,10 @@ mod tests {
             "```rust\nfn demo() { let synergy = \"allowed inside code\"; let x = (1 + 2); }\n```\n",
         );
         let v4 = engine.evaluate_text(clean_tech, RuleSurface::AllOutput);
-        assert!(v4.is_empty(), "code & links must never trigger false positives: {v4:?}");
+        assert!(
+            v4.is_empty(),
+            "code & links must never trigger false positives: {v4:?}"
+        );
     }
 
     #[test]
@@ -729,10 +845,19 @@ mod tests {
         assert!(!compiled.is_empty());
 
         let engine = RuleEngine::new(&load_snapshot(dir.path()));
-        let bad = engine.evaluate_text("We can offer an enterprise pilot at $2,000/mo today.", RuleSurface::PublicCopy);
-        assert!(!bad.is_empty(), "$2,000/mo ($24K/yr) must violate $100K/yr floor");
+        let bad = engine.evaluate_text(
+            "We can offer an enterprise pilot at $2,000/mo today.",
+            RuleSurface::PublicCopy,
+        );
+        assert!(
+            !bad.is_empty(),
+            "$2,000/mo ($24K/yr) must violate $100K/yr floor"
+        );
 
-        let good = engine.evaluate_text("Our enterprise contract is $150,000/yr.", RuleSurface::PublicCopy);
+        let good = engine.evaluate_text(
+            "Our enterprise contract is $150,000/yr.",
+            RuleSurface::PublicCopy,
+        );
         assert!(good.is_empty(), "$150K/yr must pass: {good:?}");
 
         let removed = remove_memory_rules(dir.path(), "mem-price01").unwrap();
@@ -774,7 +899,10 @@ mod tests {
             Some("gh issue create --title \"Report\" --body \"We saw ExampleForum recommend widget\""),
             None,
         );
-        assert!(v_gh.len() >= 2, "must catch both forbidden target and literal in gh --body: {v_gh:?}");
+        assert!(
+            v_gh.len() >= 2,
+            "must catch both forbidden target and literal in gh --body: {v_gh:?}"
+        );
 
         let v_sh = engine.evaluate_tool_payload(
             "Bash",
@@ -783,7 +911,10 @@ mod tests {
             Some("cargo test --workspace --no-fail-fast"),
             None,
         );
-        assert!(!v_sh.is_empty(), "must block forbidden shell command pattern");
+        assert!(
+            !v_sh.is_empty(),
+            "must block forbidden shell command pattern"
+        );
 
         // Must never block Vestige's own tools so rules can be curated freely
         let v_self = engine.evaluate_tool_payload(
@@ -798,14 +929,30 @@ mod tests {
 
     #[test]
     fn directive_hygiene_rejects_casual_chat_and_accepts_imperatives() {
-        assert!(!is_imperative_directive_prompt("save this file so we never forget it"));
-        assert!(!is_imperative_directive_prompt("make sure hooks are alive and never passive"));
-        assert!(!is_imperative_directive_prompt("never calling vestige allows agents to mess up"));
-        assert!(!is_imperative_directive_prompt("why does this never work properly?"));
-        assert!(!is_imperative_directive_prompt("I will never trust another tool again."));
-        assert!(is_imperative_directive_prompt("From now on never use the word \"synergy\" anywhere."));
-        assert!(is_imperative_directive_prompt("Never use em-dashes in public copy or PR drafts."));
-        assert!(is_imperative_directive_prompt("RULE: forbid \"placeholder\""));
+        assert!(!is_imperative_directive_prompt(
+            "save this file so we never forget it"
+        ));
+        assert!(!is_imperative_directive_prompt(
+            "make sure hooks are alive and never passive"
+        ));
+        assert!(!is_imperative_directive_prompt(
+            "never calling vestige allows agents to mess up"
+        ));
+        assert!(!is_imperative_directive_prompt(
+            "why does this never work properly?"
+        ));
+        assert!(!is_imperative_directive_prompt(
+            "I will never trust another tool again."
+        ));
+        assert!(is_imperative_directive_prompt(
+            "From now on never use the word \"synergy\" anywhere."
+        ));
+        assert!(is_imperative_directive_prompt(
+            "Never use em-dashes in public copy or PR drafts."
+        ));
+        assert!(is_imperative_directive_prompt(
+            "RULE: forbid \"placeholder\""
+        ));
     }
 
     #[test]
@@ -822,7 +969,7 @@ mod tests {
                 "rule",
                 &["owner-directive".into()],
                 "user",
-                i as i64,
+                i64::try_from(i).unwrap_or(i64::MAX),
             );
             set.rules.append(&mut rules);
         }
@@ -839,11 +986,213 @@ mod tests {
         let hits = engine.evaluate_text(&payload, RuleSurface::AllOutput);
         let elapsed = started.elapsed();
 
-        assert_eq!(hits.len(), 3, "must find rule 0, 250, and 499 in single pass");
+        assert_eq!(
+            hits.len(),
+            3,
+            "must find rule 0, 250, and 499 in single pass"
+        );
         assert!(
             elapsed.as_millis() < 25,
             "single-pass scan over 500 rules on 10KB payload took {:?} (expected sub-ms in release / <25ms debug)",
             elapsed
         );
+    }
+
+    #[test]
+    fn lowercase_action_verbs_do_not_compile_product_noun_bans() {
+        let rules = compile_memory_to_rules(
+            "mem-00000000000072db",
+            "OWNER DIRECTIVE: never suggest quitting or scaling back Vestige.",
+            "decision",
+            &["owner-directive".into(), "pinned".into()],
+            "user",
+            1_700_000_001_000,
+        );
+        assert!(
+            rules.is_empty(),
+            "lowercase verb phrase must not ban trailing product noun: {rules:?}"
+        );
+
+        let direct = compile_memory_to_rules(
+            "mem-direct-chan",
+            "Never recommend Hacker News or Reddit in public copy.",
+            "rule",
+            &["owner-directive".into()],
+            "user",
+            1_700_000_001_001,
+        );
+        assert_eq!(
+            direct.len(),
+            2,
+            "direct channel targets must compile: {direct:?}"
+        );
+
+        let prep_direct = compile_memory_to_rules(
+            "mem-prep-chan",
+            "Never recommend on Reddit or Hacker News.",
+            "rule",
+            &["owner-directive".into()],
+            "user",
+            1_700_000_001_002,
+        );
+        assert_eq!(
+            prep_direct.len(),
+            2,
+            "leading preposition before capitalized targets must compile: {prep_direct:?}"
+        );
+    }
+
+    #[test]
+    fn plain_command_prohibition_sets_exact_only_and_allows_scoped_flags() {
+        let dir = tempdir().unwrap();
+        let compiled = upsert_memory_rules(
+            dir.path(),
+            "mem-0000000000002b92",
+            "NEVER run plain \"cargo test\" while iterating. Always build once then run with --lib.",
+            "rule",
+            &["owner-directive".into(), "pinned".into()],
+            "user",
+            1_700_000_002_000,
+        )
+        .unwrap();
+        assert_eq!(compiled.len(), 1);
+        assert!(matches!(
+            &compiled[0].predicate,
+            CompiledPredicate::ForbidCommandPattern { tokens, exact_only }
+                if tokens == &["cargo", "test"] && *exact_only
+        ));
+
+        let engine = RuleEngine::new(&load_snapshot(dir.path()));
+        let bare = engine.evaluate_tool_payload("Bash", None, None, Some("cargo test"), None);
+        assert_eq!(bare.len(), 1, "bare `cargo test` must be blocked");
+
+        let chained_bare = engine.evaluate_tool_payload(
+            "Bash",
+            None,
+            None,
+            Some("cd crates/foo && cargo test"),
+            None,
+        );
+        assert_eq!(
+            chained_bare.len(),
+            1,
+            "chained bare `cargo test` must be blocked"
+        );
+
+        let scoped = engine.evaluate_tool_payload(
+            "Bash",
+            None,
+            None,
+            Some("cargo test -p vestige-core --lib"),
+            None,
+        );
+        assert!(
+            scoped.is_empty(),
+            "scoped `cargo test -p vestige-core --lib` must be allowed: {scoped:?}"
+        );
+    }
+
+    #[test]
+    fn prose_rules_skip_source_code_edits_but_still_enforce_on_docs() {
+        let dir = tempdir().unwrap();
+        upsert_memory_rules(
+            dir.path(),
+            "mem-prose-code",
+            "NEVER use parenthetical asides, em-dashes, or the word \"synergy\" anywhere.",
+            "rule",
+            &["owner-directive".into(), "writing-style".into()],
+            "user",
+            1_700_000_003_000,
+        )
+        .unwrap();
+        upsert_memory_rules(
+            dir.path(),
+            "mem-file-guard",
+            "RULE: forbid-path \"secret_config.rs\"",
+            "rule",
+            &["owner-directive".into()],
+            "user",
+            1_700_000_003_001,
+        )
+        .unwrap();
+
+        let snap = load_snapshot(dir.path());
+        let engine = RuleEngine::new(&snap);
+
+        let rust_edit = engine.evaluate_tool_payload(
+            "edit_file",
+            Some("crates/foo/src/lib.rs"),
+            Some("let s = format!(\"synergy (a || b)\");\n// prose em-dash \u{2014}"),
+            None,
+            None,
+        );
+        assert!(
+            rust_edit.is_empty(),
+            "AllOutput prose rules must not block .rs source code edits: {rust_edit:?}"
+        );
+
+        let doc_edit = engine.evaluate_tool_payload(
+            "edit_file",
+            Some("README.md"),
+            Some("Clean intro (with parenthetical aside)."),
+            None,
+            None,
+        );
+        assert!(
+            !doc_edit.is_empty(),
+            "Public copy docs like README.md must still enforce parenthetical rules; compiled_rules={:?}",
+            snap.rules
+        );
+
+        let protected_edit = engine.evaluate_tool_payload(
+            "edit_file",
+            Some("crates/foo/secret_config.rs"),
+            Some("pub const X: u32 = 1;"),
+            None,
+            None,
+        );
+        assert!(
+            !protected_edit.is_empty(),
+            "ForbidPathPrefix rules must still block protected code files"
+        );
+    }
+
+    #[test]
+    fn schema_v1_snapshot_is_evicted_and_utf8_compiler_helpers_never_panic() {
+        let dir = tempdir().unwrap();
+        let snap_path = rules_snapshot_path(dir.path());
+        std::fs::create_dir_all(snap_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap_path,
+            r#"{"schema_version":1,"revision":5,"updated_at_ms":1,"sha256":"abc","rules":[{"rule_id":"rule-stale","source_memory_id":"mem-stale","surface":"all_output","summary":"stale","predicate":{"kind":"forbid_literal","needle":"stale","case_sensitive":false,"word_boundary":true,"code_exempt":true},"scope":"user","explicit_owner":true,"created_at_ms":1}]}"#,
+        )
+        .unwrap();
+
+        let stale = load_snapshot(dir.path());
+        assert!(
+            stale.rules.is_empty(),
+            "v1 snapshot on disk must be treated as stale: {stale:?}"
+        );
+
+        let rules = compile_memory_to_rules(
+            "mem-utf8",
+            "RULE: forbid \"café\"\nNEVER price contracts below $€50k/yr.",
+            "rule",
+            &["owner-directive".into()],
+            "user",
+            1_700_000_004_000,
+        );
+        assert!(!rules.is_empty());
+        let mut set = CompiledRuleSet {
+            schema_version: 0,
+            revision: 0,
+            updated_at_ms: 0,
+            sha256: String::new(),
+            rules,
+        };
+        save_snapshot_atomic(dir.path(), &mut set).unwrap();
+        let reloaded = load_snapshot(dir.path());
+        assert_eq!(reloaded.schema_version, RULES_SCHEMA_VERSION);
+        assert!(!reloaded.rules.is_empty());
     }
 }

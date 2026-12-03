@@ -15,14 +15,14 @@ mod scheduler;
 mod transport;
 
 pub use pairing::{
-    accept_response, accept_ticket, finish_offer, joiner_message, load_peers, offer_ticket,
-    respond_ticket, save_peers, test_confirm, ticket_pake, unpair, PairingOffer, PairingReply,
-    PeerRecord, BINDING_DOMAIN,
+    BINDING_DOMAIN, PairingOffer, PairingReply, PeerRecord, accept_response, accept_ticket,
+    finish_offer, joiner_message, load_peers, offer_ticket, respond_ticket, save_peers,
+    test_confirm, ticket_pake, unpair,
 };
 pub use protocol::{
-    apply_export, exchange, pack_export, serve, sync_over, ImportSide, MeshError, SyncReport,
+    ImportSide, MeshError, SyncReport, apply_export, exchange, pack_export, serve, sync_over,
 };
 pub use scheduler::{
-    index_lies, schedule, segment_contains, Demand, IndexHint, MissingRange, ScheduleDecision,
+    Demand, IndexHint, MissingRange, ScheduleDecision, index_lies, schedule, segment_contains,
 };
-pub use transport::{peer_addr, IrohSession, MemoryPipe, MeshTransport, RelaySetting};
+pub use transport::{IrohSession, MemoryPipe, MeshTransport, RelaySetting, peer_addr};

@@ -227,10 +227,7 @@ fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
     {
         signals.push(RiskSignal::new(
             "contradicts_high_trust",
-            format!(
-                "Contradicts an existing high-trust memory (trust {:.2} ≥ {:.2}).",
-                trust, HIGH_TRUST_FLOOR
-            ),
+            format!("Contradicts an existing high-trust memory (trust {trust:.2} ≥ {HIGH_TRUST_FLOOR:.2})."),
         ));
     }
 
@@ -265,7 +262,7 @@ fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
     if SENSITIVE_NODE_TYPES.contains(&node_type_lc.as_str()) {
         signals.push(RiskSignal::new(
             "sensitive_node_type",
-            format!("Writes a sensitive node type: `{}`.", node_type_lc),
+            format!("Writes a sensitive node type: `{node_type_lc}`."),
         ));
     }
     if let Some(reason) = sensitive_topic_reason(&ctx.content, &ctx.tags) {
@@ -294,10 +291,7 @@ fn collect_signals(ctx: &WriteContext) -> Vec<RiskSignal> {
             if conf < LOW_CONFIDENCE_FLOOR {
                 signals.push(RiskSignal::new(
                     "low_confidence_batch",
-                    format!(
-                        "Low-confidence batch import (confidence {:.2} < {:.2}).",
-                        conf, LOW_CONFIDENCE_FLOOR
-                    ),
+                    format!("Low-confidence batch import (confidence {conf:.2} < {LOW_CONFIDENCE_FLOOR:.2})."),
                 ));
             }
         } else {

@@ -30,6 +30,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::fmt::Write as _;
 
 use super::{
     Connector, ConnectorError, ConnectorResult, FetchPage, NormalizedRecord, content_hash,
@@ -244,11 +245,7 @@ impl RedmineConnector {
             .journals
             .iter()
             .filter(|j| {
-                j.notes
-                    .as_deref()
-                    .map(|n| !n.trim().is_empty())
-                    .unwrap_or(false)
-                    || !j.details.is_empty()
+                j.notes.as_deref().is_some_and(|n| !n.trim().is_empty()) || !j.details.is_empty()
             })
             .collect();
         journals.sort_by_key(|j| j.id);
@@ -264,10 +261,10 @@ impl RedmineConnector {
         // Human-readable content.
         let mut content = format!("[{}#{}] {}\n", self.scope, issue.id, issue.subject);
         if let Some(s) = &status_name {
-            content.push_str(&format!("Status: {s}\n"));
+            let _ = writeln!(content, "Status: {s}");
         }
         if let Some(t) = &tracker_name {
-            content.push_str(&format!("Tracker: {t}\n"));
+            let _ = writeln!(content, "Tracker: {t}");
         }
         if let Some(desc) = &issue.description
             && !desc.trim().is_empty()
@@ -277,23 +274,20 @@ impl RedmineConnector {
             content.push('\n');
         }
         for j in &journals {
-            let who = j.user.as_ref().map(|u| u.name.as_str()).unwrap_or("?");
+            let who = j.user.as_ref().map_or("?", |u| u.name.as_str());
             let note = j.notes.as_deref().unwrap_or("").trim();
             if !note.is_empty() {
-                content.push_str(&format!("\n- {who}: {note}"));
+                let _ = write!(content, "\n- {who}: {note}");
             }
             for detail in &j.details {
-                content.push_str(&format!(
+                let _ = write!(
+                    content,
                     "\n- {who} changed {}{}: {} -> {}",
                     detail.property.as_deref().unwrap_or("field"),
-                    detail
-                        .name
-                        .as_deref()
-                        .map(|n| format!(".{n}"))
-                        .unwrap_or_default(),
+                    detail.name.as_deref().map_or_default(|n| format!(".{n}")),
                     detail.old_value.as_deref().unwrap_or(""),
                     detail.new_value.as_deref().unwrap_or("")
-                ));
+                );
             }
         }
         if !issue.relations.is_empty() {
@@ -302,13 +296,14 @@ impl RedmineConnector {
             relations.sort_by_key(|r| r.id);
             for relation in relations {
                 let related = relation.related_issue_id(issue.id);
-                content.push_str(&format!(
+                let _ = write!(
+                    content,
                     "\n- #{} ({})",
                     related,
                     relation.relation_type.as_deref().unwrap_or("relates")
-                ));
+                );
                 if let Some(delay) = relation.delay {
-                    content.push_str(&format!(", delay {delay}"));
+                    let _ = write!(content, ", delay {delay}");
                 }
             }
         }
@@ -360,16 +355,8 @@ impl RedmineConnector {
                 .join("\u{1f}")
         };
         let id_str = issue.id.to_string();
-        let status_id_str = issue
-            .status
-            .as_ref()
-            .map(|s| s.id.to_string())
-            .unwrap_or_default();
-        let tracker_id_str = issue
-            .tracker
-            .as_ref()
-            .map(|t| t.id.to_string())
-            .unwrap_or_default();
+        let status_id_str = issue.status.as_ref().map_or_default(|s| s.id.to_string());
+        let tracker_id_str = issue.tracker.as_ref().map_or_default(|t| t.id.to_string());
         let done_ratio_str = issue.done_ratio.unwrap_or(0).to_string();
         let desc_str = issue.description.clone().unwrap_or_default();
         let hash = content_hash(&[
@@ -421,6 +408,10 @@ impl RedmineConnector {
 }
 
 impl Connector for RedmineConnector {
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "Connector::source_system returns &str to support dynamic connector names"
+    )]
     fn source_system(&self) -> &str {
         "redmine"
     }
@@ -492,8 +483,9 @@ impl Connector for RedmineConnector {
         }
 
         // Advance the offset cursor until we've walked total_count.
-        let next_offset = offset + page.issues.len() as u32;
-        let next_cursor = if (next_offset as u64) < page.total_count && !page.issues.is_empty() {
+        let next_offset =
+            offset.saturating_add(u32::try_from(page.issues.len()).unwrap_or(u32::MAX));
+        let next_cursor = if u64::from(next_offset) < page.total_count && !page.issues.is_empty() {
             Some(next_offset.to_string())
         } else {
             None
@@ -510,13 +502,13 @@ impl Connector for RedmineConnector {
     }
 
     async fn list_live_ids(&self) -> ConnectorResult<Option<Vec<String>>> {
+        const MAX_PAGES: u32 = 10_000;
         // Enumerate all issue ids (open AND closed) for the reconcile pass.
         // status_id=* is mandatory here too, or closed issues read as deleted.
         let mut ids = Vec::new();
         // u64 offset (a u32 could wrap on a huge/compromised total_count, turning
         // the loop infinite + allocating unboundedly). Also hard-cap pages.
         let mut offset: u64 = 0;
-        const MAX_PAGES: u32 = 10_000;
         let mut pages = 0u32;
         loop {
             let url = format!("{}/issues.json", self.config.root());

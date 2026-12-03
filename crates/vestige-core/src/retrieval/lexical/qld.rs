@@ -7,7 +7,7 @@
 //! where `P(q | C)` is estimated from corpus `df(q) / (N * avdl)`, and every
 //! logarithm uses exact integer-seeded `crate::retrieval::lexical::dph::log2_q16`.
 
-use crate::retrieval::lexical::dph::{log2_q16, Q16};
+use crate::retrieval::lexical::dph::{Q16, log2_q16};
 
 /// Default Dirichlet prior `mu` in Q8 (`48 * 256` for turns).
 pub(in crate::retrieval) const MU_TURN_Q8: u64 = 48 * 256;
@@ -50,7 +50,11 @@ pub(in crate::retrieval) fn qld_term_q16(
 
 /// Compute Dirichlet log-likelihood over a bag's pure-integer Q8 inputs and apply
 /// Dirichlet document-length regularization in Q16.16. Zero floats anywhere in this module.
-pub(in crate::retrieval) fn qld_score_q16(bag: &QldBagInput, terms: &[QldTermInput], mu_q8: u64) -> u64 {
+pub(in crate::retrieval) fn qld_score_q16(
+    bag: &QldBagInput,
+    terms: &[QldTermInput],
+    mu_q8: u64,
+) -> u64 {
     let n_docs = bag.n_docs.max(1);
     let mut sum_q16 = 0u64;
     let eff_dl_q8 = bag.dl_q8[0]
@@ -82,7 +86,8 @@ pub(in crate::retrieval) fn qld_score_q16(bag: &QldBagInput, terms: &[QldTermInp
     }
 
     // Soft Dirichlet length regularization `(1 + mu / (dl + mu)) / 2` in Q16.16
-    let shrink_q16 = ((mu_q8 as u128 * Q16 as u128) / (eff_dl_q8.saturating_add(mu_q8) as u128)) as u64;
+    let shrink_q16 =
+        ((mu_q8 as u128 * Q16 as u128) / (eff_dl_q8.saturating_add(mu_q8) as u128)) as u64;
     let reg_q16 = ((Q16 as u64) + shrink_q16) >> 1;
     ((sum_q16 as u128 * reg_q16 as u128) >> 16) as u64
 }
@@ -114,7 +119,14 @@ mod tests {
             avdl_q8: [20 * 256, 20 * 256, 20 * 256],
             n_docs: 200,
         };
-        let terms = [QldTermInput { tf_q8: [256, 0, 0], w_q8: 256, df_doc: 4 }];
-        assert!(qld_score_q16(&short_bag, &terms, MU_TURN_Q8) > qld_score_q16(&long_bag, &terms, MU_TURN_Q8));
+        let terms = [QldTermInput {
+            tf_q8: [256, 0, 0],
+            w_q8: 256,
+            df_doc: 4,
+        }];
+        assert!(
+            qld_score_q16(&short_bag, &terms, MU_TURN_Q8)
+                > qld_score_q16(&long_bag, &terms, MU_TURN_Q8)
+        );
     }
 }

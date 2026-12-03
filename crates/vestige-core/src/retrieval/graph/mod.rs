@@ -1,11 +1,13 @@
 //! Stage 4: Causal, temporal, taxonomic, and bridge graph structure.
 
 pub(in crate::retrieval) mod actr;
+pub(in crate::retrieval) mod assertion_echo_disc;
 pub(in crate::retrieval) mod bethe_hatano_mp_q16;
 pub(in crate::retrieval) mod bitemporal_heideltime;
 pub(in crate::retrieval) mod bridge;
 pub(in crate::retrieval) mod causal;
 pub(in crate::retrieval) mod fellegi_sunter;
+pub(in crate::retrieval) mod fluent_defeasible;
 pub(in crate::retrieval) mod ghostcurrent_mdl_q16;
 pub(in crate::retrieval) mod ghostlink_dgs;
 pub(in crate::retrieval) mod hashimoto_tripartite_q16;

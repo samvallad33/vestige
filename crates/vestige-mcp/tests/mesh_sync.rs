@@ -132,7 +132,11 @@ fn sync_both(left: &Path, right: &Path) {
     );
     assert!(listen_status.success(), "listen failed");
     let dialed: Value = serde_json::from_slice(&dial.stdout).unwrap();
-    assert!(dialed["merges"].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert!(
+        dialed["merges"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
 }
 
 fn wait_file(path: &Path, limit: Duration) -> String {
@@ -217,10 +221,21 @@ fn two_devices_pair_over_loopback_and_share_a_mesh_digest() {
     assert_eq!(left["mesh_digest"], right["mesh_digest"]);
     assert_eq!(left["relay"], "disabled");
     assert_eq!(right["discovery"], "off");
-    assert!(left["merges"].as_array().unwrap().iter().any(|row| {
-        row["receipt"].as_str().unwrap().starts_with("eff-")
-    }));
-    assert!(!left_dir.path().join("mesh").join("chains").join("strata.key").exists());
+    assert!(
+        left["merges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["receipt"].as_str().unwrap().starts_with("eff-") })
+    );
+    assert!(
+        !left_dir
+            .path()
+            .join("mesh")
+            .join("chains")
+            .join("strata.key")
+            .exists()
+    );
     assert!(
         fs::metadata(left_dir.path().join("mesh/transport.key"))
             .unwrap()
@@ -289,7 +304,11 @@ fn sigkill_receiver_then_sender_keeps_acked_frames() {
     );
     let dial = vestige(left_dir.path(), &["mesh", "sync"]);
     assert!(wait_child(&mut listening, Duration::from_secs(60)).success());
-    assert!(dial.status.success(), "{}", String::from_utf8_lossy(&dial.stderr));
+    assert!(
+        dial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dial.stderr)
+    );
     assert_eq!(digest(left_dir.path()), settled);
     assert_eq!(digest(right_dir.path()), settled);
 }
@@ -363,7 +382,11 @@ fn loopback_sync_makes_no_dns_lookup() {
     let own_port = bind_port(right_dir.path());
 
     let trace = tempfile::NamedTempFile::new().unwrap();
-    let mut listening = spawn(right_dir.path(), &["mesh", "sync", "--listen", "--once"], None);
+    let mut listening = spawn(
+        right_dir.path(),
+        &["mesh", "sync", "--listen", "--once"],
+        None,
+    );
     let mut command = Command::new("strace");
     command
         .arg("-f")
@@ -384,7 +407,11 @@ fn loopback_sync_makes_no_dns_lookup() {
         .env_remove("VESTIGE_DATA_DIR");
     let dial = command.output().expect("strace");
     assert!(wait_child(&mut listening, Duration::from_secs(60)).success());
-    assert!(dial.status.success(), "{}", String::from_utf8_lossy(&dial.stderr));
+    assert!(
+        dial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dial.stderr)
+    );
     let lines = fs::read_to_string(trace.path()).unwrap();
     for line in lines.lines() {
         if is_dns(line) {
@@ -401,12 +428,7 @@ fn loopback_sync_makes_no_dns_lookup() {
 
 fn bind_port(dir: &Path) -> u16 {
     let text = fs::read_to_string(dir.join("mesh/bind.txt")).unwrap();
-    text.trim()
-        .rsplit(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap()
+    text.trim().rsplit(':').next().unwrap().parse().unwrap()
 }
 
 fn is_dns(line: &str) -> bool {
@@ -422,8 +444,7 @@ fn is_source_selection_probe(line: &str) -> bool {
     if !line.contains("connect(") || !line.contains("htons(1)") {
         return false;
     }
-    line.contains("10.254.254.254")
-        || line.contains("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+    line.contains("10.254.254.254") || line.contains("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
 }
 
 fn is_payload_send(line: &str) -> bool {
@@ -497,7 +518,10 @@ fn orphan_quarantine_syncs_over_loopback_iroh_and_releases_to_one_mesh_digest() 
     );
     assert_eq!(quarantined["state"], "quarantined");
     assert_eq!(quarantined["appended"], true);
-    let receipt = quarantined["receipt_digest"].as_str().expect("receipt").to_string();
+    let receipt = quarantined["receipt_digest"]
+        .as_str()
+        .expect("receipt")
+        .to_string();
 
     sync_ok(left_dir.path(), right_dir.path());
     let left = provenance(left_dir.path(), &["status"]);
@@ -505,9 +529,15 @@ fn orphan_quarantine_syncs_over_loopback_iroh_and_releases_to_one_mesh_digest() 
     assert_eq!(left["mesh_digest"], right["mesh_digest"]);
     assert_eq!(left["quarantined"][0]["receipt_digest"], receipt);
     assert_eq!(right["quarantined"][0]["receipt_digest"], receipt);
-    assert_eq!(left["quarantined"][0]["summary"], "orphan memory with no anchor");
+    assert_eq!(
+        left["quarantined"][0]["summary"],
+        "orphan memory with no anchor"
+    );
     assert_eq!(right["retained_quarantine_bodies"], 1);
-    assert_eq!(left["retained_quarantine_bodies"], right["retained_quarantine_bodies"]);
+    assert_eq!(
+        left["retained_quarantine_bodies"],
+        right["retained_quarantine_bodies"]
+    );
     let quarantined_digest = left["mesh_digest"].as_str().unwrap().to_string();
 
     let anchor = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
@@ -532,4 +562,3 @@ fn orphan_quarantine_syncs_over_loopback_iroh_and_releases_to_one_mesh_digest() 
     assert_eq!(left["retained_quarantine_bodies"], 1);
     assert_eq!(right["retained_quarantine_bodies"], 1);
 }
-

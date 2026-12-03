@@ -511,6 +511,9 @@ async fn backfill_is_available_and_http_preview_writes_nothing() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 rows.extend(snapshot(&path));
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("strata.lock") {
+                // Live store holds mandatory exclusive LockFileEx on Windows; skip lock file before reading.
+                continue;
             } else {
                 rows.push((path.clone(), std::fs::read(path).unwrap()));
             }

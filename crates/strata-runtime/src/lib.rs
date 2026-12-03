@@ -25,20 +25,33 @@ mod tests {
             (BTreeSet::from(["rm-lock".to_string()]), true),
             (BTreeSet::from(["clean".to_string()]), false),
         ];
-        assert_eq!(propose_lagged_candidate_causes(&sessions, "E_LOCK", 2, 0.5).len(), 1); // #552
-        assert_eq!(mint_coallocation_edges(&[("m1".into(), 100), ("m2".into(), 120)], 50).len(), 1); // #553
+        assert_eq!(
+            propose_lagged_candidate_causes(&sessions, "E_LOCK", 2, 0.5).len(),
+            1
+        ); // #552
+        assert_eq!(
+            mint_coallocation_edges(&[("m1".into(), 100), ("m2".into(), 120)], 50).len(),
+            1
+        ); // #553
         assert!(reperformance_zero_defect_upper_bound(100, 0.05) < 0.031); // #554
         assert_eq!(CitatorFlag::Overruled, CitatorFlag::Overruled); // #556
         assert_eq!(
             detect_outbreak_alarm(
-                &[("a1".into(), "SIG1".into(), 10), ("a2".into(), "SIG1".into(), 20)],
+                &[
+                    ("a1".into(), "SIG1".into(), 10),
+                    ("a2".into(), "SIG1".into(), 20)
+                ],
                 100,
                 2
             ),
             vec!["SIG1"]
         ); // #557
 
-        let recon = ReconsolidationGate { recalled_at_seq: Some(10), failure_after_recall: true, window_seqs: 5 };
+        let recon = ReconsolidationGate {
+            recalled_at_seq: Some(10),
+            failure_after_recall: true,
+            window_seqs: 5,
+        };
         assert!(recon.may_reconsolidate(12) && !recon.may_reconsolidate(20)); // #558
 
         let recovered = simulate_crash_and_takeover(&[
@@ -47,7 +60,10 @@ mod tests {
             SimStep::OwnerTakeoverOverride("fix".into()),
         ]);
         assert_eq!(recovered, vec!["ok-1", "OWNER:fix"]); // #561
-        assert_eq!(commit_zk_replay_receipt(b"secret-prompt", &[1; 32], &[2; 32], true).len(), 32); // #562
+        assert_eq!(
+            commit_zk_replay_receipt(b"secret-prompt", &[1; 32], &[2; 32], true).len(),
+            32
+        ); // #562
         assert_eq!(
             classify_failure_subtype(4, false, 0, false),
             MultiAgentFailureSubtype::StepRepetitionLoop
@@ -72,13 +88,29 @@ mod tests {
 
         assert!(promote_speculative_batch(vec!["s1".into()], 4, |_| true).is_ok()); // #577
         let mut manifests = BTreeMap::new();
-        manifests.insert("worker-1".to_string(), BTreeSet::from(["m-old".to_string()]));
-        assert_eq!(correction_ripple_targets("m-old", &manifests), vec!["worker-1"]); // #578
+        manifests.insert(
+            "worker-1".to_string(),
+            BTreeSet::from(["m-old".to_string()]),
+        );
+        assert_eq!(
+            correction_ripple_targets("m-old", &manifests),
+            vec!["worker-1"]
+        ); // #578
 
         let retained = select_compute_priced_context(
             &[
-                PricedContextItem { id: "rule".into(), required_rule: true, utility_milli: 10, token_cost: 50 },
-                PricedContextItem { id: "opt".into(), required_rule: false, utility_milli: 900, token_cost: 40 },
+                PricedContextItem {
+                    id: "rule".into(),
+                    required_rule: true,
+                    utility_milli: 10,
+                    token_cost: 50,
+                },
+                PricedContextItem {
+                    id: "opt".into(),
+                    required_rule: false,
+                    utility_milli: 900,
+                    token_cost: 40,
+                },
             ],
             100,
         );
@@ -95,20 +127,39 @@ mod tests {
         ]);
         assert_eq!(verify_bft_auditor_quorum(&votes, 1), Some(true)); // #581
         assert_eq!(
-            filter_by_role_shard(&[("m1".into(), "sec".into())], &BTreeSet::from(["sec".into()])),
+            filter_by_role_shard(
+                &[("m1".into(), "sec".into())],
+                &BTreeSet::from(["sec".into()])
+            ),
             vec!["m1"]
         ); // #582
 
-        let lease = ProcessLease { child_pid: "p1".into(), expires_ms: 500, evidence_receipt: Some("eff-1".into()) };
+        let lease = ProcessLease {
+            child_pid: "p1".into(),
+            expires_ms: 500,
+            evidence_receipt: Some("eff-1".into()),
+        };
         assert!(lease.can_promote_child_lesson(400)); // #583
-        assert_eq!(compute_transition_proof(&[1; 32], &[2; 32], &[3; 32]).len(), 32); // #584
-        assert_eq!(seal_detached_checkpoint(&[9; 32], "tpm-0", [4; 32]).key_slot_id, "tpm-0"); // #585
+        assert_eq!(
+            compute_transition_proof(&[1; 32], &[2; 32], &[3; 32]).len(),
+            32
+        ); // #584
+        assert_eq!(
+            seal_detached_checkpoint(&[9; 32], "tpm-0", [4; 32]).key_slot_id,
+            "tpm-0"
+        ); // #585
         assert!(evaluate_candidate_policy_branch([1; 32], [2; 32], true).1); // #586
 
         let mut wire = vec![5, 0, 0, 0];
         wire.extend_from_slice(b"hello");
-        assert_eq!(decode_frame_bounded_safe(&wire, 64), Ok(b"hello".as_slice())); // #587
-        assert_eq!(decode_frame_bounded_safe(&wire, 2), Err("FrameExceedsAllocationCap"));
+        assert_eq!(
+            decode_frame_bounded_safe(&wire, 64),
+            Ok(b"hello".as_slice())
+        ); // #587
+        assert_eq!(
+            decode_frame_bounded_safe(&wire, 2),
+            Err("FrameExceedsAllocationCap")
+        );
 
         let mut j = ReplicaLogicalJournal::default();
         j.append("e1");
@@ -134,7 +185,10 @@ mod tests {
         let diag = evaluate_h2sk_kernel(&[0.3, 0.0], &[0.0, 0.0], 0.0, ltc);
         assert!(diag.hyperbolic_depth > 0.0); // #594
 
-        assert_eq!(compile_shepard_banner(true, 0.0, 0.1), ShepardBanner::Overruled); // #610
+        assert_eq!(
+            compile_shepard_banner(true, 0.0, 0.1),
+            ShepardBanner::Overruled
+        ); // #610
         assert!(canonicalize_zero_deixis("ship today", "2026-11-17").contains("[DATE:2026-11-17]")); // #611
         assert!(hrr_entity_similarity(&[1.0, 0.0], &[2.0, 0.0]) > 1.5); // #612
         assert_eq!(
@@ -157,11 +211,22 @@ mod tests {
         let zk = ZkCircuitReceipt::prove_deterministic(&[7; 32], b"pub", b"wit");
         assert_eq!(zk.proof_commitment.len(), 32); // #763
 
-        let ev = EbpfSyscallEvent::Kill { caller_pid: 99, target_pid: 1, sig: 9 };
+        let ev = EbpfSyscallEvent::Kill {
+            caller_pid: 99,
+            target_pid: 1,
+            sig: 9,
+        };
         assert!(matches!(ev, EbpfSyscallEvent::Kill { .. })); // #764
 
-        let limits = SandboxLimits { fuel_budget: 100, allow_network: false, expose_signing_keys: false };
-        assert_eq!(run_sandboxed_ingestor(&limits, 50, || "ok".into()), Ok("ok".into())); // #765
+        let limits = SandboxLimits {
+            fuel_budget: 100,
+            allow_network: false,
+            expose_signing_keys: false,
+        };
+        assert_eq!(
+            run_sandboxed_ingestor(&limits, 50, || "ok".into()),
+            Ok("ok".into())
+        ); // #765
 
         let fm = FmIndex::build(b"STRATA_EXACT_HANDLE_STRATA");
         assert_eq!(fm.search_exact(b"STRATA"), vec![0, 20]); // #766
@@ -171,7 +236,8 @@ mod tests {
         eg.union("mid_fn", "new_fn");
         assert!(eg.congruent("old_fn", "new_fn")); // #768
 
-        let closure = datalog_transitive_closure(&[("a".into(), "b".into()), ("b".into(), "c".into())]);
+        let closure =
+            datalog_transitive_closure(&[("a".into(), "b".into()), ("b".into(), "c".into())]);
         assert!(closure.contains(&("a".into(), "c".into()))); // #769
 
         let mut s1 = OrSetCrdt::default();

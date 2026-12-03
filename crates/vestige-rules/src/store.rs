@@ -15,6 +15,10 @@ const SNAPSHOT_REL_DIR: &str = "rules";
 const SNAPSHOT_FILENAME: &str = "compiled_rules.json";
 const MAX_READ_BODY_FILE_BYTES: usize = 256 * 1024;
 
+/// Active schema version for `compiled_rules.json`. Snapshots with an older
+/// `schema_version` are treated as stale so upgrades recompile cleanly from Strata.
+pub const RULES_SCHEMA_VERSION: u32 = 2;
+
 /// Canonical path to the active compiled rule snapshot inside `data_dir`.
 pub fn rules_snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SNAPSHOT_REL_DIR).join(SNAPSHOT_FILENAME)
@@ -23,23 +27,34 @@ pub fn rules_snapshot_path(data_dir: &Path) -> PathBuf {
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn canonical_rules_sha256(rules: &[CompiledRule]) -> String {
+    use std::fmt::Write as _;
     let serialized = serde_json::to_vec(rules).unwrap_or_default();
     let digest = Sha256::digest(&serialized);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let mut hex = String::with_capacity(64);
+    for b in &digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
-/// Loads `compiled_rules.json` from `data_dir`, returning an empty rule set if missing or corrupt.
+/// Loads `compiled_rules.json` from `data_dir`, returning an empty rule set if missing,
+/// corrupt, or built under an older rule-compiler `schema_version`.
 pub fn load_snapshot(data_dir: &Path) -> CompiledRuleSet {
     let path = rules_snapshot_path(data_dir);
     let Ok(raw) = fs::read_to_string(&path) else {
         return CompiledRuleSet::default();
     };
-    serde_json::from_str::<CompiledRuleSet>(&raw).unwrap_or_default()
+    let Ok(parsed) = serde_json::from_str::<CompiledRuleSet>(&raw) else {
+        return CompiledRuleSet::default();
+    };
+    if parsed.schema_version < RULES_SCHEMA_VERSION {
+        return CompiledRuleSet::default();
+    }
+    parsed
 }
 
 /// Discovers optional secondary store paths from `~/.vestige/stores.json` when available.
@@ -54,7 +69,9 @@ pub fn discover_registered_store_dirs(home_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(arr) = val.as_array() {
         for item in arr {
-            if let Some(s) = item.as_str().or_else(|| item.get("data_dir").and_then(|v| v.as_str()))
+            if let Some(s) = item
+                .as_str()
+                .or_else(|| item.get("data_dir").and_then(|v| v.as_str()))
             {
                 let p = PathBuf::from(s);
                 if p.exists() {
@@ -64,7 +81,9 @@ pub fn discover_registered_store_dirs(home_dir: &Path) -> Vec<PathBuf> {
         }
     } else if let Some(arr) = val.get("stores").and_then(|v| v.as_array()) {
         for item in arr {
-            if let Some(s) = item.as_str().or_else(|| item.get("data_dir").and_then(|v| v.as_str()))
+            if let Some(s) = item
+                .as_str()
+                .or_else(|| item.get("data_dir").and_then(|v| v.as_str()))
             {
                 let p = PathBuf::from(s);
                 if p.exists() {
@@ -105,17 +124,17 @@ pub fn save_snapshot_atomic(data_dir: &Path, set: &mut CompiledRuleSet) -> Resul
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create rules dir failed: {e}"))?;
     }
-    set.schema_version = 1;
+    set.schema_version = RULES_SCHEMA_VERSION;
     set.revision = set.revision.saturating_add(1);
     set.updated_at_ms = now_epoch_ms();
     set.sha256 = canonical_rules_sha256(&set.rules);
 
-    let json = serde_json::to_vec_pretty(set).map_err(|e| format!("serialize rules failed: {e}"))?;
+    let json =
+        serde_json::to_vec_pretty(set).map_err(|e| format!("serialize rules failed: {e}"))?;
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.subsec_nanos());
     let tmp_path = path.with_file_name(format!("compiled_rules.json.tmp.{pid}.{nanos}"));
     fs::write(&tmp_path, &json).map_err(|e| format!("write temp rules file failed: {e}"))?;
 
@@ -139,7 +158,8 @@ pub fn upsert_memory_rules(
     scope: &str,
     created_at_ms: i64,
 ) -> Result<Vec<CompiledRule>, String> {
-    let compiled = compile_memory_to_rules(memory_id, content, node_type, tags, scope, created_at_ms);
+    let compiled =
+        compile_memory_to_rules(memory_id, content, node_type, tags, scope, created_at_ms);
     let mut snap = load_snapshot(data_dir);
     let had_prev = snap.rules.iter().any(|r| r.source_memory_id == memory_id);
     if !had_prev && compiled.is_empty() && rules_snapshot_path(data_dir).exists() {
@@ -200,15 +220,21 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
 
     let mut payloads = Vec::new();
     let is_gh_publish = tokens.windows(3).any(|w| {
-        let exe = base_name(&w[0]);
-        let res = w[1].to_ascii_lowercase();
-        let act = w[2].to_ascii_lowercase();
+        let [w0, w1, w2] = w else {
+            return false;
+        };
+        let exe = base_name(w0);
+        let res = w1.to_ascii_lowercase();
+        let act = w2.to_ascii_lowercase();
         exe == "gh"
             && matches!(res.as_str(), "issue" | "pr" | "release")
             && matches!(act.as_str(), "create" | "edit" | "comment" | "close")
     });
     let is_git_commit = tokens.windows(2).any(|w| {
-        base_name(&w[0]) == "git" && w[1].eq_ignore_ascii_case("commit")
+        let [w0, w1] = w else {
+            return false;
+        };
+        base_name(w0) == "git" && w1.eq_ignore_ascii_case("commit")
     });
 
     if !is_gh_publish && !is_git_commit {
@@ -217,11 +243,12 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
 
     let target_surface = RuleSurface::PublicCopy;
     let mut i = 0usize;
-    while i < tokens.len() {
-        let tok = &tokens[i];
+    while let Some(tok) = tokens.get(i) {
         let low = tok.to_ascii_lowercase();
-        if matches!(low.as_str(), "--body" | "-b" | "--title" | "-t" | "-m" | "--message" | "--notes")
-        {
+        if matches!(
+            low.as_str(),
+            "--body" | "-b" | "--title" | "-t" | "-m" | "--message" | "--notes"
+        ) {
             if let Some(val) = tokens.get(i + 1) {
                 payloads.push((target_surface, val.clone()));
                 i += 2;
@@ -234,8 +261,10 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
             .or_else(|| tok.strip_prefix("--notes="))
         {
             payloads.push((target_surface, val.to_string()));
-        } else if matches!(low.as_str(), "--body-file" | "-F" | "--notes-file" | "--file")
-            && let Some(path_str) = tokens.get(i + 1)
+        } else if matches!(
+            low.as_str(),
+            "--body-file" | "-F" | "--notes-file" | "--file"
+        ) && let Some(path_str) = tokens.get(i + 1)
         {
             if let Some(contents) = read_bounded_payload_file(path_str, cwd) {
                 payloads.push((target_surface, contents));
@@ -268,7 +297,8 @@ fn read_bounded_payload_file(raw_path: &str, cwd: Option<&Path>) -> Option<Strin
         candidate.to_path_buf()
     };
     let meta = fs::metadata(&resolved).ok()?;
-    if !meta.is_file() || meta.len() as usize > MAX_READ_BODY_FILE_BYTES {
+    let file_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if !meta.is_file() || file_bytes > MAX_READ_BODY_FILE_BYTES {
         return None;
     }
     fs::read_to_string(&resolved).ok()

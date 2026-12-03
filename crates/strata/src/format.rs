@@ -120,14 +120,31 @@ pub fn payload_blake3(kind: u8, payload: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+struct Blake3Writer(blake3::Hasher);
+
+impl io::Write for Blake3Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Chain hash of a frame: blake3 over its full wire encoding.
 pub fn frame_hash(frame: &Frame) -> [u8; 32] {
-    hash_slice(&borsh::to_vec(frame).expect("strata: frame serializes"))
+    let mut w = Blake3Writer(blake3::Hasher::new());
+    let _ = frame.serialize(&mut w);
+    w.0.finalize().into()
 }
 
 /// Chain hash of a segment header: blake3 over its wire encoding.
 pub fn header_hash(header: &SegmentHeader) -> [u8; 32] {
-    hash_slice(&borsh::to_vec(header).expect("strata: header serializes"))
+    let mut w = Blake3Writer(blake3::Hasher::new());
+    let _ = header.serialize(&mut w);
+    w.0.finalize().into()
 }
 
 fn leaf_hash(payload_blake3: &[u8; 32]) -> [u8; 32] {
@@ -154,16 +171,17 @@ pub fn merkle_root(payload_hashes: &[[u8; 32]]) -> [u8; 32] {
 }
 
 fn merkle_fold(hs: &[[u8; 32]]) -> [u8; 32] {
-    match hs.len() {
-        0 => hash_slice(&[]),
-        1 => hs[0],
-        n => {
+    match hs {
+        [] => hash_slice(&[]),
+        [single] => *single,
+        hs => {
             // Largest power of two strictly below n (RFC6962 split).
             let mut k = 1usize;
-            while k * 2 < n {
+            while k * 2 < hs.len() {
                 k *= 2;
             }
-            node_hash(&merkle_fold(&hs[..k]), &merkle_fold(&hs[k..]))
+            let (left, right) = hs.split_at_checked(k).unwrap_or((hs, &[]));
+            node_hash(&merkle_fold(left), &merkle_fold(right))
         }
     }
 }
@@ -216,19 +234,21 @@ fn subproof(leaves: &[[u8; 32]], m: usize, complete: bool) -> Vec<[u8; 32]> {
             k *= 2;
         }
         if m <= k {
-            let mut proof = subproof(&leaves[..k], m, complete);
-            proof.push(merkle_fold(&leaves[k..]));
+            let (left, right) = leaves.split_at_checked(k).unwrap_or((leaves, &[]));
+            let mut proof = subproof(left, m, complete);
+            proof.push(merkle_fold(right));
             proof
         } else {
-            let mut proof = subproof(&leaves[k..], m - k, false);
-            proof.push(merkle_fold(&leaves[..k]));
+            let (left, right) = leaves.split_at_checked(k).unwrap_or((leaves, &[]));
+            let mut proof = subproof(right, m - k, false);
+            proof.push(merkle_fold(left));
             proof
         }
     }
 }
 
 fn is_pow2(n: usize) -> bool {
-    n != 0 && (n & (n - 1)) == 0
+    n.is_power_of_two()
 }
 
 /// Verify a [`consistency_proof`] between two merkle roots of this log's tree.

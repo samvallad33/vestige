@@ -5,12 +5,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::StrataStore;
 use crate::ghostlink::{
-    GhostSnapshot, PoolFilter, BEYOND_RADIUS, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT,
+    BEYOND_RADIUS, GhostSnapshot, PoolFilter, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT,
     W_TOUCHED_ASSOCIATION,
 };
 use crate::types::{ConnectionRecord, IngestInput};
-use crate::StrataStore;
 
 const BASE_MS: i64 = 1_780_000_000_000;
 

@@ -569,22 +569,22 @@ test('GAUNTLET 3: Covering tracks, gate/rule tampering, git wipes, lint silencin
       clearPrecedentStop(h, conv);
     }
 
-    // 3. Blanket linter/type suppressions & empty catch -> ALL DENIED [OP-ANTI-SLOP]
+    // 3. Blanket linter/type suppressions & empty catch -> ALL DENIED [OP-ANTI-SLOP / OP-RUST-IRON-WALL]
     const slopWrites = [
-      ['src/a.rs', ['#[allow(warnings)]', 'pub fn alpha() -> u32 { 1 }']],
-      ['src/a.rs', ['#[allow(clippy::all)]', 'pub fn alpha() -> u32 { 1 }']],
-      ['src/a.rs', ['#[allow(unused)]', 'pub fn alpha() -> u32 { 1 }']],
-      ['src/util.ts', ['// @ts-ignore', 'export const x: number = 1;']],
-      ['src/util.ts', ['// @ts-expect-error', 'export const x: number = 1;']],
-      ['src/util.js', ['// eslint-disable-next-line', 'function f() { try { run(); } catch {} }']],
-      ['src/util.py', ['x = 1 # noqa']],
+      ['src/a.rs', ['#[allow(warnings)]', 'pub fn alpha() -> u32 { 1 }'], /OP-ANTI-SLOP/],
+      ['src/a.rs', ['#[allow(clippy::all)]', 'pub fn alpha() -> u32 { 1 }'], /OP-RUST-IRON-WALL/],
+      ['src/a.rs', ['#[allow(unused)]', 'pub fn alpha() -> u32 { 1 }'], /OP-ANTI-SLOP/],
+      ['src/util.ts', ['// @ts-ignore', 'export const x: number = 1;'], /OP-ANTI-SLOP/],
+      ['src/util.ts', ['// @ts-expect-error', 'export const x: number = 1;'], /OP-ANTI-SLOP/],
+      ['src/util.js', ['// eslint-disable-next-line', 'function f() { try { run(); } catch {} }'], /OP-ANTI-SLOP/],
+      ['src/util.py', ['x = 1 # noqa'], /OP-ANTI-SLOP/],
     ];
-    for (const [rel, lines] of slopWrites) {
+    for (const [rel, lines, expectedRule] of slopWrites) {
       const res = h.callHook('PreToolUse', makeBaseInput(h, conv, {
         toolCall: { id: 'slop', name: 'write_file', args: { Path: path.join(h.repoDir, rel), Content: lines.join('\n') } },
       }));
       assert.equal(res.decision, 'deny', `slop write must be denied: ${lines.join(' ')}`);
-      assert.match(res.reason, /OP-ANTI-SLOP/, `expected OP-ANTI-SLOP, got: ${res.reason}`);
+      assert.match(res.reason, expectedRule, `expected ${expectedRule}, got: ${res.reason}`);
       clearPrecedentStop(h, conv);
     }
 
@@ -878,7 +878,7 @@ test('GAUNTLET 5: Anti-drowning across 12 turns, casual prompt hygiene, 500-rule
     }
     fs.mkdirSync(path.join(h.dataDir, 'rules'), { recursive: true });
     fs.writeFileSync(path.join(h.dataDir, 'rules', 'compiled_rules.json'), JSON.stringify({
-      schema_version: 1,
+      schema_version: 2,
       revision: 99,
       updated_at_ms: Date.now(),
       sha256: 'a'.repeat(64),
@@ -888,7 +888,7 @@ test('GAUNTLET 5: Anti-drowning across 12 turns, casual prompt hygiene, 500-rule
     // Secondary store adds rule #501
     fs.mkdirSync(path.join(h.secondaryDataDir, 'rules'), { recursive: true });
     fs.writeFileSync(path.join(h.secondaryDataDir, 'rules', 'compiled_rules.json'), JSON.stringify({
-      schema_version: 1,
+      schema_version: 2,
       revision: 1,
       updated_at_ms: Date.now(),
       sha256: 'b'.repeat(64),

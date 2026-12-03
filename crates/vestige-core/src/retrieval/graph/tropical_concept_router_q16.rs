@@ -337,14 +337,28 @@ mod tests {
         let ix = build_index(&sessions, &Params::default());
         let skip = DetHashSet::default();
 
-        let f_bake = build_tropical_query_field(&ix, &raw_tokens("I am in the mood to do some baking"), &skip);
+        let f_bake = build_tropical_query_field(
+            &ix,
+            &raw_tokens("I am in the mood to do some baking"),
+            &skip,
+        );
         let (bake_sc, bake_hits, _) = score_turn_tropical_q16(&ix, &ix.turns[0], &f_bake);
         let (noise_sc, _, _) = score_turn_tropical_q16(&ix, &ix.turns[2], &f_bake);
-        assert!(bake_hits >= 1 && bake_sc > noise_sc, "bake_sc={bake_sc}, noise_sc={noise_sc}");
+        assert!(
+            bake_hits >= 1 && bake_sc > noise_sc,
+            "bake_sc={bake_sc}, noise_sc={noise_sc}"
+        );
 
-        let f_aut = build_tropical_query_field(&ix, &raw_tokens("see some really great autumn colors"), &skip);
+        let f_aut = build_tropical_query_field(
+            &ix,
+            &raw_tokens("see some really great autumn colors"),
+            &skip,
+        );
         let (seas_sc, seas_hits, _) = score_turn_tropical_q16(&ix, &ix.turns[1], &f_aut);
         let (noise_sc2, _, _) = score_turn_tropical_q16(&ix, &ix.turns[2], &f_aut);
-        assert!(seas_hits >= 1 && seas_sc > noise_sc2, "seas_sc={seas_sc}, noise_sc2={noise_sc2}");
+        assert!(
+            seas_hits >= 1 && seas_sc > noise_sc2,
+            "seas_sc={seas_sc}, noise_sc2={noise_sc2}"
+        );
     }
 }

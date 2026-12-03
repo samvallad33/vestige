@@ -84,18 +84,38 @@ pub struct ImportCheckpoint {
 }
 
 impl ImportCheckpoint {
+    fn compute_hash(
+        collection: &str,
+        next_cursor: Option<&str>,
+        staged_records: &[RawSourceRecord],
+    ) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(&(collection.len() as u64).to_le_bytes());
+        h.update(collection.as_bytes());
+        if let Some(c) = next_cursor {
+            h.update(&[1]);
+            h.update(&(c.len() as u64).to_le_bytes());
+            h.update(c.as_bytes());
+        } else {
+            h.update(&[0]);
+        }
+        h.update(&(staged_records.len() as u64).to_le_bytes());
+        for rec in staged_records {
+            if let Ok(bytes) = serde_json::to_vec(rec) {
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
+        }
+        h.finalize().to_hex().to_string()
+    }
+
     pub fn seal(
         collection: String,
         next_cursor: Option<String>,
         staged_records: Vec<RawSourceRecord>,
     ) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(collection.as_bytes());
-        if let Some(c) = &next_cursor {
-            h.update(c.as_bytes());
-        }
-        h.update(&(staged_records.len() as u64).to_le_bytes());
-        let checkpoint_blake3 = h.finalize().to_hex().to_string();
+        let checkpoint_blake3 =
+            Self::compute_hash(&collection, next_cursor.as_deref(), &staged_records);
         Self {
             collection,
             next_cursor,
@@ -105,12 +125,12 @@ impl ImportCheckpoint {
     }
 
     pub fn verify(&self) -> bool {
-        let expected = Self::seal(
-            self.collection.clone(),
-            self.next_cursor.clone(),
-            self.staged_records.clone(),
+        let expected = Self::compute_hash(
+            &self.collection,
+            self.next_cursor.as_deref(),
+            &self.staged_records,
         );
-        expected.checkpoint_blake3 == self.checkpoint_blake3
+        expected == self.checkpoint_blake3
     }
 
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
@@ -144,16 +164,18 @@ impl GitExactIndex {
         if p.len() < 8 || p.len() > 40 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
             return Ok(None);
         }
-        let matches: Vec<&String> = self
+        let mut matches = self
             .commits
-            .keys()
-            .filter(|sha| sha.starts_with(&p))
-            .collect();
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(Some(matches[0].clone())),
-            _ => Err("AmbiguousRef"),
+            .range(p.clone()..)
+            .take_while(|(sha, _)| sha.starts_with(&p))
+            .map(|(sha, _)| sha);
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err("AmbiguousRef");
         }
+        Ok(Some(first.clone()))
     }
 
     pub fn verify_file_at_commit(&self, sha: &str, rel_path: &str) -> bool {
@@ -201,6 +223,10 @@ fn strip_vectors_from_metadata(meta: &Value) -> (Value, Option<VectorAuditStub>)
             {
                 let mut h = blake3::Hasher::new();
                 for v in arr {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "vector audit stub intentionally normalizes JSON f64 weights to IEEE-754 f32"
+                    )]
                     let f = v.as_f64().unwrap_or(0.0) as f32;
                     h.update(&f.to_le_bytes());
                 }
@@ -292,7 +318,7 @@ pub fn run_import(
         if let Some(limit) = opts.stop_after_pages
             && pages_pulled >= limit
         {
-            let cp = ImportCheckpoint::seal(collection.to_string(), cursor.clone(), raw_records);
+            let cp = ImportCheckpoint::seal(collection.to_string(), cursor, raw_records);
             return ImportRunOutput {
                 frames: Vec::new(),
                 receipt: ImportReceipt {
@@ -341,14 +367,6 @@ pub fn run_import(
     }
 
     // Deterministic per-writer canonical sort by source_id (#404 / #775).
-    // Preserve duplicate detection before deduplicating.
-    let mut seen_ids = BTreeSet::new();
-    let mut duplicate_ids = BTreeSet::new();
-    for rec in &raw_records {
-        if !seen_ids.insert(rec.source_id.clone()) {
-            duplicate_ids.insert(rec.source_id.clone());
-        }
-    }
     raw_records.sort_by(|a, b| a.source_id.cmp(&b.source_id));
 
     let mut id_map = BTreeMap::new();
@@ -388,7 +406,10 @@ pub fn run_import(
             continue;
         }
 
-        let mem_id = id_map[&rec.source_id].clone();
+        let mem_id = id_map
+            .get(&rec.source_id)
+            .cloned()
+            .unwrap_or_else(|| deterministic_mem_id(connector.slug(), collection, &rec.source_id));
         let (clean_meta, meta_vec_stub) = strip_vectors_from_metadata(&rec.metadata);
         let vec_stub = rec
             .embedding
@@ -399,14 +420,14 @@ pub fn run_import(
         let text = match &rec.text {
             Some(t) if !t.trim().is_empty() => t.clone(),
             _ => {
-                held_reasons.insert(rec.source_id.clone(), HoldReason::NoTextPayload);
+                held_reasons.insert(rec.source_id, HoldReason::NoTextPayload);
                 reason_codes.insert("NoTextPayload".to_string());
                 continue;
             }
         };
 
         if text.len() > MAX_TEXT_BYTES {
-            held_reasons.insert(rec.source_id.clone(), HoldReason::OversizedPayload);
+            held_reasons.insert(rec.source_id, HoldReason::OversizedPayload);
             reason_codes.insert("OversizedPayload".to_string());
             continue;
         }
@@ -540,6 +561,10 @@ pub fn run_import(
 
 /// Appends a reversible release frame freeing a previously quarantined record
 /// once an exact causal anchor arrives (#775 section 4).
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "public frame-release API accepts owned commit SHA"
+)]
 pub fn release_quarantined_frame(
     frame: &ImportedFrame,
     verified_commit_sha: String,
@@ -636,8 +661,9 @@ impl SourceConnector for JsonlSnapshotConnector {
             .unwrap_or(0);
 
         let end = (start + self.page_size).min(lines.len());
-        let mut records = Vec::with_capacity(end.saturating_sub(start));
-        for line in &lines[start..end] {
+        let page_lines = lines.get(start..end).unwrap_or(&[]);
+        let mut records = Vec::with_capacity(page_lines.len());
+        for line in page_lines {
             let rec: RawSourceRecord =
                 serde_json::from_str(line).map_err(|e| ConnectorReadError {
                     code: "MalformedRecordJson".to_string(),

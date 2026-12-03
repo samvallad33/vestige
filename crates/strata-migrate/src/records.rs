@@ -303,6 +303,10 @@ pub struct MigrationReceipt {
 impl MigrationReceipt {
     /// Seal a body with a caller-managed ed25519 signing key.
     pub fn seal(body: ReceiptBody, signing: &ed25519_dalek::SigningKey) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "in-memory Vec serialization of fixed-field ReceiptBody cannot fail"
+        )]
         let bytes = borsh::to_vec(&body).expect("borsh encode receipt body");
         let checksum = *blake3::hash(&bytes).as_bytes();
         let mut msg = Vec::with_capacity(bytes.len() + RECEIPT_SIGNATURE_CONTEXT.len());
@@ -426,14 +430,20 @@ pub fn decode_reviewed_at_ms(payload: &[u8]) -> Result<Option<i64>, borsh::io::E
 }
 
 fn split_review(payload: &[u8]) -> Result<(ReviewEvent, Option<i64>), borsh::io::Error> {
-    if payload.len() < REVIEW_EVENT_WIRE_LEN + 1 {
+    let Some((event_bytes, time_bytes)) = payload.split_at_checked(REVIEW_EVENT_WIRE_LEN) else {
+        return Err(borsh::io::Error::new(
+            borsh::io::ErrorKind::InvalidData,
+            "FSRS review is missing reviewed_at_ms",
+        ));
+    };
+    if time_bytes.is_empty() {
         return Err(borsh::io::Error::new(
             borsh::io::ErrorKind::InvalidData,
             "FSRS review is missing reviewed_at_ms",
         ));
     }
-    let event = ReviewEvent::try_from_slice(&payload[..REVIEW_EVENT_WIRE_LEN])?;
-    let reviewed_at_ms = Option::<i64>::try_from_slice(&payload[REVIEW_EVENT_WIRE_LEN..])?;
+    let event = ReviewEvent::try_from_slice(event_bytes)?;
+    let reviewed_at_ms = Option::<i64>::try_from_slice(time_bytes)?;
     Ok((event, reviewed_at_ms))
 }
 

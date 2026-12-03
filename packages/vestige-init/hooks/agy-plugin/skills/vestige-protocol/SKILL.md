@@ -21,3 +21,4 @@ Use this skill when resolving a Vestige hard gate (`[BOOT]`, `[INTENTION]`, `[FE
 | `Anti-Spiral Stage 1` | `causal_walk(action="walk", from_handle="...")` or `recall(...)` |
 | `Anti-Spiral Stage 2` | `search_web(...)` or parallel `invoke_subagent(TypeName="browser", Model="flash", ...)` |
 | `Stop` unpaid edits | Re-run failed checks until green, then `remember(action="save", files=[...], repo_path="...", content="...")` |
+| Rust PR/diff audit | Run [`agents/rust-auditor.md`](../../../../../../agents/rust-auditor.md) & [`docs/RUST_QUALITY_GATE.md`](../../../../../../docs/RUST_QUALITY_GATE.md) (`./scripts/quality_gate.sh`) |

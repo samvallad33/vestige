@@ -1,7 +1,7 @@
 //! Stage 09: W2 milestone/trajectory/standing-register, live-task standing rules, slot promotions, vault closers, and multi-hop diversity.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -29,14 +29,26 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     } else {
         &it
     };
-    crate::retrieval::seating::apply_w2_milestone_admission(ix, seq_intent, &mut final_turn_indices, &t_scene);
+    crate::retrieval::seating::apply_w2_milestone_admission(
+        ix,
+        seq_intent,
+        &mut final_turn_indices,
+        &t_scene,
+    );
 
     // [W2-028 / W2-031] StandingRegister constraint posting & assistant-echo swap
-    crate::retrieval::seating::apply_w2_standing_register_seat(ix, &q.text, &plan, &mut final_turn_indices, &t_exact_mask);
+    crate::retrieval::seating::apply_w2_standing_register_seat(
+        ix,
+        &q.text,
+        &plan,
+        &mut final_turn_indices,
+        &t_exact_mask,
+    );
 
     // Scope-matched / live-task standing_rules head merge (keyed on turn count `turns >= 64`,
     // never `session_turns.len()`, so coarse 3..5-batch long chats qualify too):
-    let allow_chat_task_rule = !has_named_speakers_eff && ix.turns.len() >= 64 && eff_it.task_under_rules;
+    let allow_chat_task_rule =
+        !has_named_speakers_eff && ix.turns.len() >= 64 && eff_it.task_under_rules;
     if (is_monologue_corpus || allow_chat_task_rule)
         && !standing_rules.is_empty()
         && !seq_mode_eff
@@ -214,6 +226,18 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             }
         }
+    }
+
+    if has_named_speakers_eff {
+        crate::retrieval::seating::adjacency_reply::apply_adjacency_pair_elaboration_handoff(
+            ix,
+            &plan,
+            &eff_it,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+            &t_exact_mask,
+        );
     }
 
     ctx.final_turn_indices = final_turn_indices;

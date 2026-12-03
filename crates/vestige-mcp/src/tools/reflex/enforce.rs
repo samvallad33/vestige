@@ -402,7 +402,10 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
     match inp.event.as_str() {
         "UserPromptSubmit" => {
             if !inp.prompt.is_empty() {
-                g.session(&inp.session).ledger.last_prompt = inp.prompt.clone();
+                g.session(&inp.session)
+                    .ledger
+                    .last_prompt
+                    .clone_from(&inp.prompt);
             }
             lines.extend(capture_and_surface_directives(g, inp, storage));
             lines.extend(directive_lines(g, inp));
@@ -451,21 +454,20 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         s.ledger.consecutive_same_fail =
                             s.ledger.consecutive_same_fail.saturating_add(1);
                     } else {
-                        s.ledger.last_fail_key = fail_key.clone();
+                        s.ledger.last_fail_key.clone_from(&fail_key);
                         s.ledger.consecutive_same_fail = 1;
                     }
                     if s.ledger.spiral_fail_key == fail_key {
-                        s.ledger.spiral_fail_count =
-                            s.ledger.spiral_fail_count.saturating_add(1);
+                        s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
                     } else {
-                        s.ledger.spiral_fail_key = fail_key.clone();
+                        s.ledger.spiral_fail_key.clone_from(&fail_key);
                         s.ledger.spiral_fail_count = 1;
                     }
                     if s.ledger.spiral_investigated && !s.ledger.spiral_escalated {
                         let (route_hint, needs_web) =
                             classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
                         s.ledger.spiral_stage = 2;
-                        s.ledger.spiral_sig = fail_key.clone();
+                        s.ledger.spiral_sig.clone_from(&fail_key);
                         s.ledger.spiral_requires_web = needs_web;
                         auto_escalated_msg = Some(format!(
                             "Vestige Anti-Spiral [Stage 2 / Exit-0 Anomaly]: `{fail_key}` reported `{reason}` even after local recall/walk. Stop local guesses — {route_hint}"
@@ -473,7 +475,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     } else {
                         if s.ledger.spiral_stage < 1 {
                             s.ledger.spiral_stage = 1;
-                            s.ledger.spiral_sig = fail_key.clone();
+                            s.ledger.spiral_sig.clone_from(&fail_key);
                         }
                         auto_escalated_msg = Some(format!(
                             "Vestige Anti-Spiral [Stage 1 / Exit-0 Anomaly]: `{fail_key}` exited 0 but output contains `{reason}`. Call `causal_walk` or `recall` before retrying or editing."
@@ -485,7 +487,8 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 if is_recall_or_walk(inp) && !mcp_has_error {
                     record_fenced_files(&mut s.ledger.fenced_files, inp);
                 }
-                if pairing::is_shell(&inp.tool) && is_cli_help_command(&inp.command)
+                if pairing::is_shell(&inp.tool)
+                    && is_cli_help_command(&inp.command)
                     && let Some(bin) = extract_cli_binary(&inp.command)
                 {
                     s.ledger.invalid_flag_locks.retain(|b| b != &bin);
@@ -558,14 +561,13 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     s.ledger.consecutive_same_fail =
                         s.ledger.consecutive_same_fail.saturating_add(1);
                 } else {
-                    s.ledger.last_fail_key = fail_key.clone();
+                    s.ledger.last_fail_key.clone_from(&fail_key);
                     s.ledger.consecutive_same_fail = 1;
                 }
                 if s.ledger.spiral_fail_key == fail_key {
-                    s.ledger.spiral_fail_count =
-                        s.ledger.spiral_fail_count.saturating_add(1);
+                    s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
                 } else {
-                    s.ledger.spiral_fail_key = fail_key.clone();
+                    s.ledger.spiral_fail_key.clone_from(&fail_key);
                     s.ledger.spiral_fail_count = 1;
                     // A brand-new failure key re-arms Anti-Spiral even if an earlier failure escalated.
                     if s.ledger.spiral_escalated {
@@ -583,12 +585,13 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     s.ledger.invalid_flag_locks.push(bin);
                 }
                 let already_failed_once = s.ledger.spiral_fail_count >= 2;
-                let failed_after_investigation = s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
+                let failed_after_investigation =
+                    s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
                 if failed_after_investigation {
                     let (route_hint, needs_web) =
                         classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
                     s.ledger.spiral_stage = 2;
-                    s.ledger.spiral_sig = fail_key.clone();
+                    s.ledger.spiral_sig.clone_from(&fail_key);
                     s.ledger.spiral_requires_web = needs_web;
                     Some(format!(
                         "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — {route_hint}"
@@ -596,7 +599,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 } else if already_failed_once {
                     if s.ledger.spiral_stage < 1 {
                         s.ledger.spiral_stage = 1;
-                        s.ledger.spiral_sig = fail_key.clone();
+                        s.ledger.spiral_sig.clone_from(&fail_key);
                     }
                     Some(format!(
                         "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times. Do not retry blindly — call `causal_walk` or `recall` first.",
@@ -640,10 +643,8 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
         "SubagentStart" => {
             lines.extend(subagent_lines(g));
             if !inp.agent.is_empty() {
-                let parent_held: Vec<String> = held_ids(g, &inp.session, "")
-                    .into_iter()
-                    .take(16)
-                    .collect();
+                let parent_held: Vec<String> =
+                    held_ids(g, &inp.session, "").into_iter().take(16).collect();
                 let (passport, branch) = crate::cognitive_kernel::issue_subagent_passport(
                     storage.as_ref(),
                     &inp.session,
@@ -743,15 +744,14 @@ fn note_intentions(g: &mut Global, inp: &Input) {
         let tags = row
             .get("tags")
             .and_then(Value::as_array)
-            .map(|a| {
+            .map_or_default(|a| {
                 a.iter()
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .filter(|t| t.len() <= 64)
                     .take(8)
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
         if !s.ledger.intentions.iter().any(|i| i.id == id) {
             s.ledger.intentions.push(Intention {
                 id: id.to_string(),
@@ -787,12 +787,27 @@ fn note_directives(g: &mut Global, inp: &Input) {
     for phrase in directive_phrases() {
         if contains_phrase(&inp.prompt, &phrase) && !s.ledger.pending.iter().any(|p| p == &phrase) {
             s.ledger.pending.push(phrase);
-            s.ledger.pending_agent = inp.agent.clone();
+            s.ledger.pending_agent.clone_from(&inp.agent);
         }
     }
 }
 
 fn is_conversational_venting_or_question(prompt: &str) -> bool {
+    const VENTING_OR_CONVERSATIONAL: &[&str] = &[
+        "i will never",
+        "i'll never",
+        "never works",
+        "never working",
+        "never work",
+        "always broken",
+        "were always broken",
+        "this is why i",
+        "crying",
+        "fucking",
+        "shit",
+        "terrible engineer",
+        "throw it away",
+    ];
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
     let has_explicit_marker = [
@@ -813,21 +828,6 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
     if trimmed.ends_with('?') || trimmed.contains('?') {
         return true;
     }
-    const VENTING_OR_CONVERSATIONAL: &[&str] = &[
-        "i will never",
-        "i'll never",
-        "never works",
-        "never working",
-        "never work",
-        "always broken",
-        "were always broken",
-        "this is why i",
-        "crying",
-        "fucking",
-        "shit",
-        "terrible engineer",
-        "throw it away",
-    ];
     VENTING_OR_CONVERSATIONAL.iter().any(|p| lower.contains(p))
 }
 
@@ -863,11 +863,11 @@ fn capture_and_surface_directives(
                 .collect::<Vec<_>>()
                 .join(" ")
                 .to_ascii_lowercase();
-            let prompt_hash: String = sha2::Sha256::digest(norm_for_hash.as_bytes())
-                .iter()
-                .take(8)
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let digest = sha2::Sha256::digest(norm_for_hash.as_bytes());
+            let mut prompt_hash = String::with_capacity(16);
+            for b in digest.iter().take(8) {
+                let _ = std::fmt::Write::write_fmt(&mut prompt_hash, format_args!("{b:02x}"));
+            }
             if g.session(&inp.session)
                 .ledger
                 .captured_prompt_hashes
@@ -908,8 +908,7 @@ fn capture_and_surface_directives(
                         "user",
                         Utc::now().timestamp_millis(),
                     )
-                    .map(|v| v.len())
-                    .unwrap_or(0);
+                    .map_or(0, |v| v.len());
                     let s = g.session(&inp.session);
                     if !s.ledger.captured_prompt_hashes.contains(&prompt_hash) {
                         s.ledger.captured_prompt_hashes.push(prompt_hash);
@@ -918,12 +917,8 @@ fn capture_and_surface_directives(
                         }
                     }
                     let turn = s.turn;
-                    s.context(&inp.agent).hold(
-                        &node.id,
-                        turn,
-                        "reflex:auto-directive",
-                        None,
-                    );
+                    s.context(&inp.agent)
+                        .hold(&node.id, turn, "reflex:auto-directive", None);
                     let mut preview_phrases: Vec<&str> =
                         matched.iter().take(3).map(String::as_str).collect();
                     if preview_phrases.is_empty() {
@@ -980,10 +975,9 @@ fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Stri
             continue;
         }
         let resolution = storage.resolve_handle(&handle);
-        if resolution.ids.len() != 1 {
+        let [id] = resolution.ids.as_slice() else {
             continue;
-        }
-        let id = &resolution.ids[0];
+        };
         if held.contains(id) {
             s.ledger.handles_told.push(handle);
             continue;
@@ -1008,10 +1002,9 @@ fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Strin
         s.ledger.scopes_seen.push(scope.clone());
         let tag = format!("scope:{scope}");
         let resolution = storage.resolve_handle(&tag);
-        if resolution.ids.len() != 1 {
+        let [id] = resolution.ids.as_slice() else {
             continue;
-        }
-        let id = &resolution.ids[0];
+        };
         if held.contains(id) {
             continue;
         }
@@ -1027,7 +1020,10 @@ fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Strin
     lines
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "retained for unverified-claim notice path when claim verification is enabled"
+)]
 fn unverified_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let held = held_ids(g, &inp.session, &inp.agent);
     let mut lines = Vec::new();
@@ -1047,14 +1043,6 @@ fn unverified_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<
 }
 
 fn instruction_file_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
-    if inp.cwd.is_empty() {
-        return Vec::new();
-    }
-    let already = g.session(&inp.session).ledger.instruction_checked;
-    if already && !matches!(inp.source.as_str(), "compact" | "clear") {
-        return Vec::new();
-    }
-    g.session(&inp.session).ledger.instruction_checked = true;
     const FILES: &[&str] = &[
         "CLAUDE.md",
         "AGENTS.md",
@@ -1063,6 +1051,14 @@ fn instruction_file_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -
         ".windsurfrules",
         ".vestige-rules",
     ];
+    if inp.cwd.is_empty() {
+        return Vec::new();
+    }
+    let already = g.session(&inp.session).ledger.instruction_checked;
+    if already && !matches!(inp.source.as_str(), "compact" | "clear") {
+        return Vec::new();
+    }
+    g.session(&inp.session).ledger.instruction_checked = true;
     let retired = g.p.retired.clone();
     let cwd = Path::new(&inp.cwd);
     let mut issues = Vec::new();
@@ -1119,7 +1115,9 @@ fn resume_lines(g: &mut Global, inp: &Input) -> Vec<String> {
     if snap.told {
         return Vec::new();
     }
-    s.ledger.stop_failure.as_mut().unwrap().told = true;
+    if let Some(sf) = s.ledger.stop_failure.as_mut() {
+        sf.told = true;
+    }
     let files = if snap.files.is_empty() {
         "no".to_string()
     } else {
@@ -1204,9 +1202,7 @@ fn note_success(g: &mut Global, inp: &Input) {
         s.ledger.spiral_escalated = false;
         s.ledger.spiral_requires_web = false;
     }
-    if is_edit_tool(&inp.tool)
-        && !inp.file.is_empty()
-    {
+    if is_edit_tool(&inp.tool) && !inp.file.is_empty() {
         let norm = normalize_repo_path(&inp.file, &inp.cwd);
         if !norm.is_empty() && !s.ledger.edited.iter().any(|f| f == &norm) {
             s.ledger.edited.push(norm);
@@ -1225,7 +1221,7 @@ fn note_success(g: &mut Global, inp: &Input) {
         // `commit:<sha>` tag match exactly.
         let mut sha = sha;
         if let Some(facts) = crate::commit_receipt::read(Path::new(&inp.cwd), &sha) {
-            sha = facts.sha.clone();
+            sha.clone_from(&facts.sha);
             s.ledger.commits.retain(|c| c.sha != facts.sha);
             s.ledger.commits.push(facts);
         }
@@ -1265,8 +1261,7 @@ fn settle_receipts(ledger: &mut TurnLedger, blob: &str) {
             .commits
             .iter()
             .find(|c| c.sha.eq_ignore_ascii_case(&sha))
-            .map(|c| c.missing_in(blob, &ledger.gates))
-            .unwrap_or_default();
+            .map_or_default(|c| c.missing_in(blob, &ledger.gates));
         ledger
             .receipt_gaps
             .retain(|(s, _)| !s.eq_ignore_ascii_case(&sha));
@@ -1318,7 +1313,7 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
                     .iter()
                     .any(|t| t == crate::commit_receipt::AUTO_TAG)
             {
-                texts.push(node.content.clone());
+                texts.push(node.content);
             }
         }
         if texts.is_empty() {
@@ -1370,7 +1365,11 @@ fn note_failure(g: &mut Global, inp: &Input) {
 fn extract_failure_paths(text: &str) -> Vec<String> {
     let mut out = file_handles(text);
     for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ','
+            )
     }) {
         let trimmed = raw.trim_matches(|c: char| matches!(c, ':' | ';' | '.'));
         if trimmed.is_empty() || trimmed.len() > 260 || !trimmed.contains(['/', '\\']) {
@@ -1394,11 +1393,11 @@ fn extract_failure_paths(text: &str) -> Vec<String> {
                 norm.clone()
             }
         } else {
-            norm.clone()
+            norm
         };
-        let has_ext = base
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let has_ext = base.rsplit_once('.').is_some_and(|(_, ext)| {
+            !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
         if has_ext && !out.contains(&base) {
             out.push(base);
             if out.len() >= 12 {
@@ -1411,11 +1410,7 @@ fn extract_failure_paths(text: &str) -> Vec<String> {
 
 /// Invoke the real Strata `causal_walk` engine directly on `PostToolUseFailure`
 /// so the agent receives ranked recorded causes BEFORE its next turn.
-fn failure_causal_walk_lines(
-    g: &mut Global,
-    inp: &Input,
-    storage: &Arc<Storage>,
-) -> Vec<String> {
+fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let mut anchors: Vec<String> = Vec::new();
     let mut push_anchor = |raw: &str| {
         let norm = raw.trim().replace('\\', "/");
@@ -1453,7 +1448,12 @@ fn failure_causal_walk_lines(
         }
     }
     for path in &anchors {
-        for id in storage.resolve_handle(&format!("file:{path}")).ids.into_iter().take(4) {
+        for id in storage
+            .resolve_handle(&format!("file:{path}"))
+            .ids
+            .into_iter()
+            .take(4)
+        {
             if seen_ids.insert(id.clone()) && start_points.len() < 12 {
                 start_points.push(json!({"kind": "logged_write", "node_id": id}));
             }
@@ -1464,7 +1464,12 @@ fn failure_causal_walk_lines(
                 .map(|s| s.trim_start_matches('/'))
                 .filter(|s| !s.is_empty() && *s != path.as_str())
         {
-            for id in storage.resolve_handle(&format!("file:{rel}")).ids.into_iter().take(4) {
+            for id in storage
+                .resolve_handle(&format!("file:{rel}"))
+                .ids
+                .into_iter()
+                .take(4)
+            {
                 if seen_ids.insert(id.clone()) && start_points.len() < 12 {
                     start_points.push(json!({"kind": "logged_write", "node_id": id}));
                 }
@@ -1499,16 +1504,18 @@ fn failure_causal_walk_lines(
                 .get("content_preview")
                 .or_else(|| cause.get("content"))
                 .and_then(Value::as_str)
-                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_default();
+                .map_or_default(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
             let node_type = cause
                 .get("node_type")
                 .or_else(|| cause.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("record");
-            g.session(&inp.session)
-                .context(&inp.agent)
-                .hold(id, turn, "reflex:auto-causal-walk", None);
+            g.session(&inp.session).context(&inp.agent).hold(
+                id,
+                turn,
+                "reflex:auto-causal-walk",
+                None,
+            );
             lines.push(format!(
                 "Vestige auto-causal_walk: {id} [{node_type}] {} — call causal_walk(from_handle='{id}') to expand.",
                 trim_chars(&snippet, 180)
@@ -1596,9 +1603,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             .get("scope")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let is_mutation = is_edit_tool(&inp.tool)
-            || is_memory_write(inp)
-            || pairing::is_shell(&inp.tool);
+        let is_mutation =
+            is_edit_tool(&inp.tool) || is_memory_write(inp) || pairing::is_shell(&inp.tool);
         if let Err(deny_reason) = crate::cognitive_kernel::verify_subagent_tool(
             storage.as_ref(),
             &inp.agent,
@@ -1652,15 +1658,12 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     // until `causal_walk` / `recall` has inspected them (zero passive warning bypasses).
     if !inp.no_enforce && is_edit_tool(&inp.tool) && !inp.file.is_empty() {
         let norm_file = normalize_repo_path(&inp.file, &inp.cwd);
-        let already_fenced = g
-            .sessions
-            .get(&inp.session)
-            .is_some_and(|s| {
-                s.ledger
-                    .fenced_files
-                    .iter()
-                    .any(|f| f == &norm_file || f == &inp.file)
-            });
+        let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
+            s.ledger
+                .fenced_files
+                .iter()
+                .any(|f| f == &norm_file || f == &inp.file)
+        });
         if !already_fenced {
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
             let report = crate::cognitive_kernel::simulate_edit_blast_radius(
@@ -1694,7 +1697,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         }
     }
     // Call Coach [CC-013]: block retrying a CLI binary that failed with an invalid `--flag` until `--help` runs.
-    if pairing::is_shell(&inp.tool) && !is_cli_help_command(&inp.command)
+    if pairing::is_shell(&inp.tool)
+        && !is_cli_help_command(&inp.command)
         && let Some(bin) = extract_cli_binary(&inp.command)
         && g.sessions
             .get(&inp.session)
@@ -1771,12 +1775,6 @@ fn coach_check_limits(inp: &Input) -> Result<(), String> {
             .trim()
             .to_ascii_lowercase();
         if kind == "research" {
-            let prompt = obj
-                .get("Prompt")
-                .or_else(|| obj.get("prompt"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
             const WEB_INTENT: &[&str] = &[
                 "http://",
                 "https://",
@@ -1788,6 +1786,12 @@ fn coach_check_limits(inp: &Input) -> Result<(), String> {
                 "leaderboard",
                 "pricing",
             ];
+            let prompt = obj
+                .get("Prompt")
+                .or_else(|| obj.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if WEB_INTENT.iter().any(|k| prompt.contains(k)) {
                 return Err(
                     "Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName=\"browser\"` and `Model=\"flash\"` (fan out parallel scouts for multi-angle web research)."
@@ -1888,9 +1892,8 @@ fn coach_rewrite_detailed(
     let mut notes = Vec::new();
     let mut rules = Vec::new();
     let mut saved_chars = 0u64;
-    let has = |map: &serde_json::Map<String, Value>, k: &str| {
-        map.get(k).is_some_and(|v| !v.is_null())
-    };
+    let has =
+        |map: &serde_json::Map<String, Value>, k: &str| map.get(k).is_some_and(|v| !v.is_null());
 
     if matches!(leaf, "memory" | "curate" | "ghostlink" | "remember") && !has(&next, "memoryId") {
         if let Some(val) = next.remove("memory_id").filter(|v| !v.is_null()) {
@@ -2152,8 +2155,11 @@ fn permit_decision(g: &mut Global, inp: &Input, d: &mut HostDecision) {
     let Some(pos) = pos else {
         return;
     };
-    let id = g.p.permits[pos].id.clone();
-    g.p.permits[pos].consumed = true;
+    let Some(permit) = g.p.permits.get_mut(pos) else {
+        return;
+    };
+    let id = permit.id.clone();
+    permit.consumed = true;
     g.dirty = true;
     d.permit_behavior = Some("allow".into());
     // behavior allow only. updatedPermissions is never set, so the permit
@@ -2275,7 +2281,13 @@ fn mark_delivered(g: &mut Global, inp: &Input, delivered: &str) {
 
 fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
     let obj = tool_input.as_object()?;
-    for key in ["new_text", "new_string", "content", "CodeContent", "ReplacementContent"] {
+    for key in [
+        "new_text",
+        "new_string",
+        "content",
+        "CodeContent",
+        "ReplacementContent",
+    ] {
         if let Some(s) = obj.get(key).and_then(Value::as_str)
             && !s.is_empty()
         {
@@ -2296,10 +2308,6 @@ fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
 
 /// Cold-start snapshot builder using exact tag index lookups (never a full linear scan).
 pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
-    let data_dir = storage.data_dir();
-    if vestige_rules::rules_snapshot_path(data_dir).exists() {
-        return;
-    }
     // hardcode-scan: protocol — indexed rule/directive tag handles queried via exact resolve_handle
     const BOOTSTRAP_TAGS: &[&str] = &[
         "owner-directive",
@@ -2308,6 +2316,13 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
         "hard-constraint",
         "pinned",
     ];
+    let data_dir = storage.data_dir();
+    if vestige_rules::rules_snapshot_path(data_dir).exists()
+        && vestige_rules::load_snapshot(data_dir).schema_version
+            >= vestige_rules::RULES_SCHEMA_VERSION
+    {
+        return;
+    }
     let mut candidate_ids = Vec::new();
     for tag in BOOTSTRAP_TAGS {
         let res = storage.resolve_handle(tag);
@@ -2342,7 +2357,14 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     let _ = vestige_rules::bootstrap_snapshot(
         data_dir,
         records.iter().map(|(id, content, nt, tags, scope, ts)| {
-            (id.as_str(), content.as_str(), nt.as_str(), tags.as_slice(), scope.as_str(), *ts)
+            (
+                id.as_str(),
+                content.as_str(),
+                nt.as_str(),
+                tags.as_slice(),
+                scope.as_str(),
+                *ts,
+            )
         }),
     );
 }
@@ -2462,11 +2484,17 @@ fn citation_reasons(
     if text.is_empty() {
         return Vec::new();
     }
+    let handles = memory_handles(text);
     let mut reasons = Vec::new();
-    for handle in memory_handles(text) {
-        reasons.extend(memory_reason(storage, retired, &handle, held));
-        if reasons.len() >= 8 {
-            break;
+    if !handles.is_empty() {
+        let sup = SupersessionIndex::load(storage);
+        for handle in handles {
+            reasons.extend(memory_reason_with_index(
+                storage, retired, &handle, held, &sup,
+            ));
+            if reasons.len() >= 8 {
+                break;
+            }
         }
     }
     for sha in commit_handles(text) {
@@ -2492,14 +2520,15 @@ fn citation_reasons(
     reasons
 }
 
-fn memory_reason(
+fn memory_reason_with_index(
     storage: &Arc<Storage>,
     retired: &[super::stale::Retirement],
     handle: &str,
     held: &HashSet<String>,
+    sup: &SupersessionIndex,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let id = match classify_handle(storage, retired, handle) {
+    let id = match classify_handle_with_index(storage, retired, handle, sup) {
         HandleDisposition::Replaced(named) => {
             out.push(format!("Turn blocked: {handle} was replaced by {named}."));
             return out;
@@ -2599,38 +2628,67 @@ enum HandleDisposition {
     Missing,
 }
 
+struct SupersessionIndex {
+    next_by_old: HashMap<String, String>,
+    superseded: HashSet<String>,
+}
+
+impl SupersessionIndex {
+    fn load(storage: &Arc<Storage>) -> Self {
+        let pairs = storage.supersession_pairs().unwrap_or_default();
+        let mut next_by_old = HashMap::with_capacity(pairs.len());
+        for (old, new) in pairs {
+            next_by_old.entry(old).or_insert(new);
+        }
+        let superseded = storage.superseded_node_ids().unwrap_or_default();
+        Self {
+            next_by_old,
+            superseded,
+        }
+    }
+}
+
 fn classify_handle(
     storage: &Arc<Storage>,
     retired: &[super::stale::Retirement],
     handle: &str,
 ) -> HandleDisposition {
-    let pairs = storage.supersession_pairs().unwrap_or_default();
-    let superseded = storage.superseded_node_ids().unwrap_or_default();
+    let sup = SupersessionIndex::load(storage);
+    classify_handle_with_index(storage, retired, handle, &sup)
+}
 
-    let start = if superseded.contains(handle) || pairs.iter().any(|(o, _)| o == handle) {
+fn classify_handle_with_index(
+    storage: &Arc<Storage>,
+    retired: &[super::stale::Retirement],
+    handle: &str,
+    sup: &SupersessionIndex,
+) -> HandleDisposition {
+    let pair_map = &sup.next_by_old;
+    let superseded = &sup.superseded;
+
+    let start = if superseded.contains(handle) || pair_map.contains_key(handle) {
         Some(handle.to_string())
     } else {
         let resolution = storage.resolve_handle(handle);
-        if resolution.ids.len() == 1 {
-            Some(resolution.ids[0].clone())
-        } else {
-            None
+        match resolution.ids.as_slice() {
+            [single] => Some(single.clone()),
+            _ => None,
         }
     };
 
     if let Some(id) = start {
-        if superseded.contains(&id) || pairs.iter().any(|(o, _)| o == &id) {
+        if superseded.contains(&id) || pair_map.contains_key(id.as_str()) {
             let mut cur = id.clone();
             let mut visited = HashSet::new();
             visited.insert(cur.clone());
             for _ in 0..8 {
-                let Some((_, next)) = pairs.iter().find(|(o, _)| o == &cur) else {
+                let Some(next) = pair_map.get(cur.as_str()) else {
                     break;
                 };
                 if next.is_empty() || !visited.insert(next.clone()) {
                     break;
                 }
-                cur = next.clone();
+                cur.clone_from(next);
             }
             if cur != id
                 && !cur.is_empty()
@@ -2685,39 +2743,36 @@ fn classify_handle(
     HandleDisposition::Missing
 }
 
-fn successor_of(storage: &Arc<Storage>, handle: &str) -> Option<String> {
-    match classify_handle(storage, &[], handle) {
+fn successor_of(storage: &Arc<Storage>, handle: &str, sup: &SupersessionIndex) -> Option<String> {
+    match classify_handle_with_index(storage, &[], handle, sup) {
         HandleDisposition::Replaced(succ) => Some(succ),
         _ => None,
     }
 }
 
 fn unsaved(g: &Global, session: &str) -> Vec<String> {
-    g.sessions
-        .get(session)
-        .map(|s| {
-            s.ledger
-                .edited
-                .iter()
-                .filter(|p| !s.ledger.saved.iter().any(|x| x == *p))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    g.sessions.get(session).map_or_default(|s| {
+        s.ledger
+            .edited
+            .iter()
+            .filter(|p| !s.ledger.saved.iter().any(|x| x == *p))
+            .cloned()
+            .collect()
+    })
 }
 
 fn held_ids(g: &Global, session: &str, agent: &str) -> HashSet<String> {
     g.sessions
         .get(session)
         .and_then(|s| s.contexts.get(agent))
-        .map(|c| c.ids().into_iter().collect())
-        .unwrap_or_default()
+        .map_or_default(|c| c.ids().into_iter().collect())
 }
 
 fn swap_handle_keys(
     value: &mut Value,
     parent_key: Option<&str>,
     storage: &Arc<Storage>,
+    sup: &mut Option<SupersessionIndex>,
     swapped: &mut Vec<String>,
 ) {
     const HANDLE_KEYS: &[&str] = &[
@@ -2737,22 +2792,27 @@ fn swap_handle_keys(
     match value {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                swap_handle_keys(v, Some(k.as_str()), storage, swapped);
+                swap_handle_keys(v, Some(k.as_str()), storage, sup, swapped);
             }
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                swap_handle_keys(item, parent_key, storage, swapped);
+                swap_handle_keys(item, parent_key, storage, sup, swapped);
             }
         }
         Value::String(s) if parent_key.is_some_and(|k| HANDLE_KEYS.contains(&k)) => {
-            for handle in memory_handles(s) {
-                if let Some(successor) = successor_of(storage, &handle)
+            let handles = memory_handles(s);
+            if handles.is_empty() {
+                return;
+            }
+            let sup_ref = sup.get_or_insert_with(|| SupersessionIndex::load(storage));
+            for handle in handles {
+                if let Some(successor) = successor_of(storage, &handle, sup_ref)
                     && !successor.is_empty()
                     && successor != handle
                     && s.as_str() == handle
                 {
-                    *s = successor.clone();
+                    s.clone_from(&successor);
                     let label = format!("{handle} -> {successor}");
                     if !swapped.contains(&label) {
                         swapped.push(label);
@@ -2778,7 +2838,8 @@ fn swap_replaced(inp: &Input, storage: &Arc<Storage>) -> Option<(Value, String)>
     }
     let mut updated = inp.tool_input.clone();
     let mut swapped = Vec::new();
-    swap_handle_keys(&mut updated, None, storage, &mut swapped);
+    let mut sup: Option<SupersessionIndex> = None;
+    swap_handle_keys(&mut updated, None, storage, &mut sup, &mut swapped);
     if swapped.is_empty() {
         return None;
     }
@@ -2849,7 +2910,7 @@ fn record_fenced_files(fenced: &mut Vec<String>, inp: &Input) {
             .trim()
             .strip_prefix("file:")
             .or_else(|| raw.trim().strip_prefix("FILE:"))
-            .unwrap_or(raw.trim());
+            .unwrap_or_else(|| raw.trim());
         let norm = normalize_repo_path(trimmed, &inp.cwd);
         if !norm.is_empty() && !fenced.iter().any(|f| f == &norm) {
             fenced.push(norm);
@@ -2905,10 +2966,16 @@ fn extract_cli_binary(command: &str) -> Option<String> {
                 .trim_end_matches(".exe")
                 .to_ascii_lowercase();
             // Skip directory-change or echo preamble segments completely (`cd /repo && colab ...`).
-            if matches!(leaf.as_str(), "cd" | "set-location" | "pushd" | "echo" | "write-host") {
+            if matches!(
+                leaf.as_str(),
+                "cd" | "set-location" | "pushd" | "echo" | "write-host"
+            ) {
                 break;
             }
-            if matches!(leaf.as_str(), "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash") {
+            if matches!(
+                leaf.as_str(),
+                "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash"
+            ) {
                 continue;
             }
             chosen = Some(leaf);
@@ -2925,7 +2992,6 @@ fn is_cli_help_command(command: &str) -> bool {
 }
 
 fn is_invalid_cli_flag_error(stderr: &str, err: &str) -> bool {
-    let combined = format!("{stderr}\n{err}").to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "unrecognized arguments:",
         "unknown flag",
@@ -2935,11 +3001,11 @@ fn is_invalid_cli_flag_error(stderr: &str, err: &str) -> bool {
         "invalid option",
         "flag provided but not defined",
     ];
+    let combined = format!("{stderr}\n{err}").to_ascii_lowercase();
     PATTERNS.iter().any(|p| combined.contains(p))
 }
 
 fn classify_spiral_escalation(sig: &str, cmd: &str, stderr: &str) -> (&'static str, bool) {
-    let combined = format!("{sig} {cmd} {stderr}").to_ascii_lowercase();
     // hardcode-scan: closed-class (protocol/runtime error hints routing Stage-2 escalation to web/docs)
     const WEB_OR_UI_HINTS: &[&str] = &[
         "http",
@@ -2969,6 +3035,7 @@ fn classify_spiral_escalation(sig: &str, cmd: &str, stderr: &str) -> (&'static s
         "unknown flag",
         "cuda",
     ];
+    let combined = format!("{sig} {cmd} {stderr}").to_ascii_lowercase();
     if WEB_OR_UI_HINTS.iter().any(|k| combined.contains(k)) {
         (
             "call `search_web` or spawn 2-4 parallel `invoke_subagent` calls (`TypeName=\"browser\"`, `Model=\"flash\"`) to scour official docs/GitHub/live UI before your next mutation.",
@@ -3019,13 +3086,6 @@ fn is_web_or_subagent_for_lock(inp: &Input, requires_web: bool) -> bool {
 /// Detect real runtime/training failures hidden inside exit-0 wrapper commands
 /// (e.g., `colab exec`, remote runners, or Python scripts that print Tracebacks / OOM / 100% FPR).
 fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
-    if !pairing::is_shell(&inp.tool) {
-        return None;
-    }
-    let combined = format!("{}\n{}", inp.stdout, inp.stderr);
-    if combined.trim().is_empty() {
-        return None;
-    }
     // hardcode-scan: protocol (runtime stderr/stdout anomaly signatures for exit-0 failure detection)
     const SIGNATURES: &[&str] = &[
         "Traceback (most recent call last):",
@@ -3037,7 +3097,17 @@ fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
         "panicked at ",
         "error[E0",
     ];
-    SIGNATURES.iter().copied().find(|sig| combined.contains(sig))
+    if !pairing::is_shell(&inp.tool) {
+        return None;
+    }
+    let combined = format!("{}\n{}", inp.stdout, inp.stderr);
+    if combined.trim().is_empty() {
+        return None;
+    }
+    SIGNATURES
+        .iter()
+        .copied()
+        .find(|sig| combined.contains(sig))
 }
 
 /// True when a `causal_walk` or `recall` tool response explicitly returned zero causes/nodes.
@@ -3121,11 +3191,7 @@ fn is_raw_fishing_tool(tool: &str) -> bool {
     )
 }
 
-fn anti_spiral_pre_tool_check(
-    g: &Global,
-    inp: &Input,
-    current_fail_key: &str,
-) -> Option<String> {
+fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -> Option<String> {
     let s = g.sessions.get(&inp.session)?;
     let is_edit = is_edit_tool(&inp.tool);
     let is_shell = pairing::is_shell(&inp.tool);
@@ -3222,8 +3288,7 @@ fn is_git_commit(command: &str) -> bool {
             continue;
         }
         let mut i = 1;
-        while i < words.len() {
-            let w = words[i];
+        while let Some(&w) = words.get(i) {
             if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
                 i += 2;
                 continue;
@@ -3259,18 +3324,20 @@ fn contains_phrase(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let h: Vec<char> = hay.chars().flat_map(|c| c.to_lowercase()).collect();
-    let n: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    let h: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
+    let n: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
     if n.len() > h.len() {
         return false;
     }
-    for i in 0..=h.len() - n.len() {
-        if h[i..i + n.len()] != n[..] {
+    for (i, window) in h.windows(n.len()).enumerate() {
+        if window != n {
             continue;
         }
-        let before = i == 0 || !is_token_char(h[i - 1]);
-        let after_at = i + n.len();
-        let after = after_at >= h.len() || !is_token_char(h[after_at]);
+        let before = i
+            .checked_sub(1)
+            .and_then(|idx| h.get(idx))
+            .is_none_or(|&b| !is_token_char(b));
+        let after = h.get(i + n.len()).is_none_or(|&b| !is_token_char(b));
         if before && after {
             return true;
         }
@@ -3336,7 +3403,7 @@ fn memory_handles(text: &str) -> Vec<String> {
             i += len.max(1);
             continue;
         }
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
     out.truncate(MAX_CITATIONS);
     out
@@ -3372,7 +3439,7 @@ fn take_prefixed(
         return None;
     }
     let handle = format!("{prefix}{body}");
-    Some((handle.clone(), prefix.len() + body.len()))
+    Some((handle, prefix.len() + body.len()))
 }
 
 fn uuid_at(s: &str, i: usize) -> Option<usize> {
@@ -3455,7 +3522,7 @@ fn pr_handles(text: &str) -> Vec<String> {
         let mut rest = lower.as_str();
         while let Some(at) = rest.find(marker) {
             let after = &rest[at + marker.len()..];
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
             if !digits.is_empty() && digits.len() <= 8 {
                 push_unique(&mut out, &digits);
             }
@@ -3483,7 +3550,7 @@ fn backticks(text: &str) -> Vec<String> {
 }
 
 fn hex_run(s: &str, min: usize, max: usize) -> Option<String> {
-    let run: String = s.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let run: String = s.chars().take_while(char::is_ascii_hexdigit).collect();
     if !(min..=max).contains(&run.len()) {
         return None;
     }
@@ -3636,10 +3703,10 @@ fn colliding_path(tool_calls: &Value) -> Option<String> {
         let end = input.get("end_line").and_then(Value::as_i64);
         edits.push((path, Span { start, end }));
     }
-    for i in 0..edits.len() {
-        for j in i + 1..edits.len() {
-            if edits[i].0 == edits[j].0 && spans_overlap(edits[i].1, edits[j].1) {
-                return Some(edits[i].0.clone());
+    for (i, (path_i, span_i)) in edits.iter().enumerate() {
+        for (path_j, span_j) in edits.iter().skip(i + 1) {
+            if path_i == path_j && spans_overlap(*span_i, *span_j) {
+                return Some(path_i.clone());
             }
         }
     }
@@ -3886,16 +3953,33 @@ mod tests {
         assert!(err.contains("CC-002") && err.contains("505"));
 
         // CC-006..CC-012 & offline replay
-        let (r6, n6) = coach_rewrite_input("mcp__vestige__recall", &json!({"id": "mem-0000000000000010"})).unwrap();
+        let (r6, n6) = coach_rewrite_input(
+            "mcp__vestige__recall",
+            &json!({"id": "mem-0000000000000010"}),
+        )
+        .unwrap();
         assert_eq!(r6["handle"], "mem-0000000000000010");
         assert!(n6.contains("CC-006"));
-        let (r7, _) = coach_rewrite_input("mcp__vestige__remember", &json!({"text": "saved note"})).unwrap();
+        let (r7, _) =
+            coach_rewrite_input("mcp__vestige__remember", &json!({"text": "saved note"})).unwrap();
         assert_eq!(r7["content"], "saved note");
-        let (r8, _) = coach_rewrite_input("mcp__vestige__causal_walk", &json!({"memoryId": "mem-0000000000000010", "scan_limit": 100})).unwrap();
+        let (r8, _) = coach_rewrite_input(
+            "mcp__vestige__causal_walk",
+            &json!({"memoryId": "mem-0000000000000010", "scan_limit": 100}),
+        )
+        .unwrap();
         assert_eq!(r8["from_handle"], "mem-0000000000000010");
-        let (r9, _) = coach_rewrite_input("mcp__vestige__precedent", &json!({"query": "receipt", "digest": "eff-0123456789abcdef"})).unwrap();
+        let (r9, _) = coach_rewrite_input(
+            "mcp__vestige__precedent",
+            &json!({"query": "receipt", "digest": "eff-0123456789abcdef"}),
+        )
+        .unwrap();
         assert_eq!(r9["receipt_id"], "eff-0123456789abcdef");
-        let (r12, _) = coach_rewrite_input("mcp__vestige__session", &json!({"view": "tools", "tool_name": "recall"})).unwrap();
+        let (r12, _) = coach_rewrite_input(
+            "mcp__vestige__session",
+            &json!({"view": "tools", "tool_name": "recall"}),
+        )
+        .unwrap();
         assert_eq!(r12["action"], "status");
         assert_eq!(r12["tool"], "recall");
 
@@ -3911,7 +3995,11 @@ mod tests {
             tool_input: json!({"content": "   "}),
             ..Input::default()
         };
-        assert!(coach_check_limits(&empty_inp).unwrap_err().contains("CC-011"));
+        assert!(
+            coach_check_limits(&empty_inp)
+                .unwrap_err()
+                .contains("CC-011")
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("calls.jsonl");
@@ -3927,16 +4015,30 @@ mod tests {
         let replay = coach_replay_jsonl(&[log_path]);
         assert_eq!(replay["total_calls"], 3);
         let rules = replay["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["rule"] == "CC-006" && r["prevented_failures"] == 1));
-        assert!(rules.iter().any(|r| r["rule"] == "CC-003" && r["saved_chars"].as_u64().unwrap() > 0));
-        assert!(rules.iter().any(|r| r["rule"] == "CC-010" && r["prevented_failures"] == 1));
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule"] == "CC-006" && r["prevented_failures"] == 1)
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule"] == "CC-003" && r["saved_chars"].as_u64().unwrap() > 0)
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule"] == "CC-010" && r["prevented_failures"] == 1)
+        );
     }
 
     #[test]
     fn git_commit_detector_checks_subcommand_not_flags() {
         assert!(is_git_commit("git commit -m fix"));
         assert!(is_git_commit("git -C /repo commit --amend"));
-        assert!(is_git_commit("cargo test && git -c user.name=a commit -m ok"));
+        assert!(is_git_commit(
+            "cargo test && git -c user.name=a commit -m ok"
+        ));
         assert!(!is_git_commit("git log --grep commit -n 5"));
         assert!(!is_git_commit("git show commit:deadbeef"));
     }
@@ -3989,9 +4091,21 @@ mod tests {
         };
         let lines = instruction_file_lines(&mut g, &inp, &store);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("mem-000000000000dead (missing)"), "{}", lines[0]);
-        assert!(lines[0].contains(&format!("{retired} (suppressed)")), "{}", lines[0]);
-        assert!(!lines[0].contains(&id), "live handle should pass: {}", lines[0]);
+        assert!(
+            lines[0].contains("mem-000000000000dead (missing)"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(&format!("{retired} (suppressed)")),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains(&id),
+            "live handle should pass: {}",
+            lines[0]
+        );
         // Second startup without compact/clear is idempotent
         assert!(instruction_file_lines(&mut g, &inp, &store).is_empty());
 
@@ -4004,7 +4118,9 @@ mod tests {
         };
         let reasons = citation_reasons(&store, &g.p.retired, &HashSet::new(), &stop_inp);
         assert!(
-            reasons.iter().any(|r| r.contains(&retired) && r.contains("is suppressed")),
+            reasons
+                .iter()
+                .any(|r| r.contains(&retired) && r.contains("is suppressed")),
             "{reasons:?}"
         );
     }
@@ -4293,7 +4409,9 @@ mod tests {
             ..Input::default()
         };
         assert_ne!(
-            decide(&mut g, &walk_pre, &store, "").permission_decision.as_deref(),
+            decide(&mut g, &walk_pre, &store, "")
+                .permission_decision
+                .as_deref(),
             Some("deny")
         );
         observe(
@@ -4308,7 +4426,11 @@ mod tests {
         );
 
         // Edit is now unlocked!
-        assert!(decide(&mut g, &edit_attempt, &store, "").permission_decision.is_none());
+        assert!(
+            decide(&mut g, &edit_attempt, &store, "")
+                .permission_decision
+                .is_none()
+        );
         observe(
             &mut g,
             &Input {
@@ -4324,7 +4446,9 @@ mod tests {
         // Command fails AGAIN after causal_walk -> escalates to Stage 2!
         let fail_lines = observe(&mut g, &fail_call, &store);
         assert!(
-            fail_lines.iter().any(|l| l.contains("Anti-Spiral [Stage 2]") && l.contains("search_web")),
+            fail_lines
+                .iter()
+                .any(|l| l.contains("Anti-Spiral [Stage 2]") && l.contains("search_web")),
             "{fail_lines:?}"
         );
 
@@ -4332,10 +4456,9 @@ mod tests {
         let d_stage2 = decide(&mut g, &edit_attempt, &store, "");
         assert_eq!(d_stage2.permission_decision.as_deref(), Some("deny"));
         assert!(
-            d_stage2
-                .permission_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("Anti-Spiral [Stage 2]") && r.contains("invoke_subagent")),
+            d_stage2.permission_reason.as_deref().is_some_and(|r| r
+                .contains("Anti-Spiral [Stage 2]")
+                && r.contains("invoke_subagent")),
             "{:?}",
             d_stage2.permission_reason
         );
@@ -4351,7 +4474,11 @@ mod tests {
             },
             &store,
         );
-        assert!(decide(&mut g, &edit_attempt, &store, "").permission_decision.is_none());
+        assert!(
+            decide(&mut g, &edit_attempt, &store, "")
+                .permission_decision
+                .is_none()
+        );
 
         // Clear all spiral state when passing command resolves the unpaired failure.
         let ok_call = Input {
@@ -4438,7 +4565,11 @@ mod tests {
             &store,
         );
 
-        assert!(decide(&mut g, &commit_pre, &store, "").permission_decision.is_none());
+        assert!(
+            decide(&mut g, &commit_pre, &store, "")
+                .permission_decision
+                .is_none()
+        );
         let d_stop2 = decide(
             &mut g,
             &Input {
@@ -4489,7 +4620,9 @@ mod tests {
         let root_cause = store
             .ingest_in_scope(
                 vestige_core::IngestInput {
-                    content: "Root cause: serialize reflex ahead of memory hook to prevent lock timeout.".into(),
+                    content:
+                        "Root cause: serialize reflex ahead of memory hook to prevent lock timeout."
+                            .into(),
                     node_type: "correction".into(),
                     tags: vec!["hooks".into(), "owner-directive".into()],
                     ..Default::default()
@@ -4513,7 +4646,10 @@ mod tests {
         crate::strata_memory::save_links(
             store.as_ref(),
             &anchor,
-            &[(crate::strata_memory::DeclaredLink::DerivedFrom, root_cause.clone())],
+            &[(
+                crate::strata_memory::DeclaredLink::DerivedFrom,
+                root_cause.clone(),
+            )],
         )
         .unwrap();
 
@@ -4743,7 +4879,8 @@ mod tests {
         assert!(
             d.permission_reason
                 .as_deref()
-                .is_some_and(|r| r.contains("Stage 2") && (r.contains("search_web") || r.contains("invoke_subagent"))),
+                .is_some_and(|r| r.contains("Stage 2")
+                    && (r.contains("search_web") || r.contains("invoke_subagent"))),
             "expected Stage 2 escalation, got: {:?}",
             d.permission_reason
         );
@@ -4781,7 +4918,11 @@ mod tests {
             &store,
             "",
         );
-        assert_eq!(d.permission_decision.as_deref(), Some("deny"), "exit-0 anomaly must trigger anti-spiral: {d:?}");
+        assert_eq!(
+            d.permission_decision.as_deref(),
+            Some("deny"),
+            "exit-0 anomaly must trigger anti-spiral: {d:?}"
+        );
     }
 
     #[test]
@@ -4805,7 +4946,9 @@ mod tests {
                 &store,
             );
             assert!(
-                !lines.iter().any(|l| l.contains("auto-saved owner directive")),
+                !lines
+                    .iter()
+                    .any(|l| l.contains("auto-saved owner directive")),
                 "noisy prompt was falsely pinned: {noisy} -> {lines:?}"
             );
         }
@@ -4860,9 +5003,16 @@ mod tests {
             &store,
             "",
         );
-        assert_eq!(d_block.permission_decision.as_deref(), Some("deny"), "{d_block:?}");
+        assert_eq!(
+            d_block.permission_decision.as_deref(),
+            Some("deny"),
+            "{d_block:?}"
+        );
         assert!(
-            d_block.permission_reason.as_deref().is_some_and(|r| r.contains("CC-013") && r.contains("colab")),
+            d_block
+                .permission_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CC-013") && r.contains("colab")),
             "{:?}",
             d_block.permission_reason
         );
@@ -4880,7 +5030,11 @@ mod tests {
             &store,
             "",
         );
-        assert_ne!(d_help.permission_decision.as_deref(), Some("deny"), "{d_help:?}");
+        assert_ne!(
+            d_help.permission_decision.as_deref(),
+            Some("deny"),
+            "{d_help:?}"
+        );
         observe(
             &mut g,
             &Input {
@@ -4905,7 +5059,11 @@ mod tests {
             &store,
             "",
         );
-        assert_ne!(d_retry.permission_decision.as_deref(), Some("deny"), "{d_retry:?}");
+        assert_ne!(
+            d_retry.permission_decision.as_deref(),
+            Some("deny"),
+            "{d_retry:?}"
+        );
     }
 
     #[test]
@@ -4933,7 +5091,12 @@ mod tests {
             "",
         );
         assert_eq!(d_research_web.permission_decision.as_deref(), Some("deny"));
-        assert!(d_research_web.permission_reason.as_deref().is_some_and(|r| r.contains("CC-014") && r.contains("browser")));
+        assert!(
+            d_research_web
+                .permission_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CC-014") && r.contains("browser"))
+        );
 
         // CC-015: `browser` subagent without Model auto-rewrites to Model="flash".
         let d_browser_rw = decide(
@@ -4954,7 +5117,11 @@ mod tests {
         );
         assert_eq!(d_browser_rw.permission_decision.as_deref(), Some("allow"));
         assert_eq!(
-            d_browser_rw.updated_input.as_ref().and_then(|v| v.get("Model")).and_then(Value::as_str),
+            d_browser_rw
+                .updated_input
+                .as_ref()
+                .and_then(|v| v.get("Model"))
+                .and_then(Value::as_str),
             Some("flash")
         );
 

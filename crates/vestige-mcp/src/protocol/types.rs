@@ -181,7 +181,7 @@ impl JsonRpcError {
     pub fn resource_not_found(uri: &str) -> Self {
         Self::new(
             ErrorCode::ResourceNotFound,
-            &format!("Resource not found: {}", uri),
+            &format!("Resource not found: {uri}"),
         )
     }
 

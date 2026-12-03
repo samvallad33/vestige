@@ -19,12 +19,20 @@ pub struct AuditEventRecord {
 }
 
 /// EU AI Act Article 12 automatic record-keeping export (#403).
+#[allow(
+    clippy::expect_used,
+    reason = "AuditEventRecord derives Serialize over primitive String and u64 fields; JSON serialization is infallible"
+)]
 pub fn export_eu_ai_act_article12(system_id: &str, events: &[AuditEventRecord]) -> Value {
     let start_ms = events.iter().map(|e| e.timestamp_ms).min().unwrap_or(0);
     let end_ms = events.iter().map(|e| e.timestamp_ms).max().unwrap_or(0);
-    let digest = blake3::hash(serde_json::to_vec(events).unwrap().as_slice())
-        .to_hex()
-        .to_string();
+    let digest = blake3::hash(
+        serde_json::to_vec(events)
+            .expect("AuditEventRecord serializes")
+            .as_slice(),
+    )
+    .to_hex()
+    .to_string();
     json!({
         "standard": "EU-AI-Act-Article-12",
         "system_id": system_id,
@@ -37,10 +45,22 @@ pub fn export_eu_ai_act_article12(system_id: &str, events: &[AuditEventRecord]) 
 }
 
 /// FINRA Rule 4511 / SEC 17a-4 WORM books-and-records retention export (#422).
-pub fn export_finra_4511_worm(firm_id: &str, retention_years: u32, events: &[AuditEventRecord]) -> Value {
-    let digest = blake3::hash(serde_json::to_vec(events).unwrap().as_slice())
-        .to_hex()
-        .to_string();
+#[allow(
+    clippy::expect_used,
+    reason = "AuditEventRecord derives Serialize over primitive String and u64 fields; JSON serialization is infallible"
+)]
+pub fn export_finra_4511_worm(
+    firm_id: &str,
+    retention_years: u32,
+    events: &[AuditEventRecord],
+) -> Value {
+    let digest = blake3::hash(
+        serde_json::to_vec(events)
+            .expect("AuditEventRecord serializes")
+            .as_slice(),
+    )
+    .to_hex()
+    .to_string();
     json!({
         "standard": "FINRA-4511-SEC-17a-4-WORM",
         "firm_id": firm_id,
@@ -157,7 +177,7 @@ where
             hi = mid;
         }
     }
-    let culprit_id = edit_ids[lo].clone();
+    let culprit_id = edit_ids.get(lo)?.clone();
     let witness_blake3 = blake3::hash(format!("bisect:{lo}:{culprit_id}:{probes}").as_bytes())
         .to_hex()
         .to_string();
@@ -180,14 +200,16 @@ pub struct TopSnapshot {
 }
 
 pub fn render_vestige_top(snap: &TopSnapshot) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
-    out.push_str(&format!(
-        "VESTIGE TOP | head_seq={} | stops={} | failures={} | fixes={}\n",
+    let _ = writeln!(
+        &mut out,
+        "VESTIGE TOP | head_seq={} | stops={} | failures={} | fixes={}",
         snap.head_seq, snap.stops_count, snap.failures_count, snap.fixes_anchored
-    ));
+    );
     out.push_str("-------------------------------------------------------------\n");
     for r in &snap.recent_receipts {
-        out.push_str(&format!("  receipt: {r}\n"));
+        let _ = writeln!(&mut out, "  receipt: {r}");
     }
     out
 }

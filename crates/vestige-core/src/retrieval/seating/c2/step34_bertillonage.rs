@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Step 34 Bertillonage / Locard point threshold.
 ///
 /// A turn agrees with the query on independent feature kinds. Each query
@@ -61,7 +60,10 @@ pub(in crate::retrieval) fn step34_query(ix: &Index, query: &str) -> Step34Query
     }
     let mut entity_toks: DetHashSet<String> = DetHashSet::default();
     for ent in proper_entity_tokens(query) {
-        let Some(body) = ent.strip_prefix('\u{1}').and_then(|s| s.strip_prefix("ent:")) else {
+        let Some(body) = ent
+            .strip_prefix('\u{1}')
+            .and_then(|s| s.strip_prefix("ent:"))
+        else {
             continue;
         };
         if body.contains('_') || body.bytes().any(|b| b.is_ascii_digit()) {
@@ -119,7 +121,13 @@ pub(in crate::retrieval) fn step34_query(ix: &Index, query: &str) -> Step34Query
     if !speakers.is_empty() {
         n += 1;
     }
-    Step34Query { anchor_ids, entity_ids, numeral_ids, speakers, n }
+    Step34Query {
+        anchor_ids,
+        entity_ids,
+        numeral_ids,
+        speakers,
+        n,
+    }
 }
 
 pub(in crate::retrieval) fn step34_posts(turn: &TurnIx, id: u32) -> bool {
@@ -206,9 +214,8 @@ pub(in crate::retrieval) fn apply_c2_step34_bertillonage(
             continue;
         }
         let csp = ix.turns[cand].speaker.to_ascii_lowercase();
-        let testimony = head_q
-            && !ix.turns[cand].is_question
-            && (csp == head_sp || q.speakers.contains(&csp));
+        let testimony =
+            head_q && !ix.turns[cand].is_question && (csp == head_sp || q.speakers.contains(&csp));
         if !(testimony || blank) {
             continue;
         }

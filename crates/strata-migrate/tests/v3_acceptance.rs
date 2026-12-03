@@ -10,11 +10,11 @@ use std::time::UNIX_EPOCH;
 
 use chrono::DateTime;
 use strata_kernel::event::ReviewEvent;
-use strata_kernel::fsrs::{FsrsFold, ALGO_V1};
+use strata_kernel::fsrs::{ALGO_V1, FsrsFold};
 use strata_kernel::kernel::Kernel;
 use strata_migrate::records::KIND_MIGRATION_RECEIPT;
 use strata_migrate::{
-    migrate, migrate_with_options, read_snapshot, MigrateOptions, MigrationError,
+    MigrateOptions, MigrationError, migrate, migrate_with_options, read_snapshot,
 };
 
 /// Committed synthetic fixture (schema_version 38, 4 nodes, 3 edges,

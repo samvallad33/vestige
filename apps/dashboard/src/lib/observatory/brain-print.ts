@@ -46,6 +46,7 @@ export const TYPE_LANES = [
 	'person',
 	'place'
 ] as const;
+const TYPE_LANE_SET: ReadonlySet<string> = new Set(TYPE_LANES);
 
 export interface BrainTopology {
 	nodeCount: number;
@@ -182,7 +183,7 @@ export function canonicalShapePayload(shape: BrainShape): string {
 	const vector = encodeShapeVector(shape);
 	const types = typeMap(shape.byType);
 	const extras = [...types.entries()]
-		.filter(([key]) => !(TYPE_LANES as readonly string[]).includes(key))
+		.filter(([key]) => !TYPE_LANE_SET.has(key))
 		.filter(([, count]) => count > 0)
 		.sort(([a], [b]) => a.localeCompare(b))
 		.map(([key, count]) => `${key}=${count}`)
@@ -466,7 +467,7 @@ export function encodeBrainParam(shape: BrainShape): string {
 	const types = typeMap(shape.byType);
 	const extras: Record<string, number> = {};
 	for (const [key, count] of types) {
-		if (!(TYPE_LANES as readonly string[]).includes(key) && count > 0) extras[key] = count;
+		if (!TYPE_LANE_SET.has(key) && count > 0) extras[key] = count;
 	}
 	const json = JSON.stringify({ v: vector, e: extras });
 	return `v1.${btoa(json).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')}`;

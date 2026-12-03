@@ -42,6 +42,7 @@
 //! writes the gate's own files beyond reading its receipts.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -121,8 +122,7 @@ fn event_budget(event: &str) -> usize {
         "UserPromptSubmit" | "SessionStart" => 3000,
         "SubagentStart" => 1500,
         "PostToolUseFailure" => 1400,
-        "Stop" | "SubagentStop" => 600,
-        "PreToolUse" | "PostToolUse" | "PostToolBatch" => 600,
+        "Stop" | "SubagentStop" | "PreToolUse" | "PostToolUse" | "PostToolBatch" => 600,
         _ => 0,
     }
 }
@@ -302,51 +302,70 @@ pub fn replay(paths: &[PathBuf]) -> Value {
             let Ok(r) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if r["type"] == "system" && r["subtype"] == "compact_boundary" {
+            if r.get("type").and_then(Value::as_str) == Some("system")
+                && r.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+            {
                 contexts.clear();
                 compactions += 1;
                 continue;
             }
-            let agent = if r["isSidechain"] == true {
-                r["agentId"].as_str().unwrap_or("sidechain").to_string()
+            let agent = if r.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                r.get("agentId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sidechain")
+                    .to_string()
             } else {
                 String::new()
             };
-            let blocks = r["message"]["content"]
-                .as_array()
+            let msg_content = r.get("message").and_then(|m| m.get("content"));
+            let blocks = msg_content
+                .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let prompt = r["type"] == "user"
+            let prompt = r.get("type").and_then(Value::as_str) == Some("user")
                 && agent.is_empty()
-                && r["isCompactSummary"] != true
-                && (r["message"]["content"].is_string()
-                    || !blocks.iter().any(|b| b["type"] == "tool_result"));
+                && r.get("isCompactSummary").and_then(Value::as_bool) != Some(true)
+                && (msg_content.is_some_and(Value::is_string)
+                    || !blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")));
             if prompt {
                 turn += 1;
             }
             for b in blocks {
-                if b["type"] == "tool_use" {
-                    if let Some(tool) = b["name"]
-                        .as_str()
+                let b_type = b.get("type").and_then(Value::as_str);
+                if b_type == Some("tool_use") {
+                    if let Some(tool) = b
+                        .get("name")
+                        .and_then(Value::as_str)
                         .and_then(|n| n.strip_prefix("mcp__vestige__"))
-                        && let Some(id) = b["id"].as_str()
+                        && let Some(id) = b.get("id").and_then(Value::as_str)
                     {
-                        uses.insert(id.to_string(), (tool.to_string(), b["input"].clone()));
+                        uses.insert(
+                            id.to_string(),
+                            (
+                                tool.to_string(),
+                                b.get("input").cloned().unwrap_or(Value::Null),
+                            ),
+                        );
                     }
                     continue;
                 }
-                if b["type"] != "tool_result" {
+                if b_type != Some("tool_result") {
                     continue;
                 }
-                let Some((tool, input)) = b["tool_use_id"].as_str().and_then(|id| uses.get(id))
+                let Some((tool, input)) = b
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| uses.get(id))
                 else {
                     continue;
                 };
-                let body = match &b["content"] {
-                    Value::String(s) => s.clone(),
-                    Value::Array(parts) => parts
+                let body = match b.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(parts)) => parts
                         .iter()
-                        .filter_map(|p| p["text"].as_str())
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
                         .collect::<Vec<_>>()
                         .join(""),
                     _ => continue,
@@ -381,7 +400,13 @@ pub fn replay(paths: &[PathBuf]) -> Value {
         if before == 0 {
             0.0
         } else {
-            ((before.saturating_sub(after)) as f64 * 1000.0 / before as f64).round() / 10.0
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "byte counts fit comfortably within f64 52-bit mantissa"
+            )]
+            let pct =
+                ((before.saturating_sub(after)) as f64 * 1000.0 / before as f64).round() / 10.0;
+            pct
         }
     };
     let (mut before, mut after, mut calls, mut folds) = (0u64, 0u64, 0u64, 0u64);
@@ -673,10 +698,12 @@ fn stub(body: &str, id: &str, held: &Held) -> String {
 }
 
 fn sha256_hex(s: &str) -> String {
-    sha2::Sha256::digest(s.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let digest = sha2::Sha256::digest(s.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// The first 16 hex characters of a body's SHA-256: enough to tell the body
@@ -755,6 +782,10 @@ struct Input {
     last_assistant_message: String,
     /// True when the host is already continuing because a Stop hook blocked.
     stop_hook_active: bool,
+    #[allow(
+        clippy::struct_field_names,
+        reason = "matches Claude Code hook JSON field names"
+    )]
     tool_input: Value,
     tool_response: Value,
     tool_calls: Value,
@@ -803,7 +834,10 @@ fn decode_json(v: &Value, depth: u8) -> Value {
                 .filter_map(|r| r.get("text").and_then(Value::as_str))
                 .collect();
             if texts.len() == 1 && texts.len() == rows.len() {
-                let parsed = decode_json(&Value::String(texts[0].to_string()), depth + 1);
+                let Some(&first_text) = texts.first() else {
+                    return Value::Null;
+                };
+                let parsed = decode_json(&Value::String(first_text.to_string()), depth + 1);
                 if parsed.is_object() {
                     return parsed;
                 }
@@ -909,8 +943,7 @@ impl Input {
                 .or_else(|| a.get("compact_summary"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim_start().starts_with("${"))
-                .map(|s| s.chars().take(200_000).collect())
-                .unwrap_or_default(),
+                .map_or_default(|s| s.chars().take(200_000).collect()),
             trigger: field(a, &["trigger"]),
             stdout: raw(a, &["/stdout", "/tool_response/stdout"]),
             stderr: raw(a, &["/stderr", "/tool_response/stderr"]),
@@ -1468,7 +1501,9 @@ fn registry() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex
 
 fn global_for(storage: &Arc<Storage>) -> Arc<std::sync::Mutex<Global>> {
     let dir = storage.data_dir().join("reflex");
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut reg = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.entry(dir.clone())
         .or_insert_with(|| Arc::new(std::sync::Mutex::new(Global::load(dir))))
         .clone()
@@ -1483,7 +1518,7 @@ fn day_files(rdir: &Path) -> Vec<(String, PathBuf)> {
         return Vec::new();
     };
     let mut out: Vec<(String, PathBuf)> = rd
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
             let stem = name.strip_suffix(".jsonl")?;
@@ -1512,9 +1547,9 @@ fn scan(g: &mut Global, home: &Path) {
                 .strip_suffix(".jsonl")
                 .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
             if day.is_some_and(|d| d < first) {
-                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let size = std::fs::metadata(path).map_or(0, |m| m.len());
                 upsert(&mut g.p.files, name, size, 4096);
-                g.p.tip = super::precedent::last_digest(path).or(g.p.tip.take());
+                g.p.tip = super::precedent::last_digest(path).or_else(|| g.p.tip.take());
             }
         }
     }
@@ -1535,7 +1570,7 @@ fn scan(g: &mut Global, home: &Path) {
         if f.seek(SeekFrom::Start(start)).is_err() {
             continue;
         }
-        let mut buf = Vec::with_capacity((size - start) as usize);
+        let mut buf = Vec::with_capacity(usize::try_from(size - start).unwrap_or(0));
         if f.take(size - start).read_to_end(&mut buf).is_err() {
             continue;
         }
@@ -1544,7 +1579,7 @@ fn scan(g: &mut Global, home: &Path) {
         if end == 0 {
             continue;
         }
-        for line in String::from_utf8_lossy(&buf[..end]).lines() {
+        for line in String::from_utf8_lossy(buf.get(..end).unwrap_or_default()).lines() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -1664,8 +1699,9 @@ fn how_of(row: &GateRow) -> String {
 fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
     let mut order: Vec<usize> = (0..g.p.pending.len()).collect();
     order.sort_by_key(|&i| {
-        let r = &g.p.pending[i];
-        (r.session != session, r.ts.clone())
+        g.p.pending
+            .get(i)
+            .map(|r| (r.session != session, r.ts.clone()))
     });
     let mut jobs = Vec::new();
     let mut give_up = Vec::new();
@@ -1673,7 +1709,9 @@ fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
         if jobs.len() >= MAX_WRITES {
             break;
         }
-        let row = g.p.pending[i].clone();
+        let Some(row) = g.p.pending.get(i).cloned() else {
+            continue;
+        };
         if g.in_flight.contains(&row.digest) {
             continue;
         }
@@ -1716,22 +1754,18 @@ fn take_jobs(g: &mut Global, session: &str) -> Vec<Job> {
                 })
                 .cloned()
         };
-        match target {
-            Some(stop) => {
-                let rule_node = lookup(&g.p.rules, &stop.rule).cloned();
-                g.in_flight.push(row.digest.clone());
-                jobs.push(Job::Resolve {
-                    row,
-                    stop,
-                    rule_node,
-                });
-            }
-            None => {
-                let r = &mut g.p.pending[i];
-                r.tries += 1;
-                if r.tries > RESOLUTION_MAX_TRIES {
-                    give_up.push(r.digest.clone());
-                }
+        if let Some(stop) = target {
+            let rule_node = lookup(&g.p.rules, &stop.rule).cloned();
+            g.in_flight.push(row.digest.clone());
+            jobs.push(Job::Resolve {
+                row,
+                stop,
+                rule_node,
+            });
+        } else if let Some(r) = g.p.pending.get_mut(i) {
+            r.tries += 1;
+            if r.tries > RESOLUTION_MAX_TRIES {
+                give_up.push(r.digest.clone());
             }
         }
     }
@@ -1894,17 +1928,18 @@ fn stop_item(row: &GateRow, rule_node: &str, manifest: &[String], command: Optio
             .take(MANIFEST_IN_STOP)
             .map(String::as_str)
             .collect();
-        content.push_str(&format!(
+        let _ = write!(
+            content,
             " Context manifest {} over the {} memories in this agent's context at that tool call; \
              newest first, {} of them: {}.",
             manifest_digest(manifest),
             manifest.len(),
             shown.len(),
             shown.join(", ")
-        ));
+        );
     }
     if let Some(c) = command {
-        content.push_str(&format!(" Command fingerprint {c}."));
+        let _ = write!(content, " Command fingerprint {c}.");
     }
     let mut tags = vec![
         row.rule.clone(),
@@ -2184,7 +2219,7 @@ fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
                     d16: d16.clone(),
                     node: node.clone(),
                     rule: row.rule.clone(),
-                    rule_node: rule_node.clone(),
+                    rule_node,
                     preview: row.preview.chars().take(160).collect(),
                     detail: row.detail.chars().take(200).collect(),
                     ts: row.ts.clone(),
@@ -2235,17 +2270,17 @@ fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
 
 fn command_hash(command: &str) -> String {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
-    sha2::Sha256::digest(normalized.as_bytes())
-        .iter()
-        .take(8)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let digest = sha2::Sha256::digest(normalized.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in digest.iter().take(8) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hhmm(ts: &str) -> String {
     ts.get(11..16)
-        .map(|t| format!("{t}Z"))
-        .unwrap_or_else(|| ts.to_string())
+        .map_or_else(|| ts.to_string(), |t| format!("{t}Z"))
 }
 
 fn stop_line(n: &StopNote) -> String {
@@ -2267,15 +2302,16 @@ fn stop_line(n: &StopNote) -> String {
         },
     );
     if !n.detail.is_empty() {
-        line.push_str(&format!(" Why: {}.", n.detail.trim_end_matches('.')));
+        let _ = write!(line, " Why: {}.", n.detail.trim_end_matches('.'));
     }
     if let Some(r) = &n.resolution {
-        line.push_str(&format!(
+        let _ = write!(
+            line,
             " Last time {} stopped a call it was answered by {} ({}).",
             n.rule,
             r.how.trim_end_matches('.'),
             r.node
-        ));
+        );
     }
     line.push_str(" Take the safe path the stop named, or ask the owner for a one-time permit.");
     line
@@ -2326,8 +2362,7 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
                 .rev()
                 .filter(|r| {
                     DateTime::parse_from_rfc3339(&r.ts)
-                        .map(|t| now - t.timestamp() <= RECENT_DAYS * 86_400)
-                        .unwrap_or(false)
+                        .is_ok_and(|t| now - t.timestamp() <= RECENT_DAYS * 86_400)
                 })
                 .take(RECENT_SHOWN)
                 .collect();
@@ -2377,7 +2412,7 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
                 lines.push((stop_line(n), Some(n.d16.clone())));
             }
             if let Some((d16, node, r)) = commands {
-                let (rule, ts) = r.map(|r| (r.rule, r.ts)).unwrap_or_default();
+                let (rule, ts) = r.map_or_default(|r| (r.rule, r.ts));
                 lines.push((
                     format!(
                         "Operator already stopped this exact command{} (receipt {d16}, memory {node}). It will be stopped again. Take the safe path it named, or ask the owner for a one-time permit.",
@@ -2465,10 +2500,12 @@ fn ledger_digest(row: &Value) -> String {
     if let Some(o) = body.as_object_mut() {
         o.remove("digest");
     }
-    sha2::Sha256::digest(body.to_string().as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let digest = sha2::Sha256::digest(body.to_string().as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn last_ledger_digest(path: &Path) -> Option<String> {
@@ -2510,11 +2547,13 @@ fn append_ledger(
         "wrote": wrote,
         "pending": g.p.pending.len(),
         "chainBreaks": g.p.chain_breaks,
-        "ms": ms as u64,
+        "ms": u64::try_from(ms).unwrap_or(u64::MAX),
         "prev": g.p.ledger_tip.clone().unwrap_or_else(|| "0".repeat(64)),
     });
-    if !inp.agent.is_empty() {
-        row["agent"] = json!(inp.agent);
+    if !inp.agent.is_empty()
+        && let Some(o) = row.as_object_mut()
+    {
+        o.insert("agent".to_string(), json!(inp.agent));
     }
     if let (Some(o), Value::Object(more)) = (row.as_object_mut(), extra) {
         for (k, v) in more {
@@ -2522,7 +2561,9 @@ fn append_ledger(
         }
     }
     let digest = ledger_digest(&row);
-    row["digest"] = json!(digest);
+    if let Some(o) = row.as_object_mut() {
+        o.insert("digest".to_string(), json!(digest));
+    }
     let line = format!("{row}\n");
     let ok = std::fs::OpenOptions::new()
         .create(true)
@@ -2642,8 +2683,7 @@ fn ledger_at(dir: &Path, since: &str) -> Value {
             .get("ts")
             .and_then(Value::as_str)
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.timestamp())
-            .unwrap_or(0);
+            .map_or(0, |t| t.timestamp());
         if ts < cutoff {
             continue;
         }
@@ -2865,13 +2905,10 @@ pub async fn execute_with(
             match inp.event.as_str() {
                 "UserPromptSubmit" => s.start_turn(now),
                 "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
-                    s.forget_all()
+                    s.forget_all();
                 }
                 // A subagent starts blank and its context ends with it.
-                "SubagentStart" if !inp.agent.is_empty() => {
-                    s.contexts.remove(&inp.agent);
-                }
-                "SubagentStop" if !inp.agent.is_empty() => {
+                "SubagentStart" | "SubagentStop" if !inp.agent.is_empty() => {
                     s.contexts.remove(&inp.agent);
                 }
                 "PreToolUse" if !inp.call.is_empty() => {
@@ -3031,7 +3068,7 @@ pub async fn execute_with(
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "reflex could not record an OVERDUE intention")
+                tracing::warn!(error = %e, "reflex could not record an OVERDUE intention");
             }
         }
     }
@@ -5342,10 +5379,15 @@ mod tests {
             !context(&casual).contains("auto-saved owner directive"),
             "casual prompt must not auto-pin: {casual}"
         );
-        assert!(vestige_rules::load_snapshot(fx.storage.data_dir()).rules.is_empty());
+        assert!(
+            vestige_rules::load_snapshot(fx.storage.data_dir())
+                .rules
+                .is_empty()
+        );
 
         // 2. Genuine imperative directive compiles in O(1) before token #1 and deduplicates repeated firings
-        let prompt = "From now on never use the word \"synergy\" and never use em-dashes in public copy.";
+        let prompt =
+            "From now on never use the word \"synergy\" and never use em-dashes in public copy.";
         let cap1 = fx
             .fire(json!({
                 "event": "UserPromptSubmit",
@@ -5356,7 +5398,10 @@ mod tests {
         let cap1_ctx = context(&cap1);
         assert!(cap1_ctx.contains("auto-saved owner directive"), "{cap1}");
         let snap1 = vestige_rules::load_snapshot(fx.storage.data_dir());
-        assert!(snap1.rules.len() >= 2, "rules must compile immediately: {snap1:?}");
+        assert!(
+            snap1.rules.len() >= 2,
+            "rules must compile immediately: {snap1:?}"
+        );
         let mem_id = snap1.rules[0].source_memory_id.clone();
 
         // Repeated firing with identical prompt does NOT duplicate rules
@@ -5367,8 +5412,16 @@ mod tests {
                 "prompt": prompt
             }))
             .await;
-        assert!(!context(&cap2).contains("auto-saved owner directive"), "{cap2}");
-        assert_eq!(vestige_rules::load_snapshot(fx.storage.data_dir()).rules.len(), snap1.rules.len());
+        assert!(
+            !context(&cap2).contains("auto-saved owner directive"),
+            "{cap2}"
+        );
+        assert_eq!(
+            vestige_rules::load_snapshot(fx.storage.data_dir())
+                .rules
+                .len(),
+            snap1.rules.len()
+        );
 
         // 3. PreToolUse immediately denies violating Write
         let denied = fx
@@ -5381,7 +5434,9 @@ mod tests {
             }))
             .await;
         assert_eq!(
-            denied.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str),
+            denied
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
             Some("deny"),
             "{denied}"
         );
@@ -5389,7 +5444,10 @@ mod tests {
             .pointer("/hookSpecificOutput/permissionDecisionReason")
             .and_then(Value::as_str)
             .unwrap_or("");
-        assert!(deny_reason.contains("MEM-RULE") && deny_reason.contains(&mem_id), "{denied}");
+        assert!(
+            deny_reason.contains("MEM-RULE") && deny_reason.contains(&mem_id),
+            "{denied}"
+        );
 
         // 4. Stop immediately blocks violating last_assistant_message
         let stop_bad = fx
@@ -5419,7 +5477,9 @@ mod tests {
         assert_eq!(linted["pass"], false);
 
         // 6. O(1) curate(suppress) immediately removes rule and unblocks subsequent Write
-        let cognitive = Arc::new(tokio::sync::Mutex::new(crate::cognitive::CognitiveEngine::new()));
+        let cognitive = Arc::new(tokio::sync::Mutex::new(
+            crate::cognitive::CognitiveEngine::new(),
+        ));
         crate::tools::curate_unified::execute(
             &fx.storage,
             &cognitive,
@@ -5427,7 +5487,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(vestige_rules::load_snapshot(fx.storage.data_dir()).rules.is_empty());
+        assert!(
+            vestige_rules::load_snapshot(fx.storage.data_dir())
+                .rules
+                .is_empty()
+        );
 
         let allowed = fx
             .fire(json!({
@@ -5439,7 +5503,9 @@ mod tests {
             }))
             .await;
         assert_ne!(
-            allowed.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str),
+            allowed
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
             Some("deny"),
             "{allowed}"
         );

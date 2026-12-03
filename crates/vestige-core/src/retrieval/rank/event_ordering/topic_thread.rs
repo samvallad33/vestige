@@ -10,9 +10,10 @@
 //!
 //! Pure `Q16.16` integer arithmetic. Zero floats, zero embeddings, zero topic wordlists.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::retrieval::fusion::aspect_coverage_q16::{isqrt_q16, Q16_ONE};
+use crate::retrieval::DetHashMap;
+use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, isqrt_q16};
 
 /// Seconds per Gregorian day for day-bucket diversity partitioning.
 const SECS_PER_DAY: i64 = 86_400;
@@ -40,10 +41,35 @@ pub(in crate::retrieval) fn bipartite_entity_session_ppr_q16(
     seed_entities_q16: &BTreeMap<u32, u64>,
     iters: usize,
 ) -> BTreeMap<usize, u64> {
-    let mut s_mass: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut s_out: BTreeMap<usize, u64> = BTreeMap::new();
     if nodes.is_empty() || seed_entities_q16.is_empty() {
-        return s_mass;
+        return s_out;
     }
+
+    let n_sess = nodes.len();
+    let mut ent_to_local: DetHashMap<u32, usize> = DetHashMap::default();
+    let mut local_to_ent: Vec<u32> = Vec::new();
+    let mut register_ent = |eid: u32| -> usize {
+        if let Some(&id) = ent_to_local.get(&eid) {
+            id
+        } else {
+            let id = local_to_ent.len();
+            ent_to_local.insert(eid, id);
+            local_to_ent.push(eid);
+            id
+        }
+    };
+    for &eid in seed_entities_q16.keys() {
+        register_ent(eid);
+    }
+    for n in nodes {
+        for &(eid, w) in &n.entities {
+            if w > 0 {
+                register_ent(eid);
+            }
+        }
+    }
+    let n_ent = local_to_ent.len();
 
     // Normalize seed teleportation vector v over query entities.
     let v_sum: u64 = seed_entities_q16
@@ -51,90 +77,88 @@ pub(in crate::retrieval) fn bipartite_entity_session_ppr_q16(
         .copied()
         .fold(0u64, u64::saturating_add)
         .max(1);
-    let mut v_ent: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut v_ent = vec![0u64; n_ent];
     for (&eid, &w) in seed_entities_q16 {
         let norm = (((w as u128) << 16) / (v_sum as u128)) as u64;
         if norm > 0 {
-            v_ent.insert(eid, norm);
+            v_ent[ent_to_local[&eid]] = norm;
         }
     }
 
-    // Build sparse bipartite adjacency: entity -> [(session_idx, w)], session -> [(entity_id, w)].
-    let mut ent_adj: BTreeMap<u32, Vec<(usize, u64)>> = BTreeMap::new();
-    let mut ent_deg: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut sess_deg: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut sess_map: BTreeMap<usize, &ThreadSessionNode> = BTreeMap::new();
-
-    for n in nodes {
-        sess_map.insert(n.session_idx, n);
+    // Build flat sparse bipartite adjacency indexed by local session/entity indices.
+    let mut ent_adj: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n_ent];
+    let mut ent_deg = vec![0u64; n_ent];
+    let mut sess_adj: Vec<Vec<(usize, u64)>> = Vec::with_capacity(n_sess);
+    let mut sess_deg = Vec::with_capacity(n_sess);
+    for (s_local, n) in nodes.iter().enumerate() {
         let mut sd = 0u64;
+        let mut s_links = Vec::with_capacity(n.entities.len());
         for &(eid, w) in &n.entities {
             if w == 0 {
                 continue;
             }
+            let e_local = ent_to_local[&eid];
             sd = sd.saturating_add(w);
-            ent_adj.entry(eid).or_default().push((n.session_idx, w));
-            let ed = ent_deg.entry(eid).or_insert(0);
-            *ed = ed.saturating_add(w);
+            ent_adj[e_local].push((s_local, w));
+            ent_deg[e_local] = ent_deg[e_local].saturating_add(w);
+            s_links.push((e_local, w));
         }
-        sess_deg.insert(n.session_idx, sd.max(1));
+        sess_adj.push(s_links);
+        sess_deg.push(sd.max(1));
     }
 
-    let mut e_mass: BTreeMap<u32, u64> = v_ent.clone();
+    let mut e_mass = v_ent.clone();
+    let mut s_mass = vec![0u64; n_sess];
+    let mut next_e = vec![0u64; n_ent];
     let steps = iters.clamp(2, 12);
 
     for _ in 0..steps {
         // Entity -> Session step.
-        let mut next_s: BTreeMap<usize, u64> = BTreeMap::new();
-        for (&eid, &em) in &e_mass {
+        s_mass.fill(0);
+        for (e_local, &em) in e_mass.iter().enumerate() {
             if em == 0 {
                 continue;
             }
-            let deg = ent_deg.get(&eid).copied().unwrap_or(0);
+            let deg = ent_deg[e_local];
             if deg == 0 {
                 continue;
             }
-            if let Some(nbrs) = ent_adj.get(&eid) {
-                for &(sid, w) in nbrs {
-                    let flow = ((em as u128).saturating_mul(w as u128) / (deg as u128)) as u64;
-                    let damped = ((flow as u128).saturating_mul(PPR_ALPHA_Q16 as u128) >> 16) as u64;
-                    if damped > 0 {
-                        let e = next_s.entry(sid).or_insert(0);
-                        *e = e.saturating_add(damped);
-                    }
+            for &(s_local, w) in &ent_adj[e_local] {
+                let flow = ((em as u128).saturating_mul(w as u128) / (deg as u128)) as u64;
+                let damped = ((flow as u128).saturating_mul(PPR_ALPHA_Q16 as u128) >> 16) as u64;
+                if damped > 0 {
+                    s_mass[s_local] = s_mass[s_local].saturating_add(damped);
                 }
             }
         }
-        s_mass = next_s;
 
         // Session -> Entity step + restart on query seeds.
-        let mut next_e: BTreeMap<u32, u64> = BTreeMap::new();
-        for (&eid, &vm) in &v_ent {
-            let restart = ((vm as u128).saturating_mul(PPR_RESTART_Q16 as u128) >> 16) as u64;
-            if restart > 0 {
-                next_e.insert(eid, restart);
-            }
+        for (e_local, &vm) in v_ent.iter().enumerate() {
+            next_e[e_local] = ((vm as u128).saturating_mul(PPR_RESTART_Q16 as u128) >> 16) as u64;
         }
-        for (&sid, &sm) in &s_mass {
+        for (s_local, &sm) in s_mass.iter().enumerate() {
             if sm == 0 {
                 continue;
             }
-            let sd = sess_deg.get(&sid).copied().unwrap_or(1);
-            if let Some(node) = sess_map.get(&sid) {
-                for &(eid, w) in &node.entities {
-                    let flow = ((sm as u128).saturating_mul(w as u128) / (sd as u128)) as u64;
-                    let damped = ((flow as u128).saturating_mul(PPR_ALPHA_Q16 as u128) >> 16) as u64;
-                    if damped > 0 {
-                        let e = next_e.entry(eid).or_insert(0);
-                        *e = e.saturating_add(damped);
-                    }
+            let sd = sess_deg[s_local];
+            for &(e_local, w) in &sess_adj[s_local] {
+                let flow = ((sm as u128).saturating_mul(w as u128) / (sd as u128)) as u64;
+                let damped = ((flow as u128).saturating_mul(PPR_ALPHA_Q16 as u128) >> 16) as u64;
+                if damped > 0 {
+                    next_e[e_local] = next_e[e_local].saturating_add(damped);
                 }
             }
         }
-        e_mass = next_e;
+        std::mem::swap(&mut e_mass, &mut next_e);
     }
 
-    s_mass
+    for (s_local, &mass) in s_mass.iter().enumerate() {
+        if mass > 0 {
+            let entry = s_out.entry(nodes[s_local].session_idx).or_insert(0);
+            *entry = entry.saturating_add(mass);
+        }
+    }
+    s_out
 }
 
 /// Retroactive Salience Backfill (Josselyn & Frankland 2018; Rashid et al. 2016):
@@ -148,36 +172,39 @@ pub(in crate::retrieval) fn apply_rsb_retroactive_backfill_q16(
     if nodes.len() < 2 || max_backfill_cap_q16 == 0 {
         return;
     }
-    let mut ent_sets: BTreeMap<usize, BTreeMap<u32, u64>> = BTreeMap::new();
-    for n in nodes {
-        let mut m = BTreeMap::new();
-        for &(eid, w) in &n.entities {
-            let e = m.entry(eid).or_insert(0);
-            *e = (*e).max(w);
-        }
-        ent_sets.insert(n.session_idx, m);
-    }
+    let ent_sets: Vec<DetHashMap<u32, u64>> = nodes
+        .iter()
+        .map(|n| {
+            let mut m: DetHashMap<u32, u64> = DetHashMap::default();
+            for &(eid, w) in &n.entities {
+                let e = m.entry(eid).or_insert(0);
+                *e = (*e).max(w);
+            }
+            m
+        })
+        .collect();
 
-    let mut deltas: BTreeMap<usize, u64> = BTreeMap::new();
-    for later in nodes {
+    let mut deltas: DetHashMap<usize, u64> = DetHashMap::default();
+    for (li, later) in nodes.iter().enumerate() {
         let later_sc = scores_q16.get(&later.session_idx).copied().unwrap_or(0);
         if later_sc == 0 {
             continue;
         }
-        let later_ents = &ent_sets[&later.session_idx];
+        let later_ents = &ent_sets[li];
         let later_norm: u64 = later_ents
             .values()
             .copied()
             .fold(0u64, u64::saturating_add)
             .max(1);
-        let ant_set: BTreeSet<usize> = later.rsb_antecedents.iter().copied().collect();
+        let ant_set: crate::retrieval::DetHashSet<usize> =
+            later.rsb_antecedents.iter().copied().collect();
 
-        for earlier in nodes {
+        for (ei, earlier) in nodes.iter().enumerate() {
             if earlier.session_idx == later.session_idx || earlier.session_ts >= later.session_ts {
                 continue;
             }
             let has_causal = ant_set.contains(&earlier.session_idx);
-            let earlier_ents = &ent_sets[&earlier.session_idx];
+            let earlier_ents = &ent_sets[ei];
             let mut shared_w: u64 = 0;
             for (&eid, &w_l) in later_ents {
                 if let Some(&w_e) = earlier_ents.get(&eid) {
@@ -187,7 +214,8 @@ pub(in crate::retrieval) fn apply_rsb_retroactive_backfill_q16(
             if shared_w == 0 && !has_causal {
                 continue;
             }
-            let overlap_q16 = (((shared_w as u128) << 16) / (later_norm as u128)).min(Q16_ONE as u128) as u64;
+            let overlap_q16 =
+                (((shared_w as u128) << 16) / (later_norm as u128)).min(Q16_ONE as u128) as u64;
             let causal_bonus = if has_causal { Q16_ONE / 2 } else { 0 };
             let coupling_q16 = overlap_q16.saturating_add(causal_bonus).min(Q16_ONE);
             // Alpha = 0.25 retroactive transfer bounded by cap.
@@ -218,7 +246,12 @@ pub(in crate::retrieval) fn select_and_order_topic_thread_q16(
     }
     let ppr = bipartite_entity_session_ppr_q16(nodes, seed_entities_q16, 8);
     let mut scores: BTreeMap<usize, u64> = BTreeMap::new();
-    let max_base = nodes.iter().map(|n| n.base_score_q16).max().unwrap_or(0).max(1);
+    let max_base = nodes
+        .iter()
+        .map(|n| n.base_score_q16)
+        .max()
+        .unwrap_or(0)
+        .max(1);
     let max_ppr = ppr.values().copied().max().unwrap_or(0).max(1);
 
     for n in nodes {
@@ -237,13 +270,13 @@ pub(in crate::retrieval) fn select_and_order_topic_thread_q16(
 
     // Greedy concave day-bucket selection: F(S) = sum_d sqrt(sum_{s in S cap B_d} r(s)).
     let mut selected: Vec<(i64, usize)> = Vec::with_capacity(k.min(nodes.len()));
-    let mut used: BTreeSet<usize> = BTreeSet::new();
-    let mut day_sums: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut used = vec![false; nodes.len()];
+    let mut day_sums: DetHashMap<i64, u64> = DetHashMap::default();
 
     for _ in 0..k {
-        let mut best: Option<(usize, i64, i64, u64)> = None;
-        for n in nodes {
-            if used.contains(&n.session_idx) {
+        let mut best: Option<(usize, usize, i64, i64, u64)> = None;
+        for (idx, n) in nodes.iter().enumerate() {
+            if used[idx] {
                 continue;
             }
             let r = scores.get(&n.session_idx).copied().unwrap_or(0);
@@ -255,18 +288,18 @@ pub(in crate::retrieval) fn select_and_order_topic_thread_q16(
             let gain = isqrt_q16(cur.saturating_add(r)).saturating_sub(isqrt_q16(cur));
             let better = match best {
                 None => true,
-                Some((b_sid, _, _, b_gain)) => {
+                Some((_, b_sid, _, _, b_gain)) => {
                     gain > b_gain || (gain == b_gain && n.session_idx < b_sid)
                 }
             };
             if better {
-                best = Some((n.session_idx, n.session_ts, day, gain));
+                best = Some((idx, n.session_idx, n.session_ts, day, gain));
             }
         }
-        let Some((sid, ts, day, _)) = best else {
+        let Some((idx, sid, ts, day, _)) = best else {
             break;
         };
-        used.insert(sid);
+        used[idx] = true;
         let r = scores.get(&sid).copied().unwrap_or(0);
         let e = day_sums.entry(day).or_insert(0);
         *e = e.saturating_add(r);

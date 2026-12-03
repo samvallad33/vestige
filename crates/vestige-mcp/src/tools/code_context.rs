@@ -99,11 +99,7 @@ pub(super) fn summary(content: &str) -> String {
         .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
         .unwrap_or(content)
         .trim();
-    let end = body
-        .find(". ")
-        .map(|i| i + 1)
-        .unwrap_or(body.len())
-        .min(240);
+    let end = body.find(". ").map_or(body.len(), |i| i + 1).min(240);
     body[..body.floor_char_boundary(end)].to_string()
 }
 
@@ -293,62 +289,62 @@ pub(super) fn annotate_items(
             continue;
         };
 
-        match verified.get(&id) {
-            Some((status, verdicts)) => {
-                obj.insert(
-                    "anchorStatus".to_string(),
-                    Value::String(status.as_str().to_string()),
-                );
-                obj.insert(
-                    "anchors".to_string(),
-                    Value::Array(verdicts.iter().map(verification_json).collect()),
-                );
-                let matching = verdicts.iter().filter(|v| v.status.is_fresh()).count();
-                let checked = verdicts
-                    .iter()
-                    .filter(|v| v.status != AnchorStatus::Unverifiable)
-                    .count();
-                obj.insert("evidence".into(), serde_json::json!({
+        if let Some((status, verdicts)) = verified.get(&id) {
+            obj.insert(
+                "anchorStatus".to_string(),
+                Value::String(status.as_str().to_string()),
+            );
+            obj.insert(
+                "anchors".to_string(),
+                Value::Array(verdicts.iter().map(verification_json).collect()),
+            );
+            let matching = verdicts.iter().filter(|v| v.status.is_fresh()).count();
+            let checked = verdicts
+                .iter()
+                .filter(|v| v.status != AnchorStatus::Unverifiable)
+                .count();
+            obj.insert(
+                "evidence".into(),
+                serde_json::json!({
                     "state": if status.is_stale() { "needs_recheck" }
                         else if matching == verdicts.len() && matching > 0 { "unchanged_evidence" }
                         else if checked > 0 { "partial" } else { "unavailable" },
                     "checkedAnchors": checked, "matchingAnchors": matching,
                     "totalAnchors": verdicts.len(),
                     "claimVerified": false,
-                }));
-                if status.is_stale() {
-                    stale_ids.push(id);
-                    let reason = verdicts
-                        .iter()
-                        .filter(|v| v.is_stale())
-                        .map(|v| v.detail.clone())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    obj.insert("stale".to_string(), Value::Bool(true));
-                    obj.insert("staleReason".to_string(), Value::String(reason));
-                }
+                }),
+            );
+            if status.is_stale() {
+                stale_ids.push(id);
+                let reason = verdicts
+                    .iter()
+                    .filter(|v| v.is_stale())
+                    .map(|v| v.detail.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                obj.insert("stale".to_string(), Value::Bool(true));
+                obj.insert("staleReason".to_string(), Value::String(reason));
             }
-            None => {
-                obj.insert(
-                    "evidence".into(),
-                    serde_json::json!({
-                        "state": "unanchored", "checkedAnchors": 0, "matchingAnchors": 0,
-                        "totalAnchors": 0, "claimVerified": false,
-                    }),
-                );
-                // No anchor row at all: every memory written before anchoring
-                // existed lands here. Unverifiable, explicitly not stale.
-                obj.insert(
-                    "anchorStatus".to_string(),
-                    Value::String("unanchored".to_string()),
-                );
-                obj.insert(
-                    "anchorNote".to_string(),
-                    Value::String(
-                        "This memory has no source anchor, so Vestige cannot check it against the code. It may be perfectly correct - it just cannot prove it.".to_string(),
-                    ),
-                );
-            }
+        } else {
+            obj.insert(
+                "evidence".into(),
+                serde_json::json!({
+                    "state": "unanchored", "checkedAnchors": 0, "matchingAnchors": 0,
+                    "totalAnchors": 0, "claimVerified": false,
+                }),
+            );
+            // No anchor row at all: every memory written before anchoring
+            // existed lands here. Unverifiable, explicitly not stale.
+            obj.insert(
+                "anchorStatus".to_string(),
+                Value::String("unanchored".to_string()),
+            );
+            obj.insert(
+                "anchorNote".to_string(),
+                Value::String(
+                    "This memory has no source anchor, so Vestige cannot check it against the code. It may be perfectly correct - it just cannot prove it.".to_string(),
+                ),
+            );
         }
     }
     stale_ids

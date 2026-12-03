@@ -201,7 +201,7 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
             if trimmed.starts_with("given that ") || tr.is_question || tr.content.len() <= 8 {
                 return true;
             }
-            let q_stems_sub: std::collections::BTreeSet<String> = raw_tokens(&q_low)
+            let q_stems_sub: crate::retrieval::DetHashSet<String> = raw_tokens(&q_low)
                 .into_iter()
                 .filter(|w| crate::retrieval::is_content(w))
                 .map(|w| crate::retrieval::stem(&w))
@@ -230,11 +230,7 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
     let is_anon_role = tr.speaker.is_empty()
         || tr.speaker.eq_ignore_ascii_case("user")
         || tr.speaker.eq_ignore_ascii_case("assistant");
-    if !is_anon_role
-        || ix.turns.len() < 16
-        || tr.is_standing_policy
-        || tr.is_personal_constraint
-    {
+    if !is_anon_role || ix.turns.len() < 16 || tr.is_standing_policy || tr.is_personal_constraint {
         return false;
     }
 
@@ -244,7 +240,8 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
         && (trimmed.starts_with("no, i think i'm good")
             || trimmed.starts_with("no, i think i\u{2019}m good")
             || trimmed.starts_with("yes, that clears ")
-            || ((trimmed.starts_with("thanks for the ") || trimmed.starts_with("thank you for the "))
+            || ((trimmed.starts_with("thanks for the ")
+                || trimmed.starts_with("thank you for the "))
                 && (trimmed.contains(" i'll ")
                     || trimmed.contains(" i\u{2019}ll ")
                     || trimmed.contains(" i think i'll ")
@@ -271,7 +268,10 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
     let has_1p_past_event = raw_b_toks.windows(2).any(|p| {
         matches!(p[0].as_str(), "i" | "we")
             && ((p[1].len() >= 5 && p[1].ends_with("ed"))
-                || matches!(p[1].as_str(), "went" | "had" | "bought" | "chose" | "made" | "took"))
+                || matches!(
+                    p[1].as_str(),
+                    "went" | "had" | "bought" | "chose" | "made" | "took"
+                ))
     });
     if has_1p_past_event {
         return false;
@@ -296,15 +296,15 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
 
     let q_low = q_text.to_ascii_lowercase();
     let n_docs = (ix.turns.len() as u32).max(1);
-    let mut q_toks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut q_stems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut q_toks: crate::retrieval::DetHashSet<String> = crate::retrieval::DetHashSet::default();
+    let mut q_stems: crate::retrieval::DetHashSet<String> = crate::retrieval::DetHashSet::default();
     for w in raw_tokens(&q_low) {
         if crate::retrieval::is_content(&w) {
             q_stems.insert(crate::retrieval::stem(&w));
             q_toks.insert(w);
         }
     }
-    let mut seen_t: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut seen_t: crate::retrieval::DetHashSet<u32> = crate::retrieval::DetHashSet::default();
     let mut ic_total: u64 = 0;
     let mut ic_in_query: u64 = 0;
     let mut novel_content_cnt: usize = 0;
@@ -338,13 +338,23 @@ pub(in crate::retrieval) fn is_discourse_closure_or_meta_echo(
     let mut prev_ended_sent = false;
     let mut has_proper_noun_after_first_tok = false;
     for (idx, raw_w) in tr.body_for_headers.split_whitespace().enumerate() {
-        let trimmed_w = raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}');
+        let trimmed_w =
+            raw_w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}');
         if idx > 0 && !prev_ended_sent && !trimmed_w.is_empty() {
-            let first_upper = trimmed_w.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            let first_upper = trimmed_w
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase());
             let is_1sg_i = matches!(
                 trimmed_w,
-                "I" | "I'm" | "I've" | "I'd" | "I'll"
-                    | "I\u{2019}m" | "I\u{2019}ve" | "I\u{2019}d" | "I\u{2019}ll"
+                "I" | "I'm"
+                    | "I've"
+                    | "I'd"
+                    | "I'll"
+                    | "I\u{2019}m"
+                    | "I\u{2019}ve"
+                    | "I\u{2019}d"
+                    | "I\u{2019}ll"
             );
             if first_upper && !is_1sg_i {
                 has_proper_noun_after_first_tok = true;
@@ -380,7 +390,7 @@ pub(in crate::retrieval) fn is_status_metric_decoy(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::retrieval::{build_index, Params, Session, Turn};
+    use crate::retrieval::{Params, Session, Turn, build_index};
 
     #[test]
     fn polar_ack_closure_catches_signoffs_and_protects_substantive_facts() {
@@ -396,7 +406,10 @@ mod tests {
                 date: String::new(),
                 timestamp: (s + 1) as i64 * 1000,
                 turns: vec![
-                    mk("user", &format!("Working on module {s} architecture today.")),
+                    mk(
+                        "user",
+                        &format!("Working on module {s} architecture today."),
+                    ),
                     mk("assistant", &format!("Noted module {s} details.")),
                 ],
             });
@@ -412,17 +425,44 @@ mod tests {
                 mk("user", "Yes, we moved to Redis."),
                 mk("user", "No, it's 250ms."),
                 mk("user", "Yes, we had croissants, muffins, and tarts."),
-                mk("user", "Given that I have to manage practices, what are some tips?"),
+                mk(
+                    "user",
+                    "Given that I have to manage practices, what are some tips?",
+                ),
             ],
         });
         let ix = build_index(&sessions, &Params::default());
         let base = 16usize;
-        assert!(is_discourse_closure_or_meta_echo(&ix, base, "What is the breakdown?"));
-        assert!(is_discourse_closure_or_meta_echo(&ix, base + 1, "Any other updates?"));
-        assert!(is_discourse_closure_or_meta_echo(&ix, base + 2, "What is our plan?"));
-        assert!(!is_discourse_closure_or_meta_echo(&ix, base + 3, "Did we switch cache?"));
-        assert!(!is_discourse_closure_or_meta_echo(&ix, base + 4, "What is the latency?"));
-        assert!(!is_discourse_closure_or_meta_echo(&ix, base + 5, "What pastries did we eat?"));
+        assert!(is_discourse_closure_or_meta_echo(
+            &ix,
+            base,
+            "What is the breakdown?"
+        ));
+        assert!(is_discourse_closure_or_meta_echo(
+            &ix,
+            base + 1,
+            "Any other updates?"
+        ));
+        assert!(is_discourse_closure_or_meta_echo(
+            &ix,
+            base + 2,
+            "What is our plan?"
+        ));
+        assert!(!is_discourse_closure_or_meta_echo(
+            &ix,
+            base + 3,
+            "Did we switch cache?"
+        ));
+        assert!(!is_discourse_closure_or_meta_echo(
+            &ix,
+            base + 4,
+            "What is the latency?"
+        ));
+        assert!(!is_discourse_closure_or_meta_echo(
+            &ix,
+            base + 5,
+            "What pastries did we eat?"
+        ));
         assert!(is_discourse_closure_or_meta_echo(
             &ix,
             base + 6,
@@ -450,7 +490,10 @@ mod tests {
             });
         }
         // Place 3-byte em-dash U+2014 straddling byte 64 (`bytes 62..65`) and byte 96 (`bytes 94..97`).
-        let s64 = format!("{}—{}", "yes, that sounds very reasonable and completely aligned right ", "here");
+        let s64 = format!(
+            "{}—{}",
+            "yes, that sounds very reasonable and completely aligned right ", "here"
+        );
         assert!(s64.as_bytes().len() > 64 && !s64.is_char_boundary(64));
         let s96 = format!(
             "{}—{}",

@@ -31,6 +31,7 @@ use super::CHILD_COMMAND;
 use super::git::{git_ok, git_out, git_test, subject_of, watch_signals};
 use super::probe::{Mode, Session, Test, append_line, measure, new_entry, text_of};
 use super::stats::Stats;
+use super::text::write_stderr;
 
 /// What the subcommand exits with when it fails itself. `git bisect run`
 /// aborts on any code from 128 up.
@@ -146,11 +147,13 @@ fn run_child(mode: &str, cfg: &Path) -> i32 {
     match outcome {
         Ok(Ok(code)) => code,
         Ok(Err(err)) => {
-            eprintln!("vestige {CHILD_COMMAND} {mode} failed: {err:#}");
+            write_stderr(&format!("vestige {CHILD_COMMAND} {mode} failed: {err:#}"));
             CHILD_FAILED
         }
         Err(_) => {
-            eprintln!("vestige {CHILD_COMMAND} {mode} failed: it panicked");
+            write_stderr(&format!(
+                "vestige {CHILD_COMMAND} {mode} failed: it panicked"
+            ));
             CHILD_FAILED
         }
     }

@@ -1093,6 +1093,7 @@ async function handlePreToolUse(cfg, payload, nativeEvent, input) {
   const rawCtx = extractContext(rfxOut);
   const tsWarn = payload.session_id ? turnState(cfg.runtime, payload.session_id) : null;
   const warnedFiles = (tsWarn && Array.isArray(tsWarn.s.warnedFiles)) ? tsWarn.s.warnedFiles : [];
+  const warnedSet = new Set(warnedFiles);
   let warnedChanged = false;
   const keptLines = [];
   for (const raw of rawCtx.split(/\r?\n/)) {
@@ -1102,8 +1103,8 @@ async function handlePreToolUse(cfg, payload, nativeEvent, input) {
     const blastMatch = /^Prefrontal Blast-Radius\s*\(`([^`]+)`\)/i.exec(line);
     if (blastMatch && tsWarn) {
       const norm = agy.normalizePathForReflex(blastMatch[1], payload.cwd);
-      if (norm && warnedFiles.includes(norm)) continue;
-      if (norm) { warnedFiles.push(norm); warnedChanged = true; }
+      if (norm && warnedSet.has(norm)) continue;
+      if (norm) { warnedSet.add(norm); warnedFiles.push(norm); warnedChanged = true; }
     }
     keptLines.push(line);
   }

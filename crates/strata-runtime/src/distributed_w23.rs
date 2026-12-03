@@ -29,28 +29,40 @@ impl CognitiveBranchDag {
     }
 
     pub fn append(&mut self, branch: &str, item: impl Into<String>) {
-        self.branches.entry(branch.to_string()).or_default().push(item.into());
+        self.branches
+            .entry(branch.to_string())
+            .or_default()
+            .push(item.into());
     }
 
     pub fn diff(&self, base: &str, head: &str) -> Vec<String> {
         let base_set: BTreeSet<&String> = self
             .branches
             .get(base)
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-        self.branches
-            .get(head)
-            .map(|v| v.iter().filter(|x| !base_set.contains(x)).cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(BTreeSet::new, |v| v.iter().collect());
+        self.branches.get(head).map_or_else(Vec::new, |v| {
+            v.iter()
+                .filter(|x| !base_set.contains(x))
+                .cloned()
+                .collect()
+        })
     }
 
-    pub fn guarded_merge(&mut self, source: &str, target: &str, forbidden_prefix: &str) -> Result<usize, &'static str> {
+    pub fn guarded_merge(
+        &mut self,
+        source: &str,
+        target: &str,
+        forbidden_prefix: &str,
+    ) -> Result<usize, &'static str> {
         let delta = self.diff(target, source);
         if delta.iter().any(|x| x.starts_with(forbidden_prefix)) {
             return Err("MergeBlockedByGuard");
         }
         let count = delta.len();
-        self.branches.entry(target.to_string()).or_default().extend(delta);
+        self.branches
+            .entry(target.to_string())
+            .or_default()
+            .extend(delta);
         Ok(count)
     }
 }
@@ -91,7 +103,11 @@ impl CausalVectorClock {
 }
 
 /// #577: Bounded speculative execution with exact promotion checks.
-pub fn promote_speculative_batch<F>(staged: Vec<String>, max_bound: usize, check: F) -> Result<Vec<String>, &'static str>
+pub fn promote_speculative_batch<F>(
+    staged: Vec<String>,
+    max_bound: usize,
+    check: F,
+) -> Result<Vec<String>, &'static str>
 where
     F: FnOnce(&[String]) -> bool,
 {
@@ -125,7 +141,10 @@ pub struct PricedContextItem {
     pub token_cost: u64,
 }
 
-pub fn select_compute_priced_context(items: &[PricedContextItem], token_budget: u64) -> Vec<String> {
+pub fn select_compute_priced_context(
+    items: &[PricedContextItem],
+    token_budget: u64,
+) -> Vec<String> {
     let mut selected = Vec::new();
     let mut used = 0u64;
     for item in items.iter().filter(|i| i.required_rule) {
@@ -168,7 +187,10 @@ impl TypedArtifactEnvelope {
 }
 
 /// #581: Byzantine auditor quorum (`n = 3f + 1`, requires `>= 2f + 1` matching votes).
-pub fn verify_bft_auditor_quorum(votes: &BTreeMap<String, bool>, max_faulty_f: usize) -> Option<bool> {
+pub fn verify_bft_auditor_quorum(
+    votes: &BTreeMap<String, bool>,
+    max_faulty_f: usize,
+) -> Option<bool> {
     let threshold = 2 * max_faulty_f + 1;
     let trues = votes.values().filter(|&&v| v).count();
     let falses = votes.values().filter(|&&v| !v).count();
@@ -182,7 +204,10 @@ pub fn verify_bft_auditor_quorum(votes: &BTreeMap<String, bool>, max_faulty_f: u
 }
 
 /// #582: Authorized role shards & progressive context disclosure.
-pub fn filter_by_role_shard(items: &[(String, String)], granted_shards: &BTreeSet<String>) -> Vec<String> {
+pub fn filter_by_role_shard(
+    items: &[(String, String)],
+    granted_shards: &BTreeSet<String>,
+) -> Vec<String> {
     items
         .iter()
         .filter(|(_, shard)| granted_shards.contains(shard))
@@ -205,7 +230,11 @@ impl ProcessLease {
 }
 
 /// #584: Scoped policy & state-transition proof commitment.
-pub fn compute_transition_proof(prev_root: &[u8; 32], policy_hash: &[u8; 32], next_root: &[u8; 32]) -> [u8; 32] {
+pub fn compute_transition_proof(
+    prev_root: &[u8; 32],
+    policy_hash: &[u8; 32],
+    next_root: &[u8; 32],
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"strata-transition-v1:");
     h.update(prev_root);
@@ -222,7 +251,11 @@ pub struct DetachedHardwareSeal {
     pub attestation_tag: [u8; 32],
 }
 
-pub fn seal_detached_checkpoint(slot_key: &[u8; 32], key_slot_id: &str, root: [u8; 32]) -> DetachedHardwareSeal {
+pub fn seal_detached_checkpoint(
+    slot_key: &[u8; 32],
+    key_slot_id: &str,
+    root: [u8; 32],
+) -> DetachedHardwareSeal {
     let mut msg = key_slot_id.as_bytes().to_vec();
     msg.extend_from_slice(&root);
     DetachedHardwareSeal {
@@ -247,17 +280,14 @@ pub fn evaluate_candidate_policy_branch(
 
 /// #587: Allocation-safe bounded frame decoder (`[u32_le_len][payload]`).
 pub fn decode_frame_bounded_safe(buf: &[u8], max_cap: usize) -> Result<&[u8], &'static str> {
-    if buf.len() < 4 {
+    let Some((&hdr, rest)) = buf.split_first_chunk::<4>() else {
         return Err("TruncatedLengthHeader");
-    }
-    let declared = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    };
+    let declared = u32::from_le_bytes(hdr) as usize;
     if declared > max_cap {
         return Err("FrameExceedsAllocationCap");
     }
-    if buf.len() < 4 + declared {
-        return Err("TruncatedFramePayload");
-    }
-    Ok(&buf[4..4 + declared])
+    rest.get(..declared).ok_or("TruncatedFramePayload")
 }
 
 /// #588: Durable per-replica logical event journal.

@@ -2,8 +2,6 @@
 
 use crate::retrieval::*;
 
-
-
 /// Assistant-attribution left-out-session opener T@10 entry, for
 /// assistant-attribution questions only (outside the C2 skip, beside #43).
 /// The most on-scene declarative session opener (t_scene > 0) in the pool
@@ -41,11 +39,20 @@ pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
     }
     let window = list.len().min(C2_BULLAE_WINDOW);
     let sc = |t: usize| t_scene.get(t).copied().unwrap_or(0.0);
-    let ts_of = |ti: usize| ix.session_ts.get(ix.turns[ti].session).copied().unwrap_or(0);
+    let ts_of = |ti: usize| {
+        ix.session_ts
+            .get(ix.turns[ti].session)
+            .copied()
+            .unwrap_or(0)
+    };
     let k_sessions: Vec<usize> = list.iter().map(|&t| ix.turns[t].session).collect();
     let mut cand: Option<usize> = None;
     for (ti, t) in ix.turns.iter().enumerate() {
-        if sc(ti) <= 0.0 || t.is_question || c2_session_pos(ix, ti) != 0 || k_sessions.contains(&t.session) {
+        if sc(ti) <= 0.0
+            || t.is_question
+            || c2_session_pos(ix, ti) != 0
+            || k_sessions.contains(&t.session)
+        {
             continue;
         }
         let tsp = t.speaker.as_str();
@@ -66,7 +73,13 @@ pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
     for i in window..list.len() {
         let v = list[i];
         let vsess = ix.turns[v].session;
-        if sc(v) > sc(cand) || list.iter().filter(|&&t| ix.turns[t].session == vsess).count() != 1 {
+        if sc(v) > sc(cand)
+            || list
+                .iter()
+                .filter(|&&t| ix.turns[t].session == vsess)
+                .count()
+                != 1
+        {
             continue;
         }
         if vs.is_none_or(|b| sc(v) <= sc(list[b])) {
@@ -82,7 +95,6 @@ pub(in crate::retrieval) fn apply_c2_attribution_unseated_opener_t10_entry(
     list[vs] = cand;
     true
 }
-
 
 /// True when the padded query contains the speaker's name as a whole token.
 /// Speakers are the conversation's own role labels (no name list). User and
@@ -175,7 +187,6 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_seat(
     list.insert(0, cand);
     true
 }
-
 
 /// Queried-speaker previous seat. In a named-speaker dialogue, an
 /// unmentioned speaker's declarative turn at slot 1 is often a follow-up
@@ -330,7 +341,6 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_t5_entry(
     true
 }
 
-
 /// Queried-speaker question-head previous seat. In a named-speaker
 /// dialogue, an unmentioned speaker's question at slot 1 is often a
 /// follow-up prompt; the immediately preceding same-session turn, by a
@@ -400,7 +410,6 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_qhead_prev_seat(
     true
 }
 
-
 /// Same-session user T@5 entry. In a user/assistant transcript, a user
 /// turn already in the official k but outside the top 5, from a session
 /// already represented in the top 5, that is the session opener or is
@@ -459,9 +468,9 @@ pub(in crate::retrieval) fn apply_c2_same_session_user_t5_entry(
         }
         let cand_pos = c2_session_pos(ix, cand);
         let opener = cand_pos == 0;
-        let later = list[..window].iter().any(|&tid| {
-            ix.turns[tid].session == t.session && c2_session_pos(ix, tid) < cand_pos
-        });
+        let later = list[..window]
+            .iter()
+            .any(|&tid| ix.turns[tid].session == t.session && c2_session_pos(ix, tid) < cand_pos);
         if !opener && !later {
             continue;
         }
@@ -489,7 +498,6 @@ pub(in crate::retrieval) fn apply_c2_same_session_user_t5_entry(
     list.swap(vs, ci);
     true
 }
-
 
 /// Cross-session user-opener T@5 entry. In a user/assistant transcript, a
 /// user session opener already in the official k but outside the top 5,
@@ -570,7 +578,12 @@ pub(in crate::retrieval) fn apply_c2_cross_session_user_t5_entry(
             continue;
         }
         let sess = ix.turns[tid].session;
-        if list[..window].iter().filter(|&&u| ix.turns[u].session == sess).count() < 2 {
+        if list[..window]
+            .iter()
+            .filter(|&&u| ix.turns[u].session == sess)
+            .count()
+            < 2
+        {
             continue;
         }
         if sess == head_sess && c2_session_pos(ix, tid) == head_pos + 1 {
@@ -646,7 +659,6 @@ pub(in crate::retrieval) fn apply_c2_queried_speaker_first_seat(
     list.insert(0, cand);
     true
 }
-
 
 /// Queried-speaker first-in-session T@5 entry. In a named-speaker
 /// dialogue, a turn by a speaker the query names that is that

@@ -257,8 +257,7 @@ impl CrossProjectLearner {
         let patterns = self
             .patterns
             .read()
-            .map(|p| p.values().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect());
 
         patterns
             .into_iter()
@@ -287,11 +286,10 @@ impl CrossProjectLearner {
         let patterns = self
             .patterns
             .read()
-            .map(|p| p.values().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect());
 
         for pattern in patterns {
-            if let Some(knowledge) = self.check_pattern_applicability(&pattern, context) {
+            if let Some(knowledge) = Self::check_pattern_applicability(&pattern, context) {
                 applicable.push(knowledge);
             }
         }
@@ -365,7 +363,7 @@ impl CrossProjectLearner {
 
         // Find patterns within each category
         for (category, cat_memories) in by_category {
-            self.extract_patterns_from_category(category, &cat_memories);
+            self.extract_patterns_from_category(&category, &cat_memories);
         }
     }
 
@@ -373,21 +371,20 @@ impl CrossProjectLearner {
     pub fn get_all_patterns(&self) -> Vec<UniversalPattern> {
         self.patterns
             .read()
-            .map(|p| p.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect())
     }
 
     /// Get patterns by category
     pub fn get_patterns_by_category(&self, category: &PatternCategory) -> Vec<UniversalPattern> {
-        self.patterns
-            .read()
-            .map(|p| {
+        self.patterns.read().map_or_else(
+            |_| Vec::new(),
+            |p| {
                 p.values()
                     .filter(|pat| &pat.pattern.category == category)
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     // ========================================================================
@@ -400,12 +397,18 @@ impl CrossProjectLearner {
         let patterns = self
             .patterns
             .read()
-            .map(|p| p.values().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |p| p.values().cloned().collect());
 
         for pattern in patterns {
-            if let Some(applicable) = self.check_pattern_applicability(&pattern, context) {
+            if let Some(applicable) = Self::check_pattern_applicability(&pattern, context) {
                 for (i, suggestion_text) in applicable.suggestions.iter().enumerate() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "confidence is in 0.0..=1.0 so scaled priority is in 0..=10"
+                    )]
+                    let base_priority =
+                        (10.0 * applicable.applicability_confidence).clamp(0.0, 10.0) as u32;
                     suggestions.push(Suggestion {
                         suggestion: suggestion_text.clone(),
                         based_on: pattern.pattern.name.clone(),
@@ -415,8 +418,8 @@ impl CrossProjectLearner {
                         // the suggestion index i exceeds it, a plain `-` underflows
                         // — panicking in debug, wrapping to a huge value in release
                         // (which corrupts the Reverse-priority sort). Saturate to 0.
-                        priority: ((10.0 * applicable.applicability_confidence) as u32)
-                            .saturating_sub(i as u32),
+                        priority: base_priority
+                            .saturating_sub(u32::try_from(i).unwrap_or(u32::MAX)),
                     });
                 }
             }
@@ -427,7 +430,6 @@ impl CrossProjectLearner {
     }
 
     fn check_pattern_applicability(
-        &self,
         pattern: &UniversalPattern,
         context: &ProjectContext,
     ) -> Option<ApplicableKnowledge> {
@@ -436,9 +438,8 @@ impl CrossProjectLearner {
 
         // Check each trigger
         for trigger in &pattern.pattern.triggers {
-            if let Some((matches, reason)) = self.check_trigger(trigger, context)
-                && matches
-            {
+            let (matches, reason) = Self::check_trigger(trigger, context);
+            if matches {
                 match_scores.push(trigger.confidence);
                 match_reasons.push(reason);
             }
@@ -449,7 +450,8 @@ impl CrossProjectLearner {
         }
 
         // Calculate overall confidence
-        let avg_confidence = match_scores.iter().sum::<f64>() / match_scores.len() as f64;
+        let count_f64 = f64::from(u32::try_from(match_scores.len()).unwrap_or(u32::MAX));
+        let avg_confidence = match_scores.iter().sum::<f64>() / count_f64;
 
         // Boost confidence based on pattern's track record
         let adjusted_confidence = avg_confidence * pattern.success_rate * pattern.confidence;
@@ -459,7 +461,7 @@ impl CrossProjectLearner {
         }
 
         // Generate suggestions based on pattern
-        let suggestions = self.generate_pattern_suggestions(pattern, context);
+        let suggestions = Self::generate_pattern_suggestions(pattern, context);
 
         Some(ApplicableKnowledge {
             pattern: pattern.clone(),
@@ -470,43 +472,38 @@ impl CrossProjectLearner {
         })
     }
 
-    fn check_trigger(
-        &self,
-        trigger: &PatternTrigger,
-        context: &ProjectContext,
-    ) -> Option<(bool, String)> {
+    fn check_trigger(trigger: &PatternTrigger, context: &ProjectContext) -> (bool, String) {
         match &trigger.trigger_type {
             TriggerType::FileName => {
                 let matches = context
                     .file_types
                     .iter()
                     .any(|ft| ft.contains(&trigger.value));
-                Some((matches, format!("Found {} files", trigger.value)))
+                (matches, format!("Found {} files", trigger.value))
             }
             TriggerType::Dependency => {
                 let matches = context
                     .dependencies
                     .iter()
                     .any(|d| d.to_lowercase().contains(&trigger.value.to_lowercase()));
-                Some((matches, format!("Uses {}", trigger.value)))
+                (matches, format!("Uses {}", trigger.value))
             }
             TriggerType::CodeConstruct => {
                 // Would need actual code analysis
-                Some((false, String::new()))
+                (false, String::new())
             }
             TriggerType::DirectoryStructure => {
                 let matches = context.structure.iter().any(|d| d.contains(&trigger.value));
-                Some((matches, format!("Has {} directory", trigger.value)))
+                (matches, format!("Has {} directory", trigger.value))
             }
             TriggerType::Topic | TriggerType::Intent | TriggerType::ErrorMessage => {
                 // These would be checked against current conversation/context
-                Some((false, String::new()))
+                (false, String::new())
             }
         }
     }
 
     fn generate_pattern_suggestions(
-        &self,
         pattern: &UniversalPattern,
         _context: &ProjectContext,
     ) -> Vec<String> {
@@ -520,12 +517,12 @@ impl CrossProjectLearner {
 
         // Add benefit-based suggestions
         for benefit in &pattern.pattern.benefits {
-            suggestions.push(format!("This can help with: {}", benefit));
+            suggestions.push(format!("This can help with: {benefit}"));
         }
 
         // Add example if available
         if let Some(example) = &pattern.pattern.example {
-            suggestions.push(format!("Example: {}", example));
+            suggestions.push(format!("Example: {example}"));
         }
 
         suggestions
@@ -550,19 +547,20 @@ impl CrossProjectLearner {
             return;
         }
 
-        let success_rate = success_count as f64 / total_count as f64;
+        let success_rate = f64::from(u32::try_from(success_count).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(total_count).unwrap_or(u32::MAX));
 
         if let Ok(mut patterns) = self.patterns.write()
             && let Some(pattern) = patterns.get_mut(pattern_id)
         {
             pattern.success_rate = success_rate;
-            pattern.application_count = total_count as u32;
+            pattern.application_count = u32::try_from(total_count).unwrap_or(u32::MAX);
         }
     }
 
     fn extract_patterns_from_category(
         &self,
-        category: PatternCategory,
+        category: &PatternCategory,
         memories: &[&MemoryForLearning],
     ) {
         // Group by project
@@ -599,7 +597,7 @@ impl CrossProjectLearner {
         for (keyword, projects) in keyword_projects {
             if projects.len() >= MIN_PROJECTS_FOR_UNIVERSAL {
                 // Create a potential pattern (simplified)
-                let pattern_id = format!("auto-{}-{}", category_to_string(&category), keyword);
+                let pattern_id = format!("auto-{}-{}", category_to_string(category), keyword);
 
                 if let Ok(mut patterns) = self.patterns.write()
                     && !patterns.contains_key(&pattern_id)
@@ -609,7 +607,7 @@ impl CrossProjectLearner {
                         UniversalPattern {
                             id: pattern_id,
                             pattern: CodePattern {
-                                name: format!("{} pattern", keyword),
+                                name: format!("{keyword} pattern"),
                                 category: category.clone(),
                                 description: format!(
                                     "Pattern involving '{}' observed in {} projects",
@@ -625,9 +623,9 @@ impl CrossProjectLearner {
                                 benefits: vec![],
                                 considerations: vec![],
                             },
-                            projects_seen_in: projects.iter().map(|s| s.to_string()).collect(),
+                            projects_seen_in: projects.iter().map(|s| (*s).to_string()).collect(),
                             success_rate: 0.5, // Default until validated
-                            applicability: format!("When working with {}", keyword),
+                            applicability: format!("When working with {keyword}"),
                             confidence: 0.5,
                             first_seen: Utc::now(),
                             last_seen: Utc::now(),

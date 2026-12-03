@@ -9,16 +9,7 @@ use crate::automaton::normalize_for_scan;
 use crate::{CompiledPredicate, CompiledRule, RuleSurface};
 
 const RULE_KEYWORDS: &[&str] = &[
-    "never",
-    "always",
-    "forbid",
-    "ban",
-    "avoid",
-    "must",
-    "minimum",
-    "maximum",
-    "below",
-    "under",
+    "never", "always", "forbid", "ban", "avoid", "must", "minimum", "maximum", "below", "under",
     "above",
 ];
 
@@ -103,9 +94,35 @@ const NON_DIRECTIVE_PATTERNS: &[&str] = &[
 
 // hardcode-scan: closed-class — pronouns excluded from natural-English proper-noun channel extraction
 const CAPITALIZED_STOP_WORDS: &[&str] = &[
-    "i", "the", "a", "an", "and", "or", "in", "on", "to", "for", "of", "by", "at", "with",
-    "never", "always", "owner", "directive", "rule", "hard", "from", "now", "going",
-    "forward", "must", "not", "do", "any", "all",
+    "i",
+    "the",
+    "a",
+    "an",
+    "and",
+    "or",
+    "in",
+    "on",
+    "to",
+    "for",
+    "of",
+    "by",
+    "at",
+    "with",
+    "never",
+    "always",
+    "owner",
+    "directive",
+    "rule",
+    "hard",
+    "from",
+    "now",
+    "going",
+    "forward",
+    "must",
+    "not",
+    "do",
+    "any",
+    "all",
 ];
 
 /// Returns true iff `prompt` is a genuine imperative standing directive (and not a question,
@@ -150,12 +167,14 @@ pub fn is_imperative_directive_prompt(prompt: &str) -> bool {
 
 fn contains_clause_lead(norm_lower: &str, lead: &str) -> bool {
     let mut off = 0usize;
-    while let Some(pos) = norm_lower[off..].find(lead) {
+    while let Some(sub) = norm_lower.get(off..)
+        && let Some(pos) = sub.find(lead)
+    {
         let abs = off + pos;
         let at_start = abs == 0
-            || norm_lower[..abs]
-                .chars()
-                .next_back()
+            || norm_lower
+                .get(..abs)
+                .and_then(|s| s.chars().next_back())
                 .is_some_and(|c| !c.is_alphanumeric());
         if at_start {
             return true;
@@ -172,7 +191,9 @@ fn has_non_directive_frustration(norm_lower: &str) -> bool {
     if is_explicit_rule_syntax {
         return false;
     }
-    NON_DIRECTIVE_PATTERNS.iter().any(|p| norm_lower.contains(p))
+    NON_DIRECTIVE_PATTERNS
+        .iter()
+        .any(|p| norm_lower.contains(p))
 }
 
 /// Deterministically compiles one Strata memory into 0 or more executable `CompiledRule`s.
@@ -188,9 +209,11 @@ pub fn compile_memory_to_rules(
     let has_eligible_tag = tags
         .iter()
         .any(|t| COMPILE_ELIGIBLE_TAGS.iter().any(|allowed| t == allowed));
-    let has_rule_line = content
-        .lines()
-        .any(|l| l.trim_start_matches(['-', '*', ' ', '\t']).to_ascii_uppercase().starts_with("RULE:"));
+    let has_rule_line = content.lines().any(|l| {
+        l.trim_start_matches(['-', '*', ' ', '\t'])
+            .to_ascii_uppercase()
+            .starts_with("RULE:")
+    });
 
     if !is_rule_node && !has_eligible_tag && !has_rule_line {
         return Vec::new();
@@ -198,9 +221,12 @@ pub fn compile_memory_to_rules(
 
     let explicit_owner = is_rule_node
         || has_rule_line
-        || tags
-            .iter()
-            .any(|t| t == "owner-directive" || t == "standing-rule" || t == "hard-constraint" || t == "writing-style");
+        || tags.iter().any(|t| {
+            t == "owner-directive"
+                || t == "standing-rule"
+                || t == "hard-constraint"
+                || t == "writing-style"
+        });
 
     let norm_content = normalize_for_scan(content, false);
     let global_surface = infer_memory_surface(&norm_content, tags);
@@ -211,7 +237,7 @@ pub fn compile_memory_to_rules(
         let stripped = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
         let upper = stripped.to_ascii_uppercase();
         if let Some(rest_idx) = upper.find("RULE:") {
-            let body = stripped[rest_idx + 5..].trim();
+            let body = stripped.get(rest_idx + 5..).unwrap_or("").trim();
             if let Some(mut rules) = parse_structured_rule_line(
                 memory_id,
                 body,
@@ -228,7 +254,12 @@ pub fn compile_memory_to_rules(
     // 2. Parse imperative natural-English owner directives.
     // Skip retrospective ship logs (`tagged only pinned` with no rule markers/directives).
     let has_natural_rule_header = is_rule_node
-        || tags.iter().any(|t| t == "owner-directive" || t == "writing-style" || t == "standing-rule" || t == "hard-constraint");
+        || tags.iter().any(|t| {
+            t == "owner-directive"
+                || t == "writing-style"
+                || t == "standing-rule"
+                || t == "hard-constraint"
+        });
     if has_natural_rule_header || is_imperative_directive_prompt(&norm_content) {
         let clauses = split_clauses(&norm_content);
         for clause in clauses {
@@ -273,6 +304,7 @@ fn make_rule(
     explicit_owner: bool,
     created_at_ms: i64,
 ) -> CompiledRule {
+    use std::fmt::Write as _;
     let pred_json = serde_json::to_string(&predicate).unwrap_or_default();
     let mut h = Sha256::new();
     h.update(memory_id.as_bytes());
@@ -280,14 +312,22 @@ fn make_rule(
     h.update(format!("{surface:?}").as_bytes());
     h.update(b":");
     h.update(pred_json.as_bytes());
-    let hex: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(12);
+    for b in digest.iter().take(6) {
+        let _ = write!(hex, "{b:02x}");
+    }
     CompiledRule {
         rule_id: format!("rule-{hex}"),
         source_memory_id: memory_id.to_string(),
         surface,
         summary,
         predicate,
-        scope: if scope.is_empty() { "user".into() } else { scope.to_string() },
+        scope: if scope.is_empty() {
+            "user".into()
+        } else {
+            scope.to_string()
+        },
         explicit_owner,
         created_at_ms,
     }
@@ -351,7 +391,7 @@ fn parse_structured_rule_line(
     let mut out = Vec::new();
 
     if low.starts_with("forbid-punctuation ") {
-        let arg = core[19..].trim().to_ascii_lowercase();
+        let arg = core.get(19..).unwrap_or("").trim().to_ascii_lowercase();
         let entries = match arg.as_str() {
             "em-dash" | "em_dash" | "mdash" => vec![('\u{2014}', "em-dash")],
             "en-dash" | "en_dash" | "ndash" => vec![('\u{2013}', "en-dash")],
@@ -392,9 +432,16 @@ fn parse_structured_rule_line(
     }
 
     if low.starts_with("forbid-pronouns ") {
-        let pronouns: Vec<String> = core[16..]
+        let pronouns: Vec<String> = core
+            .get(16..)
+            .unwrap_or("")
             .split([',', ' '])
-            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase())
+            .map(|s| {
+                s.trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_ascii_lowercase()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         if !pronouns.is_empty() {
@@ -417,7 +464,7 @@ fn parse_structured_rule_line(
     }
 
     if low.starts_with("forbid-command ") {
-        let cmd_text = unquote_rest(core[15..].trim());
+        let cmd_text = unquote_rest(core.get(15..).unwrap_or("").trim());
         let tokens: Vec<String> = cmd_text
             .split_whitespace()
             .map(ToString::to_string)
@@ -427,7 +474,10 @@ fn parse_structured_rule_line(
                 memory_id,
                 RuleSurface::ToolShell,
                 format!("Never run `{cmd_text}`"),
-                CompiledPredicate::ForbidCommandPattern { tokens },
+                CompiledPredicate::ForbidCommandPattern {
+                    tokens,
+                    exact_only: false,
+                },
                 scope,
                 explicit_owner,
                 created_at_ms,
@@ -437,7 +487,7 @@ fn parse_structured_rule_line(
     }
 
     if low.starts_with("forbid-path ") {
-        let frag = unquote_rest(core[12..].trim());
+        let frag = unquote_rest(core.get(12..).unwrap_or("").trim());
         if !frag.is_empty() {
             out.push(make_rule(
                 memory_id,
@@ -458,7 +508,7 @@ fn parse_structured_rule_line(
         let is_floor = low.starts_with("min ");
         if let Some(rule) = parse_structured_numeric(
             memory_id,
-            core[4..].trim(),
+            core.get(4..).unwrap_or("").trim(),
             is_floor,
             surface,
             scope,
@@ -470,20 +520,22 @@ fn parse_structured_rule_line(
         }
     }
 
-    if let Some((prefix, word_boundary, case_sensitive, code_exempt)) = if low.starts_with("forbid-raw ") {
-        Some((11usize, false, false, false))
-    } else if low.starts_with("forbid-exact ") {
-        Some((13usize, true, true, true))
-    } else if low.starts_with("forbid-ci ") {
-        Some((10usize, false, false, true))
-    } else if low.starts_with("forbid-word ") {
-        Some((12usize, true, false, true))
-    } else if low.starts_with("forbid ") {
-        Some((7usize, true, false, true))
-    } else {
-        None
-    } {
-        let needle = unquote_rest(core[prefix..].trim()).to_string();
+    if let Some((prefix, word_boundary, case_sensitive, code_exempt)) =
+        if low.starts_with("forbid-raw ") {
+            Some((11usize, false, false, false))
+        } else if low.starts_with("forbid-exact ") {
+            Some((13usize, true, true, true))
+        } else if low.starts_with("forbid-ci ") {
+            Some((10usize, false, false, true))
+        } else if low.starts_with("forbid-word ") {
+            Some((12usize, true, false, true))
+        } else if low.starts_with("forbid ") {
+            Some((7usize, true, false, true))
+        } else {
+            None
+        }
+    {
+        let needle = unquote_rest(core.get(prefix..).unwrap_or("").trim()).to_string();
         if !needle.is_empty() {
             out.push(make_rule(
                 memory_id,
@@ -516,7 +568,7 @@ fn strip_trailing_surface(body: &str, default_surface: RuleSurface) -> (&str, Ru
         ("surface tool_file_write", RuleSurface::ToolFileWrite),
     ] {
         if let Some(pos) = lower.rfind(tag) {
-            return (trimmed[..pos].trim(), surf);
+            return (trimmed.get(..pos).unwrap_or(trimmed).trim(), surf);
         }
     }
     (trimmed, default_surface)
@@ -537,13 +589,17 @@ fn parse_structured_numeric(
     let mut unit = "usd/yr".to_string();
     let mut subject_terms = Vec::new();
     let mut i = 1usize;
-    while i < toks.len() {
-        let t = toks[i].to_ascii_lowercase();
-        if t == "unit" && i + 1 < toks.len() {
-            unit = toks[i + 1].to_ascii_lowercase();
+    while let Some(tok) = toks.get(i) {
+        let t = tok.to_ascii_lowercase();
+        if t == "unit"
+            && let Some(next_tok) = toks.get(i + 1)
+        {
+            unit = next_tok.to_ascii_lowercase();
             i += 2;
-        } else if t == "subject" && i + 1 < toks.len() {
-            for s in toks[i + 1].split(',') {
+        } else if t == "subject"
+            && let Some(next_tok) = toks.get(i + 1)
+        {
+            for s in next_tok.split(',') {
                 let c = s.trim().to_ascii_lowercase();
                 if !c.is_empty() {
                     subject_terms.push(c);
@@ -597,12 +653,18 @@ fn extract_natural_clause_rules(
         || low.contains("zero ");
 
     // Ignore rule-meta notes that merely describe past behavior unless prohibition/requirement exists.
-    if !has_prohibition && !low.contains("minimum ") && !low.contains("at least ") && !low.contains("first-person singular") {
+    if !has_prohibition
+        && !low.contains("minimum ")
+        && !low.contains("at least ")
+        && !low.contains("first-person singular")
+    {
         return;
     }
 
     // 1. Punctuation rules
-    if has_prohibition && (low.contains("em-dash") || low.contains("em dash") || low.contains("mdash")) {
+    if has_prohibition
+        && (low.contains("em-dash") || low.contains("em dash") || low.contains("mdash"))
+    {
         out.push(make_rule(
             memory_id,
             surface,
@@ -617,7 +679,9 @@ fn extract_natural_clause_rules(
             created_at_ms,
         ));
     }
-    if has_prohibition && (low.contains("en-dash") || low.contains("en dash") || low.contains("ndash")) {
+    if has_prohibition
+        && (low.contains("en-dash") || low.contains("en dash") || low.contains("ndash"))
+    {
         out.push(make_rule(
             memory_id,
             surface,
@@ -633,7 +697,10 @@ fn extract_natural_clause_rules(
         ));
     }
     if has_prohibition
-        && (low.contains("parenthes") || low.contains("write ()") || low.contains("use ()"))
+        && (low.contains("parenthes")
+            || low.contains("parenthet")
+            || low.contains("write ()")
+            || low.contains("use ()"))
     {
         out.push(make_rule(
             memory_id,
@@ -654,7 +721,13 @@ fn extract_natural_clause_rules(
             "Use first-person singular (never plural \"we\"/\"our\") in copy".into(),
             CompiledPredicate::ForbidPronounSet {
                 // hardcode-scan: closed-class — English first-person plural pronouns
-                pronouns: vec!["we".into(), "our".into(), "ours".into(), "us".into(), "ourselves".into()],
+                pronouns: vec![
+                    "we".into(),
+                    "our".into(),
+                    "ours".into(),
+                    "us".into(),
+                    "ourselves".into(),
+                ],
             },
             scope,
             explicit_owner,
@@ -663,15 +736,33 @@ fn extract_natural_clause_rules(
     }
 
     // 3. Shell command prohibitions (`never run "..."` / `never push to <branch>`)
-    if has_prohibition && (low.contains("never run ") || low.contains("never execute ") || low.contains("do not run ")) {
-        for quoted in extract_quoted_spans(clause) {
+    if has_prohibition
+        && (low.contains("never run ")
+            || low.contains("never execute ")
+            || low.contains("do not run "))
+    {
+        for (open_byte, quoted) in extract_quoted_spans_with_offsets(clause) {
             let tokens: Vec<String> = quoted.split_whitespace().map(ToString::to_string).collect();
             if !tokens.is_empty() {
+                let before_low = clause
+                    .get(..open_byte)
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_ascii_lowercase();
+                let exact_only = ["plain", "bare", "unscoped", "unfiltered"]
+                    .iter()
+                    .any(|kw| {
+                        before_low.strip_suffix(kw).is_some_and(|head| {
+                            head.chars()
+                                .next_back()
+                                .is_none_or(|c| !c.is_alphanumeric())
+                        })
+                    });
                 out.push(make_rule(
                     memory_id,
                     RuleSurface::ToolShell,
                     format!("Never execute `{quoted}`"),
-                    CompiledPredicate::ForbidCommandPattern { tokens },
+                    CompiledPredicate::ForbidCommandPattern { tokens, exact_only },
                     scope,
                     explicit_owner,
                     created_at_ms,
@@ -682,9 +773,10 @@ fn extract_natural_clause_rules(
         && low.contains("never push to ")
         && let Some(pos) = low.find("never push to ")
     {
-        let tail = clause[pos + 14..].trim();
+        let tail = clause.get(pos + 14..).unwrap_or("").trim();
         if let Some(target) = tail.split_whitespace().next() {
-            let clean = target.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '-' && c != '_');
+            let clean = target
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '-' && c != '_');
             if !clean.is_empty() {
                 out.push(make_rule(
                     memory_id,
@@ -692,6 +784,7 @@ fn extract_natural_clause_rules(
                     format!("Never git push to `{clean}`"),
                     CompiledPredicate::ForbidCommandPattern {
                         tokens: vec!["git".into(), "push".into(), clean.to_string()],
+                        exact_only: false,
                     },
                     scope,
                     explicit_owner,
@@ -808,9 +901,15 @@ fn extract_natural_clause_rules(
             }
         }
         // Extract unquoted capitalized targets right after `never recommend` / `never suggest` / `never mention`
-        for verb in ["never recommend ", "never suggest ", "do not recommend ", "never mention "] {
-            if let Some(pos) = low.find(verb) {
-                let tail = &clause[pos + verb.len()..];
+        for verb in [
+            "never recommend ",
+            "never suggest ",
+            "do not recommend ",
+            "never mention ",
+        ] {
+            if let Some(pos) = low.find(verb)
+                && let Some(tail) = clause.get(pos + verb.len()..)
+            {
                 for target in extract_capitalized_targets(tail) {
                     if quoted.iter().any(|q| q.eq_ignore_ascii_case(&target)) {
                         continue;
@@ -842,28 +941,34 @@ fn split_clauses(text: &str) -> Vec<&str> {
     let mut in_quotes = false;
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = text[i..].chars().next().unwrap_or(' ');
+        let ch = text.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
         if ch == '"' {
             in_quotes = !in_quotes;
         } else if !in_quotes {
             if ch == '\n' || ch == ';' {
-                clauses.push(&text[start..i]);
+                if let Some(seg) = text.get(start..i) {
+                    clauses.push(seg);
+                }
                 start = i + ch.len_utf8();
             } else if ch == '.' {
-                let next_is_space_or_end = text[i + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(|n| n.is_whitespace());
+                let next_is_space_or_end = text
+                    .get(i + 1..)
+                    .and_then(|s| s.chars().next())
+                    .is_none_or(char::is_whitespace);
                 if next_is_space_or_end {
-                    clauses.push(&text[start..i]);
+                    if let Some(seg) = text.get(start..i) {
+                        clauses.push(seg);
+                    }
                     start = i + 1;
                 }
             }
         }
         i += ch.len_utf8();
     }
-    if start < text.len() {
-        clauses.push(&text[start..]);
+    if let Some(tail) = text.get(start..)
+        && !tail.is_empty()
+    {
+        clauses.push(tail);
     }
     // Further split compound imperative lists like `, never ...` or ` and never ...`
     // outside quotes so per-clause surface scopes (e.g. `in public copy`) stay surgical.
@@ -881,11 +986,16 @@ fn split_compound_imperative_clause<'a>(clause: &'a str, out: &mut Vec<&'a str>)
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let ch = clause[i..].chars().next().unwrap_or(' ');
+        let ch = clause
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .unwrap_or(' ');
         if ch == '"' {
             in_quotes = !in_quotes;
-        } else if !in_quotes && i > start {
-            let tail = &low[i..];
+        } else if !in_quotes
+            && i > start
+            && let Some(tail) = low.get(i..)
+        {
             let sep_len = if tail.starts_with(", and never ") {
                 Some(6usize)
             } else if tail.starts_with(", never ") {
@@ -902,7 +1012,7 @@ fn split_compound_imperative_clause<'a>(clause: &'a str, out: &mut Vec<&'a str>)
                 None
             };
             if let Some(skip) = sep_len {
-                let left = clause[start..i].trim();
+                let left = clause.get(start..i).unwrap_or("").trim();
                 if !left.is_empty() {
                     out.push(left);
                 }
@@ -913,31 +1023,44 @@ fn split_compound_imperative_clause<'a>(clause: &'a str, out: &mut Vec<&'a str>)
         }
         i += ch.len_utf8();
     }
-    let tail = clause[start..].trim();
+    let tail = clause.get(start..).unwrap_or("").trim();
     if !tail.is_empty() {
         out.push(tail);
     }
 }
 
 fn extract_quoted_spans(s: &str) -> Vec<String> {
+    extract_quoted_spans_with_offsets(s)
+        .into_iter()
+        .map(|(_, span)| span)
+        .collect()
+}
+
+fn extract_quoted_spans_with_offsets(s: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut i = 0usize;
-    while i < chars.len() {
-        let q = chars[i].1;
+    while let Some(&(open_byte, q)) = chars.get(i) {
         if matches!(q, '"' | '\'' | '`') {
             // Avoid apostrophes inside contractions like `don't`
-            let prev_alpha = i > 0 && chars[i - 1].1.is_ascii_alphabetic();
+            let prev_alpha = i > 0
+                && chars
+                    .get(i - 1)
+                    .is_some_and(|&(_, prev)| prev.is_ascii_alphabetic());
             if q == '\'' && prev_alpha {
                 i += 1;
                 continue;
             }
-            if let Some(j) = chars[i + 1..].iter().position(|&(_, c)| c == q) {
+            if let Some(rest) = chars.get(i + 1..)
+                && let Some(j) = rest.iter().position(|&(_, c)| c == q)
+            {
                 let end_idx = i + 1 + j;
-                let start_byte = chars[i].0 + q.len_utf8();
-                let end_byte = chars[end_idx].0;
-                if end_byte > start_byte {
-                    out.push(s[start_byte..end_byte].to_string());
+                let start_byte = open_byte + q.len_utf8();
+                if let Some(&(end_byte, _)) = chars.get(end_idx)
+                    && end_byte > start_byte
+                    && let Some(inner) = s.get(start_byte..end_byte)
+                {
+                    out.push((open_byte, inner.to_string()));
                 }
                 i = end_idx + 1;
                 continue;
@@ -950,24 +1073,44 @@ fn extract_quoted_spans(s: &str) -> Vec<String> {
 
 fn unquote_rest(s: &str) -> &str {
     let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('\'') && t.ends_with('\''))
-            || (t.starts_with('`') && t.ends_with('`')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
+    for q in ['"', '\'', '`'] {
+        if let Some(inner) = t.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)) {
+            return inner;
+        }
     }
+    t
 }
 
 fn extract_capitalized_targets(tail: &str) -> Vec<String> {
+    let mut iter = tail.split_whitespace().peekable();
+    if let Some(&first) = iter.peek() {
+        let first_clean = first.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
+        let first_low = first_clean.to_ascii_lowercase();
+        if matches!(first_low.as_str(), "on" | "to" | "via" | "at" | "the") {
+            iter.next();
+        }
+    }
+    let Some(&head) = iter.peek() else {
+        return Vec::new();
+    };
+    let head_clean = head.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
+    if !head_clean
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return Vec::new();
+    }
+
     let mut targets = Vec::new();
     let mut cur: Vec<String> = Vec::new();
-    for raw_tok in tail.split_whitespace() {
+    for raw_tok in iter {
         let clean = raw_tok.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'));
         let low = clean.to_ascii_lowercase();
-        if matches!(low.as_str(), "in" | "for" | "to" | "on" | "because" | "anywhere" | "when" | "if") {
+        if matches!(
+            low.as_str(),
+            "in" | "for" | "to" | "on" | "because" | "anywhere" | "when" | "if"
+        ) {
             break;
         }
         if matches!(low.as_str(), "or" | "and" | "/") {
@@ -1016,17 +1159,21 @@ fn extract_numeric_constraint(clause: &str) -> Option<(f64, String, bool)> {
         (pos + 5, false)
     };
 
-    let sub = &clause[marker..];
-    let tok = sub.split(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ';' | '+')).next()?;
+    let sub = clause.get(marker..)?;
+    let tok = sub
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ';' | '+'))
+        .next()?;
     let val = parse_amount_token(tok)?;
     let tail_low = sub.to_ascii_lowercase();
-    let unit = if tail_low.contains("/yr") || tail_low.contains("annual") || tail_low.contains("per year") {
-        "usd/yr".to_string()
-    } else if tail_low.contains("/mo") || tail_low.contains("per month") {
-        "usd/mo".to_string()
-    } else {
-        "usd".to_string()
-    };
+    let unit =
+        if tail_low.contains("/yr") || tail_low.contains("annual") || tail_low.contains("per year")
+        {
+            "usd/yr".to_string()
+        } else if tail_low.contains("/mo") || tail_low.contains("per month") {
+            "usd/mo".to_string()
+        } else {
+            "usd".to_string()
+        };
     Some((val, unit, is_floor))
 }
 
@@ -1037,11 +1184,12 @@ fn parse_amount_token(tok: &str) -> Option<f64> {
         .next()
         .unwrap_or(trimmed)
         .trim_end_matches('+');
-    let last = without_period.chars().last()?;
-    let (num_part, mult) = match last {
-        'k' | 'K' => (&without_period[..without_period.len() - 1], 1_000.0),
-        'm' | 'M' => (&without_period[..without_period.len() - 1], 1_000_000.0),
-        _ => (without_period, 1.0),
+    let (num_part, mult) = if let Some(s) = without_period.strip_suffix(['k', 'K']) {
+        (s, 1_000.0)
+    } else if let Some(s) = without_period.strip_suffix(['m', 'M']) {
+        (s, 1_000_000.0)
+    } else {
+        (without_period, 1.0)
     };
     let clean: String = num_part.chars().filter(|&c| c != ',').collect();
     clean.parse::<f64>().ok().map(|v| v * mult)
@@ -1050,7 +1198,16 @@ fn parse_amount_token(tok: &str) -> Option<f64> {
 fn extract_subject_terms(clause: &str) -> Vec<String> {
     // hardcode-scan: protocol — generic pricing/numeric anchor words extracted only when present in rule clause
     const NUMERIC_SUBJECT_ANCHORS: &[&str] = &[
-        "price", "pricing", "contract", "pilot", "acv", "quote", "license", "enterprise", "tier", "rate",
+        "price",
+        "pricing",
+        "contract",
+        "pilot",
+        "acv",
+        "quote",
+        "license",
+        "enterprise",
+        "tier",
+        "rate",
     ];
     let low = clause.to_ascii_lowercase();
     let mut terms: Vec<String> = NUMERIC_SUBJECT_ANCHORS

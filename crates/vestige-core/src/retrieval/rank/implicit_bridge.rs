@@ -381,7 +381,8 @@ fn is_implicit_advice_frame(q_text: &str) -> bool {
     .iter()
     .any(|p| {
         if *p == "are " {
-            ql.ends_with('?') && (ql.starts_with("are ") || ql.contains(", are ") || ql.contains("; are "))
+            ql.ends_with('?')
+                && (ql.starts_with("are ") || ql.contains(", are ") || ql.contains("; are "))
         } else {
             ql.contains(p)
         }
@@ -393,13 +394,26 @@ fn is_implicit_advice_frame(q_text: &str) -> bool {
     //    subject that is not a past/temporal or profile-recall lookup (e.g., "Would this be an
     //    issue for my schedule?", "Do I need to worry about...?"). Never match WH-fact questions.
     let toks = raw_tokens(&ql);
-    let has_1sg = toks
-        .iter()
-        .any(|w| matches!(w.as_str(), "i" | "i'm" | "i've" | "i'd" | "my" | "me" | "we" | "our"));
+    let has_1sg = toks.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "i" | "i'm" | "i've" | "i'd" | "my" | "me" | "we" | "our"
+        )
+    });
     let starts_aux_yesno = toks.first().is_some_and(|w| {
         matches!(
             w.as_str(),
-            "do" | "does" | "would" | "will" | "should" | "can" | "could" | "may" | "might" | "is" | "are" | "am"
+            "do" | "does"
+                | "would"
+                | "will"
+                | "should"
+                | "can"
+                | "could"
+                | "may"
+                | "might"
+                | "is"
+                | "are"
+                | "am"
         )
     });
     let has_past_temp_tok = toks.iter().any(|w| {
@@ -423,8 +437,23 @@ fn is_implicit_advice_frame(q_text: &str) -> bool {
         && toks.first().is_some_and(|w| {
             !matches!(
                 w.as_str(),
-                "what" | "which" | "who" | "where" | "when" | "why" | "how"
-                    | "i" | "we" | "you" | "he" | "she" | "they" | "it" | "the" | "a" | "an"
+                "what"
+                    | "which"
+                    | "who"
+                    | "where"
+                    | "when"
+                    | "why"
+                    | "how"
+                    | "i"
+                    | "we"
+                    | "you"
+                    | "he"
+                    | "she"
+                    | "they"
+                    | "it"
+                    | "the"
+                    | "a"
+                    | "an"
             )
         })
     {
@@ -477,7 +506,18 @@ fn is_personal_profile_recall_query(q_text: &str) -> bool {
     let starts_q = toks.first().is_some_and(|w| {
         matches!(
             w.as_str(),
-            "what" | "which" | "who" | "where" | "how" | "did" | "do" | "have" | "am" | "is" | "are" | "remind"
+            "what"
+                | "which"
+                | "who"
+                | "where"
+                | "how"
+                | "did"
+                | "do"
+                | "have"
+                | "am"
+                | "is"
+                | "are"
+                | "remind"
         )
     });
     starts_q
@@ -859,10 +899,7 @@ struct FstConceptMaps {
 /// Build weighted FST expansion vocab maps for query concepts using pinned offline
 /// WordNet 3.1 + ConceptNet 5.7 + Wikidata CC0 + Roget 1911 + GeoNames + corpus PPMI
 /// + compound splitting + derivational stems + OOV typo/abbreviation rescue.
-fn build_fst_concept_map(
-    ctx: &RankCtx<'_>,
-    speaker_vocab: &DetHashSet<String>,
-) -> FstConceptMaps {
+fn build_fst_concept_map(ctx: &RankCtx<'_>, speaker_vocab: &DetHashSet<String>) -> FstConceptMaps {
     let nt = ctx.nt;
     let max_fst_df = ((nt / 7).clamp(14, 48)) as u32;
     let mut direct_weights: DetHashMap<u32, (f32, u32)> = DetHashMap::default();
@@ -901,12 +938,7 @@ fn build_fst_concept_map(
             let df = ctx.ix.t_own_stats.df.get(&sid).copied().unwrap_or(0);
             if df > 0 {
                 hit = true;
-                insert_best(
-                    &mut direct_weights,
-                    sid,
-                    mul * 0.82 * turn_idf(nt, df),
-                    grp,
-                );
+                insert_best(&mut direct_weights, sid, mul * 0.82 * turn_idf(nt, df), grp);
             }
         }
         if st.len() >= 3
@@ -981,7 +1013,10 @@ fn build_fst_concept_map(
     for win in q_raw.windows(2) {
         let a = win[0].to_ascii_lowercase();
         let b = win[1].to_ascii_lowercase();
-        if a.len() >= 2 && b.len() >= 3 && !speaker_vocab.contains(&a) && !speaker_vocab.contains(&b)
+        if a.len() >= 2
+            && b.len() >= 3
+            && !speaker_vocab.contains(&a)
+            && !speaker_vocab.contains(&b)
         {
             let sp = format!("{a} {b}");
             let us = format!("{a}_{b}");
@@ -1068,7 +1103,10 @@ fn build_fst_concept_map(
         }
 
         // 4. Wikidata entity upward containers, direct typed edges, and class instances.
-        for container in crate::wikidata::upward_containers(c, 2).into_iter().take(12) {
+        for container in crate::wikidata::upward_containers(c, 2)
+            .into_iter()
+            .take(12)
+        {
             for tok in raw_tokens(container) {
                 add_to_map(&mut fst_weights, &tok, 0.85);
             }
@@ -1132,7 +1170,10 @@ fn build_fst_concept_map(
             }
         }
         if (1..=4).contains(&crate::wordnet::senses(c).len()) {
-            for inst in crate::wordnet::class_to_instances(c, 2).into_iter().take(48) {
+            for inst in crate::wordnet::class_to_instances(c, 2)
+                .into_iter()
+                .take(48)
+            {
                 for tok in raw_tokens(inst) {
                     add_to_map(&mut fst_weights, &tok, 0.72);
                 }
@@ -1197,7 +1238,10 @@ fn build_fst_concept_map(
     // Phrase-level Wikidata + ConceptNet lookups ("Dr. Seuss", "national park", "Four Seasons").
     for ph in &phrases {
         if crate::wikidata::has_source(ph) {
-            for container in crate::wikidata::upward_containers(ph, 2).into_iter().take(12) {
+            for container in crate::wikidata::upward_containers(ph, 2)
+                .into_iter()
+                .take(12)
+            {
                 for tok in raw_tokens(container) {
                     add_to_map(&mut fst_weights, &tok, 1.05);
                 }
@@ -1341,7 +1385,18 @@ fn find_sparse_personal_disclosure_pairs(ix: &Index) -> Vec<(usize, usize, bool)
         let has_leading_1sg = u_toks.iter().take(7).any(|w| {
             matches!(
                 w.as_str(),
-                "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "me" | "mine" | "we" | "we're" | "we've" | "our" | "ours"
+                "i" | "i'm"
+                    | "i've"
+                    | "i'd"
+                    | "i'll"
+                    | "my"
+                    | "me"
+                    | "mine"
+                    | "we"
+                    | "we're"
+                    | "we've"
+                    | "our"
+                    | "ours"
             )
         });
         if !has_leading_1sg {
@@ -1379,10 +1434,8 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     let pairs: Vec<(usize, usize, bool)> = if is_sparse_haystack {
         raw_pairs
     } else {
-        let ack_only: Vec<(usize, usize, bool)> = raw_pairs
-            .into_iter()
-            .filter(|&(_, _, ack)| ack)
-            .collect();
+        let ack_only: Vec<(usize, usize, bool)> =
+            raw_pairs.into_iter().filter(|&(_, _, ack)| ack).collect();
         if (1..=8).contains(&ack_only.len()) && ack_only.len() * 20 <= ctx.nt {
             ack_only
         } else {
@@ -1391,9 +1444,25 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     };
     let ql_sp = ctx.q.text.trim().to_ascii_lowercase();
     let has_past_recall_sp = [
-        "did i", "did you", "did we", "have i ever", "have i told", "have i mentioned",
-        "was i", "were we", "told you", "i mentioned", "remind me", "previously",
-        "earlier", "last time", "when did", "where did", "who did", "how many", "what did",
+        "did i",
+        "did you",
+        "did we",
+        "have i ever",
+        "have i told",
+        "have i mentioned",
+        "was i",
+        "were we",
+        "told you",
+        "i mentioned",
+        "remind me",
+        "previously",
+        "earlier",
+        "last time",
+        "when did",
+        "where did",
+        "who did",
+        "how many",
+        "what did",
     ]
     .iter()
     .any(|p| ql_sp.contains(p));
@@ -1487,22 +1556,17 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
                                 || crate::wordnet::gloss_tokens_of(u_name)
                                     .iter()
                                     .any(|&gt| gt == qw)
-                                || crate::wikidata::upward_containers(u_name, 2)
-                                    .iter()
-                                    .any(|&cont| {
+                                || crate::wikidata::upward_containers(u_name, 2).iter().any(
+                                    |&cont| {
                                         cont == qw
-                                            || cont
-                                                .split_ascii_whitespace()
-                                                .any(|sp| sp == qw)
-                                    })
-                                || crate::conceptnet::two_hop_neighbors(u_name, 10)
-                                    .iter()
-                                    .any(|&(cn, _)| {
-                                        cn == qw
-                                            || cn
-                                                .split_ascii_whitespace()
-                                                .any(|sp| sp == qw)
-                                    }))
+                                            || cont.split_ascii_whitespace().any(|sp| sp == qw)
+                                    },
+                                )
+                                || crate::conceptnet::two_hop_neighbors(u_name, 10).iter().any(
+                                    |&(cn, _)| {
+                                        cn == qw || cn.split_ascii_whitespace().any(|sp| sp == qw)
+                                    },
+                                ))
                         {
                             best_u = 72;
                         }
@@ -1611,7 +1675,11 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
 
     // Sync winning disclosure session to `final_session_indices[0]`.
     let win_sess = ctx.ix.turns[scored_pairs[0].0].session;
-    if let Some(pos) = ctx.final_session_indices.iter().position(|&s| s == win_sess) {
+    if let Some(pos) = ctx
+        .final_session_indices
+        .iter()
+        .position(|&s| s == win_sess)
+    {
         ctx.final_session_indices.remove(pos);
     }
     ctx.final_session_indices.insert(0, win_sess);
@@ -1692,8 +1760,7 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
         let is_pref_hab = is_speaker_preference_or_habit_turn(tr);
         let allow_sib = single_sp.is_some() && sp_ok && !tr.is_question && !tr.is_backchannel;
         let skip_other = single_sp.is_some() && sp_ok;
-        let (d, f, sib, dh, fh, sh) =
-            score_turn_concepts_full(tr, &maps, allow_sib, skip_other);
+        let (d, f, sib, dh, fh, sh) = score_turn_concepts_full(tr, &maps, allow_sib, skip_other);
         let sib_w = if is_pref_hab { sib * 1.35 } else { sib * 0.78 };
         if ti == t0 {
             t0_prelim = Some((d, f, sib_w, dh, fh, sh, sp_ok, is_pref_hab));
@@ -1870,9 +1937,7 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
             pt.sp_ok,
             pt.is_pref_hab,
         );
-        if total_hits == 0
-            || is_zero_substance_greeting_with_hits(tr, pt.dh, pt.fh + pt.sh)
-        {
+        if total_hits == 0 || is_zero_substance_greeting_with_hits(tr, pt.dh, pt.fh + pt.sh) {
             continue;
         }
         if pt.sp_ok && !tr.is_question {
@@ -1914,9 +1979,7 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
             }
         }
     }
-    if t0_sp_ok
-        && let Some(&(s1, s2)) = sess_top2.get(&tr0.session)
-    {
+    if t0_sp_ok && let Some(&(s1, s2)) = sess_top2.get(&tr0.session) {
         let companion = if (t0_total - s1).abs() < 1e-4 { s2 } else { s1 };
         if companion > 0.0 {
             t0_total += 0.14 * companion.min(5.0);
@@ -2015,10 +2078,11 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
             let cur = ctx.final_turn_indices[pos];
             let cur_tr = &ctx.ix.turns[cur];
             let (_, _, cdh, cfh) = score_turn_concepts(cur_tr, &maps);
-            let cur_wrong_sp = single_sp
-                .is_some_and(|sp| !cur_tr.speaker.eq_ignore_ascii_case(sp));
+            let cur_wrong_sp = single_sp.is_some_and(|sp| !cur_tr.speaker.eq_ignore_ascii_case(sp));
             if is_zero_substance_greeting_with_hits(cur_tr, cdh, cfh)
-                || (cdh == 0 && cfh == 0 && (cur_tr.is_question || (strict_epistemic && cur_wrong_sp)))
+                || (cdh == 0
+                    && cfh == 0
+                    && (cur_tr.is_question || (strict_epistemic && cur_wrong_sp)))
             {
                 repl = Some(pos);
                 break;
@@ -2037,7 +2101,8 @@ fn apply_named_open_domain_fst_bridge(ctx: &mut RankCtx<'_>) {
 
     if (mutated_top5 || head_synced_si.is_some()) && !ctx.final_session_indices.is_empty() {
         let top5 = ctx.final_turn_indices.len().min(5);
-        let mut synced_sess: Vec<usize> = Vec::with_capacity(ctx.final_session_indices.len() + top5);
+        let mut synced_sess: Vec<usize> =
+            Vec::with_capacity(ctx.final_session_indices.len() + top5);
         let mut seen_sync: DetHashSet<usize> = DetHashSet::default();
         if let Some(win_si) = head_synced_si
             && seen_sync.insert(win_si)
@@ -2095,7 +2160,8 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     }
 
     let (d0, f0, dh0_c, fh0_c) = score_turn_concepts(tr0, &maps);
-    let t0_exact_bits = (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
+    let t0_exact_bits =
+        (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
     let t0_weak = !slot0_locked
         && (tr0.field == 1
             || tr0.is_question
@@ -2139,11 +2205,12 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     }
     for (ti, tr) in ctx.ix.turns.iter().enumerate() {
         if tr.field == 0
-            && !tr.is_question
             && !tr.is_backchannel
             && !tr.is_standing_policy
-            && (tr.is_personal_constraint
-                || (tr.has_prose_disclosure && ctx.nt <= 2_500))
+            && !tr.is_meta_format_rule
+            && (tr.has_pref_clause
+                || (!tr.is_question
+                    && (tr.is_personal_constraint || (tr.has_prose_disclosure && ctx.nt <= 2_500))))
             && seen_pool.insert(ti)
         {
             pool.push(ti);
@@ -2276,6 +2343,10 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         (d0 * 1.45 + f0 * 1.15 + 0.10 * ctx.t_scene[t0].max(0.0)).max(2.2)
     };
     let trop_q_toks = raw_tokens(&ctx.q.text);
+    let q_concepts_dih =
+        crate::retrieval::lexical::directional_entailment_q16::ConceptListQ16::from_words(
+            &trop_q_toks,
+        );
     let tropical_field =
         crate::retrieval::graph::tropical_concept_router_q16::build_tropical_query_field(
             ctx.ix,
@@ -2286,12 +2357,14 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
 
     for ti in pool {
         let tr = &ctx.ix.turns[ti];
+        let blocked_q =
+            !tr.has_pref_clause && (tr.is_question || tr.body_for_headers.contains('?'));
         if tr.field != 0
-            || tr.is_question
+            || blocked_q
             || tr.is_backchannel
             || tr.is_standing_policy
-            || tr.body_for_headers.contains('?')
-            || is_request_or_gratitude_wrapper(&tr.body_for_headers)
+            || tr.is_meta_format_rule
+            || (!tr.has_pref_clause && is_request_or_gratitude_wrapper(&tr.body_for_headers))
         {
             continue;
         }
@@ -2353,7 +2426,18 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         let has_leading_1sg = toks.iter().take(8).any(|w| {
             matches!(
                 w.as_str(),
-                "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "me" | "mine" | "we" | "we're" | "we've" | "our" | "ours"
+                "i" | "i'm"
+                    | "i've"
+                    | "i'd"
+                    | "i'll"
+                    | "my"
+                    | "me"
+                    | "mine"
+                    | "we"
+                    | "we're"
+                    | "we've"
+                    | "our"
+                    | "ours"
             )
         });
         let has_any_1sg = has_leading_1sg
@@ -2444,6 +2528,19 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         } else {
             0.0
         };
+        let (dih_q16, dih_cnt) = if tr.has_pref_clause || tr.is_personal_constraint {
+            let t_concepts =
+                crate::retrieval::lexical::directional_entailment_q16::ConceptListQ16::from_words(
+                    &toks,
+                );
+            crate::retrieval::lexical::directional_entailment_q16::bidirectional_bal_apinc_q16(
+                &q_concepts_dih,
+                &t_concepts,
+            )
+        } else {
+            (0, 0)
+        };
+        let dih_bonus = ((dih_q16 as f32) / 65_536.0) * 2.4;
         let has_real_concept = dh > 0
             || next_dh > 0
             || fh >= 1
@@ -2454,7 +2551,8 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             || g_sc.hazard_resonance_q16 > 0
             || next_g > 0.0
             || next_haz > 0.0
-            || has_sheaf_proof;
+            || has_sheaf_proof
+            || dih_cnt >= 2;
         let has_concept_link = dh > 0
             || next_dh > 0
             || fh >= 2
@@ -2464,6 +2562,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             || next_g > 0.0
             || next_haz > 0.0
             || has_sheaf_proof
+            || dih_cnt >= 2
             || (s_rank.is_some() && (trop_q16 >= 20_480 || gloss_q16 >= 20_480 || trop_hits >= 2))
             || (s_rank == Some(0) && has_rst_nucleus)
             || (in_top3_sess
@@ -2481,23 +2580,35 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         // Gate discourse/stance/RST bonuses on real concept alignment (or Rank-1 session nucleus)
         // so unrelated high-stance distractor turns never outrank genuine topical/tropical matches.
         let bonus_gate = has_real_concept || s_rank == Some(0);
-        let rst_bonus = if has_rst_nucleus && bonus_gate { 1.55 } else { 0.0 };
-        let deontic_bonus = if has_stance && bonus_gate { 0.95 } else { 0.0 };
+        let rst_bonus = if has_rst_nucleus && bonus_gate {
+            1.55
+        } else {
+            0.0
+        };
+        let deontic_bonus = if tr.has_pref_clause && bonus_gate {
+            1.65
+        } else if has_stance && bonus_gate {
+            0.95
+        } else {
+            0.0
+        };
         let anaphoric_bonus = if anaphoric_val && toks.len() >= 7 && has_real_concept {
             1.15
         } else {
             0.0
         };
-        let aside_bonus = if aside_surprisal >= 0.72 && (has_stance || anaphoric_val) && has_real_concept {
-            0.85 * aside_surprisal
-        } else {
-            0.0
-        };
+        let aside_bonus =
+            if aside_surprisal >= 0.72 && (has_stance || anaphoric_val) && has_real_concept {
+                0.85 * aside_surprisal
+            } else {
+                0.0
+            };
         let sc = d * 2.15
             + f * 1.15
             + next_d * 0.90
             + next_f * 0.60
             + trop_bonus * 1.40
+            + dih_bonus
             + g_meet
             + haz_res
             + next_g
@@ -2526,9 +2637,10 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     //    or evict the true gold session from Top-5.
     let mut seated_slot0 = false;
     let slot0_cand = if ctx.final_session_indices.len() >= 5 {
-        ranked_cands.iter().copied().find(|&(_, _, cs)| {
-            ctx.final_session_indices.iter().take(5).any(|&s| s == cs)
-        })
+        ranked_cands
+            .iter()
+            .copied()
+            .find(|&(_, _, cs)| ctx.final_session_indices.iter().take(5).any(|&s| s == cs))
     } else {
         ranked_cands.first().copied()
     };
@@ -2571,7 +2683,11 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             *sess_counts.entry(csess).or_insert(0) += 1;
             continue;
         }
-        let in_top5_sess = ctx.final_session_indices.iter().take(5).any(|&s| s == csess);
+        let in_top5_sess = ctx
+            .final_session_indices
+            .iter()
+            .take(5)
+            .any(|&s| s == csess);
         if !in_top5_sess {
             continue;
         }
@@ -2583,7 +2699,9 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         if let Some(pos) = ctx.final_turn_indices.iter().position(|&x| x == cti) {
             ctx.final_turn_indices.remove(pos);
         }
-        let ins_slot = (base_slot + packed).min(4).min(ctx.final_turn_indices.len());
+        let ins_slot = (base_slot + packed)
+            .min(4)
+            .min(ctx.final_turn_indices.len());
         ctx.final_turn_indices.insert(ins_slot, cti);
         ctx.final_turn_indices.truncate(orig_len);
         *sess_counts.entry(csess).or_insert(0) += 1;

@@ -153,7 +153,7 @@ fn strings_in_array(value: &str) -> Vec<String> {
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
         if rest.starts_with('#') {
-            rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or("");
+            rest = rest.split_once('\n').map_or("", |(_, r)| r);
             continue;
         }
         match take_string(rest) {

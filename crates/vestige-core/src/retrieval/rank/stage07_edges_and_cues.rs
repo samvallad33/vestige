@@ -1,7 +1,7 @@
 //! Stage 07: Exact-edge credit propagation, ReplySource, BoundaryPrimacy, GivenNew, OpenerLift, Hearsay, and Step 11 WH voter.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -23,7 +23,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     if !final_turn_indices.is_empty() {
         let pair = 1.0 / 3.0f32.log2();
         let mut slot_score: Vec<f32> = final_turn_indices.iter().map(|&i| t_scene[i]).collect();
-        let mut best_incoming: std::collections::BTreeMap<usize, f32> = std::collections::BTreeMap::new();
+        let mut best_incoming: std::collections::BTreeMap<usize, f32> =
+            std::collections::BTreeMap::new();
         for &ti in &final_turn_indices {
             let src = t_scene[ti];
             if src <= 0.0 {
@@ -109,7 +110,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             // An event list already spread one turn per date. A reply link must
             // not pull a second turn from a session that is already in the list.
             if eff_it.is_event_sequence
-                && final_turn_indices.iter().any(|&sel| ix.turns[sel].session == ix.turns[target].session)
+                && final_turn_indices
+                    .iter()
+                    .any(|&sel| ix.turns[sel].session == ix.turns[target].session)
             {
                 continue;
             }

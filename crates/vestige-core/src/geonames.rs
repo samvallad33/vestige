@@ -44,7 +44,10 @@ fn place_tokens(name: &str) -> Vec<String> {
         if raw.len() >= 3 {
             let w = raw.to_ascii_lowercase();
             // hardcode-scan: closed-class (geographical prepositions/articles inside multiword place names)
-            if matches!(w.as_str(), "the" | "and" | "for" | "del" | "las" | "los" | "san" | "new" | "old") {
+            if matches!(
+                w.as_str(),
+                "the" | "and" | "for" | "del" | "las" | "los" | "san" | "new" | "old"
+            ) {
                 continue;
             }
             if !out.contains(&w) {
@@ -61,9 +64,8 @@ fn continent_name(code: &str) -> Option<&'static str> {
         "AN" => Some("antarctica"),
         "AS" => Some("asia"),
         "EU" => Some("europe"),
-        "NA" => Some("america"),
+        "NA" | "SA" => Some("america"),
         "OC" => Some("oceania"),
-        "SA" => Some("america"),
         _ => None,
     }
 }
@@ -96,13 +98,15 @@ fn parse_geonames() -> GeoTable {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 9 {
+        let (Some(&iso_raw), Some(&country_raw), Some(&capital_raw), Some(&cont_raw)) =
+            (f.first(), f.get(4), f.get(5), f.get(8))
+        else {
             continue;
-        }
-        let iso = f[0].trim();
-        let country = f[4].trim();
-        let capital = f[5].trim();
-        let cont = f[8].trim();
+        };
+        let iso = iso_raw.trim();
+        let country = country_raw.trim();
+        let capital = capital_raw.trim();
+        let cont = cont_raw.trim();
         let c_toks = place_tokens(country);
         if c_toks.is_empty() {
             continue;
@@ -142,14 +146,14 @@ fn parse_geonames() -> GeoTable {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 3 {
+        let (Some(&key_raw), Some(&name_raw)) = (f.first(), f.get(2)) else {
             continue;
-        }
-        let key = f[0].trim();
+        };
+        let key = key_raw.trim();
         let Some((iso, _)) = key.split_once('.') else {
             continue;
         };
-        let a_toks = place_tokens(f[2].trim());
+        let a_toks = place_tokens(name_raw.trim());
         if a_toks.is_empty() {
             continue;
         }
@@ -179,16 +183,18 @@ fn parse_geonames() -> GeoTable {
             continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 15 {
+        let (Some(&name_raw), Some(&iso_raw), Some(&adm1_raw), Some(&pop_raw)) =
+            (f.get(2), f.get(8), f.get(10), f.get(14))
+        else {
             continue;
-        }
-        let pop: u64 = f[14].trim().parse().unwrap_or(0);
+        };
+        let pop: u64 = pop_raw.trim().parse().unwrap_or(0);
         if pop < 50_000 {
             continue;
         }
-        let city_toks = place_tokens(f[2].trim());
-        let iso = f[8].trim();
-        let adm1 = f[10].trim();
+        let city_toks = place_tokens(name_raw.trim());
+        let iso = iso_raw.trim();
+        let adm1 = adm1_raw.trim();
         let akey = format!("{iso}.{adm1}");
         for ct in &city_toks {
             if pop >= 150_000 && !city_tokens.contains(ct) {
@@ -294,7 +300,11 @@ mod tests {
 
     #[test]
     fn geonames_resolves_states_countries_and_containment() {
-        assert!(geo_class_instances("state").iter().any(|s| s == "california"));
+        assert!(
+            geo_class_instances("state")
+                .iter()
+                .any(|s| s == "california")
+        );
         assert!(geo_class_instances("country").iter().any(|s| s == "sweden"));
         let austin = geo_neighbors("austin");
         assert!(

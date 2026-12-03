@@ -22,7 +22,8 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
     let mut session_supersedes_back: Vec<Vec<usize>> = vec![Vec::new(); ns_count];
     let mut session_episode_prev: Vec<Option<usize>> = vec![None; ns_count];
     for si in 1..ns_count {
-        let same_ep = !session_ep_keys[si].is_empty() && session_ep_keys[si] == session_ep_keys[si - 1];
+        let same_ep =
+            !session_ep_keys[si].is_empty() && session_ep_keys[si] == session_ep_keys[si - 1];
         let same_nonzero_ts = session_ts[si] > 0 && session_ts[si] == session_ts[si - 1];
         if same_ep || same_nonzero_ts {
             session_episode_prev[si] = Some(si - 1);
@@ -30,7 +31,8 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
     }
 
     // 1. Exact Technical Handle & Typed Slot RSB (`df <= 6`): later turn/session -> earlier turn/session.
-    let mut handle_postings: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut handle_postings: std::collections::BTreeMap<u32, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (ti, hs) in turn_tech_handles.iter().enumerate() {
         for &h in hs {
             let list = handle_postings.entry(h).or_default();
@@ -63,7 +65,8 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
     //    When two user turns share a rare proper entity (`2 <= df <= 8`) or constraint object
     //    and either `advanced::contradiction::appears_contradictory` fires or the later turn
     //    asserts an explicit revision/constraint, record a backward `supersedes` edge (`later -> earlier`).
-    let mut ent_user_postings: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut ent_user_postings: std::collections::BTreeMap<u32, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (ti, t) in turns.iter().enumerate() {
         if t.field != 0 || t.is_pure_info_question || t.is_backchannel {
             continue;
@@ -91,13 +94,17 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
             if s_lat <= s_prev {
                 continue;
             }
-            let lat_prose = crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[later]);
-            let prev_prose = crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[prev]);
+            let lat_prose =
+                crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[later]);
+            let prev_prose =
+                crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[prev]);
             let torrens_pair_key_match = match (
                 crate::retrieval::graph::torrens::parse_torrens_sentence(prev_prose, prev),
                 crate::retrieval::graph::torrens::parse_torrens_sentence(lat_prose, later),
             ) {
-                (Some(rp), Some(rl)) => Some(rp.key_hash == rl.key_hash && rp.val_phrase != rl.val_phrase),
+                (Some(rp), Some(rl)) => {
+                    Some(rp.key_hash == rl.key_hash && rp.val_phrase != rl.val_phrase)
+                }
                 _ => None,
             };
             if torrens_pair_key_match == Some(false) {
@@ -105,7 +112,8 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
             }
             let later_digits = digit_token_set(lat_prose);
             let prev_digits = digit_token_set(prev_prose);
-            let digit_shift = !later_digits.is_empty() && !prev_digits.is_empty() && later_digits != prev_digits;
+            let digit_shift =
+                !later_digits.is_empty() && !prev_digits.is_empty() && later_digits != prev_digits;
             let lat_low = lat_prose.to_ascii_lowercase();
             // hardcode-scan: closed-class (explicit state-replacement adverbs)
             let explicit_replacement = !typed_slot_tokens(lat_prose).is_empty()
@@ -139,7 +147,8 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
 
     // 2b. Role-Object State-Update Supersession (`2 <= df <= 6`), strictly gated on explicit
     //     replacement cues or `appears_contradictory` (NEVER bare `digit_shift`).
-    let mut role_obj_postings: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut role_obj_postings: std::collections::BTreeMap<u32, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (ti, t) in turns.iter().enumerate() {
         if t.field != 0 || t.is_pure_info_question || t.is_backchannel {
             continue;
@@ -162,13 +171,17 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
             if s_lat <= s_prev || turns[later].supersedes_turns.contains(&prev) {
                 continue;
             }
-            let lat_prose = crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[later]);
-            let prev_prose = crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[prev]);
+            let lat_prose =
+                crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[later]);
+            let prev_prose =
+                crate::retrieval::graph::torrens::strip_leading_ordinal(&turn_prose_cache[prev]);
             let torrens_pair_key_match = match (
                 crate::retrieval::graph::torrens::parse_torrens_sentence(prev_prose, prev),
                 crate::retrieval::graph::torrens::parse_torrens_sentence(lat_prose, later),
             ) {
-                (Some(rp), Some(rl)) => Some(rp.key_hash == rl.key_hash && rp.val_phrase != rl.val_phrase),
+                (Some(rp), Some(rl)) => {
+                    Some(rp.key_hash == rl.key_hash && rp.val_phrase != rl.val_phrase)
+                }
                 _ => None,
             };
             if torrens_pair_key_match == Some(false) {
@@ -219,7 +232,10 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         // Search backward for the closest preceding user initiative turn inside the 9h capture window (or same episode).
         for back_s in (0..s_cur).rev() {
             let ts_prev = session_ts[back_s];
-            let in_clock_window = ts_cur > 0 && ts_prev > 0 && ts_cur >= ts_prev && (ts_cur - ts_prev) <= max_back_secs;
+            let in_clock_window = ts_cur > 0
+                && ts_prev > 0
+                && ts_cur >= ts_prev
+                && (ts_cur - ts_prev) <= max_back_secs;
             let is_ep_prev = session_episode_prev[s_cur] == Some(back_s);
             if !in_clock_window && !is_ep_prev {
                 if ts_cur > 0 && ts_prev > 0 && (ts_cur - ts_prev) > max_back_secs {
@@ -227,9 +243,16 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 }
                 continue;
             }
-            if let Some(&init_ti) = session_turns[back_s].iter().rev().find(|&&cand| turns[cand].is_initiative) {
+            if let Some(&init_ti) = session_turns[back_s]
+                .iter()
+                .rev()
+                .find(|&&cand| turns[cand].is_initiative)
+            {
                 // Require at least 1 shared entity so unrelated adjacent topics don't capture blindly.
-                let shares_anchor = turns[ti].entities.iter().any(|e| turns[init_ti].entities.contains(e));
+                let shares_anchor = turns[ti]
+                    .entities
+                    .iter()
+                    .any(|e| turns[init_ti].entities.contains(e));
                 if shares_anchor {
                     if !turns[ti].exact_edges.iter().any(|&(_, t)| t == init_ti) {
                         turns[ti].exact_edges.push((3, init_ti));
@@ -285,9 +308,12 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
         }
     }
 
-    (session_rsb_back, session_supersedes_back, session_episode_prev)
+    (
+        session_rsb_back,
+        session_supersedes_back,
+        session_episode_prev,
+    )
 }
-
 
 /// Nearest preceding self-contained turn in the same session. A follow-up is an
 /// assistant turn or a turn flagged anaphoric at ingest. The antecedent is the
@@ -337,7 +363,9 @@ pub(in crate::retrieval) fn rsb_seat_behind(ix: &Index, list: &mut Vec<usize>, k
     let mut planned: Vec<(usize, usize)> = Vec::new();
     let mut reserved = snapshot.clone();
     for (i, &ti) in snapshot.iter().enumerate() {
-        let Some(cause) = rsb_cause(ix, ti) else { continue };
+        let Some(cause) = rsb_cause(ix, ti) else {
+            continue;
+        };
         if planned.iter().any(|&(_, c)| c == cause) {
             continue;
         }
@@ -351,14 +379,17 @@ pub(in crate::retrieval) fn rsb_seat_behind(ix: &Index, list: &mut Vec<usize>, k
         planned.push((i, cause));
     }
     for (i, cause) in planned.into_iter().rev() {
-        let Some(sym_at) = list.iter().position(|&t| t == snapshot[i]) else { continue };
+        let Some(sym_at) = list.iter().position(|&t| t == snapshot[i]) else {
+            continue;
+        };
         if let Some(cause_at) = list.iter().position(|&t| t == cause) {
             if cause_at <= sym_at {
                 continue;
             }
             list.remove(cause_at);
-            let sym_at = list.iter().position(|&t| t == snapshot[i]).unwrap();
-            list.insert(sym_at + 1, cause);
+            if let Some(sym_at) = list.iter().position(|&t| t == snapshot[i]) {
+                list.insert(sym_at + 1, cause);
+            }
         } else if list.len() < k {
             list.insert(sym_at + 1, cause);
         }

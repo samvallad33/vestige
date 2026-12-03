@@ -92,7 +92,7 @@ impl ActiveForgettingSystem {
         if suppression_count <= 0 {
             return 0.0;
         }
-        (self.k * suppression_count as f64).min(self.max_penalty)
+        (self.k * f64::from(suppression_count)).min(self.max_penalty)
     }
 
     /// Return `true` if a suppression is within the labile window and

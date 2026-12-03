@@ -82,9 +82,10 @@ pub(in crate::retrieval) fn build_kite_typed_index(turns: &[TurnIx]) -> KiteType
                                 w_syns.push((syn, 96));
                             }
                         }
-                        for (anc_syn, desc) in crate::wordnet::specific_ancestor_synsets(&tok, 2, 160)
-                            .into_iter()
-                            .take(6)
+                        for (anc_syn, desc) in
+                            crate::wordnet::specific_ancestor_synsets(&tok, 2, 160)
+                                .into_iter()
+                                .take(6)
                         {
                             if w_seen_s.insert(anc_syn) {
                                 let w: u16 = if desc <= 20 {
@@ -99,13 +100,19 @@ pub(in crate::retrieval) fn build_kite_typed_index(turns: &[TurnIx]) -> KiteType
                         }
                     }
                     // 2. Upward WordNet hypernym lemmas (1..=2 hops)
-                    for hyp in crate::wordnet::upward_hypernyms(&tok, 2).into_iter().take(6) {
+                    for hyp in crate::wordnet::upward_hypernyms(&tok, 2)
+                        .into_iter()
+                        .take(6)
+                    {
                         if hyp.len() >= 4 && hyp != tok && w_seen_c.insert(hyp.to_string()) {
                             w_cons.push((hyp.to_string(), 74));
                         }
                     }
                     // 3. Wikidata CC0 upward container tokens (e.g., `bach -> composer, music`, `vivaldi -> composer`)
-                    for cont in crate::wikidata::upward_containers(&tok, 2).into_iter().take(4) {
+                    for cont in crate::wikidata::upward_containers(&tok, 2)
+                        .into_iter()
+                        .take(4)
+                    {
                         for part in cont.split_ascii_whitespace() {
                             if part.len() >= 4 && part != tok && w_seen_c.insert(part.to_string()) {
                                 w_cons.push((part.to_string(), 80));
@@ -122,7 +129,10 @@ pub(in crate::retrieval) fn build_kite_typed_index(turns: &[TurnIx]) -> KiteType
                     }
                     for (con, w) in w_cons {
                         if seen_concepts.insert(con.clone()) {
-                            concept_postings.entry(con.clone()).or_default().push((ti, *w));
+                            concept_postings
+                                .entry(con.clone())
+                                .or_default()
+                                .push((ti, *w));
                         }
                     }
                 }
@@ -224,7 +234,10 @@ pub(in crate::retrieval) fn score_kite_typed_facet_meet_q16(
             }
         }
         // 4. Controlled 1-hop relaxation: query upward Wikidata containers (`vivaldi -> composer, music`)
-        for cont in crate::wikidata::upward_containers(qw, 1).into_iter().take(3) {
+        for cont in crate::wikidata::upward_containers(qw, 1)
+            .into_iter()
+            .take(3)
+        {
             for part in cont.split_ascii_whitespace() {
                 if part.len() >= 4
                     && part != qw
@@ -293,7 +306,10 @@ pub(in crate::retrieval) fn score_kite_typed_facet_meet_q16(
     let turn_out = if max_turn > 0 && turn_cap_q16 > 0 {
         crate::retrieval::fusion::pit_commensuration_q16::fuse_channels_pit_nqc_q16(
             turn_out.len(),
-            &[(&turn_out, crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE)],
+            &[(
+                &turn_out,
+                crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE,
+            )],
             10,
             turn_cap_q16,
         )
@@ -303,7 +319,10 @@ pub(in crate::retrieval) fn score_kite_typed_facet_meet_q16(
     let sess_out = if max_sess > 0 && sess_cap_q16 > 0 {
         crate::retrieval::fusion::pit_commensuration_q16::fuse_channels_pit_nqc_q16(
             ns,
-            &[(&sess_raw, crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE)],
+            &[(
+                &sess_raw,
+                crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE,
+            )],
             10,
             sess_cap_q16,
         )

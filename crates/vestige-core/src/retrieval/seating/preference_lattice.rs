@@ -148,7 +148,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
     _s_score: &[f32],
     k: usize,
 ) {
-    use crate::retrieval::fusion::aspect_coverage_q16::{aspect_ic_q16, Q16_ONE};
+    use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, aspect_ic_q16};
 
     if final_turn_indices.is_empty()
         || final_session_indices.is_empty()
@@ -230,8 +230,8 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
         let s_df = ix.s_stats.df.get(&qt.id).copied().unwrap_or(0);
         if (1..=max_pref_df).contains(&s_df) {
             let ic = aspect_ic_q16(s_df, ns_u32);
-            let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16)
-                .max((Q16_ONE >> 4) as u128) as u64;
+            let ic_sq =
+                ((ic as u128).saturating_mul(ic as u128) >> 16).max((Q16_ONE >> 4) as u128) as u64;
             if let Some(entry) = q_topic_terms.iter_mut().find(|(id, _)| *id == qt.id) {
                 entry.1 = entry.1.max(ic_sq);
             } else {
@@ -253,15 +253,17 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
                 .flatten()
             {
                 let df = ix.s_stats.df.get(&lid).copied().unwrap_or(0);
-                if (1..=max_pref_df).contains(&df)
-                    && !lex_nbr_ids.iter().any(|&(id, _)| id == lid)
+                if (1..=max_pref_df).contains(&df) && !lex_nbr_ids.iter().any(|&(id, _)| id == lid)
                 {
                     let ic = aspect_ic_q16(df, ns_u32);
                     lex_nbr_ids.push((lid, ic));
                 }
             }
         };
-        for (lem, _) in crate::wordnet::full_lexicon_neighbors(g_word).into_iter().take(20) {
+        for (lem, _) in crate::wordnet::full_lexicon_neighbors(g_word)
+            .into_iter()
+            .take(20)
+        {
             add_lem(lem);
         }
         for (lem, _) in crate::roget::conceptual_neighbors(g_word, 24) {
@@ -275,7 +277,8 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
     let sess_topic_ic = |si: usize| -> u64 {
         let mut sum: u64 = 0;
         for &(tid, ic_sq) in &q_topic_terms {
-            if ix.session_content[si].contains(&tid) || ix.session_bags[si].tf[0].contains_key(&tid) {
+            if ix.session_content[si].contains(&tid) || ix.session_bags[si].tf[0].contains_key(&tid)
+            {
                 sum = sum.saturating_add(ic_sq);
             }
         }
@@ -306,11 +309,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
             continue;
         }
         let t = &ix.turns[pti];
-        if t.field != 0
-            || t.is_short_question
-            || t.is_backchannel
-            || t.is_standing_policy
-        {
+        if t.field != 0 || t.is_short_question || t.is_backchannel || t.is_standing_policy {
             continue;
         }
         let body_low = t.body_for_headers.to_ascii_lowercase();
@@ -363,8 +362,8 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
         let sc = t_scene.get(pti).copied().unwrap_or(0.0);
         let own = t_own.get(pti).copied().unwrap_or(0.0);
         let score_weight = sc.max(own);
-        let has_signal = topic_ic_q16 >= (Q16_ONE >> 2)
-            || (is_stance && eff_lex_ic >= (Q16_ONE >> 1));
+        let has_signal =
+            topic_ic_q16 >= (Q16_ONE >> 2) || (is_stance && eff_lex_ic >= (Q16_ONE >> 1));
         if !has_signal && (!is_stance || ix.preference_directive_turns.len() > 6) {
             continue;
         }
@@ -372,7 +371,14 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
             .saturating_mul(6)
             .saturating_add(eff_lex_ic.saturating_mul(2))
             .saturating_add(if is_stance { Q16_ONE >> 1 } else { 0 });
-        active_prefs.push((pti, rank_key, topic_ic_q16, eff_lex_ic, is_stance, score_weight));
+        active_prefs.push((
+            pti,
+            rank_key,
+            topic_ic_q16,
+            eff_lex_ic,
+            is_stance,
+            score_weight,
+        ));
     }
 
     if active_prefs.is_empty() {
@@ -402,8 +408,8 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
             {
                 entry.1 = 0;
             } else if ak_q16 > 0 {
-                let capped = ((ak_q16 >> 2) as u64)
-                    .min(entry.2.saturating_mul(2).max(Q16_ONE >> 2));
+                let capped =
+                    ((ak_q16 >> 2) as u64).min(entry.2.saturating_mul(2).max(Q16_ONE >> 2));
                 entry.1 = entry.1.saturating_add(capped);
             }
         }
@@ -418,8 +424,16 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
         b.1.cmp(&a.1)
             .then_with(|| b.5.partial_cmp(&a.5).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| {
-                let ts_a = ix.session_ts.get(ix.turns[a.0].session).copied().unwrap_or(0);
-                let ts_b = ix.session_ts.get(ix.turns[b.0].session).copied().unwrap_or(0);
+                let ts_a = ix
+                    .session_ts
+                    .get(ix.turns[a.0].session)
+                    .copied()
+                    .unwrap_or(0);
+                let ts_b = ix
+                    .session_ts
+                    .get(ix.turns[b.0].session)
+                    .copied()
+                    .unwrap_or(0);
                 ts_b.cmp(&ts_a)
             })
             .then_with(|| b.0.cmp(&a.0))
@@ -436,8 +450,7 @@ pub(in crate::retrieval) fn apply_persistent_preference_lattice(
         if seats_filled >= 2 {
             break;
         }
-        let has_signal = topic_ic_q16 >= (Q16_ONE >> 2)
-            || (is_stance && lex_ic >= (Q16_ONE >> 1));
+        let has_signal = topic_ic_q16 >= (Q16_ONE >> 2) || (is_stance && lex_ic >= (Q16_ONE >> 1));
         if !has_signal && (seats_filled > 0 || !allow_zero_overlap_floor || !is_stance) {
             break;
         }
@@ -562,7 +575,13 @@ pub(in crate::retrieval) fn apply_t44_condorcet_coverage_density_duel(
     }
 
     let n_qg = plan.groups.len().min(64);
-    let qg_mask = if n_qg == 64 { u64::MAX } else if n_qg == 0 { 0 } else { (1u64 << n_qg) - 1 };
+    let qg_mask = if n_qg == 64 {
+        u64::MAX
+    } else if n_qg == 0 {
+        0
+    } else {
+        (1u64 << n_qg) - 1
+    };
     let m0 = s_mask.get(s0).copied().unwrap_or(0) & qg_mask;
     let m1 = s_mask.get(s1).copied().unwrap_or(0) & qg_mask;
 
@@ -594,8 +613,8 @@ pub(in crate::retrieval) fn apply_informative_turn_priority(
     let ht = &ix.turns[h0];
 
     // Check if head is a short confirmation or reaction turn
-    let is_short_confirm = ht.field == 1
-        && (ht.content.len() <= 10 || ht.is_backchannel || ht.is_short_reply);
+    let is_short_confirm =
+        ht.field == 1 && (ht.content.len() <= 10 || ht.is_backchannel || ht.is_short_reply);
     let is_pos0_casual = ht.field == 0
         && ht.content.len() <= 6
         && turn_pos(ix, h0) == Some(0)
@@ -609,7 +628,11 @@ pub(in crate::retrieval) fn apply_informative_turn_priority(
         if let Some(pos) = (1..final_turn_indices.len().min(5)).find(|&slot| {
             let ti = final_turn_indices[slot];
             let ct = &ix.turns[ti];
-            if ct.session != ht.session || ct.is_question || ct.is_backchannel || turn_is_superseded(ix, ti) {
+            if ct.session != ht.session
+                || ct.is_question
+                || ct.is_backchannel
+                || turn_is_superseded(ix, ti)
+            {
                 return false;
             }
             let c_sc = t_scene.get(ti).copied().unwrap_or(0.0);

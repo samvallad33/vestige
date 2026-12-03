@@ -1,7 +1,7 @@
 //! Stage 10: QLD/BM25L+DFR long-document promotion and protected bridge tail admission.
 
+use crate::retrieval::context::{RankCtx, bag_to_q8_into};
 use crate::retrieval::*;
-use crate::retrieval::context::{bag_to_q8_into, RankCtx};
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -21,8 +21,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
     // #823/#825 Unleash BM25L+DFR + QLD on long multi-paragraph monologue documents (> 3 * avgdl)
     // penalized by BM25 length normalization.
-    if k >= 6 && is_monologue_corpus && !eff_it.is_event_sequence && !pref_on && !eff_it.task_under_rules {
-        let mut qld_terms_buf: Vec<crate::retrieval::lexical::qld::QldTermInput> = Vec::with_capacity(plan.terms.len());
+    if k >= 6
+        && is_monologue_corpus
+        && !eff_it.is_event_sequence
+        && !pref_on
+        && !eff_it.task_under_rules
+    {
+        let mut qld_terms_buf: Vec<crate::retrieval::lexical::qld::QldTermInput> =
+            Vec::with_capacity(plan.terms.len());
         let avg_own_dl = (ix.t_own_stats.avg[0] + ix.t_own_stats.avg[1]).max(16.0);
         let eval_bm25l_turn: Vec<bool> = if nt <= 128 {
             vec![true; nt]
@@ -36,7 +42,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let mut ranked_own: Vec<(f32, usize)> = (0..nt)
                 .filter_map(|ti| (t_own[ti] > 0.0).then_some((t_own[ti], ti)))
                 .collect();
-            ranked_own.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+            ranked_own.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.cmp(&b.1))
+            });
             for &(_, ti) in ranked_own.iter().take(128) {
                 flags[ti] = true;
             }
@@ -56,9 +66,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if t_own[ti] <= 0.0 || !eval_bm25l_turn[ti] {
                 continue;
             }
-            let q_bag = bag_to_q8_into(&ix.turn_own_bags[ti], plan, &ix.t_own_stats, &mut qld_terms_buf);
-            let bm25l_q16 = crate::retrieval::lexical::bm25l_dfr::bm25l_dfr_score_q16(&q_bag, &qld_terms_buf);
-            let qld_q16 = crate::retrieval::lexical::qld::qld_score_q16(&q_bag, &qld_terms_buf, crate::retrieval::lexical::qld::MU_TURN_Q8);
+            let q_bag = bag_to_q8_into(
+                &ix.turn_own_bags[ti],
+                plan,
+                &ix.t_own_stats,
+                &mut qld_terms_buf,
+            );
+            let bm25l_q16 =
+                crate::retrieval::lexical::bm25l_dfr::bm25l_dfr_score_q16(&q_bag, &qld_terms_buf);
+            let qld_q16 = crate::retrieval::lexical::qld::qld_score_q16(
+                &q_bag,
+                &qld_terms_buf,
+                crate::retrieval::lexical::qld::MU_TURN_Q8,
+            );
             let combined_l = bm25l_q16.saturating_add(qld_q16);
             bm25l_raw_vec[ti] = combined_l;
             let dl_ti = ix.turn_own_bags[ti].len[0] + ix.turn_own_bags[ti].len[1];
@@ -112,11 +132,27 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // Slots `0..5` (`@1..@5`) stay 100% SEALED whenever exact matches fill them.
     // Slot `k - 1` admits the top zero-exact-overlap `t_bridge` turn only when slot `k - 1`
     // is a duplicate-session assistant echo or unfilled tail.
-    admit_protected_tail(ix, p, k, nt, &t_bridge, &t_bridge_hits, &t_exact_mask, &t_scene, &mut final_turn_indices);
+    admit_protected_tail(
+        ix,
+        p,
+        k,
+        nt,
+        &t_bridge,
+        &t_bridge_hits,
+        &t_exact_mask,
+        &t_scene,
+        &mut final_turn_indices,
+    );
 
     let base_q16: Vec<u64> = t_scene
         .iter()
-        .map(|&v| if v > 0.0 { (v * 65536.0).min(u64::MAX as f32) as u64 } else { 0 })
+        .map(|&v| {
+            if v > 0.0 {
+                (v * 65536.0).min(u64::MAX as f32) as u64
+            } else {
+                0
+            }
+        })
         .collect();
 
     ctx.final_turn_indices = final_turn_indices;

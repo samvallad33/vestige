@@ -53,13 +53,22 @@ pub fn schema() -> Value {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContradictionArgs {
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "deserialized schema field validated for unknown-field checks"
+    )]
     topic: Option<String>,
     since: Option<String>,
     #[serde(alias = "min_trust")]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "deserialized schema field preserved for wire compatibility"
+    )]
     min_trust: Option<f64>,
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "deserialized schema field preserved for wire compatibility"
+    )]
     limit: Option<i32>,
     scope: Option<String>,
     #[serde(alias = "include_cross_scope")]
@@ -114,11 +123,17 @@ fn parse_scope(args: &ContradictionArgs) -> Result<(String, bool), String> {
     Ok((scope, args.include_cross_scope.unwrap_or(false)))
 }
 
+const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: ContradictionArgs = match args {
         Some(value) => {
             validate_envelope(&value)?;
-            serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {}", e))?
+            serde_json::from_value(value).map_err(|e| format!("Invalid arguments: {e}"))?
         }
         None => ContradictionArgs {
             topic: None,
@@ -134,7 +149,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     let since_dt = match args.since.as_deref() {
         Some(raw) => Some(
             DateTime::parse_from_rfc3339(raw)
-                .map_err(|e| format!("Invalid since timestamp: {}", e))?
+                .map_err(|e| format!("Invalid since timestamp: {e}"))?
                 .with_timezone(&Utc),
         ),
         None => None,
@@ -150,7 +165,12 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             "pass an exact handle (memory id or exact tag) in topic ",
             "to inspect recorded tension edges"
         );
-        let Some(t) = args.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+        let Some(t) = args
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
             return Err(STRATA_TOPIC_REQUIRED.into());
         };
         let resolved = storage.resolve_handle(t);
@@ -161,8 +181,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
         let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
         let min_trust = args.min_trust.unwrap_or(0.0).clamp(0.0, 1.0);
-        let max_pairs = args.limit.unwrap_or(50).clamp(2, 200) as usize;
-        const TENSION_EDGES: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+        let max_pairs = usize::try_from(args.limit.unwrap_or(50).clamp(2, 200)).unwrap_or(50);
 
         let mut edges: Vec<_> = storage
             .get_all_connections()
@@ -185,16 +204,26 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 continue;
             }
             if !cross_scope {
-                let s_ok = storage.node_is_in_scope(&edge.source_id, &scope).unwrap_or(false);
-                let t_ok = storage.node_is_in_scope(&edge.target_id, &scope).unwrap_or(false);
+                let s_ok = storage
+                    .node_is_in_scope(&edge.source_id, &scope)
+                    .unwrap_or(false);
+                let t_ok = storage
+                    .node_is_in_scope(&edge.target_id, &scope)
+                    .unwrap_or(false);
                 if !s_ok || !t_ok {
                     continue;
                 }
             }
-            let Some(source) = storage.get_node(&edge.source_id).map_err(|e| e.to_string())? else {
+            let Some(source) = storage
+                .get_node(&edge.source_id)
+                .map_err(|e| e.to_string())?
+            else {
                 continue;
             };
-            let Some(target) = storage.get_node(&edge.target_id).map_err(|e| e.to_string())? else {
+            let Some(target) = storage
+                .get_node(&edge.target_id)
+                .map_err(|e| e.to_string())?
+            else {
                 continue;
             };
             if let Some(since) = since_dt
@@ -219,7 +248,11 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             if trust_src < min_trust || trust_tgt < min_trust {
                 continue;
             }
-            if !seen.insert((edge.source_id.clone(), edge.target_id.clone(), edge.link_type.clone())) {
+            if !seen.insert((
+                edge.source_id.clone(),
+                edge.target_id.clone(),
+                edge.link_type.clone(),
+            )) {
                 continue;
             }
             let (a, ta, b, tb) = if source.created_at <= target.created_at {

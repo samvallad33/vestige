@@ -2,8 +2,6 @@
 
 use crate::retrieval::*;
 
-
-
 /// Session substitution T@5 entry. The most on-scene user turn already in
 /// the official k, outside the top 5, from a session not represented in the
 /// top 5, swaps with the least on-scene user turn in slots 2..5 when that
@@ -48,7 +46,10 @@ pub(in crate::retrieval) fn apply_c2_session_substitution_t5_entry(
         return false;
     }
     let window = list.len().min(C2_BULLAE_WINDOW);
-    let top5_sessions: Vec<usize> = list[..window].iter().map(|&t| ix.turns[t].session).collect();
+    let top5_sessions: Vec<usize> = list[..window]
+        .iter()
+        .map(|&t| ix.turns[t].session)
+        .collect();
     let mut cand: Option<(usize, f32)> = None;
     for (i, &tid) in list.iter().enumerate().skip(window) {
         let t = &ix.turns[tid];
@@ -88,7 +89,6 @@ pub(in crate::retrieval) fn apply_c2_session_substitution_t5_entry(
     list.swap(vs, ci);
     true
 }
-
 
 /// Pool session substitution T@10 entry. The most on-scene user turn in the
 /// scene-ranked pool (exact ties to the earliest session, the original
@@ -174,7 +174,6 @@ pub(in crate::retrieval) fn apply_c2_pool_session_substitution_t10_entry(
     true
 }
 
-
 /// Mentioned-declarative session-mate T@5 entry. In a named-speaker
 /// dialogue, the most on-scene declarative turn by a speaker the query
 /// names (not conjoined with another name), already in the official k but
@@ -219,7 +218,10 @@ pub(in crate::retrieval) fn apply_c2_mentioned_session_mate_t5_entry(
         return false;
     }
     let window = list.len().min(C2_BULLAE_WINDOW);
-    let top5_sessions: Vec<usize> = list[..window].iter().map(|&t| ix.turns[t].session).collect();
+    let top5_sessions: Vec<usize> = list[..window]
+        .iter()
+        .map(|&t| ix.turns[t].session)
+        .collect();
     let mut cand: Option<(usize, f32)> = None;
     for (i, &tid) in list.iter().enumerate().skip(window) {
         let t = &ix.turns[tid];
@@ -262,14 +264,18 @@ pub(in crate::retrieval) fn apply_c2_mentioned_session_mate_t5_entry(
     if ix.turns[victim].is_question {
         return false;
     }
-    let ts_of = |ti: usize| ix.session_ts.get(ix.turns[ti].session).copied().unwrap_or(0);
+    let ts_of = |ti: usize| {
+        ix.session_ts
+            .get(ix.turns[ti].session)
+            .copied()
+            .unwrap_or(0)
+    };
     if ts_of(victim) < ts_of(list[ci]) {
         return false;
     }
     list.swap(vs, ci);
     true
 }
-
 
 /// Episode-run edge T@10 entry. Two or more official-k turns that sit
 /// back to back in one session form an episode the retriever already
@@ -367,7 +373,13 @@ pub(in crate::retrieval) fn apply_c2_episode_run_edge_t10_entry(
     for i in window..list.len() {
         let v = list[i];
         let vsess = ix.turns[v].session;
-        if sc(v) > sc_c || list.iter().filter(|&&t| ix.turns[t].session == vsess).count() != 1 {
+        if sc(v) > sc_c
+            || list
+                .iter()
+                .filter(|&&t| ix.turns[t].session == vsess)
+                .count()
+                != 1
+        {
             continue;
         }
         if vs.is_none_or(|b| sc(v) <= sc(list[b])) {
@@ -377,14 +389,18 @@ pub(in crate::retrieval) fn apply_c2_episode_run_edge_t10_entry(
     let Some(vs) = vs else {
         return false;
     };
-    let ts_of = |ti: usize| ix.session_ts.get(ix.turns[ti].session).copied().unwrap_or(0);
+    let ts_of = |ti: usize| {
+        ix.session_ts
+            .get(ix.turns[ti].session)
+            .copied()
+            .unwrap_or(0)
+    };
     if ts_of(list[vs]) < ts_of(cand) {
         return false;
     }
     list[vs] = cand;
     true
 }
-
 
 /// Episode-run edge T@5 entry. The top-5 analogue of #40: two or more
 /// top-5 turns back to back in one session form an episode; the turn just
@@ -480,7 +496,11 @@ pub(in crate::retrieval) fn apply_c2_episode_run_edge_t5_entry(
         let vsess = ix.turns[v].session;
         if sc(v) > sc_c
             || c2_session_pos(ix, v) == 0
-            || top.iter().filter(|&&t| ix.turns[t].session == vsess).count() != 1
+            || top
+                .iter()
+                .filter(|&&t| ix.turns[t].session == vsess)
+                .count()
+                != 1
         {
             continue;
         }
@@ -491,7 +511,12 @@ pub(in crate::retrieval) fn apply_c2_episode_run_edge_t5_entry(
     let Some(vs) = vs else {
         return false;
     };
-    let ts_of = |ti: usize| ix.session_ts.get(ix.turns[ti].session).copied().unwrap_or(0);
+    let ts_of = |ti: usize| {
+        ix.session_ts
+            .get(ix.turns[ti].session)
+            .copied()
+            .unwrap_or(0)
+    };
     if ts_of(list[vs]) < ts_of(cand) {
         return false;
     }
@@ -501,7 +526,6 @@ pub(in crate::retrieval) fn apply_c2_episode_run_edge_t5_entry(
     }
     true
 }
-
 
 /// Neighbor-pair T@5 entry. In a named-speaker dialogue, an official-k
 /// tail turn (slots 6..k) that sits directly next to a top-5 turn of the
@@ -555,7 +579,11 @@ pub(in crate::retrieval) fn apply_c2_neighbor_pair_t5_entry(
             nbs.push(turns[p + 1]);
         }
         for t in nbs {
-            if top.contains(&t) || !list[window..].contains(&t) || sc(t) <= 0.0 || ix.turns[t].is_question {
+            if top.contains(&t)
+                || !list[window..].contains(&t)
+                || sc(t) <= 0.0
+                || ix.turns[t].is_question
+            {
                 continue;
             }
             let sp = ix.turns[t].speaker.as_str();
@@ -579,7 +607,11 @@ pub(in crate::retrieval) fn apply_c2_neighbor_pair_t5_entry(
         let vsess = ix.turns[v].session;
         if sc(v) > sc_c
             || c2_session_pos(ix, v) == 0
-            || top.iter().filter(|&&t| ix.turns[t].session == vsess).count() != 1
+            || top
+                .iter()
+                .filter(|&&t| ix.turns[t].session == vsess)
+                .count()
+                != 1
         {
             continue;
         }
@@ -590,7 +622,12 @@ pub(in crate::retrieval) fn apply_c2_neighbor_pair_t5_entry(
     let Some(vs) = vs else {
         return false;
     };
-    let ts_of = |ti: usize| ix.session_ts.get(ix.turns[ti].session).copied().unwrap_or(0);
+    let ts_of = |ti: usize| {
+        ix.session_ts
+            .get(ix.turns[ti].session)
+            .copied()
+            .unwrap_or(0)
+    };
     if ts_of(list[vs]) < ts_of(cand) {
         return false;
     }
@@ -600,7 +637,6 @@ pub(in crate::retrieval) fn apply_c2_neighbor_pair_t5_entry(
     list.swap(vs, ci);
     true
 }
-
 
 /// Assistant-reply T@5 entry, for assistant-attribution questions only
 /// (the question asks what the assistant said), which every other C2 seat
@@ -642,7 +678,8 @@ pub(in crate::retrieval) fn apply_c2_assistant_reply_t5_entry(
     let window = list.len().min(C2_BULLAE_WINDOW);
     let sc = |t: usize| t_scene.get(t).copied().unwrap_or(0.0);
     let adjacent = |a: usize, b: usize| {
-        ix.turns[a].session == ix.turns[b].session && c2_session_pos(ix, a).abs_diff(c2_session_pos(ix, b)) == 1
+        ix.turns[a].session == ix.turns[b].session
+            && c2_session_pos(ix, a).abs_diff(c2_session_pos(ix, b)) == 1
     };
     let mut cand: Option<usize> = None;
     for i in window..list.len() {
@@ -650,7 +687,10 @@ pub(in crate::retrieval) fn apply_c2_assistant_reply_t5_entry(
         if ix.turns[c].speaker != "assistant" || sc(c) <= 0.0 {
             continue;
         }
-        if !list[..window].iter().any(|&u| ix.turns[u].speaker == "user" && adjacent(u, c)) {
+        if !list[..window]
+            .iter()
+            .any(|&u| ix.turns[u].speaker == "user" && adjacent(u, c))
+        {
             continue;
         }
         if cand.is_none_or(|b| sc(c) > sc(list[b])) {
@@ -661,7 +701,12 @@ pub(in crate::retrieval) fn apply_c2_assistant_reply_t5_entry(
         return false;
     };
     let c = list[ci];
-    let ts_of = |ti: usize| ix.session_ts.get(ix.turns[ti].session).copied().unwrap_or(0);
+    let ts_of = |ti: usize| {
+        ix.session_ts
+            .get(ix.turns[ti].session)
+            .copied()
+            .unwrap_or(0)
+    };
     let mut vs: Option<usize> = None;
     for i in 1..window {
         let v = list[i];

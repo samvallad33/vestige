@@ -1,13 +1,14 @@
 [package]
 name = "vestige-mcp"
-version = "7.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Vestige MCP server: the Causal Proof Engine and operating system for AI agents (Strata signed log, causal walks, receipts, dashboard)"
 authors = ["samvallad33"]
-license = "AGPL-3.0-only"
+license.workspace = true
 keywords = ["mcp", "ai", "memory", "fsrs", "neuroscience", "cognitive-science", "spaced-repetition"]
 categories = ["command-line-utilities", "database"]
-repository = "https://github.com/samvallad33/vestige"
+repository.workspace = true
 # crates.io already has this name under conorluddy/Vestige. Do not publish.
 publish = false
 autobins = false
@@ -83,37 +84,36 @@ strata = { path = "../strata" }
 strata-kernel = { path = "../strata-kernel" }
 # Gate policy type for projection admission. No SQLite.
 strata-causal-math = { path = "../strata-causal-math" }
-strata-crypto = { path = "../strata-crypto" }
 strata-episodic = { path = "../strata-episodic" }
 strata-gate = { path = "../strata-gate" }
 strata-import = { path = "../strata-import" }
 strata-passport = { path = "../strata-passport" }
 strata-runtime = { path = "../strata-runtime" }
 strata-simd = { path = "../strata-simd" }
-blake3 = "1.8.8"
+blake3.workspace = true
 
 # ============================================================================
 # MCP Server Dependencies
 # ============================================================================
 # Async runtime (surgical features — never pull tokio/full bloat)
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "signal", "fs", "process"] }
+tokio = { workspace = true, features = ["process"] }
 
 # High-speed allocator, hasher, and double-array AC scanner (Nov 2026 frontier)
-mimalloc = "0.1.52"
-rapidhash = "4.5"
-daachorse = "5.1"
+mimalloc.workspace = true
+rapidhash.workspace = true
+daachorse.workspace = true
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 unicode-normalization = "0.1"
 
 # Date/Time
-chrono = { version = "0.4", features = ["serde"] }
+chrono.workspace = true
 
 # UUID
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid.workspace = true
 
 # Derives the public half of an operator-provisioned receipt signing seed
 # before it is allowed to sign against the separately registered key record.
@@ -126,11 +126,11 @@ subtle = "2"
 getrandom = "0.4"
 
 # Error handling
-thiserror = "2"
+thiserror.workspace = true
 anyhow = "1"
 
 # Logging
-tracing = "0.1"
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Platform directories
@@ -152,10 +152,12 @@ futures-util = "0.3"
 open = "5"
 
 # Embedded SvelteKit dashboard (compressed release assets + debug hot-reload + ETag hashes)
-rust-embed = { version = "8.14", features = ["compression"] }
+rust-embed = { version = "8.14", features = ["compression", "include-exclude"] }
 mime_guess = "2"
 
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
@@ -201,3 +203,42 @@ name = "mesh_sync"
 required-features = ["mesh"]
 
 [lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+doc_markdown = "allow"
+return_self_not_must_use = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+redundant_clone = "warn"
+needless_collect = "warn"
+collection_is_never_read = "warn"
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_precision_loss = "warn"
+cast_lossless = "warn"
+float_cmp = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+allow_attributes_without_reason = "deny"
+or_fun_call = "deny"

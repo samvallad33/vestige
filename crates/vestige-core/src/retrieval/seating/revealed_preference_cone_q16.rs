@@ -185,7 +185,9 @@ pub(in crate::retrieval) fn self_disclosure_strength_q16(ix: &Index, ti: usize) 
         .filter(|&&pat| low.contains(pat))
         .count();
     if frame_hits > 0 {
-        score = score.saturating_add(Q16_ONE.saturating_add(((frame_hits - 1).min(2) as u64) * (Q16_ONE >> 2)));
+        score = score.saturating_add(
+            Q16_ONE.saturating_add(((frame_hits - 1).min(2) as u64) * (Q16_ONE >> 2)),
+        );
     }
 
     // Closed-class "without <gerund>" negative preference constraint (e.g. "without losing ...").
@@ -287,7 +289,10 @@ pub(in crate::retrieval) fn build_query_preference_cone_q16(
         let poly_div = 1 + (sense_cnt / 3);
 
         // 2. WordNet 3.1: direct instances/hyponyms + dual-gloss hypernym bridge + LCS siblings + upward hypernyms.
-        for lem in crate::wordnet::class_to_instances(head, 2).into_iter().take(24) {
+        for lem in crate::wordnet::class_to_instances(head, 2)
+            .into_iter()
+            .take(24)
+        {
             insert_lemma(lem, ((Q16_ONE * 3) >> 2) / poly_div);
         }
         for (lem, w) in crate::wordnet::dual_gloss_hypernym_bridge(head, 20) {
@@ -298,7 +303,10 @@ pub(in crate::retrieval) fn build_query_preference_cone_q16(
             let scaled = (((w as u64).min(100) * Q16_ONE) / 160) / poly_div;
             insert_lemma(lem, scaled.max(Q16_ONE >> 3));
         }
-        for lem in crate::wordnet::upward_hypernyms(head, 2).into_iter().take(8) {
+        for lem in crate::wordnet::upward_hypernyms(head, 2)
+            .into_iter()
+            .take(8)
+        {
             insert_lemma(lem, (Q16_ONE >> 1) / poly_div);
         }
 
@@ -502,7 +510,8 @@ pub(in crate::retrieval) fn score_revealed_preference_turns_q16(
                 }
             }
             if best_up_q16 > 0 {
-                cone_ic_q16 = cone_ic_q16.saturating_add(best_up_q16.min(Q16_ONE.saturating_mul(2)));
+                cone_ic_q16 =
+                    cone_ic_q16.saturating_add(best_up_q16.min(Q16_ONE.saturating_mul(2)));
                 matched_ids += 1;
             }
         }
@@ -608,11 +617,13 @@ pub(in crate::retrieval) fn apply_revealed_preference_cone_slices(
     let h0 = final_turn_indices[0];
     let h0_tr = &inp.ix.turns[h0];
     let h0_full_cov = inp.q_group_cnt > 0
-        && (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask).count_ones() as usize
+        && (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask).count_ones()
+            as usize
             >= inp.q_group_cnt;
-    let h0_is_echo = crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
-        inp.ix, h0, inp.query,
-    );
+    let h0_is_echo =
+        crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
+            inp.ix, h0, inp.query,
+        );
     let h0_is_protected = h0_tr.field == 0
         && !h0_is_echo
         && (!h0_tr.is_question
@@ -780,7 +791,11 @@ pub(in crate::retrieval) fn apply_revealed_preference_cone_seating(ctx: &mut Ran
     // Rescues cleanly into Slot 4 without disturbing Slots 0..3.
     if picks.is_empty() && ctx.ns >= 25 {
         for &c in &cands {
-            let turn_in_top5 = ctx.final_turn_indices.iter().take(5).any(|&t| t == c.turn_idx);
+            let turn_in_top5 = ctx
+                .final_turn_indices
+                .iter()
+                .take(5)
+                .any(|&t| t == c.turn_idx);
             let turn_in_6_10 = ctx
                 .final_turn_indices
                 .iter()
@@ -798,7 +813,9 @@ pub(in crate::retrieval) fn apply_revealed_preference_cone_seating(ctx: &mut Ran
                 && c.disclosure_q16 >= Q16_ONE
                 && c.cone_ic_q16 >= (Q16_ONE >> 1)
             {
-                let low_c = ctx.ix.turns[c.turn_idx].body_for_headers.to_ascii_lowercase();
+                let low_c = ctx.ix.turns[c.turn_idx]
+                    .body_for_headers
+                    .to_ascii_lowercase();
                 if low_c.contains("i prefer ")
                     || low_c.contains("i'd prefer ")
                     || low_c.contains("i\u{2019}d prefer ")
@@ -926,7 +943,8 @@ mod tests {
         assert!(is_revealed_preference_question_immune(&ix, 0, true));
         assert!(!is_revealed_preference_question_immune(&ix, 0, false));
 
-        let q_text = "Can you suggest some accessories that would complement my current photography setup?";
+        let q_text =
+            "Can you suggest some accessories that would complement my current photography setup?";
         let (plan, eff_it) = plan_for(&ix, q_text, &p);
         let inp = RevealedPrefSliceInput {
             ix: &ix,
@@ -966,7 +984,10 @@ mod tests {
             make_session(
                 "s_tax",
                 200,
-                &[("user", "I need to organize my quarterly spreadsheets and invoices.")],
+                &[(
+                    "user",
+                    "I need to organize my quarterly spreadsheets and invoices.",
+                )],
             ),
         ];
         let p = Params::default();
@@ -988,7 +1009,10 @@ mod tests {
             make_session(
                 "s_pref",
                 100,
-                &[("user", "I'm trying to learn more about video editing with Premiere.")],
+                &[(
+                    "user",
+                    "I'm trying to learn more about video editing with Premiere.",
+                )],
             ),
             make_session(
                 "s_fact",
@@ -1019,7 +1043,10 @@ mod tests {
             make_session(
                 "s_new",
                 200,
-                &[("user", "I'm looking to upgrade my video editing plugins for color grading.")],
+                &[(
+                    "user",
+                    "I'm looking to upgrade my video editing plugins for color grading.",
+                )],
             ),
         ];
         let p = Params::default();

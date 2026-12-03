@@ -374,10 +374,7 @@ impl Machine {
             .and_then(|group| group["hooks"][0]["command"].as_str())
             .expect("a PreToolUse command")
             .to_string();
-        assert!(
-            command.contains("gate hook --source claude"),
-            "{command}"
-        );
+        assert!(command.contains("gate hook --source claude"), "{command}");
         command
     }
 

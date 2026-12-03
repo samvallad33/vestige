@@ -58,7 +58,9 @@ pub(in crate::retrieval) fn covers_cues(sup: &[u32], sub: &[u32]) -> bool {
 
 /// Position of turn `ti` inside its own session.
 pub(in crate::retrieval) fn turn_pos(ix: &Index, ti: usize) -> Option<usize> {
-    ix.session_turns[ix.turns[ti].session].iter().position(|&m| m == ti)
+    ix.session_turns[ix.turns[ti].session]
+        .iter()
+        .position(|&m| m == ti)
 }
 
 /// Structural user-preference / personal-constraint turn check (no PREF_MARKERS dictionary list).

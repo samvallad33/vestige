@@ -1,7 +1,8 @@
 [package]
 name = "vestige-hook"
 version = "7.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "Sub-10ms zero-bloat native Rust hook & Operator reference monitor binary for Vestige (zero Python, zero Node, zero embedded lexicons)"
 publish = false
@@ -20,3 +21,6 @@ vestige-rules = { path = "../vestige-rules" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

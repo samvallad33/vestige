@@ -19,24 +19,24 @@ use std::path::{Path, PathBuf};
 use borsh::{BorshDeserialize, BorshSerialize};
 use ed25519_dalek::VerifyingKey;
 use strata::{
-    consistency_proof, merkle_root, verify_consistency, verify_head, FrameRecord, ReplicaLog,
-    SignedHead,
+    FrameRecord, ReplicaLog, SignedHead, consistency_proof, merkle_root, verify_consistency,
+    verify_head,
 };
 use strata_gate::log::EventLog;
 use strata_gate::record::{GateEvent, GateRecord, RecordKind, Verdict};
-use strata_gate::{rederive_verdicts, sweep, Policy};
+use strata_gate::{Policy, rederive_verdicts, sweep};
 use strata_kernel::event::ReviewEvent;
 use strata_kernel::fsrs::ALGO_V2;
 use strata_kernel::kernel::Kernel;
 use strata_kernel::state::State;
 
 use super::{
-    classify_write_payload, handle_of, hash32, mesh_grant_params, AdmissionContext, StoreError,
-    StrataStore, WritePayload, INGEST_RATING,
+    AdmissionContext, INGEST_RATING, StoreError, StrataStore, WritePayload, classify_write_payload,
+    handle_of, hash32, mesh_grant_params,
 };
 use crate::canonical::canonical_hash;
 use crate::card::CardEvent;
-use crate::op::{is_mesh_receipt, ClaimRef, FrameFail, StoreOp};
+use crate::op::{ClaimRef, FrameFail, StoreOp, is_mesh_receipt};
 
 const MANIFEST: &str = "chain.manifest";
 const KEY_FILE: &str = "strata.key";
@@ -90,10 +90,10 @@ pub fn mesh_grant_context() -> AdmissionContext {
 fn base58btc_encode(bytes: &[u8]) -> String {
     let zeros = bytes.iter().take_while(|&&b| b == 0).count();
     let mut digits: Vec<u8> = Vec::with_capacity(bytes.len() * 138 / 100 + 1);
-    for &byte in &bytes[zeros..] {
-        let mut carry = byte as u32;
-        for digit in digits.iter_mut() {
-            carry += (*digit as u32) * 256;
+    for &byte in bytes.get(zeros..).unwrap_or(&[]) {
+        let mut carry = u32::from(byte);
+        for digit in &mut digits {
+            carry += u32::from(*digit) * 256;
             *digit = (carry % 58) as u8;
             carry /= 58;
         }
@@ -105,7 +105,12 @@ fn base58btc_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(zeros + digits.len());
     out.extend(std::iter::repeat_n('1', zeros));
     for digit in digits.iter().rev() {
-        out.push(B58_ALPHABET[*digit as usize] as char);
+        out.push(
+            B58_ALPHABET
+                .get(usize::from(*digit))
+                .copied()
+                .unwrap_or(b'1') as char,
+        );
     }
     out
 }
@@ -151,6 +156,10 @@ struct ConflictNote {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "fork genesis log record uses explicit derived_from_* provenance fields"
+)]
 struct ForkNote {
     derived_from_did: String,
     derived_from_seq: u64,
@@ -291,7 +300,7 @@ pub struct MeshProjection {
     /// Open conflicts, in digest order.
     pub conflicts: Vec<OpenConflict>,
     /// Review count per merged card handle.
-    pub review_counts: BTreeMap<u64, u32>,
+    pub review_counts: HashMap<u64, u32>,
 }
 
 /// Public half of an admitted writer grant. Never a signing seed.
@@ -377,11 +386,11 @@ struct EffectIn {
     frame_hash: [u8; 32],
 }
 
-struct ReadLog {
-    events: Vec<GateEvent>,
+struct ReadLog<'a> {
+    events: &'a [GateEvent],
 }
 
-impl EventLog for ReadLog {
+impl EventLog for ReadLog<'_> {
     fn events_before(&self, bound: u64) -> Vec<GateEvent> {
         self.events
             .iter()
@@ -390,6 +399,18 @@ impl EventLog for ReadLog {
             .collect()
     }
 
+    fn visit_events_before(&self, bound: u64, visit: &mut dyn FnMut(&GateEvent) -> bool) {
+        for event in self.events.iter().take_while(|event| event.seq < bound) {
+            if !visit(event) {
+                break;
+            }
+        }
+    }
+
+    #[expect(
+        clippy::panic,
+        reason = "read-only EventLog view during peer chain rederivation never appends"
+    )]
     fn append(&mut self, _kind: RecordKind, _payload: Vec<u8>) -> strata_gate::SeqAck {
         panic!("a mesh re-derivation log is read-only");
     }
@@ -397,22 +418,23 @@ impl EventLog for ReadLog {
 
 /// Re-derive a peer range under `policy`. A mismatch or a sweep gap names
 /// every failing `(writer, seq)` and the caller denies the whole range.
-pub fn check_peer_range(
+pub fn check_peer_range<S: std::hash::BuildHasher>(
     events: &[GateEvent],
     policy: &Policy,
     writer: &str,
-    log_seq_of_gate: &BTreeMap<u64, u64>,
+    log_seq_of_gate: &HashMap<u64, u64, S>,
 ) -> Vec<FrameFail> {
-    let log = ReadLog {
-        events: events.to_vec(),
-    };
+    let log = ReadLog { events };
+    let gate_events_by_seq: HashMap<u64, &GateEvent> = events
+        .iter()
+        .filter(|event| event.kind == RecordKind::Gate)
+        .map(|event| (event.seq, event))
+        .collect();
     let mut failures = Vec::new();
     match rederive_verdicts(&log, policy) {
         Ok(derived) => {
             for (seq, verdict) in derived {
-                let Some(event) = events.iter().find(|event| {
-                    event.seq == seq && event.kind == RecordKind::Gate
-                }) else {
+                let Some(event) = gate_events_by_seq.get(&seq).copied() else {
                     continue;
                 };
                 let Ok(stored) = GateRecord::try_from_slice(&event.payload) else {
@@ -430,7 +452,7 @@ pub fn check_peer_range(
         }),
     }
     for gap in sweep(&log) {
-        let seq = gap_seq(&gap).unwrap_or(0);
+        let seq = gap_seq(&gap);
         failures.push(fail(writer, log_seq_of_gate, seq));
     }
     failures.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.writer_did.cmp(&b.writer_did)));
@@ -438,19 +460,23 @@ pub fn check_peer_range(
     failures
 }
 
-fn fail(writer: &str, log_seq_of_gate: &BTreeMap<u64, u64>, gate_seq: u64) -> FrameFail {
+fn fail<S: std::hash::BuildHasher>(
+    writer: &str,
+    log_seq_of_gate: &HashMap<u64, u64, S>,
+    gate_seq: u64,
+) -> FrameFail {
     FrameFail {
         writer_did: writer.to_string(),
         seq: log_seq_of_gate.get(&gate_seq).copied().unwrap_or(gate_seq),
     }
 }
 
-fn gap_seq(gap: &strata_gate::record::GapRecord) -> Option<u64> {
+fn gap_seq(gap: &strata_gate::record::GapRecord) -> u64 {
     use strata_gate::record::GapDetail;
     match &gap.detail {
-        GapDetail::DutySeqGap { found, .. } => Some(*found),
-        GapDetail::ReadNoReceipt { reader_seq, .. } => Some(*reader_seq),
-        GapDetail::OrphanEffect { effect_seq, .. } => Some(*effect_seq),
+        GapDetail::DutySeqGap { found, .. } => *found,
+        GapDetail::ReadNoReceipt { reader_seq, .. } => *reader_seq,
+        GapDetail::OrphanEffect { effect_seq, .. } => *effect_seq,
     }
 }
 
@@ -474,9 +500,8 @@ impl StrataStore {
         if !dir.exists() {
             return Ok(None);
         }
-        let key = VerifyingKey::from_bytes(&verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         let frames = strata::read_replica_frames(&dir, &key)?;
         Ok(frames.last().map(|frame| (frame.seq, frame.frame_hash)))
     }
@@ -695,9 +720,7 @@ impl StrataStore {
 
     /// True when the data-key file is still on disk.
     pub fn data_key_present(&self, memory_id: &str) -> bool {
-        data_key_path(&self.dir, memory_id)
-            .ok()
-            .is_some_and(|path| path.is_file())
+        data_key_path(&self.dir, memory_id).is_ok_and(|path| path.is_file())
     }
 
     /// Destroy the local data key and append a purge plus a tombstone receipt.
@@ -734,9 +757,8 @@ impl StrataStore {
                 "replica refused a source that contains strata.key".into(),
             ));
         }
-        let key = VerifyingKey::from_bytes(&verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         let mut replica = ReplicaLog::open(self.chain_dir(&fingerprint(&verifying_key)), key)?;
         replica.sync_from_dir(src)?;
         Ok(replica.last_acked_seq()?)
@@ -753,9 +775,8 @@ impl StrataStore {
                 "replica refused a source that contains strata.key".into(),
             ));
         }
-        let key = VerifyingKey::from_bytes(&verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         let mut replica = ReplicaLog::open(self.chain_dir(&fingerprint(&verifying_key)), key)?;
         for _ in 0..8 {
             let step = replica.sync_frames(src, 1)?;
@@ -820,7 +841,11 @@ impl StrataStore {
     /// Verify `src` and fold it. A chain with no admitted grant is not folded
     /// unless `ctx` is the human-confirmed grant path, which admits the grant
     /// first. `src/strata.key` is refused before the file is opened.
-    pub fn import_chain(&mut self, src: &Path, ctx: &AdmissionContext) -> Result<ImportReport, StoreError> {
+    pub fn import_chain(
+        &mut self,
+        src: &Path,
+        ctx: &AdmissionContext,
+    ) -> Result<ImportReport, StoreError> {
         if src.join(KEY_FILE).exists() {
             return Err(StoreError::InvalidInput(
                 "import refused: source contains strata.key, which a replica never reads".into(),
@@ -877,7 +902,7 @@ impl StrataStore {
             return Err(err.into());
         }
         let frames = replica.read_frames()?;
-        self.verify_signed_head(&manifest, &frames)?;
+        Self::verify_signed_head(&manifest, &frames)?;
         let (events, gate_seqs) = gate_events_of(&frames);
         let failures = check_peer_range(&events, &self.policy, &manifest.writer_did, &gate_seqs);
         if !failures.is_empty() {
@@ -899,43 +924,44 @@ impl StrataStore {
             .map(|merge| merge.to_seq)
             .max()
             .unwrap_or(0);
-        let head = frames.last().map(|frame| frame.seq).unwrap_or(0);
+        let head = frames.last().map_or(0, |frame| frame.seq);
         if head <= previous {
             return Ok(self.report(None, true, false, false, false));
         }
         let effects = admitted_effects(&manifest.writer_did, &frames);
-        let fresh: Vec<&EffectIn> = effects.iter().filter(|effect| effect.data_seq > previous).collect();
+        let fresh: Vec<&EffectIn> = effects
+            .iter()
+            .filter(|effect| effect.data_seq > previous)
+            .collect();
         if fresh.iter().all(|effect| is_mesh_receipt(&effect.op)) {
             return Ok(self.report(None, true, false, false, false));
         }
         let hashes: Vec<[u8; 32]> = frames.iter().map(|frame| frame.payload_blake3).collect();
-        let proof = consistency_proof(&hashes, previous as usize);
-        let old_root = merkle_root(&hashes[..previous as usize]);
+        let prev_count = usize::try_from(previous)
+            .unwrap_or(hashes.len())
+            .min(hashes.len());
+        let proof = consistency_proof(&hashes, prev_count);
+        let old_root = merkle_root(hashes.get(..prev_count).unwrap_or(&hashes));
         let new_root = merkle_root(&hashes);
-        if previous > 0
-            && !verify_consistency(previous as usize, hashes.len(), &old_root, &new_root, &proof)
+        if prev_count > 0
+            && !verify_consistency(prev_count, hashes.len(), &old_root, &new_root, &proof)
         {
             let seq = self.record_equivocation(&manifest, "consistency proof failed")?;
             return Ok(self.report(Some(seq), false, false, false, true));
         }
         let proof_hash = hash_nodes(&proof);
         let rederive_hash = hash32(
-            &rederive_verdicts(
-                &ReadLog {
-                    events: events.clone(),
-                },
-                &self.policy,
-            )
-            .map_err(|err| StoreError::Gate(err.to_string()))?
-            .iter()
-            .flat_map(|(seq, verdict)| {
-                let mut bytes = seq.to_le_bytes().to_vec();
-                bytes.push(verdict_byte(*verdict));
-                bytes
-            })
-            .collect::<Vec<_>>(),
+            &rederive_verdicts(&ReadLog { events: &events }, &self.policy)
+                .map_err(|err| StoreError::Gate(err.to_string()))?
+                .iter()
+                .flat_map(|(seq, verdict)| {
+                    let mut bytes = seq.to_le_bytes().to_vec();
+                    bytes.push(verdict_byte(*verdict));
+                    bytes
+                })
+                .collect::<Vec<_>>(),
         );
-        let projected = self.project_with(Some((manifest.writer_did.clone(), head)));
+        let projected = self.project_with(Some(&(manifest.writer_did.clone(), head)));
         let conflicts: Vec<ClaimRef> = projected
             .conflicts
             .iter()
@@ -971,8 +997,7 @@ impl StrataStore {
         let frames = self.log.read_frames(1)?;
         let (seq, frame) = frames
             .last()
-            .map(|frame| (frame.seq, frame.frame_hash))
-            .unwrap_or((0, [0u8; 32]));
+            .map_or((0, [0u8; 32]), |frame| (frame.seq, frame.frame_hash));
         let export_dir = self.dir.join("mesh/fork-export");
         let _ = fs::remove_dir_all(&export_dir);
         self.export_chain(&export_dir)?;
@@ -987,7 +1012,7 @@ impl StrataStore {
                 StrataStore::open_log_with_policy(&self.dir, &new_log, self.policy.clone())?;
             fresh.admit_mesh(
                 StoreOp::ForkGenesis {
-                    derived_from_did: old_did.clone(),
+                    derived_from_did: old_did,
                     derived_from_seq: seq,
                     derived_from_frame: frame,
                 },
@@ -1004,7 +1029,11 @@ impl StrataStore {
     }
 
     /// Record that a peer range failed re-derivation. The range is not folded.
-    pub fn deny_range(&mut self, writer_did: &str, failures: Vec<FrameFail>) -> Result<u64, StoreError> {
+    pub fn deny_range(
+        &mut self,
+        writer_did: &str,
+        failures: Vec<FrameFail>,
+    ) -> Result<u64, StoreError> {
         self.admit_mesh(
             StoreOp::DenyRange {
                 writer_did: writer_did.to_string(),
@@ -1097,15 +1126,18 @@ impl StrataStore {
         }
     }
 
-    fn record_equivocation(&mut self, manifest: &ChainManifest, _why: &str) -> Result<u64, StoreError> {
+    fn record_equivocation(
+        &mut self,
+        manifest: &ChainManifest,
+        _why: &str,
+    ) -> Result<u64, StoreError> {
         let previous = self
             .mesh
             .merges
             .iter()
             .rev()
             .find(|merge| merge.writer_did == manifest.writer_did)
-            .map(|merge| merge.signed_head.clone())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |merge| merge.signed_head.clone());
         let seq = self.admit_mesh(
             StoreOp::Equivocation {
                 writer_did: manifest.writer_did.clone(),
@@ -1118,18 +1150,21 @@ impl StrataStore {
         Ok(seq)
     }
 
-    fn verify_signed_head(&self, manifest: &ChainManifest, frames: &[FrameRecord]) -> Result<(), StoreError> {
-        let wire = HeadWire::try_from_slice(&manifest.signed_head)
-            .map_err(|err| StoreError::InvalidInput(format!("signed head does not decode: {err}")))?;
+    fn verify_signed_head(
+        manifest: &ChainManifest,
+        frames: &[FrameRecord],
+    ) -> Result<(), StoreError> {
+        let wire = HeadWire::try_from_slice(&manifest.signed_head).map_err(|err| {
+            StoreError::InvalidInput(format!("signed head does not decode: {err}"))
+        })?;
         let head = SignedHead {
             seq: wire.seq,
             frame_hash: wire.frame_hash,
             merkle_root: wire.merkle_root,
             signature: wire.signature,
         };
-        let key = VerifyingKey::from_bytes(&manifest.verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&manifest.verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         if !verify_head(&key, &head) {
             return Err(StoreError::InvalidInput(
                 "signed head does not verify under the pinned key".into(),
@@ -1141,8 +1176,8 @@ impl StrataStore {
                 "signed head merkle root does not match the frames".into(),
             ));
         }
-        let seq = frames.last().map(|frame| frame.seq).unwrap_or(0);
-        let frame_hash = frames.last().map(|frame| frame.frame_hash).unwrap_or([0u8; 32]);
+        let seq = frames.last().map_or(0, |frame| frame.seq);
+        let frame_hash = frames.last().map_or([0u8; 32], |frame| frame.frame_hash);
         if head.seq != seq || head.frame_hash != frame_hash {
             return Err(StoreError::InvalidInput(
                 "signed head does not name the chain tail".into(),
@@ -1232,14 +1267,14 @@ impl StrataStore {
         self.project_with(None)
     }
 
-    fn project_with(&self, extra: Option<(String, u64)>) -> MeshProjection {
+    fn project_with(&self, extra: Option<&(String, u64)>) -> MeshProjection {
         fold_chains(&self.chains(extra))
     }
 
-    fn chains(&self, extra: Option<(String, u64)>) -> Vec<ChainIn> {
+    fn chains(&self, extra: Option<&(String, u64)>) -> Vec<ChainIn> {
         let local = self.writer_did();
         let mut chains = vec![ChainIn {
-            writer: local.clone(),
+            writer: local,
             frames: self.log.read_frames(1).unwrap_or_default(),
             admitted_to: u64::MAX,
         }];
@@ -1273,7 +1308,7 @@ impl StrataStore {
                     .map(|merge| merge.to_seq)
                     .max()
                     .unwrap_or(0);
-                if let Some((writer, to)) = &extra
+                if let Some((writer, to)) = extra
                     && writer == &did
                 {
                     admitted = admitted.max(*to);
@@ -1292,7 +1327,6 @@ impl StrataStore {
 fn effect_names(op: &StoreOp, id: &str) -> bool {
     match op {
         StoreOp::UpsertNode { record } => record.id == id,
-        StoreOp::ReviewNode { .. } => false,
         StoreOp::AssertClaim { subject_id, .. } => subject_id == id,
         _ => false,
     }
@@ -1339,6 +1373,8 @@ fn destroy_data_key(dir: &Path, memory_id: &str) {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    use std::io::Write;
+
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -1347,7 +1383,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    use std::io::Write;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -1369,9 +1404,9 @@ fn verdict_byte(verdict: Verdict) -> u8 {
     }
 }
 
-fn gate_events_of(frames: &[FrameRecord]) -> (Vec<GateEvent>, BTreeMap<u64, u64>) {
+fn gate_events_of(frames: &[FrameRecord]) -> (Vec<GateEvent>, HashMap<u64, u64>) {
     let mut events = Vec::new();
-    let mut log_seq = BTreeMap::new();
+    let mut log_seq = HashMap::new();
     let mut gate_seq = 0u64;
     for frame in frames {
         let Some(kind) = RecordKind::from_u8(frame.kind) else {
@@ -1415,14 +1450,17 @@ fn admitted_effects(writer: &str, frames: &[FrameRecord]) -> Vec<EffectIn> {
                     }
                 }
                 RecordKind::Effect => {
-                    if let Ok(effect) = strata_gate::record::EffectRecord::try_from_slice(&frame.payload)
+                    if let Ok(effect) =
+                        strata_gate::record::EffectRecord::try_from_slice(&frame.payload)
                     {
                         let covering = propose_at
                             .get(&effect.propose_seq)
                             .is_some_and(|propose| propose.action_hash == effect.action_hash);
                         let admitting = gates_for.get(&effect.propose_seq).is_some_and(|gates| {
                             gates.iter().any(|(seq, gate)| {
-                                *seq == effect.gate_seq && gate.verdict == Verdict::Allow && *seq < gseq
+                                *seq == effect.gate_seq
+                                    && gate.verdict == Verdict::Allow
+                                    && *seq < gseq
                             })
                         });
                         if covering && admitting {
@@ -1439,7 +1477,11 @@ fn admitted_effects(writer: &str, frames: &[FrameRecord]) -> Vec<EffectIn> {
             && let WritePayload::StoreOp(op) = classify_write_payload(&frame.payload)
         {
             let digest = hash32(&frame.payload);
-            if pending.get_mut(&digest).and_then(|queue| queue.pop_front()).is_some() {
+            if pending
+                .get_mut(&digest)
+                .and_then(VecDeque::pop_front)
+                .is_some()
+            {
                 out.push(EffectIn {
                     writer: writer.to_string(),
                     op,
@@ -1454,7 +1496,7 @@ fn admitted_effects(writer: &str, frames: &[FrameRecord]) -> Vec<EffectIn> {
 
 fn owned_included(chain: &ChainIn) -> Vec<EffectIn> {
     let effects = admitted_effects(&chain.writer, &chain.frames);
-    let head = effects.last().map(|effect| effect.data_seq).unwrap_or(0);
+    let head = effects.last().map_or(0, |effect| effect.data_seq);
     let through = if chain.admitted_to == u64::MAX {
         head
     } else {
@@ -1462,7 +1504,11 @@ fn owned_included(chain: &ChainIn) -> Vec<EffectIn> {
             .iter()
             .filter(|effect| effect.data_seq > chain.admitted_to)
             .all(|effect| is_mesh_receipt(&effect.op));
-        if suffix_is_receipts { head } else { chain.admitted_to }
+        if suffix_is_receipts {
+            head
+        } else {
+            chain.admitted_to
+        }
     };
     effects
         .into_iter()
@@ -1515,8 +1561,10 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
     let mut forward = vec![Vec::new(); effects.len()];
     let mut last_of: HashMap<String, usize> = HashMap::new();
     for (index, effect) in effects.iter().enumerate() {
-        if let Some(prev) = last_of.insert(effect.writer.clone(), index) {
-            forward[prev].push(index);
+        if let Some(prev) = last_of.insert(effect.writer.clone(), index)
+            && let Some(adj) = forward.get_mut(prev)
+        {
+            adj.push(index);
         }
     }
     for (index, effect) in effects.iter().enumerate() {
@@ -1531,14 +1579,15 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
                 if covered.writer == *writer_did
                     && covered.data_seq >= *from_seq
                     && covered.data_seq <= *to_seq
+                    && let Some(adj) = forward.get_mut(other)
                 {
-                    forward[other].push(index);
+                    adj.push(index);
                 }
             }
         }
     }
     let mut nodes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
-    let mut live: BTreeMap<String, bool> = BTreeMap::new();
+    let mut live: HashMap<String, bool> = HashMap::new();
     let mut by_content: HashMap<(String, [u8; 32]), (String, [u8; 32])> = HashMap::new();
     let mut cards: HashMap<(String, u64), String> = HashMap::new();
     let mut reinforcements = Vec::new();
@@ -1548,11 +1597,13 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
     let mut claims = Vec::new();
     let mut edge_items = Vec::new();
     let mut fsrs = State::default();
-    let mut reviewed_at: BTreeMap<u64, i64> = BTreeMap::new();
-    let mut review_counts: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut reviewed_at: HashMap<u64, i64> = HashMap::new();
+    let mut review_counts: HashMap<u64, u32> = HashMap::new();
     let mut ordinal = 0u64;
     for index in &order {
-        let effect = &effects[*index];
+        let Some(effect) = effects.get(*index) else {
+            continue;
+        };
         if is_mesh_receipt(&effect.op) {
             continue;
         }
@@ -1590,7 +1641,10 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
                         (record.scope.clone(), canonical_hash(&record.content)),
                         (qualified.clone(), effect.frame_hash),
                     );
-                    cards.insert((effect.writer.clone(), handle_of(&record.id)), qualified.clone());
+                    cards.insert(
+                        (effect.writer.clone(), handle_of(&record.id)),
+                        qualified.clone(),
+                    );
                     fold_mesh_review(
                         &mut fsrs,
                         &mut review_counts,
@@ -1617,7 +1671,12 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
                 let source = qualify(&effect.writer, &edge.source_id, &cards);
                 let target = qualify(&effect.writer, &edge.target_id, &cards);
                 edges.push((source, target, edge.link_type.clone()));
-                edge_items.push((*index, edge.link_type.clone(), edge.source_id.clone(), edge.target_id.clone()));
+                edge_items.push((
+                    *index,
+                    edge.link_type.clone(),
+                    edge.source_id.clone(),
+                    edge.target_id.clone(),
+                ));
             }
             StoreOp::SaveEdges { edges: batch } => {
                 for edge in batch {
@@ -1701,7 +1760,11 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
         nodes: node_bytes,
         edges: &edges,
         fsrs_root: strata_kernel::checkpoint::state_root(&fsrs),
-        reviewed_at: reviewed_at.iter().map(|(k, v)| (*k, *v)).collect(),
+        reviewed_at: {
+            let mut v: Vec<(u64, i64)> = reviewed_at.iter().map(|(k, v)| (*k, *v)).collect();
+            v.sort_unstable_by_key(|&(k, _)| k);
+            v
+        },
         intentions: intentions.into_iter().collect(),
         anchors: anchors.into_iter().collect(),
         conflicts: conflict_pairs,
@@ -1743,7 +1806,7 @@ fn qualify(writer: &str, id: &str, cards: &HashMap<(String, u64), String>) -> St
 
 fn fold_mesh_review(
     state: &mut State,
-    counts: &mut BTreeMap<u64, u32>,
+    counts: &mut HashMap<u64, u32>,
     card: u64,
     rating: u8,
     ordinal: u64,
@@ -1765,54 +1828,87 @@ fn open_conflicts(
     forward: &[Vec<usize>],
 ) -> Vec<OpenConflict> {
     let mut out = Vec::new();
-    for (i, left) in claims.iter().enumerate() {
-        for right in claims.iter().skip(i + 1) {
-            if left.subject != right.subject || left.field != right.field || left.value == right.value {
-                continue;
+    let mut by_key: HashMap<(&str, &str), Vec<&ClaimAt>> = HashMap::new();
+    for c in claims {
+        by_key
+            .entry((c.subject.as_str(), c.field.as_str()))
+            .or_default()
+            .push(c);
+    }
+    let mut closing_by_idx: Vec<&(usize, String, String, String)> = edges
+        .iter()
+        .filter(|(_, kind, _, _)| kind == "corrects" || kind == "supersedes")
+        .collect();
+    closing_by_idx.shrink_to_fit();
+
+    for ((subject, _field), group) in by_key {
+        if group.len() < 2 {
+            continue;
+        }
+        let subject_edges: Vec<usize> = closing_by_idx
+            .iter()
+            .filter(|(_, _, source, target)| mentions(subject, source, target))
+            .map(|(index, _, _, _)| *index)
+            .collect();
+        for (i, &left) in group.iter().enumerate() {
+            for &right in group.iter().skip(i + 1) {
+                if left.value == right.value {
+                    continue;
+                }
+                if !(left.from <= right.until && right.from <= left.until) {
+                    continue;
+                }
+                if reaches(left.index, right.index, forward)
+                    || reaches(right.index, left.index, forward)
+                {
+                    continue;
+                }
+                let closed = subject_edges.iter().any(|&idx| {
+                    reaches(left.index, idx, forward) && reaches(right.index, idx, forward)
+                });
+                if closed {
+                    continue;
+                }
+                let (first, second) = if left.frame <= right.frame {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                out.push(OpenConflict {
+                    subject_id: left.subject.clone(),
+                    field_id: left.field.clone(),
+                    left: ClaimRef {
+                        writer_did: first.writer.clone(),
+                        seq: first.seq,
+                        frame_hash: first.frame,
+                    },
+                    right: ClaimRef {
+                        writer_did: second.writer.clone(),
+                        seq: second.seq,
+                        frame_hash: second.frame,
+                    },
+                });
             }
-            let overlaps = left.from <= right.until && right.from <= left.until;
-            if !overlaps {
-                continue;
-            }
-            if reaches(left.index, right.index, forward) || reaches(right.index, left.index, forward) {
-                continue;
-            }
-            let closed = edges.iter().any(|(index, kind, source, target)| {
-                (*kind == "corrects" || *kind == "supersedes")
-                    && mentions(&left.subject, source, target)
-                    && reaches(left.index, *index, forward)
-                    && reaches(right.index, *index, forward)
-            });
-            if closed {
-                continue;
-            }
-            let (first, second) = if left.frame <= right.frame {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            out.push(OpenConflict {
-                subject_id: left.subject.clone(),
-                field_id: left.field.clone(),
-                left: ClaimRef {
-                    writer_did: first.writer.clone(),
-                    seq: first.seq,
-                    frame_hash: first.frame,
-                },
-                right: ClaimRef {
-                    writer_did: second.writer.clone(),
-                    seq: second.seq,
-                    frame_hash: second.frame,
-                },
-            });
         }
     }
-    out.sort_by(|a, b| a.left.frame_hash.cmp(&b.left.frame_hash).then(a.right.frame_hash.cmp(&b.right.frame_hash)));
+    out.sort_by(|a, b| {
+        a.left
+            .frame_hash
+            .cmp(&b.left.frame_hash)
+            .then(a.right.frame_hash.cmp(&b.right.frame_hash))
+    });
     out
 }
 
+fn mentions_one(subject: &str, endpoint: &str) -> bool {
+    endpoint == subject
+        || endpoint
+            .strip_suffix(subject)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+}
+
 fn mentions(subject: &str, source: &str, target: &str) -> bool {
-    source == subject || target == subject || source.ends_with(&format!("/{subject}")) || target.ends_with(&format!("/{subject}"))
+    mentions_one(subject, source) || mentions_one(subject, target)
 }
 
 fn reaches(from: usize, to: usize, forward: &[Vec<usize>]) -> bool {
@@ -1825,7 +1921,9 @@ fn reaches(from: usize, to: usize, forward: &[Vec<usize>]) -> bool {
         if seen.get(node).copied().unwrap_or(true) {
             continue;
         }
-        seen[node] = true;
+        if let Some(slot) = seen.get_mut(node) {
+            *slot = true;
+        }
         if let Some(next) = forward.get(node) {
             stack.extend(next);
         }
@@ -1836,12 +1934,22 @@ fn reaches(from: usize, to: usize, forward: &[Vec<usize>]) -> bool {
 fn linearize(effects: &[EffectIn]) -> Vec<usize> {
     let mut forward = vec![Vec::new(); effects.len()];
     let mut indegree = vec![0usize; effects.len()];
-    let mut last_of: HashMap<String, usize> = HashMap::new();
+    let mut last_of: HashMap<&str, usize> = HashMap::new();
+    let mut by_writer: HashMap<&str, Vec<(u64, usize)>> = HashMap::new();
     for (index, effect) in effects.iter().enumerate() {
-        if let Some(prev) = last_of.insert(effect.writer.clone(), index) {
-            forward[prev].push(index);
-            indegree[index] += 1;
+        let writer = effect.writer.as_str();
+        if let Some(prev) = last_of.insert(writer, index) {
+            if let Some(adj) = forward.get_mut(prev) {
+                adj.push(index);
+            }
+            if let Some(deg) = indegree.get_mut(index) {
+                *deg += 1;
+            }
         }
+        by_writer
+            .entry(writer)
+            .or_default()
+            .push((effect.data_seq, index));
     }
     for (index, effect) in effects.iter().enumerate() {
         if let StoreOp::MergeChain {
@@ -1850,22 +1958,23 @@ fn linearize(effects: &[EffectIn]) -> Vec<usize> {
             to_seq,
             ..
         } = &effect.op
+            && let Some(list) = by_writer.get(writer_did.as_str())
         {
-            for (other, covered) in effects.iter().enumerate() {
-                if covered.writer == *writer_did
-                    && covered.data_seq >= *from_seq
-                    && covered.data_seq <= *to_seq
-                    && other != index
-                {
-                    forward[other].push(index);
-                    indegree[index] += 1;
+            for &(data_seq, other) in list {
+                if data_seq >= *from_seq && data_seq <= *to_seq && other != index {
+                    if let Some(adj) = forward.get_mut(other) {
+                        adj.push(index);
+                    }
+                    if let Some(deg) = indegree.get_mut(index) {
+                        *deg += 1;
+                    }
                 }
             }
         }
     }
     let mut heap = BinaryHeap::new();
     for (index, effect) in effects.iter().enumerate() {
-        if indegree[index] == 0 {
+        if indegree.get(index).copied() == Some(0) {
             heap.push(Ready {
                 frame: effect.frame_hash,
                 writer: effect.writer.clone(),
@@ -1877,22 +1986,31 @@ fn linearize(effects: &[EffectIn]) -> Vec<usize> {
     let mut order = Vec::with_capacity(effects.len());
     while let Some(ready) = heap.pop() {
         order.push(ready.index);
-        for next in &forward[ready.index] {
-            indegree[*next] -= 1;
-            if indegree[*next] == 0 {
-                let effect = &effects[*next];
-                heap.push(Ready {
-                    frame: effect.frame_hash,
-                    writer: effect.writer.clone(),
-                    seq: effect.data_seq,
-                    index: *next,
-                });
+        for &next in forward.get(ready.index).map_or(&[][..], Vec::as_slice) {
+            if let Some(deg) = indegree.get_mut(next) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0
+                    && let Some(effect) = effects.get(next)
+                {
+                    heap.push(Ready {
+                        frame: effect.frame_hash,
+                        writer: effect.writer.clone(),
+                        seq: effect.data_seq,
+                        index: next,
+                    });
+                }
             }
         }
     }
     if order.len() != effects.len() {
-        let seen: BTreeSet<usize> = order.iter().copied().collect();
-        order.extend((0..effects.len()).filter(|index| !seen.contains(index)));
+        let mut seen = vec![false; effects.len()];
+        for &idx in &order {
+            if let Some(slot) = seen.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        order
+            .extend((0..effects.len()).filter(|&index| !seen.get(index).copied().unwrap_or(false)));
     }
     order
 }

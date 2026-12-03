@@ -20,10 +20,10 @@ pub mod cognitive_kernel;
 pub mod commit_receipt;
 pub mod dashboard;
 pub mod intake;
+mod intention_graph_log;
 pub mod mesh;
 pub mod native_gate;
 pub mod native_hook;
-mod intention_graph_log;
 pub mod protocol;
 #[cfg(test)]
 mod protocol_stdio_store;

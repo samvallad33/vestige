@@ -1,7 +1,7 @@
 //! Stage 11: Deficit detection, Torrens spatial/chain deduction, encyclopedic 2-hop, Viterbi, and multi-hop fusion.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -53,7 +53,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     }
     let mut non_sp_group_mask = 0u64;
     for (gi, g) in plan.groups.iter().take(64).enumerate() {
-        if !speaker_lowers_rank.iter().any(|sp| sp.eq_ignore_ascii_case(g)) {
+        if !speaker_lowers_rank
+            .iter()
+            .any(|sp| sp.eq_ignore_ascii_case(g))
+        {
             non_sp_group_mask |= 1u64 << gi;
         }
     }
@@ -95,7 +98,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let has_raw_oov_token = q_folded_for_oov.iter().any(|tok| {
         if tok.len() < 3
             || !is_content(tok)
-            || speaker_lowers_rank.iter().any(|sp| sp.eq_ignore_ascii_case(tok))
+            || speaker_lowers_rank
+                .iter()
+                .any(|sp| sp.eq_ignore_ascii_case(tok))
         {
             return false;
         }
@@ -157,7 +162,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // [#746] Spatial Conservation-of-Possession Automaton + Torrens Functional Multi-Hop Chain Deduction:
     let is_encyclopedic_multi_doc = is_monologue_corpus && ns >= 5 && nt >= ns * 2;
     let mut torrens_locked_head = false;
-    let sp_turns = crate::retrieval::graph::torrens::resolve_spatial_possession(ix, &q.text, it.sniper_where);
+    let sp_turns =
+        crate::retrieval::graph::torrens::resolve_spatial_possession(ix, &q.text, it.sniper_where);
     if !sp_turns.is_empty() {
         torrens_locked_head = true;
         for (ins_idx, &sp_ti) in sp_turns.iter().take(4).enumerate() {
@@ -187,7 +193,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             && (wh_slots(&q.text) != 0 || q.text.trim_end().ends_with('?'))
             && (eff_it.current_state || rel_hop_cues >= 2)
         {
-            let (t_chain, chain_cues) = crate::retrieval::graph::torrens::resolve_torrens_chain_q16(ix, &q.text);
+            let (t_chain, chain_cues) =
+                crate::retrieval::graph::torrens::resolve_torrens_chain_q16(ix, &q.text);
             let slot0_cues = final_turn_indices
                 .first()
                 .map_or(0, |&h0| (t_exact_mask[h0] & q_group_mask).count_ones());
@@ -315,7 +322,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 // `Edward Davis Wood Jr` <- `Ed Wood`, `Terrence Uncle Terry Richardson` <- `Terry Richardson`):
                 if toks.len() >= 2 {
                     let first_t = &toks[0];
-                    let last_idx = if matches!(toks.last().map(String::as_str), Some("jr" | "sr" | "ii" | "iii" | "cbe" | "obe" | "dsc" | "md")) && toks.len() >= 3 {
+                    let last_idx = if matches!(
+                        toks.last().map(String::as_str),
+                        Some("jr" | "sr" | "ii" | "iii" | "cbe" | "obe" | "dsc" | "md")
+                    ) && toks.len() >= 3
+                    {
                         toks.len() - 2
                     } else {
                         toks.len() - 1
@@ -356,7 +367,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     sc = sc.max(asc + 1);
                 }
                 if sc > 0 {
-                    let adj_sc = if *is_sub { sc.saturating_sub(3).max(1) } else { sc + 2 };
+                    let adj_sc = if *is_sub {
+                        sc.saturating_sub(3).max(1)
+                    } else {
+                        sc + 2
+                    };
                     q_matched_docs.push((*si, adj_sc));
                 }
             }
@@ -401,7 +416,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 }
-                comp_extra.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                comp_extra
+                    .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                 for (_, ti) in comp_extra {
                     if !comp_turns.contains(&ti) {
                         comp_turns.push(ti);
@@ -450,22 +466,28 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     if !min_len_ok {
                         continue;
                     }
-                    let match_sent = hot_d1.iter().enumerate().find_map(|(rank_s, &(s_ti, ref sent_toks))| {
-                        let exact_subj = stoks.len() <= sent_toks.len()
-                            && (0..=(sent_toks.len() - stoks.len()))
-                                .any(|st| sent_toks[st..st + stoks.len()] == *stoks);
-                        let exact_alias = atoks.as_ref().is_some_and(|at| {
-                            (at.len() >= 2 || at[0].len() >= 5)
-                                && at.len() <= sent_toks.len()
-                                && (0..=(sent_toks.len() - at.len()))
-                                    .any(|st| sent_toks[st..st + at.len()] == *at)
-                        });
-                        // Biographical middle-name omission in bridge link (`First Middle Last` mentioned as `First Last`):
-                        let first_last = stoks.len() >= 3
-                            && stoks.last().is_some_and(|l| l.len() >= 4)
-                            && sent_toks.windows(2).any(|w| w[0] == stoks[0] && Some(&w[1]) == stoks.last());
-                        (exact_subj || exact_alias || first_last).then_some((s_ti, rank_s))
-                    });
+                    let match_sent =
+                        hot_d1
+                            .iter()
+                            .enumerate()
+                            .find_map(|(rank_s, &(s_ti, ref sent_toks))| {
+                                let exact_subj = stoks.len() <= sent_toks.len()
+                                    && (0..=(sent_toks.len() - stoks.len()))
+                                        .any(|st| sent_toks[st..st + stoks.len()] == *stoks);
+                                let exact_alias = atoks.as_ref().is_some_and(|at| {
+                                    (at.len() >= 2 || at[0].len() >= 5)
+                                        && at.len() <= sent_toks.len()
+                                        && (0..=(sent_toks.len() - at.len()))
+                                            .any(|st| sent_toks[st..st + at.len()] == *at)
+                                });
+                                // Biographical middle-name omission in bridge link (`First Middle Last` mentioned as `First Last`):
+                                let first_last = stoks.len() >= 3
+                                    && stoks.last().is_some_and(|l| l.len() >= 4)
+                                    && sent_toks
+                                        .windows(2)
+                                        .any(|w| w[0] == stoks[0] && Some(&w[1]) == stoks.last());
+                                (exact_subj || exact_alias || first_last).then_some((s_ti, rank_s))
+                            });
                     let Some((bridge_sent_ti, rank_s)) = match_sent else {
                         continue;
                     };
@@ -514,7 +536,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     {
                         bridge_turns.push(d2_best);
                     }
-                    if ix.turns.get(bridge_sent_ti).is_some_and(|t| t.session == d1)
+                    if ix
+                        .turns
+                        .get(bridge_sent_ti)
+                        .is_some_and(|t| t.session == d1)
                         && !bridge_turns.contains(&bridge_sent_ti)
                     {
                         bridge_turns.push(bridge_sent_ti);
@@ -608,9 +633,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 for g in 0..m_rows {
                     if (em & (1u64 << g)) != 0 {
                         w_mk[g][col] = 65_536;
-                    } else if col > 0
-                        && bridge_q > 0
-                        && ((t_exact_mask[h0_ti] & (1u64 << g)) == 0)
+                    } else if col > 0 && bridge_q > 0 && ((t_exact_mask[h0_ti] & (1u64 << g)) == 0)
                     {
                         w_mk[g][col] = bridge_q;
                     }
@@ -633,7 +656,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .iter()
                     .map(|&ti| t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask)
                     .collect();
-                let base_costs: Vec<i64> = (0..omp_pool.len()).map(|i| (i as i64 + 1) * 4_096).collect();
+                let base_costs: Vec<i64> = (0..omp_pool.len())
+                    .map(|i| (i as i64 + 1) * 4_096)
+                    .collect();
                 let mut edges: Vec<(usize, usize, i64)> = Vec::new();
                 for a in 0..omp_pool.len() {
                     for b in (a + 1)..omp_pool.len() {

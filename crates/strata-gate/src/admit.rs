@@ -4,7 +4,7 @@
 use crate::inputs::compute_inputs;
 use crate::log::{EventLog, SeqAck, hash32};
 use crate::policy::{Policy, Veto, evaluate_detailed, first_matching_rule, policy_hash};
-use crate::record::{EffectRecord, GateEvent, GateRecord, Propose, RecordKind, Verdict};
+use crate::record::{EffectRecord, GateRecord, Propose, RecordKind, Verdict};
 
 /// Why an effect was rejected at admission. Codes are stable and stored
 /// inside `GapDetail::OrphanEffect.reason` by [`crate::sweep`].
@@ -67,22 +67,38 @@ pub(crate) fn admission_check(
     effect_seq: u64,
     pinned: Option<&Policy>,
 ) -> Result<(), Rejected> {
-    let all = log.events_before(u64::MAX);
+    // 1. Covering proposal (O(1) point lookup).
+    let propose = covering_proposal(log, effect)?;
 
-    // 1. Covering proposal.
-    let propose = covering_proposal(&all, effect)?;
-
-    // 2. Latest gate for this proposal inside the window.
+    // 2. Latest gate + matching lesson alarms inside the window (zero full-log clone).
     let mut candidate: Option<(u64, GateRecord)> = None;
-    for ev in all.iter().filter(|e| e.kind == RecordKind::Gate) {
-        let Some(gate) = ev.gate() else { continue };
-        if gate.propose_seq == effect.propose_seq
-            && ev.seq > effect.propose_seq
-            && ev.seq < effect_seq
-        {
-            candidate = Some((ev.seq, gate));
+    let mut matching_alarm = false;
+    let check_alarms = pinned.is_some();
+    log.visit_events_before(effect_seq, &mut |ev| {
+        if ev.seq <= effect.propose_seq {
+            return true;
         }
-    }
+        match ev.kind {
+            RecordKind::Gate => {
+                if let Some(gate) = ev.gate()
+                    && gate.propose_seq == effect.propose_seq
+                {
+                    candidate = Some((ev.seq, gate));
+                }
+            }
+            RecordKind::LessonAlarm if check_alarms => {
+                if let Some(a) = ev.lesson_alarm()
+                    && a.propose_seq == effect.propose_seq
+                    && a.retention_milli < crate::inputs::FORGET_FLOOR_MILLI
+                {
+                    matching_alarm = true;
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+
     let (gate_seq, gate) = candidate.ok_or(Rejected::NoGate)?;
     // The effect must cite the operative (latest in-window) gate.
     if gate_seq != effect.gate_seq {
@@ -125,19 +141,6 @@ pub(crate) fn admission_check(
                 Rejected::GateDenied
             });
         }
-        // A LESSON_ALARM matching this proposal raised inside the window
-        // (gate -> effect) vetoes the write when the winning rule forbids
-        // forgotten lessons. Inputs are frozen over the prefix before the
-        // PROPOSE, so a later alarm is only visible here.
-        let matching_alarm = all.iter().any(|e| {
-            e.kind == RecordKind::LessonAlarm
-                && e.seq > effect.propose_seq
-                && e.seq < effect_seq
-                && e.lesson_alarm().is_some_and(|a| {
-                    a.propose_seq == effect.propose_seq
-                        && a.retention_milli < crate::inputs::FORGET_FLOOR_MILLI
-                })
-        });
         if matching_alarm
             && first_matching_rule(p, &propose, &recomputed)
                 .is_some_and(|r| r.forbid_forgotten_lessons)
@@ -149,10 +152,10 @@ pub(crate) fn admission_check(
     Ok(())
 }
 
-fn covering_proposal(all: &[GateEvent], effect: &EffectRecord) -> Result<Propose, Rejected> {
-    let ev = all
-        .iter()
-        .find(|e| e.seq == effect.propose_seq && e.kind == RecordKind::Propose)
+fn covering_proposal(log: &dyn EventLog, effect: &EffectRecord) -> Result<Propose, Rejected> {
+    let ev = log
+        .event_at(effect.propose_seq)
+        .filter(|e| e.kind == RecordKind::Propose)
         .ok_or(Rejected::NoProposal)?;
     let propose = ev.propose().ok_or(Rejected::NoProposal)?;
     if propose.action_hash != effect.action_hash {
@@ -172,6 +175,10 @@ pub fn admit(
     pinned: &Policy,
 ) -> Result<SeqAck, Rejected> {
     admission_check(log, effect, u64::MAX, Some(pinned))?;
+    #[allow(
+        clippy::expect_used,
+        reason = "borsh serialization of EffectRecord to Vec<u8> is infallible"
+    )]
     let bytes = borsh::to_vec(effect).expect("borsh EffectRecord is infallible");
     Ok(SeqAck {
         seq: log.tip(),

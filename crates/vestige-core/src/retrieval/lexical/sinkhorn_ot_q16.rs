@@ -147,7 +147,10 @@ impl SinkhornQuery {
                     let heyt = crate::wordnet::heyting_implication_ic_q16(dw, qw);
                     if heyt >= 68 {
                         (Q16_ONE * u64::from(heyt)) / 100
-                    } else if !qs.is_empty() && !d_syns[b].is_empty() && qs.iter().any(|s| d_syns[b].contains(s)) {
+                    } else if !qs.is_empty()
+                        && !d_syns[b].is_empty()
+                        && qs.iter().any(|s| d_syns[b].contains(s))
+                    {
                         (Q16_ONE * 58) / 100
                     } else {
                         KERNEL_EPS
@@ -187,8 +190,7 @@ impl SinkhornQuery {
                     denom = denom.saturating_add((k_mat[a * n + b] as u128 * u[a] as u128) >> 16);
                 }
                 let d_clamped = denom.max(1);
-                v[b] = (((q_b as u128) << 16) / d_clamped)
-                    .min((Q16_ONE as u128) * 64) as u64;
+                v[b] = (((q_b as u128) << 16) / d_clamped).min((Q16_ONE as u128) * 64) as u64;
             }
         }
 

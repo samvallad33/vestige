@@ -25,11 +25,14 @@ pub(super) struct Unit {
 fn line_starts_with(text: &[u8], prefix: &[u8]) -> Vec<usize> {
     let mut offsets = Vec::new();
     let mut start = 0;
-    while start < text.len() {
-        if text[start..].starts_with(prefix) {
+    while let Some(rest) = text.get(start..) {
+        if rest.is_empty() {
+            break;
+        }
+        if rest.starts_with(prefix) {
             offsets.push(start);
         }
-        match text[start..].iter().position(|byte| *byte == b'\n') {
+        match rest.iter().position(|byte| *byte == b'\n') {
             Some(newline) => start += newline + 1,
             None => break,
         }
@@ -44,7 +47,7 @@ fn line_at(text: &[u8], offset: usize) -> &[u8] {
         .iter()
         .position(|byte| *byte == b'\n')
         .unwrap_or(rest.len());
-    &rest[..end]
+    rest.get(..end).unwrap_or(rest)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -60,7 +63,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 fn diff_path(header: &[u8]) -> String {
     for prefix in [&b"+++ b/"[..], &b"--- a/"[..]] {
         for offset in line_starts_with(header, prefix) {
-            let rest = &line_at(header, offset)[prefix.len()..];
+            let line = line_at(header, offset);
+            let rest = line.strip_prefix(prefix).unwrap_or_default();
             let rest = rest.strip_suffix(b"\t").unwrap_or(rest);
             if !rest.is_empty() {
                 return String::from_utf8_lossy(rest).into_owned();
@@ -94,9 +98,10 @@ pub(super) fn split_hunks(diff: &[u8]) -> Vec<Unit> {
     let files = line_starts_with(diff, b"diff --git ");
     for (index, &begin) in files.iter().enumerate() {
         let end = files.get(index + 1).copied().unwrap_or(diff.len());
-        let file_diff = &diff[begin..end];
+        let file_diff = diff.get(begin..end).unwrap_or_default();
         let hunks = line_starts_with(file_diff, b"@@ ");
-        let header = &file_diff[..hunks.first().copied().unwrap_or(file_diff.len())];
+        let header_end = hunks.first().copied().unwrap_or(file_diff.len());
+        let header = file_diff.get(..header_end).unwrap_or(file_diff);
         let path = diff_path(header);
         let whole = hunks.is_empty()
             || contains(header, b"new file mode")
@@ -113,7 +118,7 @@ pub(super) fn split_hunks(diff: &[u8]) -> Vec<Unit> {
         }
         for (position, &hunk_begin) in hunks.iter().enumerate() {
             let hunk_end = hunks.get(position + 1).copied().unwrap_or(file_diff.len());
-            let hunk = &file_diff[hunk_begin..hunk_end];
+            let hunk = file_diff.get(hunk_begin..hunk_end).unwrap_or_default();
             let text = String::from_utf8_lossy(hunk);
             let added = split_lines(&text)
                 .into_iter()
@@ -176,7 +181,7 @@ where
                 break;
             }
             if fails(subset) {
-                items = subset.clone();
+                items.clone_from(subset);
                 n = 2;
                 moved = true;
                 break;

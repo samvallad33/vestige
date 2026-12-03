@@ -45,8 +45,6 @@ pub(in crate::retrieval) fn bag_to_q8_into(
     }
 }
 
-
-
 /// Mutable pipeline state passed straight through Stages 01..13 of `rank_one`.
 pub(in crate::retrieval) struct RankCtx<'a> {
     pub(in crate::retrieval) ix: &'a Index,

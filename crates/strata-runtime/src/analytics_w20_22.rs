@@ -20,13 +20,27 @@ pub fn counterfactual_replay(
     ("ALLOW", None)
 }
 
+fn u64_to_f64(n: u64) -> f64 {
+    let hi = u32::try_from(n >> 32).unwrap_or(u32::MAX);
+    let lo = u32::try_from(n & 0xffff_ffff).unwrap_or(0);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+fn usize_to_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// #551: Ochiai fault-localization failure spectrum score in `[0.0, 1.0]`.
 pub fn ochiai_failure_spectrum(ef: u64, nf: u64, ep: u64) -> f64 {
     if ef == 0 {
         return 0.0;
     }
-    let denom = ((ef + nf) as f64 * (ef + ep) as f64).sqrt();
-    if denom == 0.0 { 0.0 } else { (ef as f64) / denom }
+    let denom = (u64_to_f64(ef.saturating_add(nf)) * u64_to_f64(ef.saturating_add(ep))).sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        u64_to_f64(ef) / denom
+    }
 }
 
 /// #552: Lagged cause finding — proposes `candidate_cause` edges with lift statistics.
@@ -68,9 +82,9 @@ pub fn propose_lagged_candidate_causes(
             }
         }
         if with_ev.1 >= min_support && with_ev.0 > 0 {
-            let p1 = with_ev.1 as f64 / with_ev.0 as f64;
+            let p1 = usize_to_f64(with_ev.1) / usize_to_f64(with_ev.0);
             let p0 = if without_ev.0 > 0 {
-                without_ev.1 as f64 / without_ev.0 as f64
+                usize_to_f64(without_ev.1) / usize_to_f64(without_ev.0)
             } else {
                 0.0
             };
@@ -94,10 +108,10 @@ pub fn mint_coallocation_edges(
     max_gap_ms: u64,
 ) -> Vec<(String, String)> {
     let mut edges = Vec::new();
-    for i in 0..writes.len() {
-        for j in (i + 1)..writes.len() {
-            if writes[j].1.abs_diff(writes[i].1) <= max_gap_ms {
-                edges.push((writes[i].0.clone(), writes[j].0.clone()));
+    for (i, (id_i, ts_i)) in writes.iter().enumerate() {
+        for (id_j, ts_j) in writes.get(i + 1..).unwrap_or(&[]) {
+            if ts_j.abs_diff(*ts_i) <= max_gap_ms {
+                edges.push((id_i.clone(), id_j.clone()));
             }
         }
     }
@@ -109,7 +123,7 @@ pub fn reperformance_zero_defect_upper_bound(sample_size: usize, alpha: f64) -> 
     if sample_size == 0 {
         return 1.0;
     }
-    (-alpha.ln() / (sample_size as f64)).min(1.0)
+    (-alpha.ln() / usize_to_f64(sample_size)).min(1.0)
 }
 
 /// #556: Legal citator flags on architectural decisions.
@@ -129,7 +143,10 @@ pub fn detect_outbreak_alarm(
 ) -> Vec<String> {
     let mut by_sig: BTreeMap<&str, Vec<(&str, u64)>> = BTreeMap::new();
     for (agent, sig, ts) in events {
-        by_sig.entry(sig.as_str()).or_default().push((agent.as_str(), *ts));
+        by_sig
+            .entry(sig.as_str())
+            .or_default()
+            .push((agent.as_str(), *ts));
     }
     let mut alarms = Vec::new();
     for (sig, mut obs) in by_sig {
@@ -247,9 +264,9 @@ pub fn benchmark_causal_walk_mrr(
             if pos == 0 {
                 r1 += 1;
             }
-            rr_sum += 1.0 / ((pos + 1) as f64);
+            rr_sum += 1.0 / usize_to_f64(pos + 1);
         }
     }
-    let n = cases.len() as f64;
-    (r1 as f64 / n, rr_sum / n)
+    let n = usize_to_f64(cases.len());
+    (usize_to_f64(r1) / n, rr_sum / n)
 }

@@ -193,11 +193,22 @@ impl Scratch {
 
     /// The scratch directory, created on first use.
     pub fn path(&mut self) -> Result<&Path, MigrationError> {
-        if self.live.is_none() {
-            self.live = Some(LiveScratch::create(&self.parent)?);
-        }
-        Ok(&self.live.as_ref().expect("just created").dir)
+        let live = match self.live {
+            Some(ref live) => live,
+            None => self.live.insert(LiveScratch::create(&self.parent)?),
+        };
+        Ok(&live.dir)
     }
+}
+
+fn push_hex_lower(out: &mut String, byte: u8) {
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    out.push(char::from(
+        HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+    ));
+    out.push(char::from(
+        HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+    ));
 }
 
 impl LiveScratch {
@@ -209,7 +220,10 @@ impl LiveScratch {
             getrandom::fill(&mut random).map_err(|e| {
                 MigrationError::Io(std::io::Error::other(format!("no OS entropy: {e}")))
             })?;
-            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let mut name = String::with_capacity(random.len() * 2);
+            for byte in random {
+                push_hex_lower(&mut name, byte);
+            }
             let dir = parent.join(format!("{SCRATCH_PREFIX}{name}"));
             let lock_path = parent.join(format!("{SCRATCH_PREFIX}{name}.lock"));
             let mut options = std::fs::OpenOptions::new();
@@ -229,7 +243,13 @@ impl LiveScratch {
             if !matches!(lock.try_lock(), Ok(())) {
                 continue;
             }
-            #[cfg_attr(not(unix), allow(unused_mut))]
+            #[cfg_attr(
+                not(unix),
+                allow(
+                    unused_mut,
+                    reason = "DirBuilderExt::mode requires &mut self on Unix only"
+                )
+            )]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -337,10 +357,12 @@ pub fn prepare_source(
 
     let wal_nonempty = wal
         .as_ref()
-        .is_some_and(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false));
+        .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
     if wal_nonempty && !accept_wal {
         return Err(MigrationError::WalPresent {
-            path: wal.as_ref().unwrap().display().to_string(),
+            path: wal
+                .as_ref()
+                .map_or_else(String::new, |p| p.display().to_string()),
         });
     }
 
@@ -457,8 +479,7 @@ pub fn load_snapshot(files: &SourceFiles) -> Result<SourceSnapshot, MigrationErr
         .query_row("SELECT COUNT(*) FROM node_embeddings", [], |row| {
             row.get::<_, i64>(0)
         })
-        .map(|n| n.max(0) as u64)
-        .unwrap_or(0);
+        .map_or(0, |n| n.max(0).cast_unsigned());
 
     let mut walk_receipts = Vec::new();
     {
@@ -470,8 +491,7 @@ pub fn load_snapshot(files: &SourceFiles) -> Result<SourceSnapshot, MigrationErr
                 [],
                 |row| row.get::<_, i64>(0),
             )
-            .map(|n| n > 0)
-            .unwrap_or(false);
+            .is_ok_and(|n| n > 0);
         if !has_walk_receipts {
             return finish_snapshot(
                 &conn,
@@ -716,8 +736,7 @@ pub fn verify_envelope_chain(
             [],
             |row| row.get::<_, i64>(0),
         )
-        .map(|n| n > 0)
-        .unwrap_or(false);
+        .is_ok_and(|n| n > 0);
     if !exists {
         return Ok(None);
     }
@@ -832,7 +851,7 @@ pub fn verify_envelope_chain(
             )));
         }
 
-        prev_digest = entry_digest_col.clone();
+        prev_digest.clone_from(&entry_digest_col);
         expected_seq = sequence + 1;
         head = Some(entry_digest_col);
     }
@@ -882,10 +901,7 @@ fn read_table(
     let mut stmt = conn
         .prepare(&format!("SELECT * FROM {quoted} ORDER BY rowid"))
         .map_err(|e| MigrationError::Source(format!("read {table_name}: {e}")))?;
-    let columns: Vec<String> = stmt
-        .column_names()
-        .map(str::to_string)
-        .collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let column_count = columns.len();
 
     let rows = stmt
@@ -923,10 +939,20 @@ fn portable_value(value: rusqlite::types::ValueRef<'_>) -> PortableValue {
     }
 }
 
+fn push_hex_upper(out: &mut String, byte: u8) {
+    const HEX: [u8; 16] = *b"0123456789ABCDEF";
+    out.push(char::from(
+        HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+    ));
+    out.push(char::from(
+        HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+    ));
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
+    for &byte in bytes {
+        push_hex_lower(&mut out, byte);
     }
     out
 }
@@ -990,9 +1016,12 @@ fn uri_encode_path(path: &Path) -> String {
     for byte in bytes.iter() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-' | b'~' => {
-                out.push(*byte as char)
+                out.push(*byte as char);
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                out.push('%');
+                push_hex_upper(&mut out, *byte);
+            }
         }
     }
     out
@@ -1062,6 +1091,10 @@ impl<'a> Row<'a> {
     pub fn real(&self, name: &str) -> Result<f64, MigrationError> {
         match self.get(name)? {
             PortableValue::Real(v) => Ok(*v),
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "SQLite dynamic typing coerces 64-bit integer columns into IEEE-754 f64"
+            )]
             PortableValue::Integer(v) => Ok(*v as f64),
             other => Err(type_error(&self.table.name, name, "real", other)),
         }
@@ -1090,6 +1123,10 @@ impl<'a> Row<'a> {
         match self.get(name)? {
             PortableValue::Null => Ok(default),
             PortableValue::Real(v) => Ok(*v),
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "SQLite dynamic typing coerces 64-bit integer columns into IEEE-754 f64"
+            )]
             PortableValue::Integer(v) => Ok(*v as f64),
             other => Err(type_error(&self.table.name, name, "real?", other)),
         }

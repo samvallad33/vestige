@@ -98,6 +98,11 @@ fn read(path: &Path, what: &str) -> Result<String, String> {
 
 /// Run the verifier with `argv` (the arguments after the program name),
 /// printing to stdout and stderr, and return the exit code.
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI verifier frontend writes report to stdout and diagnostics to stderr"
+)]
 pub fn run(argv: &[String]) -> i32 {
     let a = match parse(argv) {
         Ok(a) => a,
@@ -124,7 +129,7 @@ pub fn run(argv: &[String]) -> i32 {
                     eprintln!("vestige-verify-proof: could not write the summary: {e}");
                 }
             }
-            if report.ok { 0 } else { 1 }
+            i32::from(!report.ok)
         }
         Err(e) => {
             eprintln!("vestige-verify-proof: {e}");

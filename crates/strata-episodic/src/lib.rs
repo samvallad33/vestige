@@ -40,14 +40,18 @@ mod tests {
         let chain = episodic_decay_chain(vec!["ep-1".into(), "ep-2".into()], "sem-1");
         assert_eq!(chain.chain_blake3.len(), 64); // #627
 
-        let clusters = nucleate_episode_clusters(&["ms-1".into()], &[("ms-1".into(), "ev-9".into())]);
+        let clusters =
+            nucleate_episode_clusters(&["ms-1".into()], &[("ms-1".into(), "ev-9".into())]);
         assert!(clusters["ms-1"].contains("ev-9")); // #628
 
         let elastic = ContextDeformation::ElasticTemporary {
             baseline: "calm".into(),
             active_until_ms: 500,
         };
-        assert_eq!(resolve_elastic_or_plastic(&elastic, 600, "incident"), "calm"); // #629
+        assert_eq!(
+            resolve_elastic_or_plastic(&elastic, 600, "incident"),
+            "calm"
+        ); // #629
         assert!(validate_causal_light_cone(10, 11, true)); // #630
         assert!(!validate_causal_light_cone(11, 10, true));
     }
@@ -56,13 +60,19 @@ mod tests {
     fn wave9_all_10_chemistry_operators_631_to_640() {
         let anchors = vec!["anchor-1".to_string()];
         let normal = vec!["cand-1".to_string()];
-        assert_eq!(le_chatelier_grounding_recall(true, &anchors, &normal), &anchors); // #631
+        assert_eq!(
+            le_chatelier_grounding_recall(true, &anchors, &normal),
+            &anchors
+        ); // #631
         assert!(!activation_energy_gate(true, false, 20, 80)); // #632
         assert!(activation_energy_gate(true, true, 20, 80));
 
         let req = BTreeSet::from(["alice".to_string(), "bob".to_string()]);
         let signed = BTreeSet::from(["alice".to_string()]);
-        assert_eq!(limiting_reagent_gate(&req, &signed), Err(vec!["bob".to_string()])); // #633
+        assert_eq!(
+            limiting_reagent_gate(&req, &signed),
+            Err(vec!["bob".to_string()])
+        ); // #633
 
         let b = ChiralRoleBinding {
             subject: "alice".into(),
@@ -83,7 +93,10 @@ mod tests {
             "guest",
         );
         assert!(routed.is_empty()); // #637
-        assert_eq!(supersaturation_escalation(5, 5), EscalationLevel::CrystallizedUrgent); // #638
+        assert_eq!(
+            supersaturation_escalation(5, 5),
+            EscalationLevel::CrystallizedUrgent
+        ); // #638
         let eph = active_ephemeral_links(&[("a".into(), "b".into(), 10)], 15, 10);
         assert_eq!(eph.len(), 1); // #639
         let tit = evaluate_titration_threshold("hyp-1", &["w1".into(), "w2".into()], 2);
@@ -98,7 +111,11 @@ mod tests {
             child_milestones: vec!["pr-838".into()],
         };
         assert_eq!(arc.child_milestones.len(), 1); // #641
-        let iv = ProlongationInterval { context_id: "c1".into(), start_seq: 5, end_seq: Some(10) };
+        let iv = ProlongationInterval {
+            context_id: "c1".into(),
+            start_seq: 5,
+            end_seq: Some(10),
+        };
         assert!(iv.governs(7) && !iv.governs(10)); // #642
 
         let mut cp = CounterpointTimelines::default();
@@ -106,17 +123,30 @@ mod tests {
         cp.record("bob", 2, "ev-shared");
         assert_eq!(cp.joint_consonances("alice", "bob"), vec!["ev-shared"]); // #643
 
-        let pedal = PedalPointAnchor { handle: "h1".into(), pinned_at_turn: 10, max_turns: 3 };
+        let pedal = PedalPointAnchor {
+            handle: "h1".into(),
+            pinned_at_turn: 10,
+            max_turns: 3,
+        };
         assert!(pedal.is_live(12) && !pedal.is_live(13)); // #644
         assert!(compare_expected_actual("e1", "pass", "a1", "fail").diverged); // #645
         assert_eq!(
             count_leitmotif_occurrences(
-                &["fail".into(), "bisect".into(), "fix".into(), "fail".into(), "bisect".into(), "fix".into()],
+                &[
+                    "fail".into(),
+                    "bisect".into(),
+                    "fix".into(),
+                    "fail".into(),
+                    "bisect".into(),
+                    "fix".into()
+                ],
                 &["fail".into(), "bisect".into(), "fix".into()]
             ),
             2
         ); // #646
-        let state = OpenLoopState::Resolved { receipt_id: "eff-1".into() };
+        let state = OpenLoopState::Resolved {
+            receipt_id: "eff-1".into(),
+        };
         assert!(matches!(state, OpenLoopState::Resolved { .. })); // #647
         assert_eq!(polyrhythm_next_collision(6, 8), 24); // #648
         let overtones = overtone_exact_neighborhood("root", &[("root".into(), "n1".into())], 2);
@@ -132,7 +162,11 @@ mod tests {
         ]);
         assert_eq!(winner, Some(&"law")); // #651
 
-        let routine = RoutineProposal { pattern_id: "p1".into(), observed_count: 10, owner_confirmed: false };
+        let routine = RoutineProposal {
+            pattern_id: "p1".into(),
+            observed_count: 10,
+            owner_confirmed: false,
+        };
         assert!(!routine.is_binding_rule(3)); // #652
 
         let mut custody = Vec::new();
@@ -142,42 +176,87 @@ mod tests {
 
         let tainted = poisonous_tree_invalidate(
             "bad-root",
-            &[("bad-root".into(), "c1".into()), ("c1".into(), "c2-clean".into())],
+            &[
+                ("bad-root".into(), "c1".into()),
+                ("c1".into(), "c2-clean".into()),
+            ],
             &BTreeSet::from(["c2-clean".to_string()]),
         );
         assert!(tainted.contains("c1") && !tainted.contains("c2-clean")); // #654
 
-        let haz = HazardHypothesis { action_sig: "a".into(), failure_sig: "f".into(), co_occurrences: 4, confirmed: false };
+        let haz = HazardHypothesis {
+            action_sig: "a".into(),
+            failure_sig: "f".into(),
+            co_occurrences: 4,
+            confirmed: false,
+        };
         assert!(!haz.confirmed); // #655
-        assert!(!hearsay_admissible_for_mutation(TestimonyKind::SecondhandHearsay, true)); // #656
+        assert!(!hearsay_admissible_for_mutation(
+            TestimonyKind::SecondhandHearsay,
+            true
+        )); // #656
         assert!(barred_by_laches(0, 1_000_000, 1_000, false)); // #657
-        let fm = ForceMajeureInterval { start_ms: 10, end_ms: 20 };
+        let fm = ForceMajeureInterval {
+            start_ms: 10,
+            end_ms: 20,
+        };
         assert!(fm.suspends_routine_nudges(15)); // #658
-        let triad = ActionTriad { intention_id: "i1".into(), attempt_receipt_id: Some("a1".into()), outcome_receipt_id: None };
+        let triad = ActionTriad {
+            intention_id: "i1".into(),
+            attempt_receipt_id: Some("a1".into()),
+            outcome_receipt_id: None,
+        };
         assert!(triad.outcome_receipt_id.is_none()); // #659
 
         let mut sync_branches = BTreeMap::new();
         sync_branches.insert("b1".to_string(), (false, 10));
         sync_branches.insert("b2".to_string(), (true, 8));
-        assert_eq!(resolve_race_notice(&sync_branches), SyncPriorityOutcome::Winner("b1".into())); // #660
+        assert_eq!(
+            resolve_race_notice(&sync_branches),
+            SyncPriorityOutcome::Winner("b1".into())
+        ); // #660
     }
 
     #[test]
     fn wave12_all_10_stratigraphy_operators_661_to_670() {
-        let t1 = TerminusInterval { earliest_ms: 100, latest_ms: 500 };
-        let t2 = TerminusInterval { earliest_ms: 300, latest_ms: 900 };
-        assert_eq!(t1.intersect(t2), Some(TerminusInterval { earliest_ms: 300, latest_ms: 500 })); // #661
-        assert_ne!(ChronologyCertainty::ExactEventClock, ChronologyCertainty::StratigraphicBatchDepositOnly); // #662
+        let t1 = TerminusInterval {
+            earliest_ms: 100,
+            latest_ms: 500,
+        };
+        let t2 = TerminusInterval {
+            earliest_ms: 300,
+            latest_ms: 900,
+        };
+        assert_eq!(
+            t1.intersect(t2),
+            Some(TerminusInterval {
+                earliest_ms: 300,
+                latest_ms: 500
+            })
+        ); // #661
+        assert_ne!(
+            ChronologyCertainty::ExactEventClock,
+            ChronologyCertainty::StratigraphicBatchDepositOnly
+        ); // #662
 
         let mut pal = PalimpsestNode::new("m1", "draft-1");
         pal.revise("draft-2");
         assert_eq!(pal.undertext_layers, vec!["draft-1"]); // #663
-        assert_eq!(AttestationPosture::VerifiedFailureAdmission, AttestationPosture::VerifiedFailureAdmission); // #664
+        assert_eq!(
+            AttestationPosture::VerifiedFailureAdmission,
+            AttestationPosture::VerifiedFailureAdmission
+        ); // #664
         assert!(cross_date_from_anchors(Some(10), Some(20)).is_some()); // #665
 
         let mut pros = BTreeMap::new();
-        pros.insert("ev-1".to_string(), BTreeSet::from(["sam".to_string(), "vestige".to_string()]));
-        assert_eq!(prosopography_co_participants(&pros, "sam")["vestige"], vec!["ev-1"]); // #666
+        pros.insert(
+            "ev-1".to_string(),
+            BTreeSet::from(["sam".to_string(), "vestige".to_string()]),
+        );
+        assert_eq!(
+            prosopography_co_participants(&pros, "sam")["vestige"],
+            vec!["ev-1"]
+        ); // #666
 
         let dies = group_die_links(&[
             ("i1".into(), "E01".into(), "a.rs".into()),

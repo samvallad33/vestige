@@ -4,10 +4,10 @@ pub(in crate::retrieval) mod context;
 pub(in crate::retrieval) mod event_ordering;
 pub(in crate::retrieval) mod genesis_spine_q16;
 pub(in crate::retrieval) mod hawkes;
+pub(in crate::retrieval) mod hodgerank_cal_q16;
 pub(in crate::retrieval) mod implicit_bridge;
+pub(in crate::retrieval) mod metro_viterbi_q16;
 pub(in crate::retrieval) mod speaker_disposition_cone_q16;
-pub(in crate::retrieval) mod supersession_and_guard;
-pub(in crate::retrieval) mod tool_receipt;
 mod stage01_session_bm25f;
 mod stage02_turn_scores;
 mod stage03_role_and_rungs;
@@ -21,6 +21,8 @@ mod stage10_prf_and_tail;
 mod stage11_multihop_and_torrens;
 mod stage12_session_sync_and_fusion;
 mod stage13_finalize;
+pub(in crate::retrieval) mod supersession_and_guard;
+pub(in crate::retrieval) mod tool_receipt;
 
 use crate::retrieval::*;
 use std::cell::RefCell;
@@ -29,7 +31,11 @@ use std::sync::OnceLock;
 pub(in crate::retrieval) fn waterfall_log_path() -> Option<&'static str> {
     static WF_PATH: OnceLock<Option<String>> = OnceLock::new();
     WF_PATH
-        .get_or_init(|| std::env::var("VESTIGE_WATERFALL_LOG").ok().filter(|s| !s.is_empty()))
+        .get_or_init(|| {
+            std::env::var("VESTIGE_WATERFALL_LOG")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .as_deref()
 }
 

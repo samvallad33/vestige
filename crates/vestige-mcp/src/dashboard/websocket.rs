@@ -80,11 +80,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             let uptime = heartbeat_state.start_time.elapsed().as_secs();
 
             // Get live stats
-            let (memory_count, avg_retention) = heartbeat_state
-                .storage
-                .get_stats()
-                .map(|s| (s.total_nodes as usize, s.average_retention))
-                .unwrap_or((0, 0.0));
+            let (memory_count, avg_retention) =
+                heartbeat_state.storage.get_stats().map_or((0, 0.0), |s| {
+                    (
+                        usize::try_from(s.total_nodes).unwrap_or(0),
+                        s.average_retention,
+                    )
+                });
 
             // v2.0.5: live count of memories being actively forgotten
             let suppressed_count = heartbeat_state.storage.count_suppressed().unwrap_or(0);
@@ -110,7 +112,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         tokio::select! {
             // The dashboard stopped serving (its last `vestige dashboard`
             // lease closed): end the socket with the listener.
-            _ = &mut stopped => {
+            () = &mut stopped => {
                 let _ = sender.send(Message::Close(None)).await;
                 break;
             }
@@ -155,7 +157,11 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     Some(Ok(Message::Close(_))) | None => break,
                     // Match guards can't move out of the bound `data` (Bytes is
                     // not Copy), so the nested `if` is required here.
-                    #[allow(clippy::collapsible_match, clippy::collapsible_if)]
+                    #[allow(
+                        clippy::collapsible_match,
+                        clippy::collapsible_if,
+                        reason = "match guards cannot move bound Bytes data into async send"
+                    )]
                     Some(Ok(Message::Ping(data))) => {
                         if sender.send(Message::Pong(data)).await.is_err() {
                             break;

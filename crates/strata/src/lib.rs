@@ -80,19 +80,19 @@ mod tests;
 
 pub use error::{HaltDetail, StrataError};
 pub use format::{
+    FRAME_FIXED_WIRE_SIZE, Frame, FrameRecord, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE,
+    SEGMENT_MAGIC, SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_WIRE_SIZE,
     consistency_proof, frame_hash, header_hash, merkle_root, parse_frame, payload_blake3,
-    signature_message, verify_consistency, Frame, FrameRecord, SegmentHeader, SegmentTrailer,
-    FRAME_FIXED_WIRE_SIZE, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE, SEGMENT_MAGIC,
-    SEGMENT_VERSION, TRAILER_WIRE_SIZE,
+    signature_message, verify_consistency,
 };
 pub use log::{
-    read_head_state, HeadInfo, LogReport, SealInfo, SeqAck, StrataLog, TailReport, TrailerCheck,
-    GROUP_COMMIT_WINDOW_MS, MAX_BATCH_FRAMES,
+    GROUP_COMMIT_WINDOW_MS, HeadInfo, LogReport, MAX_BATCH_FRAMES, SealInfo, SeqAck, StrataLog,
+    TailReport, TrailerCheck, read_head_state,
 };
-pub use mesh_head::{head_message, sign_head, verify_head, SignedHead, MESH_HEAD_DOMAIN};
-pub use replica::{read_replica_frames, ReplicaLog, ReplicaStep};
+pub use mesh_head::{MESH_HEAD_DOMAIN, SignedHead, head_message, sign_head, verify_head};
+pub use replica::{ReplicaLog, ReplicaStep, read_replica_frames};
 pub use segment_lock::{
-    seal_segment, unseal_segment_owner, verify_segment_seal, SealLevel, SealReceipt,
+    SealLevel, SealReceipt, seal_segment, unseal_segment_owner, verify_segment_seal,
 };
 #[cfg(feature = "failpoints")]
 pub use sync::failpoints;

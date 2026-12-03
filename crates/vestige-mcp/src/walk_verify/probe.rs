@@ -142,18 +142,18 @@ pub(super) struct TestRun {
 }
 
 #[cfg(unix)]
-fn signal_of(status: &ExitStatus) -> i64 {
+fn signal_of(status: ExitStatus) -> i64 {
     use std::os::unix::process::ExitStatusExt;
     i64::from(status.signal().unwrap_or(1))
 }
 
 #[cfg(not(unix))]
-fn signal_of(_status: &ExitStatus) -> i64 {
+fn signal_of(_status: ExitStatus) -> i64 {
     1
 }
 
 /// The exit code, or minus the signal that ended the process.
-fn exit_code(status: &ExitStatus) -> i64 {
+fn exit_code(status: ExitStatus) -> i64 {
     status.code().map_or_else(|| -signal_of(status), i64::from)
 }
 
@@ -169,7 +169,7 @@ fn keep_tail(mut stream: impl Read, kept: &Mutex<Vec<u8>>) {
             Ok(0) => return,
             Ok(read) => {
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                kept.extend_from_slice(&chunk[..read]);
+                kept.extend_from_slice(chunk.get(..read).unwrap_or(&chunk));
                 if kept.len() > 2 * KEPT_OUTPUT {
                     let cut = kept.len() - KEPT_OUTPUT;
                     kept.drain(..cut);
@@ -196,6 +196,10 @@ fn tail_reader<R: Read + Send + 'static>(stream: R) -> (Arc<Mutex<Vec<u8>>>, mps
 
 /// Kill the test and everything it started that stayed in its group.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX killpg(2) FFI terminates the isolated probe process group"
+)]
 fn kill_group(child: &mut std::process::Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: the child has not been waited for yet, so its id still
@@ -240,10 +244,10 @@ fn test_command(test: &Test) -> Command {
 }
 
 /// A run that gave no verdict: it counts as "cannot test", and says why.
-fn cannot_test(said: String, at: String) -> TestRun {
+fn cannot_test(said: &str, at: String) -> TestRun {
     TestRun {
         exit: CANNOT_TEST,
-        said: head(&said, 160).to_string(),
+        said: head(said, 160).to_string(),
         at,
     }
 }
@@ -275,7 +279,7 @@ pub(super) fn run_test(test: &Test) -> anyhow::Result<TestRun> {
         Ok(child) => child,
         Err(err) => {
             return Ok(cannot_test(
-                format!("the test could not be started: {err}"),
+                &format!("the test could not be started: {err}"),
                 at,
             ));
         }
@@ -306,7 +310,7 @@ pub(super) fn run_test(test: &Test) -> anyhow::Result<TestRun> {
     if timed_out {
         let limit = test.timeout.unwrap_or_default().as_secs();
         return Ok(cannot_test(
-            format!("timed out after {limit} seconds, counted as cannot test"),
+            &format!("timed out after {limit} seconds, counted as cannot test"),
             at,
         ));
     }
@@ -317,10 +321,10 @@ pub(super) fn run_test(test: &Test) -> anyhow::Result<TestRun> {
     let _ = ended.recv_timeout(Duration::from_secs(2));
     let output = std::mem::take(&mut *kept.lock().unwrap_or_else(PoisonError::into_inner));
     let last = last_line(&output);
-    let exit = exit_code(&status);
+    let exit = exit_code(status);
     if !(0..=127).contains(&exit) {
         return Ok(cannot_test(
-            format!(
+            &format!(
                 "the test died abnormally (exit {exit}), counted as cannot test: {}",
                 head(&last, 90)
             ),
@@ -729,8 +733,15 @@ mod tests {
             .unwrap();
         let mut gone = false;
         for _ in 0..200 {
-            // SAFETY: signal 0 only asks whether the process exists.
-            if unsafe { libc::kill(pid, 0) } != 0 {
+            #[allow(
+                unsafe_code,
+                reason = "Unix timeout test verifies child process termination via libc::kill(pid, 0)"
+            )]
+            let alive = {
+                // SAFETY: signal 0 only asks whether the process exists.
+                unsafe { libc::kill(pid, 0) }
+            };
+            if alive != 0 {
                 gone = true;
                 break;
             }

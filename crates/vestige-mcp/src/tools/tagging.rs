@@ -72,6 +72,10 @@ pub fn stats_schema() -> Value {
 /// storage transaction that records the event, candidates, mutation, and
 /// receipt together. Until this legacy endpoint can provide that same durable
 /// contract, failing closed is safer than returning an unaudited capture claim.
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_trigger(
     _storage: &Arc<Storage>,
     _args: Option<Value>,
@@ -83,11 +87,24 @@ pub async fn execute_trigger(
 }
 
 /// Find memories with active synaptic tags
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_find(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let args = args.unwrap_or(serde_json::json!({}));
+    let args = args.unwrap_or_else(|| serde_json::json!({}));
 
-    let min_strength = args["min_strength"].as_f64().unwrap_or(0.3);
-    let limit = args["limit"].as_i64().unwrap_or(20) as usize;
+    let min_strength = args
+        .get("min_strength")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.3);
+    let limit = usize::try_from(
+        args.get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(20)
+            .max(0),
+    )
+    .unwrap_or(20);
 
     // Get memories with high retention (proxy for "tagged")
     let memories = storage.get_all_nodes(200, 0).map_err(|e| e.to_string())?;
@@ -117,11 +134,20 @@ pub async fn execute_find(storage: &Arc<Storage>, args: Option<Value>) -> Result
     }))
 }
 
+fn count_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// Get synaptic tagging statistics
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_stats(storage: &Arc<Storage>) -> Result<Value, String> {
     let memories = storage.get_all_nodes(500, 0).map_err(|e| e.to_string())?;
 
     let total = memories.len();
+    let total_f64 = count_f64(total);
     let high_retention = memories
         .iter()
         .filter(|m| m.retention_strength >= 0.7)
@@ -136,13 +162,13 @@ pub async fn execute_stats(storage: &Arc<Storage>) -> Result<Value, String> {
         .count();
 
     let avg_retention = if total > 0 {
-        memories.iter().map(|m| m.retention_strength).sum::<f64>() / total as f64
+        memories.iter().map(|m| m.retention_strength).sum::<f64>() / total_f64
     } else {
         0.0
     };
 
     let avg_storage = if total > 0 {
-        memories.iter().map(|m| m.storage_strength).sum::<f64>() / total as f64
+        memories.iter().map(|m| m.storage_strength).sum::<f64>() / total_f64
     } else {
         0.0
     };
@@ -155,17 +181,17 @@ pub async fn execute_stats(storage: &Arc<Storage>) -> Result<Value, String> {
             "highRetention": {
                 "count": high_retention,
                 "threshold": 0.7,
-                "percentage": if total > 0 { (high_retention as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (count_f64(high_retention) / total_f64) * 100.0 } else { 0.0 }
             },
             "mediumRetention": {
                 "count": medium_retention,
                 "threshold": "0.4-0.7",
-                "percentage": if total > 0 { (medium_retention as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (count_f64(medium_retention) / total_f64) * 100.0 } else { 0.0 }
             },
             "lowRetention": {
                 "count": low_retention,
                 "threshold": "<0.4",
-                "percentage": if total > 0 { (low_retention as f64 / total as f64) * 100.0 } else { 0.0 }
+                "percentage": if total > 0 { (count_f64(low_retention) / total_f64) * 100.0 } else { 0.0 }
             }
         },
         "science": {

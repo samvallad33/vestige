@@ -11,9 +11,9 @@ const ED25519_PREFIX: [u8; 2] = [0xed, 0x01];
 fn base58_encode(bytes: &[u8]) -> String {
     let zeros = bytes.iter().take_while(|b| **b == 0).count();
     let mut digits: Vec<u8> = Vec::new();
-    for &byte in &bytes[zeros..] {
+    for &byte in bytes.get(zeros..).unwrap_or(&[]) {
         let mut carry = u32::from(byte);
-        for d in digits.iter_mut() {
+        for d in &mut digits {
             carry += u32::from(*d) << 8;
             *d = (carry % 58) as u8;
             carry /= 58;
@@ -25,7 +25,12 @@ fn base58_encode(bytes: &[u8]) -> String {
     }
     let mut out = String::with_capacity(zeros + digits.len());
     out.extend(std::iter::repeat_n('1', zeros));
-    out.extend(digits.iter().rev().map(|d| ALPHABET[*d as usize] as char));
+    out.extend(
+        digits
+            .iter()
+            .rev()
+            .filter_map(|d| ALPHABET.get(usize::from(*d)).map(|&c| c as char)),
+    );
     out
 }
 
@@ -33,8 +38,9 @@ fn base58_decode(text: &str) -> Option<Vec<u8>> {
     let zeros = text.bytes().take_while(|b| *b == b'1').count();
     let mut bytes: Vec<u8> = Vec::new();
     for c in text.bytes().skip(zeros) {
-        let mut carry = ALPHABET.iter().position(|a| *a == c)? as u32;
-        for b in bytes.iter_mut() {
+        let pos = ALPHABET.iter().position(|a| *a == c)?;
+        let mut carry = u32::try_from(pos).ok()?;
+        for b in &mut bytes {
             carry += u32::from(*b) * 58;
             *b = (carry & 0xff) as u8;
             carry >>= 8;
@@ -65,11 +71,14 @@ pub fn to_public_key(did: &str) -> Result<[u8; 32], ProofError> {
     let Some(payload) = base58_decode(body) else {
         return err(format!("{did:?} is not valid base58btc"));
     };
-    if payload.len() != 34 || payload[..2] != ED25519_PREFIX {
+    let (Some(prefix), Some(rest)) = (payload.get(..2), payload.get(2..)) else {
+        return err(format!("{did:?} is not an Ed25519 did:key"));
+    };
+    if prefix != ED25519_PREFIX || rest.len() != 32 {
         return err(format!("{did:?} is not an Ed25519 did:key"));
     }
     let mut key = [0u8; 32];
-    key.copy_from_slice(&payload[2..]);
+    key.copy_from_slice(rest);
     if from_public_key(&key) != did {
         return err(format!("{did:?} is not the canonical spelling of its key"));
     }

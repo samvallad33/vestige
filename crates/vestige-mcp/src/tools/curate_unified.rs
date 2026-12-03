@@ -37,18 +37,20 @@ pub fn schema() -> Value {
         "required": ["action"]
     });
     // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
-    schema["allOf"] = json!([
-        {"if":{"properties":{"action":{"const":"memory"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::memory_unified::schema(), "/allOf/0/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"graph"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::graph_unified::schema(), "/allOf/1/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"ghostlink"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::ghostlink::schema(), "/allOf/2/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"dream"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::dream::schema(), "/allOf/3/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"maintain"}},"required":["action"]},
-         "then":{"properties":{"params":tools::session_unified::embedded_schema(tools::maintain::schema(), "/allOf/4/then/properties/params")},"required":["params"]}}
-    ]);
+    if let Some(obj) = schema.as_object_mut() {
+        let rules = [
+            ("memory", tools::memory_unified::schema()),
+            ("graph", tools::graph_unified::schema()),
+            ("ghostlink", tools::ghostlink::schema()),
+            ("dream", tools::dream::schema()),
+            ("maintain", tools::maintain::schema()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (action, sub))| tools::session_unified::action_param_rule(action, sub, idx))
+        .collect::<Vec<_>>();
+        obj.insert("allOf".to_string(), Value::Array(rules));
+    }
     schema
 }
 
@@ -164,7 +166,10 @@ pub async fn execute(
             )
             .await?;
             let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
-            if let Some(entries) = res.pointer("/cascadeDerivedFrom/entries").and_then(Value::as_array) {
+            if let Some(entries) = res
+                .pointer("/cascadeDerivedFrom/entries")
+                .and_then(Value::as_array)
+            {
                 for entry in entries {
                     if entry.get("outcome").and_then(Value::as_str) == Some("suppressed")
                         && let Some(cid) = entry.get("id").and_then(Value::as_str)
@@ -235,7 +240,11 @@ pub async fn execute(
                 .ids
                 .into_iter()
                 .find(|id| storage.node_is_in_scope(id, scope).unwrap_or(false))
-                .ok_or_else(|| format!("identity_a '{a_trim}' did not resolve to a live memory in scope '{scope}'"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "identity_a '{a_trim}' did not resolve to a live memory in scope '{scope}'"
+                    )
+                })?;
             let node_b = res_b
                 .ids
                 .into_iter()
@@ -247,7 +256,11 @@ pub async fn execute(
                 scope,
                 &[(kind, node_a.clone()), (kind, node_b.clone())],
             )?;
-            let links = crate::strata_memory::save_links(storage.as_ref(), &node_a, &[(kind, node_b.clone())])?;
+            let links = crate::strata_memory::save_links(
+                storage.as_ref(),
+                &node_a,
+                &[(kind, node_b.clone())],
+            )?;
             Ok(json!({
                 "action": "connect_identities",
                 "success": true,

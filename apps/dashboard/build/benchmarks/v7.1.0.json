@@ -1,0 +1,79 @@
+{
+  "version": "7.1.0",
+  "releaseDate": "2026-11-29",
+  "runtime": "CPU-only, zero vectors, zero LLM API calls ($0.00 cost)",
+  "repository": "https://github.com/samvallad33/vestige",
+  "suites": [
+    {
+      "name": "InMind",
+      "sampleSize": 125,
+      "metrics": {
+        "implicitTurnR1": 0.976,
+        "implicitTurnR5": 0.976,
+        "ndcg": 0.976,
+        "directTurnR1": 0.904,
+        "directTurnR5": 0.976
+      }
+    },
+    {
+      "name": "LongMemEval-S",
+      "sampleSize": 470,
+      "metrics": {
+        "recallAnyAt1": 0.817,
+        "recallAnyAt5": 0.9766,
+        "recallAnyAt10": 0.9957,
+        "recallAnyAt10All500": 0.996,
+        "ndcgAt10": 0.8927
+      }
+    },
+    {
+      "name": "LongMemEval Temporal",
+      "sampleSize": 211,
+      "metrics": {
+        "sessAt1": 0.8815,
+        "sessAt5": 0.9763,
+        "turnAt5": 0.848,
+        "mrr": 0.9251
+      }
+    },
+    {
+      "name": "LoCoMo-10",
+      "sampleSize": 1982,
+      "metrics": {
+        "sessAt5": 0.9395,
+        "turnExactAt5": 0.8335,
+        "turnExactAt10": 0.8996,
+        "blindConvsSessAt5": 0.934,
+        "blindConvsTurnExactAt5": 0.8294
+      }
+    },
+    {
+      "name": "BEAM 100K",
+      "sampleSize": 355,
+      "metrics": {
+        "sessAt5": 0.8056,
+        "sessAt10": 0.8845,
+        "turnAt5": 0.7634,
+        "turnAt10": 0.8423
+      }
+    },
+    {
+      "name": "STATE-Bench",
+      "sampleSize": 86,
+      "metrics": {
+        "turnExactAt1": 0.8256,
+        "turnExactAt5": 0.9535,
+        "turnExactAt10": 1.0
+      }
+    },
+    {
+      "name": "ConvoMem",
+      "sampleSize": 100,
+      "metrics": {
+        "turnAt1": 0.65,
+        "turnAt5": 0.93,
+        "sessAt5": 1.0
+      }
+    }
+  ]
+}
