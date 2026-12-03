@@ -1,0 +1,23 @@
+# Smithery configuration file: https://smithery.ai/docs/build/project-config
+build:
+  dockerfile: Dockerfile
+  dockerBuildPath: .
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      vestigeDataDir:
+        type: string
+        title: Vestige Data Directory
+        description: Optional custom directory for the local Strata ledger (defaults to ~/.vestige)
+  commandFunction: |-
+    (config) => ({
+      command: 'npx',
+      args: ['-y', 'vestige-mcp-server'],
+      env: config.vestigeDataDir
+        ? { VESTIGE_DATA_DIR: config.vestigeDataDir }
+        : {}
+    })
+  exampleConfig: {}

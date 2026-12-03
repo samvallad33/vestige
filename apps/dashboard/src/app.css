@@ -86,6 +86,11 @@ body {
 	overflow: hidden;
 }
 
+body:has(.vestige-hub) {
+	overflow-y: auto;
+	overflow-x: hidden;
+}
+
 /* Scrollbar */
 ::-webkit-scrollbar {
 	width: 6px;

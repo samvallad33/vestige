@@ -1,0 +1,15 @@
+- id: vestige-shield
+  name: Vestige Shield (Secrets, Unicode Smuggling & Safety Gate)
+  description: Deterministic local Rust scanner for secrets, concealed Unicode/Bidi smuggling, and safety regressions.
+  entry: vestige shield
+  language: system
+  pass_filenames: false
+  always_run: true
+
+- id: vestige-verify-proof
+  name: Vestige Proof-Carrying Commit Verifier
+  description: Offline verifier for in-toto Statement v1 DSSE test witness bundles signed by pinned did:key identities.
+  entry: vestige verify-proof
+  language: system
+  pass_filenames: false
+  stages: [pre-push]

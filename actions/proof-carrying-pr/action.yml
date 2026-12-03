@@ -1,5 +1,5 @@
 name: Vestige proof-carrying PR
-description: Fails a pull request when the tree at its head has no green test witness signed by a key you pin. Offline, and it never opens a Vestige store.
+description: Fails a PR unless its git tree has a green in-toto/DSSE test witness signed by a pinned did:key. 100% offline.
 author: Sam Valladares
 branding:
   icon: check-circle

@@ -18,6 +18,9 @@ const presentBackendOrigin = {
 
 export default defineConfig({
 	plugins: [tailwindcss(), sveltekit()],
+	define: {
+		__VESTIGE_PUBLIC_SITE__: JSON.stringify(process.env.VESTIGE_PUBLIC_SITE === '1')
+	},
 	server: {
 		port: 5173,
 		proxy: {
