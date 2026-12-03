@@ -8,8 +8,15 @@ use strata::StrataLog;
 use strata_kernel::checkpoint::Checkpoint;
 use strata_kernel::event::ReviewEvent;
 
-use crate::records::*;
 use crate::MigrationError;
+use crate::records::{
+    EdgeRecord, FsrsStateRecord, GenesisRecord, KIND_CHECKPOINT, KIND_EDGE, KIND_FSRS_REVIEW,
+    KIND_FSRS_STATE, KIND_GENESIS, KIND_MIGRATION_RECEIPT, KIND_NODE, KIND_PARAMS,
+    KIND_SUPERSESSION, KIND_TOMBSTONE, MigrationReceipt, NodeRecord, ParamsRecord,
+    SupersessionRecord, TombstoneRecord, decode_checkpoint, decode_edge, decode_fsrs_state,
+    decode_genesis, decode_node, decode_params, decode_receipt, decode_review,
+    decode_reviewed_at_ms, decode_supersession, decode_tombstone,
+};
 
 /// Everything a migration wrote, decoded from log frames.
 #[derive(Debug, Clone, Default)]
@@ -62,7 +69,7 @@ pub fn read_snapshot(log: &StrataLog) -> Result<Snapshot, MigrationError> {
         };
         match frame.kind {
             KIND_GENESIS => {
-                snapshot.genesis = Some(decode_genesis(&frame.payload).map_err(decode)?)
+                snapshot.genesis = Some(decode_genesis(&frame.payload).map_err(decode)?);
             }
             KIND_PARAMS => snapshot.params = Some(decode_params(&frame.payload).map_err(decode)?),
             KIND_NODE => snapshot
@@ -92,7 +99,7 @@ pub fn read_snapshot(log: &StrataLog) -> Result<Snapshot, MigrationError> {
                 .checkpoints
                 .push(decode_checkpoint(&frame.payload).map_err(decode)?),
             KIND_MIGRATION_RECEIPT => {
-                snapshot.receipt = Some(decode_receipt(&frame.payload).map_err(decode)?)
+                snapshot.receipt = Some(decode_receipt(&frame.payload).map_err(decode)?);
             }
             _ => snapshot.other_frames += 1,
         }

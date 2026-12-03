@@ -40,7 +40,10 @@ fn edu_shape(tr: &TurnIx) -> EduShape {
 
 #[inline]
 fn is_assertive_edu(tr: &TurnIx) -> bool {
-    matches!(edu_shape(tr), EduShape::PureDecl | EduShape::AssertPlusHandoff)
+    matches!(
+        edu_shape(tr),
+        EduShape::PureDecl | EduShape::AssertPlusHandoff
+    )
 }
 
 /// Closed-class pronoun-in-answer-slot check (Centering Rule 1 backward slot-hole indicator).
@@ -192,7 +195,8 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             .iter()
             .filter(|id| q_non_sp_ids.contains(id))
             .count() as i64;
-        let full_hits = ((t_mask[prev_ti] & non_sp_mask) & !(t_mask[t0] & non_sp_mask)).count_ones() as i64;
+        let full_hits =
+            ((t_mask[prev_ti] & non_sp_mask) & !(t_mask[t0] & non_sp_mask)).count_ones() as i64;
         let wh_hit = if (q_wh & specific_wh) != 0
             && (wh_slots(&p_tr.body_for_headers) & q_wh & specific_wh) != 0
         {
@@ -200,7 +204,8 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
         } else {
             0
         };
-        q_clause_hits.saturating_mul(Q16 >> 1)
+        q_clause_hits
+            .saturating_mul(Q16 >> 1)
             .saturating_add(full_hits.saturating_mul(Q16 >> 2))
             .saturating_add(wh_hit)
     };
@@ -302,7 +307,8 @@ pub(in crate::retrieval) fn apply_intra_session_pragmatic_pinpoint_q16(
             continue;
         }
         // Speaker alignment invariant: never demote queried speaker to non-queried speaker.
-        let spc_matches_q = queried_sp.len() != 1 || trc.speaker.eq_ignore_ascii_case(&queried_sp[0]);
+        let spc_matches_q =
+            queried_sp.len() != 1 || trc.speaker.eq_ignore_ascii_case(&queried_sp[0]);
         if sp0_matches_q && !spc_matches_q {
             continue;
         }

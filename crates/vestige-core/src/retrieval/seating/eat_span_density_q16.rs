@@ -32,7 +32,11 @@ pub(in crate::retrieval) fn detect_eat_spec(q_text: &str, eff_it: &QueryIntent) 
     if ql.starts_with("have i ") || ql.starts_with("did i ever ") || ql.contains("have i ever ") {
         return EatSlotKind::PolarContradiction;
     }
-    if eff_it.sniper_when || ql.starts_with("when ") || ql.contains("what date") || ql.contains("deadline") {
+    if eff_it.sniper_when
+        || ql.starts_with("when ")
+        || ql.contains("what date")
+        || ql.contains("deadline")
+    {
         return EatSlotKind::TimePoint;
     }
     if eff_it.sniper_how_many
@@ -56,7 +60,10 @@ pub(in crate::retrieval) fn detect_eat_spec(q_text: &str, eff_it: &QueryIntent) 
     if eff_it.sniper_where || ql.starts_with("where ") {
         return EatSlotKind::Location;
     }
-    if eff_it.sniper_why || ql.starts_with("why ") || (eff_it.assistant_attribution && ql.starts_with("how ")) {
+    if eff_it.sniper_why
+        || ql.starts_with("why ")
+        || (eff_it.assistant_attribution && ql.starts_with("how "))
+    {
         return EatSlotKind::CausalMethod;
     }
     if ql.starts_with("which ")
@@ -140,7 +147,12 @@ pub(in crate::retrieval) fn score_turn_pool_eat_density_q16(
                     if q_ids.contains(&ex_id) {
                         continue;
                     }
-                    let name = ix.vocab.names.get(ex_id as usize).map(String::as_str).unwrap_or("");
+                    let name = ix
+                        .vocab
+                        .names
+                        .get(ex_id as usize)
+                        .map(String::as_str)
+                        .unwrap_or("");
                     if name.bytes().any(|b| b.is_ascii_digit()) && !name.starts_with('v') {
                         psi_raw = psi_raw.saturating_add(kernel_w(pos));
                     }

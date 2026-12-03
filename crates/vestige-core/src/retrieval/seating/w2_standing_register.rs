@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// [W2-028 / W2-031] Constraint Posting & Assistant Echo (`StandingRegister` 64-bit Bloom):
 /// For closed-class planning/recommendation queries, checks the 64-bit `standing_register`
 /// in O(1) and promotes a topic-matched durable user directive (`field == 0`) ahead of
@@ -23,12 +22,31 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
     let ql = q_text.to_ascii_lowercase();
     // hardcode-scan: closed-class (modal recommendation, planning, and task question openings)
     let is_planning_or_rec = [
-        "what should", "how should", "where should", "which should",
-        "can you", "could you", "would you", "should i", "should we",
-        "do you recommend", "any suggestions", "any recommendations",
-        "suggest", "recommend", "advice", "what can i", "how can i",
-        "what are some", "when building", "i'm planning", "i'm looking",
-        "i'm about to", "what typical", "how do i", "how to ",
+        "what should",
+        "how should",
+        "where should",
+        "which should",
+        "can you",
+        "could you",
+        "would you",
+        "should i",
+        "should we",
+        "do you recommend",
+        "any suggestions",
+        "any recommendations",
+        "suggest",
+        "recommend",
+        "advice",
+        "what can i",
+        "how can i",
+        "what are some",
+        "when building",
+        "i'm planning",
+        "i'm looking",
+        "i'm about to",
+        "what typical",
+        "how do i",
+        "how to ",
     ]
     .iter()
     .any(|cue| ql.contains(cue));
@@ -91,11 +109,12 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
     }
 
     let mut best_dir: Option<(u64, usize, usize)> = None;
-    let directive_pool: &[usize] = if explicit_pref_consult && !ix.preference_directive_turns.is_empty() {
-        &ix.preference_directive_turns
-    } else {
-        &ix.standing_directive_turns
-    };
+    let directive_pool: &[usize] =
+        if explicit_pref_consult && !ix.preference_directive_turns.is_empty() {
+            &ix.preference_directive_turns
+        } else {
+            &ix.standing_directive_turns
+        };
     let q_toks_w2 = raw_tokens(q_text);
     let mut q_lex_nbr_ids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     if explicit_pref_consult && !ix.preference_directive_turns.is_empty() {
@@ -103,7 +122,10 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
             if gw.starts_with('\u{1}') || !is_content(gw) {
                 continue;
             }
-            for (nb, _) in crate::wordnet::full_lexicon_neighbors(gw).into_iter().take(12) {
+            for (nb, _) in crate::wordnet::full_lexicon_neighbors(gw)
+                .into_iter()
+                .take(12)
+            {
                 if let Some(id) = ix.vocab.get(nb) {
                     q_lex_nbr_ids.insert(id);
                 }
@@ -137,7 +159,9 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
             .collect();
         let is_deontic = ix.turns[dti].is_standing_policy
             || ix.preference_directive_turns.contains(&dti)
-            || crate::retrieval::seating::standing_constraint_q16::is_standing_constraint_utterance(&toks_vec);
+            || crate::retrieval::seating::standing_constraint_q16::is_standing_constraint_utterance(
+                &toks_vec,
+            );
         let mut turn_ents: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for &cid in &ix.turns[dti].content {
             turn_ents.insert(cid);
@@ -145,17 +169,15 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
         for f in &ix.turns[dti].feats {
             turn_ents.insert(f.id);
         }
-        let ic_sc = crate::retrieval::seating::standing_constraint_q16::score_standing_constraint_q16(
-            is_deontic,
-            true,
-            &turn_ents,
-            &q_hi_ic,
-            crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE,
-        );
-        let mut hits = q_domain
-            .iter()
-            .filter(|id| turn_ents.contains(id))
-            .count();
+        let ic_sc =
+            crate::retrieval::seating::standing_constraint_q16::score_standing_constraint_q16(
+                is_deontic,
+                true,
+                &turn_ents,
+                &q_hi_ic,
+                crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE,
+            );
+        let mut hits = q_domain.iter().filter(|id| turn_ents.contains(id)).count();
         if hits == 0 && c2_policy_inflects_query(ix, dti, plan) {
             hits = 1;
         }
@@ -204,7 +226,9 @@ pub(in crate::retrieval) fn apply_w2_standing_register_seat(
         }
     }
 
-    let Some((_, best_hits, dir_ti)) = best_dir else { return };
+    let Some((_, best_hits, dir_ti)) = best_dir else {
+        return;
+    };
     let dir_sess = ix.turns[dir_ti].session;
 
     // Explicit `"would you suggest"` / `"would you recommend"` preference consultation in long chats:

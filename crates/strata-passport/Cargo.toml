@@ -1,7 +1,8 @@
 [package]
 name = "strata-passport"
 version = "7.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "Subagent Passports, offline-attenuable capabilities, actor/speaker provenance, anchor watch, brain-print determinism, and July MCP stateless/Tasks runtime"
 publish = false
@@ -12,3 +13,6 @@ blake3 = "1"
 borsh = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[lints]
+workspace = true

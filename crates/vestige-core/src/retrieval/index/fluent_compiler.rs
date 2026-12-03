@@ -202,7 +202,16 @@ fn has_digit(s: &str) -> bool {
 }
 
 fn strip_punct(s: &str) -> &str {
-    s.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '$' && c != '%' && c != '.' && c != ':' && c != '-' && c != '\'' && c != '"')
+    s.trim_matches(|c: char| {
+        !c.is_ascii_alphanumeric()
+            && c != '$'
+            && c != '%'
+            && c != '.'
+            && c != ':'
+            && c != '-'
+            && c != '\''
+            && c != '"'
+    })
 }
 
 /// Extract typed `FluentAtom`s for a single turn using closed-class syntax & local anchor windows.
@@ -234,13 +243,15 @@ pub(in crate::retrieval) fn extract_turn_fluents(
                 let clean = words[j]
                     .trim_matches(|c: char| !c.is_ascii_alphanumeric())
                     .to_ascii_lowercase();
-                if clean.len() < 3 || !is_content(&clean) || is_calendar_word(&clean) || has_digit(&clean) {
+                if clean.len() < 3
+                    || !is_content(&clean)
+                    || is_calendar_word(&clean)
+                    || has_digit(&clean)
+                {
                     continue;
                 }
                 let st = stem(&clean);
-                let tid = vocab
-                    .get(&stem_term(&st))
-                    .or_else(|| vocab.get(&clean));
+                let tid = vocab.get(&stem_term(&st)).or_else(|| vocab.get(&clean));
                 if let Some(id) = tid
                     && !ranked.iter().any(|&(_, x)| x == id)
                 {
@@ -265,11 +276,17 @@ pub(in crate::retrieval) fn extract_turn_fluents(
             let low = tok.to_ascii_lowercase();
             let next_low = words
                 .get(i + 1)
-                .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_lowercase())
+                .map(|w| {
+                    w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                        .to_ascii_lowercase()
+                })
                 .unwrap_or_default();
             let next2_low = words
                 .get(i + 2)
-                .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_lowercase())
+                .map(|w| {
+                    w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                        .to_ascii_lowercase()
+                })
                 .unwrap_or_default();
 
             let mut emit = |kind: ValKind, unit: UnitClass, val_str: &str| {
@@ -352,9 +369,17 @@ pub(in crate::retrieval) fn extract_turn_fluents(
                     emit(ValKind::Currency, UnitClass::None, &low);
                 } else if !next_low.is_empty() && is_content(&next_low) {
                     if next2_low == "per" || next2_low == "a" {
-                        emit(ValKind::Rate, UnitClass::GenericCount, &format!("{low}_{next_low}"));
+                        emit(
+                            ValKind::Rate,
+                            UnitClass::GenericCount,
+                            &format!("{low}_{next_low}"),
+                        );
                     } else {
-                        emit(ValKind::Count, UnitClass::GenericCount, &format!("{low}_{next_low}"));
+                        emit(
+                            ValKind::Count,
+                            UnitClass::GenericCount,
+                            &format!("{low}_{next_low}"),
+                        );
                     }
                 }
                 continue;
@@ -363,7 +388,9 @@ pub(in crate::retrieval) fn extract_turn_fluents(
             if (tok.starts_with('"') && tok.ends_with('"') && tok.len() >= 4)
                 || (tok.len() >= 2
                     && tok.len() <= 8
-                    && tok.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && tok
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                     && tok.bytes().any(|b| b.is_ascii_uppercase()))
             {
                 emit(ValKind::CodeOrQuoted, UnitClass::None, &low);
@@ -459,9 +486,14 @@ pub(in crate::retrieval) fn compile_fluent_transitions(
                 let is_explicit_replace = a2.role == EventRole::InitiatesReplace;
                 let is_scalar_slot = matches!(
                     kind,
-                    ValKind::Currency | ValKind::Percent | ValKind::Rate | ValKind::Clock | ValKind::Duration
+                    ValKind::Currency
+                        | ValKind::Percent
+                        | ValKind::Rate
+                        | ValKind::Clock
+                        | ValKind::Duration
                 );
-                let qualifies = (is_explicit_replace && (shared >= 1 && (anchor_df <= rare_anchor_df || shared >= 2 || shared_ent)))
+                let qualifies = (is_explicit_replace
+                    && (shared >= 1 && (anchor_df <= rare_anchor_df || shared >= 2 || shared_ent)))
                     || (is_scalar_slot && shared >= 2 && shared_ent);
                 if !qualifies {
                     continue;

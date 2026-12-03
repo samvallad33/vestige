@@ -113,7 +113,8 @@ pub(in crate::retrieval) fn agm_may_supersede(ix: &Index, newer: usize, older: u
     }
     // Temporary (`1`) cannot overwrite Permanent (`3`) even if it mentions an entity;
     // Episodic (`2`) can contract Permanent (`3`) only with explicit revocation phrasing.
-    e_new == ENTRENCH_EPISODIC && has_explicit_permanent_revocation(&ix.turns[newer].body_for_headers)
+    e_new == ENTRENCH_EPISODIC
+        && has_explicit_permanent_revocation(&ix.turns[newer].body_for_headers)
 }
 
 /// Output of AGM Entrenchment + Transitive `derived_from` Stale Invalidation.
@@ -127,7 +128,9 @@ pub(in crate::retrieval) struct EntrenchmentDagState {
 /// protecting entrenched policies (`E = 3`) from temporary (`E = 1`) overrides.
 pub(in crate::retrieval) fn compute_entrenchment_staleness_dag(ix: &Index) -> EntrenchmentDagState {
     let nt = ix.turns.len();
-    let entrenchment: Vec<u8> = (0..nt).map(|ti| classify_agm_entrenchment(ix, ti)).collect();
+    let entrenchment: Vec<u8> = (0..nt)
+        .map(|ti| classify_agm_entrenchment(ix, ti))
+        .collect();
     let mut stale = vec![false; nt];
     let mut queue: VecDeque<(usize, u8)> = VecDeque::new();
 
@@ -204,7 +207,8 @@ pub(in crate::retrieval) fn compute_entrenchment_staleness_dag(ix: &Index) -> En
                 continue;
             }
             // Do not cascade episodic staleness onto an independent permanent standing rule.
-            if entrenchment[child] == ENTRENCH_PERMANENT && entrenchment[node] < ENTRENCH_PERMANENT {
+            if entrenchment[child] == ENTRENCH_PERMANENT && entrenchment[node] < ENTRENCH_PERMANENT
+            {
                 continue;
             }
             stale[child] = true;
@@ -260,7 +264,7 @@ pub(in crate::retrieval) fn apply_agm_entrenchment_demotion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::retrieval::{build_index, Params, Session, Turn, TurnLink};
+    use crate::retrieval::{Params, Session, Turn, TurnLink, build_index};
 
     #[test]
     fn temporary_override_cannot_erase_permanent_policy_and_bfs_invalidates_chain() {

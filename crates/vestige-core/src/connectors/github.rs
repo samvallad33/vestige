@@ -24,6 +24,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::fmt::Write as _;
 
 use super::{
     Connector, ConnectorError, ConnectorResult, FetchPage, NormalizedRecord, SkippedRecord,
@@ -257,7 +258,7 @@ impl GithubConnector {
     fn api_host(&self) -> Option<String> {
         reqwest::Url::parse(self.config.root())
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
     }
 
     /// Fetch the comments for one issue (a single page; capped by `max_comments`).
@@ -305,8 +306,8 @@ impl GithubConnector {
         let mut sorted_comments: Vec<&RawComment> = comments.iter().collect();
         sorted_comments.sort_by_key(|c| c.id);
         for c in &sorted_comments {
-            let who = c.user.as_ref().map(|u| u.login.as_str()).unwrap_or("?");
-            content.push_str(&format!("\n— {who}: {}", c.body.trim()));
+            let who = c.user.as_ref().map_or("?", |u| u.login.as_str());
+            let _ = write!(content, "\n— {who}: {}", c.body.trim());
         }
 
         // Labels, sorted for a stable hash.
@@ -370,6 +371,10 @@ impl GithubConnector {
 }
 
 impl Connector for GithubConnector {
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "Connector::source_system returns &str to support dynamic connector names"
+    )]
     fn source_system(&self) -> &str {
         "github"
     }
@@ -385,28 +390,27 @@ impl Connector for GithubConnector {
     ) -> ConnectorResult<FetchPage> {
         // `cursor` is a full next-page url from a previous Link header; on the
         // first page we build the url from owner/repo + since.
-        let url = match cursor {
-            Some(u) => u,
-            None => {
-                let mut u = format!(
-                    "{}/repos/{}/{}/issues?state=all&sort=updated&direction=asc&per_page={}",
-                    self.config.root(),
-                    self.config.owner,
-                    self.config.repo,
-                    PER_PAGE,
-                );
-                if let Some(s) = since {
-                    // GitHub documents the `since` format as YYYY-MM-DDTHH:MM:SSZ.
-                    // `to_rfc3339()` emits the `+00:00` offset form, and the `+`
-                    // is a reserved query char that the server decodes as a
-                    // space — corrupting the timestamp and silently re-fetching
-                    // all history every run. Emit the `Z` form (no reserved
-                    // char, exact documented format) instead.
-                    let since_z = s.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                    u.push_str(&format!("&since={since_z}"));
-                }
-                u
+        let url = if let Some(u) = cursor {
+            u
+        } else {
+            let mut u = format!(
+                "{}/repos/{}/{}/issues?state=all&sort=updated&direction=asc&per_page={}",
+                self.config.root(),
+                self.config.owner,
+                self.config.repo,
+                PER_PAGE,
+            );
+            if let Some(s) = since {
+                // GitHub documents the `since` format as YYYY-MM-DDTHH:MM:SSZ.
+                // `to_rfc3339()` emits the `+00:00` offset form, and the `+`
+                // is a reserved query char that the server decodes as a
+                // space — corrupting the timestamp and silently re-fetching
+                // all history every run. Emit the `Z` form (no reserved
+                // char, exact documented format) instead.
+                let since_z = s.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let _ = write!(u, "&since={since_z}");
             }
+            u
         };
 
         let resp = self

@@ -84,7 +84,12 @@ pub struct IrohSession {
 impl IrohSession {
     /// Bind `127.0.0.1:0`. No relay, no discovery, no portmapper.
     pub async fn bind_loopback() -> Result<Self, MeshError> {
-        Self::bind(RelaySetting::Disabled, Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), None).await
+        Self::bind(
+            RelaySetting::Disabled,
+            Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            None,
+        )
+        .await
     }
 
     /// Bind `addr` when set, otherwise the preset's default sockets.
@@ -235,9 +240,7 @@ pub fn peer_addr(endpoint_id: &str, addresses: &[String]) -> Result<iroh::Endpoi
         addr = addr.with_ip_addr(socket);
     }
     if addr.is_empty() {
-        return Err(MeshError::Transport(
-            "peer has no direct address".into(),
-        ));
+        return Err(MeshError::Transport("peer has no direct address".into()));
     }
     Ok(addr)
 }

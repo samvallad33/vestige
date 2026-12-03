@@ -43,7 +43,10 @@ mod tests {
         );
 
         let scored = score_unified_benchmark(
-            &[(vec!["m1".into(), "m2".into()], BTreeSet::from(["m1".into(), "m2".into()]))],
+            &[(
+                vec!["m1".into(), "m2".into()],
+                BTreeSet::from(["m1".into(), "m2".into()]),
+            )],
             &[true, true],
         );
         assert!((scored.all_at_5 - 1.0).abs() < 1e-9); // #595, #596, #619
@@ -109,7 +112,13 @@ mod tests {
         // Collider `0 -> 1 <- 2`: d-separated when `{}` conditioned, ACTIVE when `{1}` conditioned!
         let collider = vec![(0, 1), (2, 1)];
         assert!(bayes_ball_d_separated(3, &collider, 0, 2, &BTreeSet::new()));
-        assert!(!bayes_ball_d_separated(3, &collider, 0, 2, &BTreeSet::from([1]))); // #727
+        assert!(!bayes_ball_d_separated(
+            3,
+            &collider,
+            0,
+            2,
+            &BTreeSet::from([1])
+        )); // #727
 
         let (new_n, swig_edges) = swig_node_split(3, &[(0, 1), (1, 2)], 1);
         assert_eq!(new_n, 4);
@@ -141,22 +150,15 @@ mod tests {
         assert!(focus[0].abs() > 0.99); // #740
 
         // Reversible pair `A <-> B`: n=2 complexes, l=1 linkage class, s=1 -> deficiency = 0!
-        let delta = feinberg_deficiency(
-            2,
-            &[vec![1.0, 0.0], vec![0.0, 1.0]],
-            &[(0, 1), (1, 0)],
-        );
+        let delta = feinberg_deficiency(2, &[vec![1.0, 0.0], vec![0.0, 1.0]], &[(0, 1), (1, 0)]);
         assert_eq!(delta, 0); // #741
 
-        let lap1 = hodge_1_laplacian_apply(
-            3,
-            &[(0, 1), (1, 2), (0, 2)],
-            &[(0, 1, 2)],
-            &[1.0, 1.0, 1.0],
-        );
+        let lap1 =
+            hodge_1_laplacian_apply(3, &[(0, 1), (1, 2), (0, 2)], &[(0, 1, 2)], &[1.0, 1.0, 1.0]);
         assert_eq!(lap1.len(), 3); // #742
 
-        let (coarse, cap) = renormalize_haystack_pyramid(&[0.2, 0.8, 0.9], &BTreeSet::from([2]), 0.7);
+        let (coarse, cap) =
+            renormalize_haystack_pyramid(&[0.2, 0.8, 0.9], &BTreeSet::from([2]), 0.7);
         assert_eq!(coarse.len(), 2);
         assert_eq!(cap, vec![2]); // #743
 

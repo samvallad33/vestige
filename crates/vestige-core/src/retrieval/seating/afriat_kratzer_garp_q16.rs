@@ -46,10 +46,23 @@ pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerF
     let first_person = toks.iter().take(10).any(|w| {
         matches!(
             w.as_str(),
-            "i" | "im" | "i'm" | "ive" | "i've" | "id" | "i'd" | "ill" | "i'll" | "my" | "me" | "we" | "our"
+            "i" | "im"
+                | "i'm"
+                | "ive"
+                | "i've"
+                | "id"
+                | "i'd"
+                | "ill"
+                | "i'll"
+                | "my"
+                | "me"
+                | "we"
+                | "our"
         )
     });
-    let mode_hedged = toks.iter().any(|w| matches!(w.as_str(), "if" | "unless" | "hypothetically" | "suppose"));
+    let mode_hedged = toks
+        .iter()
+        .any(|w| matches!(w.as_str(), "if" | "unless" | "hypothetically" | "suppose"));
 
     let has_declar = tr.is_standing_policy
         || low.contains("from now on")
@@ -97,7 +110,11 @@ pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerF
         ordering_mask |= 1 << 3;
     }
     // hardcode-scan: closed-class (comparative choice and Kratzer epistemic possibility modals)
-    if low.contains("instead of") || low.contains("rather than") || low.contains("switched from") || low.contains("switched to") {
+    if low.contains("instead of")
+        || low.contains("rather than")
+        || low.contains("switched from")
+        || low.contains("switched to")
+    {
         ordering_mask |= 1 << 4;
     }
 
@@ -105,12 +122,19 @@ pub(in crate::retrieval) fn analyze_kratzer_searle_turn(tr: &TurnIx) -> KratzerF
         65_536
     } else if has_bouletic || has_commissive {
         57_344
-    } else if toks.iter().any(|w| matches!(w.as_str(), "might" | "maybe" | "perhaps")) {
+    } else if toks
+        .iter()
+        .any(|w| matches!(w.as_str(), "might" | "maybe" | "perhaps"))
+    {
         24_576
     } else {
         40_960
     };
-    let deg_sinc_q16: i32 = if first_person && !mode_hedged { 65_536 } else { 36_864 };
+    let deg_sinc_q16: i32 = if first_person && !mode_hedged {
+        65_536
+    } else {
+        36_864
+    };
 
     KratzerForceProfile {
         point,
@@ -230,7 +254,9 @@ pub(in crate::retrieval) fn score_afriat_kratzer_candidates_q16(
         };
         let afriat_pot = if beaten_by_later {
             -(Q16_ONE >> 1)
-        } else if (p0_rev.iter().take(m).fold(0u32, |a, &b| a | b) != 0) && r_mat[i].count_ones() >= 2 {
+        } else if (p0_rev.iter().take(m).fold(0u32, |a, &b| a | b) != 0)
+            && r_mat[i].count_ones() >= 2
+        {
             32_768 // Active revealed winner over a rejected alternative!
         } else {
             0
@@ -285,8 +311,18 @@ mod tests {
             },
         ];
         let ix = build_index(&sessions, &Params::default());
-        let scores = score_afriat_kratzer_candidates_q16(&ix, &[0, 1, 2], &[65_536, 65_536, 65_536]);
-        assert!(scores[1] > scores[0], "Revealed switch t1 ({}) must beat stale t0 ({})", scores[1], scores[0]);
-        assert!(scores[2] < 0, "Directive question t2 ({}) must be negatively gated", scores[2]);
+        let scores =
+            score_afriat_kratzer_candidates_q16(&ix, &[0, 1, 2], &[65_536, 65_536, 65_536]);
+        assert!(
+            scores[1] > scores[0],
+            "Revealed switch t1 ({}) must beat stale t0 ({})",
+            scores[1],
+            scores[0]
+        );
+        assert!(
+            scores[2] < 0,
+            "Directive question t2 ({}) must be negatively gated",
+            scores[2]
+        );
     }
 }

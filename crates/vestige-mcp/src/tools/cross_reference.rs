@@ -40,7 +40,10 @@ pub fn schema() -> Value {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "serde wire schema fields preserved for argument deserialization"
+)]
 struct DeepRefArgs {
     query: String,
     depth: Option<i32>,
@@ -201,7 +204,7 @@ fn validate_source_args(args: &DeepRefArgs) -> Result<(), String> {
         }
     };
     match args.source_status.as_deref() {
-        None | Some("any") | Some("valid") | Some("tombstoned") => {}
+        None | Some("any" | "valid" | "tombstoned") => {}
         Some(other) => {
             return Err(format!(
                 "Invalid source_status '{other}'. Must be 'any', 'valid', or 'tombstoned'."
@@ -227,10 +230,10 @@ fn parse_valid_at(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(raw) {
         return Ok(Some(timestamp.with_timezone(&Utc)));
     }
-    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return Ok(Some(Utc.from_utc_datetime(
-            &date.and_hms_opt(0, 0, 0).expect("midnight is valid"),
-        )));
+    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        && let Some(dt) = date.and_hms_opt(0, 0, 0)
+    {
+        return Ok(Some(Utc.from_utc_datetime(&dt)));
     }
     Err("Invalid validAt: expected 'now', RFC3339, or YYYY-MM-DD".to_string())
 }
@@ -239,8 +242,8 @@ fn parse_valid_at(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
 pub(crate) fn compute_trust(retention: f64, stability: f64, reps: i32, lapses: i32) -> f64 {
     let retention_factor = retention * 0.4;
     let stability_factor = (stability / 30.0).min(1.0) * 0.2;
-    let reps_factor = (reps as f64 / 10.0).min(1.0) * 0.2;
-    let lapses_penalty = (1.0 - (lapses as f64 / 5.0)).max(0.0) * 0.2;
+    let reps_factor = (f64::from(reps) / 10.0).min(1.0) * 0.2;
+    let lapses_penalty = (1.0 - (f64::from(lapses) / 5.0)).max(0.0) * 0.2;
     (retention_factor + stability_factor + reps_factor + lapses_penalty).clamp(0.0, 1.0)
 }
 
@@ -252,25 +255,12 @@ pub(crate) fn appears_contradictory(a: &str, b: &str) -> bool {
     )
 }
 
-pub(crate) fn topic_overlap(a: &str, b: &str) -> f32 {
-    let a_lower = a.to_lowercase();
-    let b_lower = b.to_lowercase();
-    let a_words: std::collections::HashSet<&str> =
-        a_lower.split_whitespace().filter(|w| w.len() > 3).collect();
-    let b_words: std::collections::HashSet<&str> =
-        b_lower.split_whitespace().filter(|w| w.len() > 3).collect();
-    if a_words.is_empty() || b_words.is_empty() {
-        return 0.0;
-    }
-    let intersection = a_words.intersection(&b_words).count();
-    let union = a_words.union(&b_words).count();
-    if union == 0 {
-        0.0
-    } else {
-        intersection as f32 / union as f32
-    }
-}
+const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -279,14 +269,14 @@ pub async fn execute(
     let raw_args = args.ok_or_else(|| "Missing arguments".to_string())?;
     validate_reason_envelope(&raw_args)?;
     let args: DeepRefArgs =
-        serde_json::from_value(raw_args).map_err(|e| format!("Invalid arguments: {}", e))?;
+        serde_json::from_value(raw_args).map_err(|e| format!("Invalid arguments: {e}"))?;
 
     if args.query.trim().is_empty() {
         return Err("Query cannot be empty".to_string());
     }
 
-    let depth = args.depth.unwrap_or(20).clamp(5, 50) as usize;
-    let limit = args.limit.unwrap_or(10).clamp(1, 50) as usize;
+    let depth = usize::try_from(args.depth.unwrap_or(20).clamp(5, 50)).unwrap_or(20);
+    let limit = usize::try_from(args.limit.unwrap_or(10).clamp(1, 50)).unwrap_or(10);
     validate_scope(args.scope.as_deref())?;
     validate_source_args(&args)?;
     let valid_at = parse_valid_at(args.valid_at.as_deref())?;
@@ -343,7 +333,9 @@ pub async fn execute(
             if !cross_scope && !storage.node_is_in_scope(&n.id, scope).unwrap_or(false) {
                 return false;
             }
-            if n.valid_from.is_some_and(|t| t > check_ts) || n.valid_until.is_some_and(|t| t <= check_ts) {
+            if n.valid_from.is_some_and(|t| t > check_ts)
+                || n.valid_until.is_some_and(|t| t <= check_ts)
+            {
                 return false;
             }
             if n.retention_strength < min_ret {
@@ -384,12 +376,19 @@ pub async fn execute(
                 continue;
             }
             let role = if idx == 0 { "primary" } else { "supporting" };
-            let trust = compute_trust(seed.retention_strength, seed.stability, seed.reps, seed.lapses);
+            let trust = compute_trust(
+                seed.retention_strength,
+                seed.stability,
+                seed.reps,
+                seed.lapses,
+            );
             evidence_nodes.push((seed, role, trust));
         }
 
-        let seed_ids: Vec<String> = evidence_nodes.iter().map(|(n, _, _)| n.id.clone()).collect();
-        const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
+        let seed_ids: Vec<String> = evidence_nodes
+            .iter()
+            .map(|(n, _, _)| n.id.clone())
+            .collect();
         for sid in &seed_ids {
             if let Ok(conns) = storage.get_connections_for_memory(sid) {
                 for edge in conns {
@@ -417,8 +416,17 @@ pub async fn execute(
                         }));
                     }
                     if seen.insert(other.id.clone()) {
-                        let role = if is_tension { "contradicting" } else { "supporting" };
-                        let trust = compute_trust(other.retention_strength, other.stability, other.reps, other.lapses);
+                        let role = if is_tension {
+                            "contradicting"
+                        } else {
+                            "supporting"
+                        };
+                        let trust = compute_trust(
+                            other.retention_strength,
+                            other.stability,
+                            other.reps,
+                            other.lapses,
+                        );
                         evidence_nodes.push((other, role, trust));
                     }
                 }
@@ -429,9 +437,15 @@ pub async fn execute(
         if let Ok(receipts) = storage.salience_receipts() {
             let undone: std::collections::HashSet<String> = receipts
                 .iter()
-                .filter_map(|r| r.get("undo_of").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+                .filter_map(|r| {
+                    r.get("undo_of")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .collect();
-            let seed_set: std::collections::HashSet<&str> = seed_ids.iter().map(String::as_str).collect();
+            let seed_set: std::collections::HashSet<&str> =
+                seed_ids.iter().map(String::as_str).collect();
             for row in receipts {
                 if evidence_nodes.len() >= depth {
                     break;
@@ -439,7 +453,11 @@ pub async fn execute(
                 if row.get("undo_of").is_some_and(|v| !v.is_null()) {
                     continue;
                 }
-                if row.get("receipt_id").and_then(Value::as_str).is_some_and(|rid| undone.contains(rid)) {
+                if row
+                    .get("receipt_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|rid| undone.contains(rid))
+                {
                     continue;
                 }
                 let mem = row.get("memory_id").and_then(Value::as_str).unwrap_or("");
@@ -458,7 +476,12 @@ pub async fn execute(
                     && node_allowed(&other)
                     && seen.insert(other.id.clone())
                 {
-                    let trust = compute_trust(other.retention_strength, other.stability, other.reps, other.lapses);
+                    let trust = compute_trust(
+                        other.retention_strength,
+                        other.stability,
+                        other.reps,
+                        other.lapses,
+                    );
                     evidence_nodes.push((other, "supporting", trust));
                 }
             }
@@ -481,10 +504,11 @@ pub async fn execute(
                 "content": n.content,
             })
         });
+        let evidence_count_f64 = f64::from(u32::try_from(evidence_nodes.len()).unwrap_or(u32::MAX));
         let avg_conf = if evidence_nodes.is_empty() {
             0.0
         } else {
-            evidence_nodes.iter().map(|(_, _, t)| *t).sum::<f64>() / (evidence_nodes.len() as f64)
+            evidence_nodes.iter().map(|(_, _, t)| *t).sum::<f64>() / evidence_count_f64
         };
         let evidence_json: Vec<Value> = evidence_nodes
             .into_iter()
@@ -520,7 +544,7 @@ pub async fn execute(
     storage
         .hybrid_search_filtered(
             &args.query,
-            depth as i32,
+            i32::try_from(depth).unwrap_or(20),
             0.3,
             0.7,
             args.include_types.as_deref(),

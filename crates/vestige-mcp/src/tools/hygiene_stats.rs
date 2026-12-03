@@ -5,7 +5,7 @@
 //! outside their validity window and superseded rows. Only the two detail lists
 //! are bounded.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -46,6 +46,10 @@ struct TagAuditWindow {
 }
 
 /// Return complete hygiene aggregates and bounded diagnostic lists.
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args = args.unwrap_or_else(|| json!({}));
     let limit = parse_limit(&args)?;
@@ -84,7 +88,9 @@ fn parse_limit(args: &Value) -> Result<usize, String> {
     if limit == 0 {
         return Err("limit must be at least 1".to_string());
     }
-    Ok((limit as usize).min(MAX_DETAIL_LIMIT))
+    Ok(usize::try_from(limit)
+        .unwrap_or(MAX_DETAIL_LIMIT)
+        .min(MAX_DETAIL_LIMIT))
 }
 
 fn parse_bool(args: &Value, field: &str) -> Result<Option<bool>, String> {
@@ -127,14 +133,13 @@ fn load_tag_audit(
                 .as_ref()
                 .and_then(|signals| signals.get("sourceTags"))
                 .and_then(Value::as_array)
-                .map(|values| {
+                .map_or_default(|values| {
                     values
                         .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_string)
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             let target_tag = operation
                 .signals
                 .as_ref()
@@ -183,6 +188,9 @@ fn build_response(
     now: DateTime<Utc>,
     tag_audit: TagAuditWindow,
 ) -> Value {
+    // Example entity IDs for the recommended actions below. Counts say how
+    // many; these say WHICH, so an agent can act without re-scanning.
+    const ACTION_ID_LIMIT: usize = 5;
     let nodes = snapshot.nodes;
     let total = nodes.len();
     let mut type_counts = BTreeMap::<String, usize>::new();
@@ -195,9 +203,6 @@ fn build_response(
     let mut expired = 0usize;
     let mut invalid_temporal_bounds = 0usize;
     let mut superseded = 0usize;
-    // Example entity IDs for the recommended actions below. Counts say how
-    // many; these say WHICH, so an agent can act without re-scanning.
-    const ACTION_ID_LIMIT: usize = 5;
     let mut expired_ids: Vec<&str> = Vec::new();
     let mut superseded_ids: Vec<&str> = Vec::new();
     let mut low_retention_ids: Vec<&str> = Vec::new();
@@ -210,7 +215,7 @@ fn build_response(
         }
         // A count means "memories carrying this exact tag", not raw duplicate
         // array entries in a malformed legacy row.
-        for tag in node.tags.iter().collect::<BTreeSet<_>>() {
+        for tag in &node.tags {
             *tag_counts.entry(tag.clone()).or_default() += 1;
         }
 
@@ -228,12 +233,14 @@ fn build_response(
         } else {
             "181d+"
         };
-        *age_counts.get_mut(age_bucket).expect("fixed age bucket") += 1;
+        if let Some(count) = age_counts.get_mut(age_bucket) {
+            *count += 1;
+        }
 
         let retention_bucket = retention_bucket(node.retention_strength);
-        *retention_counts
-            .get_mut(retention_bucket)
-            .expect("fixed retention bucket") += 1;
+        if let Some(count) = retention_counts.get_mut(retention_bucket) {
+            *count += 1;
+        }
         if node.retention_strength <= 0.2 && low_retention_ids.len() < ACTION_ID_LIMIT {
             low_retention_ids.push(node.id.as_str());
         }
@@ -368,7 +375,8 @@ fn build_response(
                 json!({ "exampleMemoryIds": superseded_ids }),
             );
         }
-        let low_retention = retention_counts["0-20%"] + retention_counts["below0"];
+        let low_retention = retention_counts.get("0-20%").copied().unwrap_or(0)
+            + retention_counts.get("below0").copied().unwrap_or(0);
         if low_retention > 0 {
             push_action(
                 "low_retention",

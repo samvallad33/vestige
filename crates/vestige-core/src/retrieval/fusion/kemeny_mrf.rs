@@ -39,8 +39,8 @@ const LOG2_LUT_INDEX_SHIFT: u32 = 12;
 const LOG2_LUT_REM_MASK: u64 = 0x0FFF;
 /// Exact `round(65536 * log2(1 + m/16))` knots for `m in 0..=16` (Shannon 1948; max err 44 Q16 units).
 const LOG2_MANTISSA_LUT_Q16: [u64; 17] = [
-    0, 5_732, 11_136, 16_248, 21_098, 25_711, 30_109, 34_312,
-    38_336, 42_196, 45_904, 49_472, 52_911, 56_229, 59_434, 62_534, 65_536,
+    0, 5_732, 11_136, 16_248, 21_098, 25_711, 30_109, 34_312, 38_336, 42_196, 45_904, 49_472,
+    52_911, 56_229, 59_434, 62_534, 65_536,
 ];
 
 /// Minimum session pool length (`2`) required for pairwise rank aggregation.
@@ -265,7 +265,8 @@ pub(in crate::retrieval) fn score_session_mrf_plm_mincover_q16(
             let mut m = active_mask;
             while m != 0 {
                 let g = m.trailing_zeros() as usize;
-                cov_ic_sum = cov_ic_sum.saturating_add(group_ic_q16.get(g).copied().unwrap_or(Q16_ONE));
+                cov_ic_sum =
+                    cov_ic_sum.saturating_add(group_ic_q16.get(g).copied().unwrap_or(Q16_ONE));
                 m &= m - 1;
             }
             let plm_span_q16 = (cov_ic_sum.saturating_mul(PLM_KERNEL_RADIUS_TOKENS))
@@ -350,6 +351,9 @@ mod tests {
         assert!(nqc_locks_incumbent(&sharp_sight, &sharp_ic));
 
         let flat_sight = [10 * Q16_ONE, 9 * Q16_ONE, 8 * Q16_ONE];
-        assert!(!nqc_locks_incumbent(&flat_sight, &[4 * Q16_ONE, 6 * Q16_ONE, 3 * Q16_ONE]));
+        assert!(!nqc_locks_incumbent(
+            &flat_sight,
+            &[4 * Q16_ONE, 6 * Q16_ONE, 3 * Q16_ONE]
+        ));
     }
 }

@@ -127,6 +127,10 @@ pub const FRAC_BITS: u32 = 32;
 /// Quantize an `f64` to Q32.32 with round-ties-to-even (see module docs for
 /// the exact formula and edge-case semantics).
 #[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Q32.32 fixed-point scaling maps bounded f64 values via round-ties-to-even"
+)]
 pub fn to_q32_32(x: f64) -> i64 {
     let scale = 4_294_967_296.0; // 2^32
     libm::rint(x * scale) as i64
@@ -134,6 +138,10 @@ pub fn to_q32_32(x: f64) -> i64 {
 
 /// Dequantize a Q32.32 integer to `f64`. Exact for every input.
 #[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Q32.32 dequantization intentionally converts i64 fixed-point representation to f64"
+)]
 pub fn from_q32_32(q: i64) -> f64 {
     let scale = 4_294_967_296.0; // 2^32
     (q as f64) / scale
@@ -146,6 +154,10 @@ pub fn from_q32_32(q: i64) -> f64 {
 /// This is the derive-less enforcement the contract asks for: no proc-macro,
 /// no reflection — a non-canonical encoding cannot round-trip to identical
 /// bytes.
+#[allow(
+    clippy::expect_used,
+    reason = "canonicity verification helper asserts roundtrip serialization of HashableState"
+)]
 pub fn lint_roundtrip<T>(sample: &T)
 where
     T: HashableState + Clone,

@@ -230,7 +230,7 @@ impl NoveltySignal {
         let prediction_error = self.prediction_model.compute_prediction_error(content);
 
         // Context-based adjustment
-        let context_modifier = self.compute_context_modifier(content, context);
+        let context_modifier = Self::compute_context_modifier(content, context);
 
         // Combine prediction error with context
         let raw_novelty = (prediction_error * 0.7) + (context_modifier * 0.3);
@@ -268,7 +268,7 @@ impl NoveltySignal {
         }
     }
 
-    fn compute_context_modifier(&self, content: &str, context: &Context) -> f64 {
+    fn compute_context_modifier(content: &str, context: &Context) -> f64 {
         let mut modifier: f64 = 0.5; // Neutral starting point
 
         // New topics are more novel
@@ -370,8 +370,8 @@ impl PredictionModel {
             // sum. The old code left total_count inflated after pruning/decay,
             // which drove computed novelty (count/total) toward zero over time.
             if patterns.len() > MAX_PREDICTION_PATTERNS {
-                self.apply_decay(&mut patterns);
-                *total = patterns.values().map(|c| *c as u64).sum();
+                Self::apply_decay(&mut patterns);
+                *total = patterns.values().map(|c| u64::from(*c)).sum();
             }
         }
     }
@@ -382,14 +382,12 @@ impl PredictionModel {
             return 0.5; // Unknown content = moderate novelty
         }
 
-        let patterns = match self.patterns.read() {
-            Ok(p) => p,
-            Err(_) => return 0.5,
+        let Ok(patterns) = self.patterns.read() else {
+            return 0.5;
         };
 
-        let total = match self.total_count.read() {
-            Ok(t) => *t,
-            Err(_) => return 0.5,
+        let Ok(total) = self.total_count.read().map(|t| *t) else {
+            return 0.5;
         };
 
         if total == 0 || patterns.is_empty() {
@@ -397,27 +395,27 @@ impl PredictionModel {
         }
 
         // Calculate what fraction of ngrams are "unexpected"
-        let mut unexpected_count = 0;
+        let mut unexpected_count = 0usize;
         let mut total_surprise = 0.0;
+        let total_f = f64::from(u32::try_from(total).unwrap_or(u32::MAX));
 
         for ngram in &ngrams {
-            match patterns.get(ngram) {
-                Some(&count) => {
-                    // Lower frequency = more surprising
-                    let probability = count as f64 / total as f64;
-                    total_surprise += 1.0 - probability.sqrt();
-                }
-                None => {
-                    // Never seen = maximum surprise
-                    unexpected_count += 1;
-                    total_surprise += 1.0;
-                }
+            if let Some(&count) = patterns.get(ngram) {
+                // Lower frequency = more surprising
+                let probability = f64::from(count) / total_f;
+                total_surprise += 1.0 - probability.sqrt();
+            } else {
+                // Never seen = maximum surprise
+                unexpected_count += 1;
+                total_surprise += 1.0;
             }
         }
 
         // Combine unexpected ratio with average surprise
-        let unexpected_ratio = unexpected_count as f64 / ngrams.len() as f64;
-        let avg_surprise = total_surprise / ngrams.len() as f64;
+        let unexpected_f = f64::from(u32::try_from(unexpected_count).unwrap_or(u32::MAX));
+        let ngrams_f = f64::from(u32::try_from(ngrams.len()).unwrap_or(u32::MAX));
+        let unexpected_ratio = unexpected_f / ngrams_f;
+        let avg_surprise = total_surprise / ngrams_f;
 
         (unexpected_ratio * 0.6 + avg_surprise * 0.4).clamp(0.0, 1.0)
     }
@@ -428,9 +426,8 @@ impl PredictionModel {
             return 0.0;
         }
 
-        let patterns = match self.patterns.read() {
-            Ok(p) => p,
-            Err(_) => return 0.0,
+        let Ok(patterns) = self.patterns.read() else {
+            return 0.0;
         };
 
         let known_count = ngrams
@@ -438,14 +435,14 @@ impl PredictionModel {
             .filter(|ng| patterns.contains_key(*ng))
             .count();
 
-        known_count as f64 / ngrams.len() as f64
+        f64::from(u32::try_from(known_count).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(ngrams.len()).unwrap_or(u32::MAX))
     }
 
     fn find_novel_patterns(&self, content: &str) -> Vec<String> {
         let ngrams = self.extract_ngrams(content);
-        let patterns = match self.patterns.read() {
-            Ok(p) => p,
-            Err(_) => return vec![],
+        let Ok(patterns) = self.patterns.read() else {
+            return vec![];
         };
 
         ngrams
@@ -457,9 +454,8 @@ impl PredictionModel {
 
     fn find_familiar_patterns(&self, content: &str) -> Vec<String> {
         let ngrams = self.extract_ngrams(content);
-        let patterns = match self.patterns.read() {
-            Ok(p) => p,
-            Err(_) => return vec![],
+        let Ok(patterns) = self.patterns.read() else {
+            return vec![];
         };
 
         let mut familiar: Vec<_> = ngrams
@@ -480,7 +476,7 @@ impl PredictionModel {
             .collect();
 
         if words.len() < self.ngram_size {
-            return words.iter().map(|s| s.to_string()).collect();
+            return words.iter().copied().map(ToString::to_string).collect();
         }
 
         words
@@ -489,7 +485,7 @@ impl PredictionModel {
             .collect()
     }
 
-    fn apply_decay(&self, patterns: &mut HashMap<String, u32>) {
+    fn apply_decay(patterns: &mut HashMap<String, u32>) {
         // Remove lowest frequency patterns
         let mut entries: Vec<_> = patterns.iter().map(|(k, v)| (k.clone(), *v)).collect();
         entries.sort_by_key(|a| a.1);
@@ -502,7 +498,13 @@ impl PredictionModel {
 
         // Apply decay to remaining
         for count in patterns.values_mut() {
-            *count = ((*count as f64) * PATTERN_DECAY_RATE) as u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "f64::from(u32) * PATTERN_DECAY_RATE (0.0..=1.0) stays in 0..=u32::MAX"
+            )]
+            let decayed = (f64::from(*count) * PATTERN_DECAY_RATE).max(0.0) as u32;
+            *count = decayed;
         }
     }
 }
@@ -560,8 +562,8 @@ impl ArousalSignal {
     pub fn compute(&self, content: &str) -> f64 {
         let sentiment = self.sentiment_analyzer.analyze(content);
         let keyword_score = self.compute_keyword_intensity(content);
-        let punctuation_score = self.compute_punctuation_intensity(content);
-        let capitalization_score = self.compute_capitalization_intensity(content);
+        let punctuation_score = Self::compute_punctuation_intensity(content);
+        let capitalization_score = Self::compute_capitalization_intensity(content);
 
         // Weighted combination
         let raw_arousal = sentiment.magnitude * 0.35
@@ -612,7 +614,7 @@ impl ArousalSignal {
         }
 
         // Check capitalization
-        let caps_ratio = self.compute_capitalization_intensity(content);
+        let caps_ratio = Self::compute_capitalization_intensity(content);
         if caps_ratio > 0.3 {
             markers.push(EmotionalMarker {
                 marker_type: MarkerType::Capitalization,
@@ -647,39 +649,49 @@ impl ArousalSignal {
 
     fn compute_keyword_intensity(&self, content: &str) -> f64 {
         let content_lower = content.to_lowercase();
-        let word_count = content.split_whitespace().count().max(1) as f64;
+        let word_count =
+            f64::from(u32::try_from(content.split_whitespace().count().max(1)).unwrap_or(u32::MAX));
 
-        let keyword_count = self
-            .intensity_keywords
-            .iter()
-            .filter(|kw| content_lower.contains(kw.as_str()))
-            .count() as f64;
+        let keyword_count = f64::from(
+            u32::try_from(
+                self.intensity_keywords
+                    .iter()
+                    .filter(|kw| content_lower.contains(kw.as_str()))
+                    .count(),
+            )
+            .unwrap_or(u32::MAX),
+        );
 
         // Normalize by content length but cap the intensity
         (keyword_count / word_count * 10.0).min(1.0)
     }
 
-    fn compute_punctuation_intensity(&self, content: &str) -> f64 {
-        let char_count = content.chars().count().max(1) as f64;
+    fn compute_punctuation_intensity(content: &str) -> f64 {
+        let char_count =
+            f64::from(u32::try_from(content.chars().count().max(1)).unwrap_or(u32::MAX));
 
-        let exclamation_count = content.matches('!').count() as f64;
-        let question_count = content.matches('?').count() as f64;
+        let exclamation_count =
+            f64::from(u32::try_from(content.matches('!').count()).unwrap_or(u32::MAX));
+        let question_count =
+            f64::from(u32::try_from(content.matches('?').count()).unwrap_or(u32::MAX));
 
         // Multiple consecutive punctuation is more intense
         let multi_punct =
-            content.matches("!!").count() as f64 * 2.0 + content.matches("??").count() as f64 * 2.0;
+            f64::from(u32::try_from(content.matches("!!").count()).unwrap_or(u32::MAX)) * 2.0
+                + f64::from(u32::try_from(content.matches("??").count()).unwrap_or(u32::MAX)) * 2.0;
 
         ((exclamation_count + question_count + multi_punct) / char_count * 20.0).min(1.0)
     }
 
-    fn compute_capitalization_intensity(&self, content: &str) -> f64 {
+    fn compute_capitalization_intensity(content: &str) -> f64 {
         let letters: Vec<char> = content.chars().filter(|c| c.is_alphabetic()).collect();
         if letters.is_empty() {
             return 0.0;
         }
 
         let uppercase_count = letters.iter().filter(|c| c.is_uppercase()).count();
-        let ratio = uppercase_count as f64 / letters.len() as f64;
+        let ratio = f64::from(u32::try_from(uppercase_count).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(letters.len()).unwrap_or(u32::MAX));
 
         // Normal text has ~5-10% capitals (sentence starts, names)
         // Anything above 30% suggests emphasis
@@ -761,6 +773,10 @@ impl ArousalExplanation {
 
 /// Simple keyword-based sentiment analyzer
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "distinct positive/negative/negation sentiment word collections"
+)]
 pub struct SentimentAnalyzer {
     /// Positive sentiment words with weights
     positive_words: HashMap<String, f64>,
@@ -834,7 +850,7 @@ impl SentimentAnalyzer {
             }
         }
 
-        let word_count = words.len().max(1) as f64;
+        let word_count = f64::from(u32::try_from(words.len().max(1)).unwrap_or(u32::MAX));
         let total = positive_score + negative_score;
 
         SentimentResult {
@@ -882,7 +898,8 @@ impl SentimentAnalyzer {
             "can't",
         ]
         .iter()
-        .map(|s| s.to_string())
+        .copied()
+        .map(ToString::to_string)
         .collect()
     }
 }
@@ -947,7 +964,7 @@ impl RewardSignal {
 
             // Prune old entries if needed
             if history.len() > MAX_OUTCOME_HISTORY {
-                self.prune_old_outcomes(&mut history);
+                Self::prune_old_outcomes(&mut history);
             }
         }
     }
@@ -959,24 +976,25 @@ impl RewardSignal {
         outcome_type: OutcomeType,
         context_tags: &[String],
     ) {
-        self.record_outcome(memory_id, outcome_type.clone());
-
-        // Learn pattern from this outcome
-        if matches!(
+        let is_helpful = matches!(
             outcome_type,
             OutcomeType::Helpful | OutcomeType::VeryHelpful
-        ) {
+        );
+        let is_harmful = matches!(outcome_type, OutcomeType::NotHelpful | OutcomeType::Harmful);
+        self.record_outcome(memory_id, outcome_type);
+
+        // Learn pattern from this outcome
+        if is_helpful {
             self.learn_pattern(context_tags, 1.0);
-        } else if matches!(outcome_type, OutcomeType::NotHelpful | OutcomeType::Harmful) {
+        } else if is_harmful {
             self.learn_pattern(context_tags, -0.5);
         }
     }
 
     /// Compute reward score for a memory
     pub fn compute(&self, memory_id: &str) -> f64 {
-        let history = match self.outcome_history.read() {
-            Ok(h) => h,
-            Err(_) => return 0.5, // Default neutral
+        let Ok(history) = self.outcome_history.read() else {
+            return 0.5; // Default neutral
         };
 
         match history.get(memory_id) {
@@ -1016,7 +1034,7 @@ impl RewardSignal {
             helpful_count,
             total_count,
             helpfulness_ratio: if total_count > 0 {
-                helpful_count as f64 / total_count as f64
+                f64::from(helpful_count) / f64::from(total_count)
             } else {
                 0.5
             },
@@ -1026,9 +1044,8 @@ impl RewardSignal {
 
     /// Get top performing memories
     pub fn get_top_performers(&self, limit: usize) -> Vec<(String, f64)> {
-        let history = match self.outcome_history.read() {
-            Ok(h) => h,
-            Err(_) => return vec![],
+        let Ok(history) = self.outcome_history.read() else {
+            return vec![];
         };
 
         let mut scores: Vec<_> = history
@@ -1067,9 +1084,8 @@ impl RewardSignal {
     }
 
     fn compute_pattern_score(&self, tags: &[String]) -> f64 {
-        let patterns = match self.reward_patterns.read() {
-            Ok(p) => p,
-            Err(_) => return 0.5,
+        let Ok(patterns) = self.reward_patterns.read() else {
+            return 0.5;
         };
 
         let matching: Vec<_> = patterns.iter().filter(|p| p.matches(tags)).collect();
@@ -1091,7 +1107,7 @@ impl RewardSignal {
         (weighted_sum / total_strength).clamp(0.0, 1.0)
     }
 
-    fn prune_old_outcomes(&self, history: &mut HashMap<String, Outcome>) {
+    fn prune_old_outcomes(history: &mut HashMap<String, Outcome>) {
         // Remove outcomes with lowest scores and oldest access
         let mut entries: Vec<_> = history
             .iter()
@@ -1180,13 +1196,13 @@ impl Outcome {
         }
 
         // Weighted scoring
-        let positive = self.helpful_count as f64 + self.very_helpful_count as f64 * 0.5;
-        let negative = self.not_helpful_count as f64 + self.harmful_count as f64 * 2.0;
+        let positive = f64::from(self.helpful_count) + f64::from(self.very_helpful_count) * 0.5;
+        let negative = f64::from(self.not_helpful_count) + f64::from(self.harmful_count) * 2.0;
 
         let ratio = positive / (positive + negative + 1.0);
 
         // Apply confidence based on sample size
-        let confidence = 1.0 - (1.0 / (self.total_count as f64 + 1.0));
+        let confidence = 1.0 - (1.0 / (f64::from(self.total_count) + 1.0));
 
         // Blend with neutral based on confidence
         (0.5 * (1.0 - confidence) + ratio * confidence).clamp(MIN_IMPORTANCE, MAX_IMPORTANCE)
@@ -1242,7 +1258,7 @@ impl RewardPattern {
     fn update(&mut self, reward: f64) {
         self.observations += 1;
         // Exponential moving average
-        let alpha = 2.0 / (self.observations as f64 + 1.0);
+        let alpha = 2.0 / (f64::from(self.observations) + 1.0);
         self.strength = self.strength * (1.0 - alpha) + reward * alpha;
     }
 }
@@ -1349,27 +1365,30 @@ impl AttentionSignal {
 
     /// Check if user is in learning mode
     pub fn is_learning_mode(&self) -> bool {
-        self.learning_mode_active
-            .read()
-            .map(|m| *m)
-            .unwrap_or(false)
+        self.learning_mode_active.read().is_ok_and(|m| *m)
     }
 
     /// Detect learning mode from a session
     pub fn detect_learning_mode(&self, session: &Session) -> bool {
         // High query frequency suggests active exploration
-        let high_query_rate = session.query_count as f64 / session.duration_minutes.max(1.0) > 2.0;
+        let high_query_rate =
+            f64::from(session.query_count) / session.duration_minutes.max(1.0) > 2.0;
 
         // Diverse access patterns suggest learning
         let diverse_access = session.unique_memories_accessed > 5;
 
         // Low edit ratio (more reading than writing) suggests learning
-        let reading_mode = (session.edit_count as f64 / session.query_count.max(1) as f64) < 0.3;
+        let reading_mode =
+            (f64::from(session.edit_count) / f64::from(session.query_count.max(1))) < 0.3;
 
         // Long session duration suggests engagement
         let sustained = session.duration_minutes > 15.0;
 
-        (high_query_rate as u8 + diverse_access as u8 + reading_mode as u8 + sustained as u8) >= 2
+        (u8::from(high_query_rate)
+            + u8::from(diverse_access)
+            + u8::from(reading_mode)
+            + u8::from(sustained))
+            >= 2
     }
 
     /// Get explanation for attention score
@@ -1395,9 +1414,8 @@ impl AttentionSignal {
     }
 
     fn update_learning_mode(&self) {
-        let sessions = match self.sessions.read() {
-            Ok(s) => s,
-            Err(_) => return,
+        let Ok(sessions) = self.sessions.read() else {
+            return;
         };
 
         let now = Utc::now();
@@ -1412,7 +1430,9 @@ impl AttentionSignal {
             .count();
 
         let is_learning = !recent_sessions.is_empty()
-            && learning_sessions as f64 / recent_sessions.len() as f64 > 0.5;
+            && f64::from(u32::try_from(learning_sessions).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(recent_sessions.len()).unwrap_or(u32::MAX))
+                > 0.5;
 
         if let Ok(mut mode) = self.learning_mode_active.write() {
             *mode = is_learning;
@@ -1467,7 +1487,8 @@ impl AccessPattern {
         if self.inter_access_times.is_empty() {
             return 0.0;
         }
-        self.inter_access_times.iter().sum::<f64>() / self.inter_access_times.len() as f64
+        let len_f = f64::from(u32::try_from(self.inter_access_times.len()).unwrap_or(u32::MAX));
+        self.inter_access_times.iter().sum::<f64>() / len_f
     }
 }
 
@@ -1551,7 +1572,7 @@ impl FocusDetector {
         };
 
         // Session depth: more unique memories = deeper exploration
-        let session_depth = pattern.unique_memories() as f64;
+        let session_depth = f64::from(u32::try_from(pattern.unique_memories()).unwrap_or(u32::MAX));
 
         // Query diversity: varied queries suggest active exploration
         let unique_query_words: HashSet<String> = pattern
@@ -1560,13 +1581,15 @@ impl FocusDetector {
             .flat_map(|q| {
                 q.to_lowercase()
                     .split_whitespace()
-                    .map(|s| s.to_string())
+                    .map(ToString::to_string)
                     .collect::<Vec<_>>()
             })
             .filter(|w| w.len() > 2)
             .collect();
 
-        let query_diversity = (unique_query_words.len() as f64 / 20.0).min(1.0);
+        let query_diversity =
+            (f64::from(u32::try_from(unique_query_words.len()).unwrap_or(u32::MAX)) / 20.0)
+                .min(1.0);
 
         FocusMetrics {
             access_frequency,
@@ -1897,8 +1920,7 @@ impl ImportanceScore {
         weighted
             .iter()
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|x| x.1)
-            .unwrap_or("Unknown")
+            .map_or("Unknown", |x| x.1)
     }
 }
 
@@ -2059,11 +2081,23 @@ mod tests {
         assert!(!markers.is_empty(), "Should detect emotional markers");
 
         // No built-in keyword lexicon: markers come from punctuation shape.
-        assert!(markers.iter().any(|m| m.marker_type == MarkerType::PunctuationEmphasis));
-        assert!(!markers.iter().any(|m| m.marker_type == MarkerType::IntensityKeyword));
+        assert!(
+            markers
+                .iter()
+                .any(|m| m.marker_type == MarkerType::PunctuationEmphasis)
+        );
+        assert!(
+            !markers
+                .iter()
+                .any(|m| m.marker_type == MarkerType::IntensityKeyword)
+        );
         let custom = ArousalSignal::new().with_keywords(["urgent"]);
         let markers = custom.detect_emotional_markers("URGENT: Critical failure!!!");
-        assert!(markers.iter().any(|m| m.marker_type == MarkerType::IntensityKeyword));
+        assert!(
+            markers
+                .iter()
+                .any(|m| m.marker_type == MarkerType::IntensityKeyword)
+        );
     }
 
     #[test]
@@ -2178,7 +2212,11 @@ mod tests {
         let analyzer = SentimentAnalyzer::new();
 
         // No built-in sentiment lexicon ships: every text is neutral.
-        for text in ["This is amazing and wonderful!", "This is terrible and broken.", "This is not bad at all."] {
+        for text in [
+            "This is amazing and wonderful!",
+            "This is terrible and broken.",
+            "This is not bad at all.",
+        ] {
             let r = analyzer.analyze(text);
             assert_eq!(r.polarity, 0.0, "{text}");
             assert!(r.contributing_words.is_empty(), "{text}");

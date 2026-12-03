@@ -132,10 +132,10 @@ pub fn upgrade_with(
     }
 
     let log_path_hook = log_path.clone();
-    let backup_db = real_db.clone();
+    let backup_db = real_db;
     let backup_dir = data_dir.clone();
     let backup_log = log_path.clone();
-    let carry_dir = data_dir.clone();
+    let carry_dir = data_dir;
     let carry_log = log_path.clone();
     let after_import = options.after_import.take();
     let report = match strata_migrate::migrate_with_options(
@@ -442,7 +442,7 @@ fn ensure_space(data_dir: &Path, db_path: &Path) -> Result<(), String> {
 fn sqlite_family_bytes(db_path: &Path) -> u64 {
     sidecar_paths(db_path)
         .iter()
-        .map(|path| fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        .map(|path| fs::metadata(path).map_or(0, |m| m.len()))
         .fold(0u64, u64::saturating_add)
 }
 
@@ -467,8 +467,7 @@ fn backup_sqlite_family(db_path: &Path) -> io::Result<PathBuf> {
         "{}-{}",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
+            .map_or(0, |d| d.as_millis()),
         std::process::id()
     );
     let mut primary = None;
@@ -534,8 +533,7 @@ fn matching_backup(db_path: &Path) -> io::Result<Option<PathBuf>> {
             };
             let copy = parent.join(format!("{name}.v3-backup-{stamp}"));
             match (src.exists(), copy.exists()) {
-                (false, false) => continue,
-                (true, true) if same_bytes(&src, &copy)? => continue,
+                (false, false) | (true, true) if !src.exists() || same_bytes(&src, &copy)? => {}
                 _ => continue 'candidate,
             }
         }
@@ -558,8 +556,12 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
         if n == 0 {
             return Ok(true);
         }
-        io::Read::read_exact(&mut b, &mut right[..n])?;
-        if left[..n] != right[..n] {
+        if let (Some(l_slice), Some(r_slice)) = (left.get(..n), right.get_mut(..n)) {
+            io::Read::read_exact(&mut b, r_slice)?;
+            if l_slice != r_slice {
+                return Ok(false);
+            }
+        } else {
             return Ok(false);
         }
     }
@@ -583,6 +585,10 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX statvfs(2) FFI queries available filesystem bytes before upgrade"
+)]
 fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -597,9 +603,15 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     // The field widths differ by platform: macOS has a u32 `f_bavail` and a
     // u64 `f_frsize`, Linux has both as u64. Widen both so one expression
     // compiles everywhere; on Linux the conversions are no-ops.
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "statvfs::f_frsize width varies across Unix targets"
+    )]
     let frsize = u64::from(stat.f_frsize);
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "statvfs::f_bavail is u32 on macOS and u64 on Linux"
+    )]
     let avail = u64::from(stat.f_bavail);
     if frsize == 0 {
         return None;

@@ -40,6 +40,14 @@ pub(crate) fn embedded_schema(mut schema: Value, pointer: &str) -> Value {
     schema
 }
 
+pub(crate) fn action_param_rule(action: &str, params_schema: Value, index: usize) -> Value {
+    let ptr = format!("/allOf/{index}/then/properties/params");
+    json!({
+        "if": { "properties": { "action": { "const": action } }, "required": ["action"] },
+        "then": { "properties": { "params": embedded_schema(params_schema, &ptr) }, "required": ["params"] }
+    })
+}
+
 pub fn schema() -> Value {
     let mut schema = json!({
         "type": "object",
@@ -67,42 +75,65 @@ pub fn schema() -> Value {
     });
     // Keep the boot and hook contract discoverable without changing the cwd
     // rules/projection route. The compact catalog retains these root fields.
-    for (name, value) in tools::session_context::schema()["properties"]
-        .as_object()
-        .unwrap()
-    {
-        schema["properties"][name] = value.clone();
-    }
-    for (name, value) in tools::memory_status::schema()["properties"]
-        .as_object()
-        .unwrap()
-    {
-        if schema["properties"].get(name).is_none() || name == "view" {
-            schema["properties"][name] = value.clone();
+    let context_schema = tools::session_context::schema();
+    let status_schema = tools::memory_status::schema();
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        if let Some(ctx_props) = context_schema.get("properties").and_then(Value::as_object) {
+            for (name, value) in ctx_props {
+                props.insert(name.clone(), value.clone());
+            }
         }
-    }
-    if let Some(views) = schema["properties"]["view"]["enum"].as_array_mut() {
-        for view in ["system", "memory_prs"] {
-            if !views.iter().any(|existing| existing.as_str() == Some(view)) {
-                views.push(json!(view));
+        if let Some(st_props) = status_schema.get("properties").and_then(Value::as_object) {
+            for (name, value) in st_props {
+                if !props.contains_key(name) || name == "view" {
+                    props.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(views) = props
+            .get_mut("view")
+            .and_then(Value::as_object_mut)
+            .and_then(|v| v.get_mut("enum"))
+            .and_then(Value::as_array_mut)
+        {
+            for view in ["system", "memory_prs"] {
+                if !views.iter().any(|existing| existing.as_str() == Some(view)) {
+                    views.push(json!(view));
+                }
+            }
+        }
+        props.insert(
+            "status".to_string(),
+            json!({"type":"string", "description":"For memory_prs: native review status filter."}),
+        );
+        props.insert(
+            "limit".to_string(),
+            json!({"type":"integer", "minimum":1, "maximum":500, "description":"For memory_prs: maximum review rows."}),
+        );
+        if let Some(hook_props) = props
+            .get_mut("memory_hook")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            for field in ["session", "host", "event", "source"] {
+                hook_props.insert(field.to_string(), json!({"type":"string"}));
             }
         }
     }
-    schema["properties"]["status"] =
-        json!({"type":"string", "description":"For memory_prs: native review status filter."});
-    schema["properties"]["limit"] = json!({"type":"integer", "minimum":1, "maximum":500, "description":"For memory_prs: maximum review rows."});
-    for field in ["session", "host", "event", "source"] {
-        schema["properties"]["memory_hook"]["properties"][field] = json!({"type":"string"});
-    }
     // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
-    schema["allOf"] = json!([
-        {"if":{"properties":{"action":{"const":"reflex"}},"required":["action"]},
-         "then":{"properties":{"params":embedded_schema(tools::reflex::schema(), "/allOf/0/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"intention"}},"required":["action"]},
-         "then":{"properties":{"params":embedded_schema(tools::intention_graph::schema(), "/allOf/1/then/properties/params")},"required":["params"]}},
-        {"if":{"properties":{"action":{"const":"codebase"}},"required":["action"]},
-         "then":{"properties":{"params":embedded_schema(tools::codebase_unified::schema(), "/allOf/2/then/properties/params")},"required":["params"]}}
-    ]);
+    if let Some(root) = schema.as_object_mut() {
+        let rules = [
+            ("reflex", tools::reflex::schema()),
+            ("intention", tools::intention_graph::schema()),
+            ("codebase", tools::codebase_unified::schema()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (action, sub))| action_param_rule(action, sub, idx))
+        .collect::<Vec<_>>();
+        root.insert("allOf".to_string(), Value::Array(rules));
+    }
     schema
 }
 
@@ -207,7 +238,7 @@ pub async fn execute(
             let fallback = std::env::current_dir().ok();
             let effective_cwd = cwd_path
                 .or(fallback.as_deref())
-                .unwrap_or(std::path::Path::new("."));
+                .unwrap_or_else(|| std::path::Path::new("."));
             let tags = crate::rules_hook::rule_tags(effective_cwd, args.repo_tag);
             let mut resolved = Vec::new();
             for tag in &tags {

@@ -65,7 +65,9 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
     let max_rare_df = ((ns / 3).max(3)) as u32;
     let ic_of = |w: u32| -> u64 {
         let df = ix.s_stats.df.get(&w).copied().unwrap_or(1) as u64;
-        log_ns.saturating_sub(log2_q16(df.saturating_add(1))).max(Q16 >> 3)
+        log_ns
+            .saturating_sub(log2_q16(df.saturating_add(1)))
+            .max(Q16 >> 3)
     };
 
     // Extract topic query IDs (excluding closed-class ordering/meta framing words).
@@ -106,7 +108,12 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
         if !qt.exact_hit {
             continue;
         }
-        let name = ix.vocab.names.get(qt.id as usize).map(String::as_str).unwrap_or("");
+        let name = ix
+            .vocab
+            .names
+            .get(qt.id as usize)
+            .map(String::as_str)
+            .unwrap_or("");
         if name.starts_with('\u{1}') || name.starts_with("__") || is_order_frame(name) {
             continue;
         }
@@ -153,7 +160,8 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
             continue;
         };
         let ep = (ix.session_epoch.get(si).copied().unwrap_or(0) as usize).min(n_epochs - 1);
-        let sight_q16 = (((s_score[si] + bridge_boost[si]).max(0.0) / max_sight) * Q16 as f32) as u64;
+        let sight_q16 =
+            (((s_score[si] + bridge_boost[si]).max(0.0) / max_sight) * Q16 as f32) as u64;
         let mut incipit_ic = 0u64;
         for &(tid, ic) in &topic_ids {
             if ix.turns[uti].content.contains(&tid) {
@@ -161,7 +169,10 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
             }
         }
         let rank_prior = Q16 / (1 + (rank_i as u64) / 4);
-        let score = incipit_ic.saturating_mul(2).saturating_add(sight_q16).saturating_add(rank_prior >> 2);
+        let score = incipit_ic
+            .saturating_mul(2)
+            .saturating_add(sight_q16)
+            .saturating_add(rank_prior >> 2);
         by_epoch[ep].push((score, si));
     }
 
@@ -228,7 +239,8 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
 
         let inc_norm = ((incipit_ic as u128 * Q16 as u128) / max_topic_ic as u128) as u64;
         let inc_sq = ((inc_norm as u128 * inc_norm as u128) >> 16) as u64;
-        let sight_q16 = (((s_score[si] + bridge_boost[si]).max(0.0) / max_sight) * Q16 as f32) as u64;
+        let sight_q16 =
+            (((s_score[si] + bridge_boost[si]).max(0.0) / max_sight) * Q16 as f32) as u64;
         let nov_q16 = ix.session_novelty_q16.get(si).copied().unwrap_or(Q16 >> 1);
         let is_init = opening_user_turn(si).is_some_and(|ti| ix.turns[ti].is_initiative);
         let pot = inc_sq
@@ -277,7 +289,11 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
 
         let su = pool[u];
         let sv = pool[v];
-        if ix.session_rsb_back.get(sv).is_some_and(|edges| edges.iter().any(|&(_, prev)| prev == su)) {
+        if ix
+            .session_rsb_back
+            .get(sv)
+            .is_some_and(|edges| edges.iter().any(|&(_, prev)| prev == su))
+        {
             val += (Q16 >> 2) as i64;
         }
         let ep_u = ix.session_epoch.get(su).copied().unwrap_or(0);
@@ -397,8 +413,14 @@ pub(in crate::retrieval) fn select_metro_chain_sessions_q16(
                 .max()
                 .unwrap_or(0);
             let ep = ix.session_epoch.get(si).copied().unwrap_or(0);
-            let ep_bonus = if !used_ep.contains(&ep) { (Q16 >> 2) as i64 } else { 0 };
-            let sc = (phi[idx] as i64).saturating_add(max_coh).saturating_add(ep_bonus);
+            let ep_bonus = if !used_ep.contains(&ep) {
+                (Q16 >> 2) as i64
+            } else {
+                0
+            };
+            let sc = (phi[idx] as i64)
+                .saturating_add(max_coh)
+                .saturating_add(ep_bonus);
             if best_ext.is_none_or(|(_, bs)| sc > bs) {
                 best_ext = Some((idx, sc));
             }

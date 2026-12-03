@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use strata::StrataLog;
-use strata_migrate::{migrate, migrate_with_options, read_snapshot, MigrateOptions};
+use strata_migrate::{MigrateOptions, migrate, migrate_with_options, read_snapshot};
 
 const GONE: &str = "00000000-0000-4000-8000-00000000dead";
 

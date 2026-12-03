@@ -6,7 +6,7 @@
 //! [`crate::StrataStore::anchors_for`]) so a retired memory's anchors are never
 //! returned, while replay stays a pure fold of the log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::types::AnchorRecord;
 
@@ -14,7 +14,7 @@ use crate::types::AnchorRecord;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AnchorIndex {
     by_node: BTreeMap<String, BTreeMap<String, AnchorRecord>>,
-    node_of: BTreeMap<String, String>,
+    node_of: HashMap<String, String>,
 }
 
 impl AnchorIndex {
@@ -65,8 +65,7 @@ impl AnchorIndex {
     pub(crate) fn rows_of(&self, node_id: &str) -> Vec<AnchorRecord> {
         self.by_node
             .get(node_id)
-            .map(|rows| rows.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |rows| rows.values().cloned().collect())
     }
 
     /// One row by anchor id.

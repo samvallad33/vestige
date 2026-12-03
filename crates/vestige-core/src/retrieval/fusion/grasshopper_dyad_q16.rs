@@ -77,7 +77,9 @@ pub(in crate::retrieval) fn select_grasshopper_summary_sessions_q16(
     let max_rare_df = ((ns / 3).max(3)) as u32;
     let ic_of = |w: u32| -> u64 {
         let df = ix.s_stats.df.get(&w).copied().unwrap_or(1) as u64;
-        log_ns.saturating_sub(log2_q16(df.saturating_add(1))).max(Q16 >> 3)
+        log_ns
+            .saturating_sub(log2_q16(df.saturating_add(1)))
+            .max(Q16 >> 3)
     };
 
     let mut rare_sets: Vec<Vec<(u32, u64)>> = Vec::with_capacity(n);
@@ -99,7 +101,11 @@ pub(in crate::retrieval) fn select_grasshopper_summary_sessions_q16(
     }
 
     // Build query teleportation prior r (normalized to sum == Q16).
-    let raw_sum: u128 = ranked.iter().map(|&(sc, _)| sc as u128).sum::<u128>().max(1);
+    let raw_sum: u128 = ranked
+        .iter()
+        .map(|&(sc, _)| sc as u128)
+        .sum::<u128>()
+        .max(1);
     let mut r_prior = vec![0u64; n];
     for i in 0..n {
         r_prior[i] = ((ranked[i].0 as u128 * Q16 as u128) / raw_sum).max(1) as u64;
@@ -348,7 +354,11 @@ pub(in crate::retrieval) fn pick_summary_dyad_turn_q16(
             }
             let ent_num_ic = (tr.entities.len() as u64)
                 .saturating_mul(Q16 >> 1)
-                .saturating_add(if tr.has_numeric || tr.form_digit { Q16 >> 1 } else { 0 })
+                .saturating_add(if tr.has_numeric || tr.form_digit {
+                    Q16 >> 1
+                } else {
+                    0
+                })
                 .saturating_add(if tr.has_temporal || !tr.resolved_timex.is_empty() {
                     Q16 >> 1
                 } else {

@@ -109,13 +109,19 @@ pub(in crate::retrieval) fn is_closed_class_sequence_order_query(query: &str) ->
             continue;
         }
         let w = raw.to_ascii_lowercase();
-        if matches!(w.as_str(), "first" | "then" | "finally" | "before" | "after") {
+        if matches!(
+            w.as_str(),
+            "first" | "then" | "finally" | "before" | "after"
+        ) {
             seq_conns += 1;
         }
         if matches!(w.as_str(), "throughout" | "across") {
             has_span = true;
         }
-        if matches!(w.as_str(), "order" | "chronological" | "timeline" | "sequence" | "progression") {
+        if matches!(
+            w.as_str(),
+            "order" | "chronological" | "timeline" | "sequence" | "progression"
+        ) {
             has_order_token = true;
         }
     }
@@ -169,7 +175,10 @@ fn search_exact(
 /// Applies Vilain-Kautz / Verhagen transitive closure on high-confidence precedence arcs,
 /// strips any directed cycles via Eades-Lin-Smyth (1993) `GreedyFAS`, and solves exact
 /// `m! <= 120` Kendall `tau-b` minimum-violation ranking with deterministic ID tie-breaking.
-#[allow(clippy::needless_range_loop)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "indexed 2D preference matrix closure loops cleanly over k_mid, i, j"
+)]
 pub(in crate::retrieval) fn solve_fabula_fas_kendall_order(
     cands: &[usize],
     session_ids: &[String],
@@ -367,7 +376,8 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
                     cum_hits[qi] = prior.saturating_add(1);
                     let f_sess = *first_sess[qi].get_or_insert(si);
                     // FutureShare(q_i, s) = (df - prior) / df in Q16.16.
-                    let future_q16 = (((df.saturating_sub(prior) as u64) << 16) / (df.max(1) as u64))
+                    let future_q16 = (((df.saturating_sub(prior) as u64) << 16)
+                        / (df.max(1) as u64))
                         .min(Q16_ONE);
                     // Birth proximity decay: 1.0x at exact birth session, 0.5x within 2 sessions, 0.25x later.
                     let dist = si.saturating_sub(f_sess);
@@ -387,7 +397,11 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
                     let t = &ix.turns[ti];
                     t.field == 0 && !t.is_backchannel && !t.is_standing_policy
                 });
-                let min_hits = if rare_q_tids.len() >= 2 { 2usize } else { 1usize };
+                let min_hits = if rare_q_tids.len() >= 2 {
+                    2usize
+                } else {
+                    1usize
+                };
                 if has_user_turn
                     && hits >= min_hits
                     && g_mass > 0
@@ -576,7 +590,10 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
             })
             .map(|qt| qt.id)
             .collect();
-        let rank4_sc = s_score.get(final_session_indices[4]).copied().unwrap_or(0.0);
+        let rank4_sc = s_score
+            .get(final_session_indices[4])
+            .copied()
+            .unwrap_or(0.0);
         let pool_hi = final_session_indices.len().min(12);
         let mut promoted_idx: Vec<usize> = Vec::new();
         for pos in 5..pool_hi {
@@ -639,11 +656,8 @@ pub(in crate::retrieval) fn apply_event_ordering_stack(ctx: &mut RankCtx<'_>) {
         let m_c = s_exact_mask.get(sc).copied().unwrap_or(0);
         let l_c = ieee754_bits_to_q16(s_score.get(sc).map_or(0u32, |v| v.to_bits()));
         sc < s0
-            && (((m_c & s0_mask) == s0_mask
-                && l_c.saturating_mul(4) >= s0_lex.saturating_mul(3))
-                || (explicit_seq_q
-                    && m_c != 0
-                    && l_c.saturating_mul(2) >= s0_lex))
+            && (((m_c & s0_mask) == s0_mask && l_c.saturating_mul(4) >= s0_lex.saturating_mul(3))
+                || (explicit_seq_q && m_c != 0 && l_c.saturating_mul(2) >= s0_lex))
     });
     let start_idx = usize::from(!can_reorder_head);
     let raw_slice: Vec<usize> = final_session_indices[start_idx..total_m].to_vec();

@@ -36,15 +36,21 @@ impl StrataEventLog {
     /// frames once.
     pub fn new(log: StrataLog) -> Result<Self, strata::StrataError> {
         let frames = log.read_frames(1)?;
+        Ok(Self::from_frames(log, &frames))
+    }
+
+    /// Build the adapter view from frames already read by the caller (eliminates
+    /// double disk read + double Borsh decode on `StrataStore::open`).
+    pub fn from_frames(log: StrataLog, frames: &[strata::FrameRecord]) -> Self {
         let mut cache = frames
-            .into_iter()
+            .iter()
             .filter_map(|f| {
                 let kind = RecordKind::from_u8(f.kind)?;
                 // Log seqs are 1-based; gate seqs are dense from 0.
                 Some(GateEvent {
                     seq: 0,
                     kind,
-                    payload: f.payload,
+                    payload: f.payload.clone(),
                 })
             })
             .collect::<Vec<_>>();
@@ -53,13 +59,17 @@ impl StrataEventLog {
         for (idx, ev) in cache.iter_mut().enumerate() {
             ev.seq = idx as u64;
         }
-        Ok(Self {
+        Self {
             log,
             cache: Arc::new(Mutex::new(cache)),
             refusal: Arc::new(Mutex::new(None)),
-        })
+        }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "EventLog trait is infallible; mutex poison triggers fail-stop panic"
+    )]
     fn cache(&self) -> std::sync::MutexGuard<'_, Vec<GateEvent>> {
         self.cache
             .lock()
@@ -68,6 +78,10 @@ impl StrataEventLog {
 
     /// Take the pending storage-full refusal, if an append was refused since
     /// the last call. A refused append leaves no frame and no cache entry.
+    #[expect(
+        clippy::panic,
+        reason = "mutex poison triggers fail-stop panic matching gate cache invariant"
+    )]
     pub fn take_refusal(&self) -> Option<StrataError> {
         self.refusal
             .lock()
@@ -95,6 +109,10 @@ impl EventLog for StrataEventLog {
             .collect()
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "EventLog::append is infallible; non-storage-full durable write errors fail-stop"
+    )]
     fn append(&mut self, kind: RecordKind, payload: Vec<u8>) -> SeqAck {
         let ack = match self.log.append(kind.to_u8(), &payload) {
             Ok(ack) => ack,
@@ -129,5 +147,21 @@ impl EventLog for StrataEventLog {
 
     fn tip(&self) -> u64 {
         self.cache().len() as u64
+    }
+
+    fn event_at(&self, seq: u64) -> Option<GateEvent> {
+        let idx = usize::try_from(seq).ok()?;
+        let cache = self.cache();
+        let ev = cache.get(idx)?;
+        (ev.seq == seq).then(|| ev.clone())
+    }
+
+    fn visit_events_before(&self, bound: u64, visitor: &mut dyn FnMut(&GateEvent) -> bool) {
+        let cache = self.cache();
+        for ev in cache.iter() {
+            if ev.seq >= bound || !visitor(ev) {
+                break;
+            }
+        }
     }
 }

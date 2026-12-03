@@ -5,6 +5,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -176,7 +177,7 @@ pub async fn execute(
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args: CodebaseArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -195,6 +196,7 @@ pub async fn execute(
 }
 
 /// Remember a code pattern
+#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
 async fn execute_remember_pattern(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -214,21 +216,21 @@ async fn execute_remember_pattern(
     }
 
     // Build content with structured format
-    let mut content = format!("# Code Pattern: {}\n\n{}", name, description);
+    let mut content = format!("# Code Pattern: {name}\n\n{description}");
 
     if let Some(ref files) = args.files
         && !files.is_empty()
     {
         content.push_str("\n\n## Files:\n");
         for f in files {
-            content.push_str(&format!("- {}\n", f));
+            let _ = writeln!(content, "- {f}");
         }
     }
 
     // Build tags
     let mut tags = vec!["pattern".to_string(), "codebase".to_string()];
     if let Some(ref codebase) = args.codebase {
-        tags.push(format!("codebase:{}", codebase));
+        tags.push(format!("codebase:{codebase}"));
     }
 
     let input = IngestInput {
@@ -247,7 +249,7 @@ async fn execute_remember_pattern(
     let node = storage
         .ingest_in_scope(input, args.scope.as_deref().unwrap_or("user"))
         .map_err(|e| e.to_string())?;
-    let node_id = node.id.clone();
+    let node_id = node.id;
 
     // ====================================================================
     // COGNITIVE: Cross-project pattern recording
@@ -275,6 +277,7 @@ async fn execute_remember_pattern(
 }
 
 /// Remember an architectural decision
+#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
 async fn execute_remember_decision(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -306,7 +309,7 @@ async fn execute_remember_decision(
     {
         content.push_str("\n\n## Alternatives Considered:\n");
         for alt in alternatives {
-            content.push_str(&format!("- {}\n", alt));
+            let _ = writeln!(content, "- {alt}");
         }
     }
 
@@ -315,7 +318,7 @@ async fn execute_remember_decision(
     {
         content.push_str("\n\n## Affected Files:\n");
         for f in files {
-            content.push_str(&format!("- {}\n", f));
+            let _ = writeln!(content, "- {f}");
         }
     }
 
@@ -326,7 +329,7 @@ async fn execute_remember_decision(
         "codebase".to_string(),
     ];
     if let Some(ref codebase) = args.codebase {
-        tags.push(format!("codebase:{}", codebase));
+        tags.push(format!("codebase:{codebase}"));
     }
 
     let input = IngestInput {
@@ -345,7 +348,7 @@ async fn execute_remember_decision(
     let node = storage
         .ingest_in_scope(input, args.scope.as_deref().unwrap_or("user"))
         .map_err(|e| e.to_string())?;
-    let node_id = node.id.clone();
+    let node_id = node.id;
 
     // ====================================================================
     // COGNITIVE: Cross-project decision recording
@@ -391,7 +394,7 @@ async fn execute_ingest_repo(storage: &Arc<Storage>, args: &CodebaseArgs) -> Res
     )?;
     let limit = match args.limit {
         None => None,
-        Some(limit) if limit >= 1 => Some(limit as usize),
+        Some(limit) if limit >= 1 => Some(usize::try_from(limit).unwrap_or(1)),
         Some(_) => return Err("limit must be at least 1".into()),
     };
     super::repo_ingest::execute(
@@ -565,19 +568,24 @@ fn capture_and_record(storage: &Arc<Storage>, node_id: &str, args: &CodebaseArgs
         "count": anchors.len(),
         "verifiable": verifiable,
         "items": items,
-        "recorded": recorded.as_ref().map(|n| *n as i64).unwrap_or(0),
+        "recorded": recorded.as_ref().map_or(0, |n| i64::try_from(*n).unwrap_or(i64::MAX)),
         "error": recorded.err().map(|e| e.to_string()),
     });
     // Teach the convention at exactly the failure point: a bare `files` entry
     // anchors the path but hashes nothing, so the memory can never be checked.
     // The compact wire schema drops this tool's field prose, making this
     // response the one place a first-time caller reliably learns `path#symbol`.
-    if verifiable < anchors.len() {
-        result["note"] = serde_json::json!(format!(
-            "{} of {} anchors are not content-verifiable (path-only, symbol not found, or unreadable file). Re-save with `files: [\"src/x.py#symbol\"]` or an explicit `path:start-end` span so this memory can be checked against the code later.",
-            anchors.len() - verifiable,
-            anchors.len()
-        ));
+    if verifiable < anchors.len()
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "note".to_string(),
+            serde_json::json!(format!(
+                "{} of {} anchors are not content-verifiable (path-only, symbol not found, or unreadable file). Re-save with `files: [\"src/x.py#symbol\"]` or an explicit `path:start-end` span so this memory can be checked against the code later.",
+                anchors.len() - verifiable,
+                anchors.len()
+            )),
+        );
     }
     result
 }
@@ -616,9 +624,7 @@ fn empty_answer_note(
     all_scopes: bool,
     codebase: Option<&str>,
 ) -> Option<String> {
-    let of_codebase = codebase
-        .map(|c| format!(" for codebase '{c}'"))
-        .unwrap_or_default();
+    let of_codebase = codebase.map_or_default(|c| format!(" for codebase '{c}'"));
     if rows.is_empty() {
         return Some(format!("No code memories{of_codebase} in any scope."));
     }
@@ -671,6 +677,7 @@ fn empty_answer_note(
 /// It never goes quietly empty: the response always lists the scopes that hold
 /// matching code memories with their exact totals, and an empty answer for the
 /// requested scope says where the memories are instead.
+#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
 async fn execute_get_context(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -793,7 +800,12 @@ async fn execute_get_context(
                 .iter()
                 .map(|row| {
                     let mut listed = row.json();
-                    listed["requested"] = serde_json::json!(!all_scopes && row.scope == scope);
+                    if let Some(obj) = listed.as_object_mut() {
+                        obj.insert(
+                            "requested".to_string(),
+                            serde_json::json!(!all_scopes && row.scope == scope),
+                        );
+                    }
                     listed
                 })
                 .collect();
@@ -854,6 +866,7 @@ async fn execute_get_context(
 /// that same audit, done mechanically: it reports which memories still match
 /// their source, which have drifted, and which cannot be checked at all -
 /// without changing or removing any of them.
+#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
 async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<Value, String> {
     let repo_root = explicit_repo_root(args).ok_or(
         "verify requires an explicit `repoPath` pointing at the checkout to verify against; it does not fall back to the server working directory.",
@@ -924,6 +937,10 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
     let now = chrono::Utc::now();
 
     for node in &nodes {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "age in seconds fits within f64 52-bit mantissa"
+        )]
         let age_days = (now - node.created_at).num_seconds() as f64 / 86400.0;
         match verified.get(&node.id) {
             Some((status, verdicts)) if status.is_stale() => {
@@ -939,7 +956,7 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
                     "status": status.as_str(),
                     "content": node.content,
                     "anchors": verdicts.iter().map(verification_json).collect::<Vec<_>>(),
-                }))
+                }));
             }
             Some((status, _)) if status.is_fresh() => {
                 staleness_observations.push(
@@ -996,9 +1013,10 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
         )
     };
     if unchecked > 0 {
-        message.push_str(&format!(
+        let _ = write!(
+            message,
             " {unchecked} more were not checked; raise limit (max {MAX_VERIFY_LIMIT})."
-        ));
+        );
     }
 
     Ok(serde_json::json!({

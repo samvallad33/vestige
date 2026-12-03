@@ -138,6 +138,10 @@ fn build_architecture_profiles() -> Vec<Value> {
     list
 }
 
+#[allow(
+    clippy::print_stdout,
+    reason = "MemoryArena CLI emits benchmark tables or JSON payloads directly to stdout"
+)]
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.live || args.suite == Suite::Stage1 {
@@ -174,7 +178,7 @@ fn main() -> anyhow::Result<()> {
     );
     println!();
     for (name, val) in &receipts {
-        let keys = val.as_object().map(|o| o.len()).unwrap_or(0);
+        let keys = val.as_object().map_or(0, serde_json::Map::len);
         println!("  [OK] receipt={name}.json ({keys} top-level fields)");
     }
     if receipts.is_empty() {
@@ -184,6 +188,8 @@ fn main() -> anyhow::Result<()> {
         );
     }
     println!();
-    println!("Use `--json` for full structured metrics or `--live` to run `node benchmarks/run_stage1_retrieval.mjs`.");
+    println!(
+        "Use `--json` for full structured metrics or `--live` to run `node benchmarks/run_stage1_retrieval.mjs`."
+    );
     Ok(())
 }

@@ -50,7 +50,13 @@ static FULL_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// A write site that can hit a full disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-#[cfg_attr(not(any(test, feature = "failpoints")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, feature = "failpoints")),
+    allow(
+        dead_code,
+        reason = "variants used when failpoints/test feature is enabled"
+    )
+)]
 pub(crate) enum Site {
     Frame = 0,
     HeadState = 1,
@@ -62,7 +68,17 @@ pub(crate) enum Site {
 
 /// Returns a storage-full error when the failpoint for `site` is armed.
 /// Compiles to `Ok(())` outside tests and `failpoints` builds.
-#[cfg_attr(not(any(test, feature = "failpoints")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(test, feature = "failpoints")),
+    allow(
+        unused_variables,
+        reason = "parameter used when failpoints/test feature is enabled"
+    )
+)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "failpoints builds return Err on simulated disk full"
+)]
 pub(crate) fn guard_space(site: Site) -> io::Result<()> {
     #[cfg(any(test, feature = "failpoints"))]
     {
@@ -105,7 +121,7 @@ pub(crate) fn set_frame_write_budget(n: Option<u32>) {
 /// Public fault-injection hooks for downstream integration tests.
 #[cfg(feature = "failpoints")]
 pub mod failpoints {
-    use super::{set_frame_write_budget, set_site_full, Site};
+    use super::{Site, set_frame_write_budget, set_site_full};
 
     /// Let `n` more frame writes succeed, then fail every one with a
     /// storage-full error. `None` disarms the failpoint.
@@ -163,6 +179,10 @@ fn platform_sync(file: &File) -> io::Result<()> {
 /// `StrataLog::open` fail there. NTFS records the entry change in its
 /// metadata journal; there is no per-directory barrier to call, so on
 /// Windows this is a no-op and a new entry is as durable as NTFS makes it.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "unix implementation returns io::Result<()> from directory sync"
+)]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -176,9 +196,10 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "macOS F_FULLFSYNC requires libc::fcntl syscall")]
 fn fcntl_fullfsync(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    // Safety: fcntl(2) on an fd we own; F_FULLFSYNC takes no argument and
+    // SAFETY: fcntl(2) on an fd we own; F_FULLFSYNC takes no argument and
     // transfers no ownership.
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
     if rc == -1 {

@@ -51,10 +51,24 @@ impl ZkCircuitReceipt {
 /// #764: Kernel-level eBPF syscall, file, and socket truth feed record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EbpfSyscallEvent {
-    Execve { pid: u32, argv0: String },
-    OpenAt { pid: u32, path: String, flags: u32 },
-    Connect { pid: u32, dst_addr: String },
-    Kill { caller_pid: u32, target_pid: u32, sig: i32 },
+    Execve {
+        pid: u32,
+        argv0: String,
+    },
+    OpenAt {
+        pid: u32,
+        path: String,
+        flags: u32,
+    },
+    Connect {
+        pid: u32,
+        dst_addr: String,
+    },
+    Kill {
+        caller_pid: u32,
+        target_pid: u32,
+        sig: i32,
+    },
 }
 
 /// #765: Deterministic, key-isolated sandboxed ingestor host boundary.
@@ -65,7 +79,11 @@ pub struct SandboxLimits {
     pub expose_signing_keys: bool,
 }
 
-pub fn run_sandboxed_ingestor<F>(limits: &SandboxLimits, cost: u64, f: F) -> Result<String, &'static str>
+pub fn run_sandboxed_ingestor<F>(
+    limits: &SandboxLimits,
+    cost: u64,
+    f: F,
+) -> Result<String, &'static str>
 where
     F: FnOnce() -> String,
 {
@@ -94,8 +112,8 @@ impl FmIndex {
         let mut sa: Vec<usize> = (0..n).collect();
         sa.sort_by(|&a, &b| {
             for k in 0..n {
-                let ca = buf[(a + k) % n];
-                let cb = buf[(b + k) % n];
+                let ca = buf.get((a + k) % n).copied();
+                let cb = buf.get((b + k) % n).copied();
                 if ca != cb {
                     return ca.cmp(&cb);
                 }
@@ -103,7 +121,10 @@ impl FmIndex {
             std::cmp::Ordering::Equal
         });
 
-        let bwt: Vec<u8> = sa.iter().map(|&idx| buf[(idx + n - 1) % n]).collect();
+        let bwt: Vec<u8> = sa
+            .iter()
+            .filter_map(|&idx| buf.get((idx + n - 1) % n).copied())
+            .collect();
         let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
         for &ch in &buf {
             *counts.entry(ch).or_insert(0) += 1;
@@ -118,10 +139,11 @@ impl FmIndex {
     }
 
     fn rank(&self, ch: u8, end_exclusive: usize) -> usize {
-        self.bwt[..end_exclusive]
+        self.bwt
+            .get(..end_exclusive)
+            .unwrap_or(&self.bwt)
             .iter()
-            .filter(|&&b| b == ch)
-            .count()
+            .fold(0usize, |acc, &b| acc + usize::from(b == ch))
     }
 
     /// Exact backward search in `O(|pattern|)` LF steps, returning all byte offsets.
@@ -141,7 +163,7 @@ impl FmIndex {
                 return Vec::new();
             }
         }
-        let mut locs: Vec<usize> = self.sa[top..bot].to_vec();
+        let mut locs: Vec<usize> = self.sa.get(top..bot).unwrap_or(&[]).to_vec();
         locs.sort_unstable();
         locs
     }
@@ -215,7 +237,8 @@ pub struct OrSetCrdt {
 
 impl OrSetCrdt {
     pub fn add(&mut self, value: &str, unique_tag: &str) {
-        self.added.insert((value.to_string(), unique_tag.to_string()));
+        self.added
+            .insert((value.to_string(), unique_tag.to_string()));
     }
 
     pub fn remove(&mut self, value: &str) {

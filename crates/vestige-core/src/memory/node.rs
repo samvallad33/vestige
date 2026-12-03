@@ -59,7 +59,6 @@ impl NodeType {
     /// Parse from string name
     pub fn parse_name(s: &str) -> Self {
         match s.to_lowercase().as_str() {
-            "fact" => NodeType::Fact,
             "concept" => NodeType::Concept,
             "procedure" => NodeType::Procedure,
             "event" => NodeType::Event,
@@ -68,7 +67,7 @@ impl NodeType {
             "code" => NodeType::Code,
             "question" => NodeType::Question,
             "insight" => NodeType::Insight,
-            _ => NodeType::Fact,
+            _ => NodeType::Fact, // covers "fact" and unrecognized names
         }
     }
 }
@@ -334,8 +333,8 @@ impl KnowledgeNode {
 
     /// Check if this node is currently valid (within temporal bounds)
     pub fn is_valid_at(&self, time: DateTime<Utc>) -> bool {
-        let after_start = self.valid_from.map(|t| time >= t).unwrap_or(true);
-        let before_end = self.valid_until.map(|t| time <= t).unwrap_or(true);
+        let after_start = self.valid_from.is_none_or(|t| time >= t);
+        let before_end = self.valid_until.is_none_or(|t| time <= t);
         after_start && before_end
     }
 
@@ -346,7 +345,7 @@ impl KnowledgeNode {
 
     /// Check if this node is due for review
     pub fn is_due(&self) -> bool {
-        self.next_review.map(|t| t <= Utc::now()).unwrap_or(true)
+        self.next_review.is_none_or(|t| t <= Utc::now())
     }
 
     /// Get the parsed node type

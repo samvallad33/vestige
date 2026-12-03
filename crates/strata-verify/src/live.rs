@@ -34,7 +34,7 @@ pub(crate) fn store_meta_failures(dir: &Path) -> Vec<String> {
         return Vec::new();
     }
     match fs::read(&meta_path) {
-        Ok(bytes) if bytes.len() < META_MAGIC.len() || bytes[..META_MAGIC.len()] != META_MAGIC => {
+        Ok(bytes) if !bytes.starts_with(&META_MAGIC) => {
             vec!["store.meta magic is not STRSTME1".into()]
         }
         Ok(_) => Vec::new(),

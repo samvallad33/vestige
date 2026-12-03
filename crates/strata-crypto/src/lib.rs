@@ -70,11 +70,17 @@ mod tests {
         // #402 crypto-erasure: ciphertext stays intact, key destruction prevents decryption
         let mut vault = CryptoErasureVault::default();
         vault.seal_memory("mem-pii-1", [0x55; 32], b"sensitive user note");
-        assert_eq!(vault.open_memory("mem-pii-1").unwrap(), b"sensitive user note");
+        assert_eq!(
+            vault.open_memory("mem-pii-1").unwrap(),
+            b"sensitive user note"
+        );
         let before_ct = vault.raw_ciphertext("mem-pii-1").unwrap().to_vec();
         let tomb = vault.purge_key("mem-pii-1").unwrap();
         assert!(tomb.key_destroyed);
-        assert_eq!(vault.raw_ciphertext("mem-pii-1").unwrap(), before_ct.as_slice());
+        assert_eq!(
+            vault.raw_ciphertext("mem-pii-1").unwrap(),
+            before_ct.as_slice()
+        );
         assert_eq!(vault.open_memory("mem-pii-1"), Err("CryptoErasedTombstone"));
 
         // #406 GF(2^8) Reed-Solomon self-repair with Q-syndrome verification

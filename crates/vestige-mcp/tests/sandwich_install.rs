@@ -135,19 +135,33 @@ fn sandwich_install_preserves_user_hooks_across_preflight_and_sanhedrin() {
 
     let after: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     let prompts = after["hooks"]["UserPromptSubmit"].as_array().unwrap();
-    assert!(prompts.iter().any(|g| g["hooks"][0]["command"] == "echo user-prompt-hook"));
+    assert!(
+        prompts
+            .iter()
+            .any(|g| g["hooks"][0]["command"] == "echo user-prompt-hook")
+    );
     assert!(prompts.iter().any(|g| {
         g["hooks"].as_array().is_some_and(|hs| {
-            hs.iter()
-                .any(|h| h["command"].as_str().is_some_and(|c| c.contains("synthesis-preflight.sh")))
+            hs.iter().any(|h| {
+                h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("synthesis-preflight.sh"))
+            })
         })
     }));
     let stops = after["hooks"]["Stop"].as_array().unwrap();
-    assert!(stops.iter().any(|g| g["hooks"][0]["command"] == "echo user-stop-hook"));
+    assert!(
+        stops
+            .iter()
+            .any(|g| g["hooks"][0]["command"] == "echo user-stop-hook")
+    );
     assert!(stops.iter().any(|g| {
         g["hooks"].as_array().is_some_and(|hs| {
-            hs.iter()
-                .any(|h| h["command"].as_str().is_some_and(|c| c.contains("veto-detector.sh")))
+            hs.iter().any(|h| {
+                h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("veto-detector.sh"))
+            })
         })
     }));
 }
@@ -169,11 +183,27 @@ fn coach_replay_cli_reports_prevented_failures_and_saved_chars() {
         .args(["coach", "--replay", log.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["total_calls"], 3);
     let rules = parsed["rules"].as_array().unwrap();
-    assert!(rules.iter().any(|r| r["rule"] == "CC-001" && r["prevented_failures"] == 1));
-    assert!(rules.iter().any(|r| r["rule"] == "CC-003" && r["saved_chars"].as_u64().unwrap() > 0));
-    assert!(rules.iter().any(|r| r["rule"] == "CC-010" && r["prevented_failures"] == 1));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["rule"] == "CC-001" && r["prevented_failures"] == 1)
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["rule"] == "CC-003" && r["saved_chars"].as_u64().unwrap() > 0)
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["rule"] == "CC-010" && r["prevented_failures"] == 1)
+    );
 }

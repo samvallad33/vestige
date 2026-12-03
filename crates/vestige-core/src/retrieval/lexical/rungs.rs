@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Bitmask of query terms literally present in turn `ti`'s own bag.
 #[inline]
 pub(in crate::retrieval) fn rung_own_qmask(ix: &Index, plan: &QueryPlan, ti: usize) -> u64 {
@@ -170,9 +169,9 @@ pub(in crate::retrieval) fn adj_partner_diversity_factor(
         && !assistant_attribution
         && !short_reply
         && ix.turns[ti].field == 1
-        && selected_turns
-            .iter()
-            .any(|&prev| ix.turns[prev].session == t_sess && (prev as isize - ti as isize).abs() == 1)
+        && selected_turns.iter().any(|&prev| {
+            ix.turns[prev].session == t_sess && (prev as isize - ti as isize).abs() == 1
+        })
     {
         0.25
     } else {
@@ -302,7 +301,10 @@ pub(in crate::retrieval) struct RelTimeSpec {
     pub(in crate::retrieval) scaffold_positions: Vec<bool>,
 }
 
-pub(in crate::retrieval) fn parse_relative_time_specs_from_raw(raw: &[String], query_ts: i64) -> RelTimeSpec {
+pub(in crate::retrieval) fn parse_relative_time_specs_from_raw(
+    raw: &[String],
+    query_ts: i64,
+) -> RelTimeSpec {
     let mut spec = RelTimeSpec {
         points: Vec::new(),
         windows: Vec::new(),
@@ -328,7 +330,10 @@ pub(in crate::retrieval) fn parse_relative_time_specs_from_raw(raw: &[String], q
                 spec.scaffold_positions[i] = true;
             }
             "ago" | "earlier" => {
-                if matches!(prev, "days" | "weeks" | "months" | "years" | "day" | "week" | "month" | "year") {
+                if matches!(
+                    prev,
+                    "days" | "weeks" | "months" | "years" | "day" | "week" | "month" | "year"
+                ) {
                     let has_of = i >= 3 && raw[i - 2] == "of";
                     let q_pos = if has_of {
                         Some(i - 3)
@@ -364,7 +369,10 @@ pub(in crate::retrieval) fn parse_relative_time_specs_from_raw(raw: &[String], q
                     }
                 }
             }
-            "week" if matches!(prev, "last" | "past" | "previous") && !matches!(next, "ago" | "earlier" | "later") => {
+            "week"
+                if matches!(prev, "last" | "past" | "previous")
+                    && !matches!(next, "ago" | "earlier" | "later") =>
+            {
                 spec.windows.push((query_ts - 11 * DAY, query_ts));
                 spec.scaffold_positions[i - 1] = true;
                 spec.scaffold_positions[i] = true;
@@ -373,24 +381,48 @@ pub(in crate::retrieval) fn parse_relative_time_specs_from_raw(raw: &[String], q
                 spec.windows.push((query_ts - 10 * DAY, query_ts));
                 spec.scaffold_positions[i - 1] = true;
             }
-            "month" if matches!(prev, "last" | "past" | "previous") && !matches!(next, "ago" | "earlier" | "later") => {
+            "month"
+                if matches!(prev, "last" | "past" | "previous")
+                    && !matches!(next, "ago" | "earlier" | "later") =>
+            {
                 spec.windows.push((query_ts - 32 * DAY, query_ts));
                 spec.scaffold_positions[i - 1] = true;
                 spec.scaffold_positions[i] = true;
             }
-            "year" if matches!(prev, "last" | "past" | "previous") && !matches!(next, "ago" | "earlier" | "later") => {
+            "year"
+                if matches!(prev, "last" | "past" | "previous")
+                    && !matches!(next, "ago" | "earlier" | "later") =>
+            {
                 spec.windows.push((query_ts - 366 * DAY, query_ts));
                 spec.scaffold_positions[i - 1] = true;
                 spec.scaffold_positions[i] = true;
             }
-            "days" | "weeks" | "months" | "years" if !matches!(next, "ago" | "earlier" | "later") => {
+            "days" | "weeks" | "months" | "years"
+                if !matches!(next, "ago" | "earlier" | "later") =>
+            {
                 let has_of = i >= 3 && raw[i - 2] == "of";
-                let q_pos = if has_of { i - 3 } else if i >= 2 { i - 2 } else { 0 };
-                let prep_pos = if has_of { i.checked_sub(4) } else { i.checked_sub(2) };
+                let q_pos = if has_of {
+                    i - 3
+                } else if i >= 2 {
+                    i - 2
+                } else {
+                    0
+                };
+                let prep_pos = if has_of {
+                    i.checked_sub(4)
+                } else {
+                    i.checked_sub(2)
+                };
                 // Strictly deictic lookbacks ("past"/"last"); never treat durations ("in two weeks") as anchored to query_ts.
-                let mut matched_prep = prep_pos.filter(|&pp| matches!(raw[pp].as_str(), "past" | "last"));
+                let mut matched_prep =
+                    prep_pos.filter(|&pp| matches!(raw[pp].as_str(), "past" | "last"));
                 // Also support "in the past few weeks" / "past a few days"
-                if matched_prep.is_none() && !has_of && i >= 3 && matches!(raw[i - 3].as_str(), "past" | "last") && raw[i - 2] == "a" {
+                if matched_prep.is_none()
+                    && !has_of
+                    && i >= 3
+                    && matches!(raw[i - 3].as_str(), "past" | "last")
+                    && raw[i - 2] == "a"
+                {
                     matched_prep = Some(i - 3);
                 }
                 if let Some(pp) = matched_prep {
@@ -409,7 +441,8 @@ pub(in crate::retrieval) fn parse_relative_time_specs_from_raw(raw: &[String], q
                             "month" => 31,
                             _ => 366,
                         };
-                        spec.windows.push((query_ts - n * unit * DAY - DAY, query_ts));
+                        spec.windows
+                            .push((query_ts - n * unit * DAY - DAY, query_ts));
                         spec.scaffold_positions[i] = true;
                         spec.scaffold_positions[pp] = true;
                         if has_of {

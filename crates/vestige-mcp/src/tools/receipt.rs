@@ -569,8 +569,7 @@ fn execute_save_walk(storage: &Arc<Storage>, params: &Value) -> Result<Value, St
     let stored_engine_version = storage
         .get_walk_receipt(&handle.receipt_id)
         .map_err(|error| safe_storage_error("walk receipt lookup", &error))?
-        .map(|row| row.engine_version)
-        .unwrap_or_default();
+        .map_or_default(|row| row.engine_version);
     Ok(json!({
         "action": "save_walk",
         "schema": WALK_RECEIPT_SCHEMA_V1,
@@ -664,7 +663,12 @@ fn assemble_walk_candidates(
         if current.id == failure_id {
             continue;
         }
-        let age = (failure_created - origin.created_at).num_seconds() as f64 / 86_400.0;
+        let age_secs = (failure_created - origin.created_at).num_seconds();
+        let age = f64::from(i32::try_from(age_secs).unwrap_or(if age_secs < 0 {
+            i32::MIN
+        } else {
+            i32::MAX
+        })) / 86_400.0;
         let mut entities = vestige_core::advanced::retroactive_backfill::extract_entities(
             &current.content,
             &current.tags,
@@ -690,10 +694,10 @@ fn assemble_walk_candidates(
             entities,
             age_days_before_failure: age,
             stability: current.stability,
-            via_supersession_of: if current.id != origin.id {
-                Some(origin.id.clone())
-            } else {
+            via_supersession_of: if current.id == origin.id {
                 None
+            } else {
+                Some(origin.id.clone())
             },
             is_change_record: is_commit,
         };
@@ -746,35 +750,32 @@ fn execute_walk_replay(
     }
 
     // 1. Resolve the failure event with the same rules as the live tool.
-    let failure_node = match params.failure_id.as_deref() {
-        Some(id) => {
-            if !storage
-                .node_is_in_scope(id, &params.scope)
-                .map_err(|e| e.to_string())?
-            {
-                return Err(format!(
-                    "recorded failure memory '{id}' is no longer in scope '{}'",
-                    params.scope
-                ));
-            }
-            storage
-                .get_node(id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "recorded failure memory no longer exists".to_string())?
+    let failure_node = if let Some(id) = params.failure_id.as_deref() {
+        if !storage
+            .node_is_in_scope(id, &params.scope)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!(
+                "recorded failure memory '{id}' is no longer in scope '{}'",
+                params.scope
+            ));
         }
-        None => {
-            let recent = storage
-                .get_all_nodes_in_scope(&params.scope, params.scan_limit, 0)
-                .map_err(|e| e.to_string())?;
-            recent
-                .iter()
-                .find(|node| super::backfill::looks_like_failure(node))
-                .cloned()
-                .ok_or_else(|| {
-                    "no failure-like memory remains in the recorded scope; the walk cannot be replayed"
-                        .to_string()
-                })?
-        }
+        storage
+            .get_node(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "recorded failure memory no longer exists".to_string())?
+    } else {
+        let recent = storage
+            .get_all_nodes_in_scope(&params.scope, params.scan_limit, 0)
+            .map_err(|e| e.to_string())?;
+        recent
+            .iter()
+            .find(|node| super::backfill::looks_like_failure(node))
+            .cloned()
+            .ok_or_else(|| {
+                "no failure-like memory remains in the recorded scope; the walk cannot be replayed"
+                    .to_string()
+            })?
     };
 
     let mut failure_entities = vestige_core::advanced::retroactive_backfill::extract_entities(
@@ -854,8 +855,8 @@ fn execute_walk_replay(
 
     let baseline_summary = walk_verdict_summary(&baseline);
     let ablated_summary = walk_verdict_summary(&ablated);
-    let verdict_changed = baseline_summary["triggered"] != ablated_summary["triggered"]
-        || baseline_summary["causeIds"] != ablated_summary["causeIds"];
+    let verdict_changed = baseline_summary.get("triggered") != ablated_summary.get("triggered")
+        || baseline_summary.get("causeIds") != ablated_summary.get("causeIds");
 
     let filter_applied = remove_edge.is_some_and(|edge| !edge.trim().is_empty());
     Ok(json!({

@@ -159,7 +159,9 @@ pub(in crate::retrieval) fn extract_pref_clause_profile(
                 "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "me" | "mine" | "we" | "our"
             )
         });
-        if (has_1sg && clause_has_pref_stance(&low)) || (is_personal_constraint && !is_meta_format_rule) {
+        if (has_1sg && clause_has_pref_stance(&low))
+            || (is_personal_constraint && !is_meta_format_rule)
+        {
             has_pref_clause = true;
         }
     }

@@ -65,8 +65,7 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
     }
 
     let spans = score_turn_pool_scope_mdl_q16(ctx.ix, &ctx.q.text, &ctx.plan, &ctx.eff_it, &pool);
-    let eat_sc =
-        score_turn_pool_eat_density_q16(ctx.ix, &ctx.q.text, &ctx.eff_it, &pool, &spans);
+    let eat_sc = score_turn_pool_eat_density_q16(ctx.ix, &ctx.q.text, &ctx.eff_it, &pool, &spans);
 
     let max_scene = pool
         .iter()
@@ -93,9 +92,7 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
     ];
 
     let hres = solve_qpp_hodgerank_btl_q16(
-        top_m,
-        &channels,
-        2,      // at least 2 distinct channels agree
+        top_m, &channels, 2,      // at least 2 distinct channels agree
         14_418, // gamma_curl <= 0.22 strict abstention brake
         22_938, // margin >= 0.35 calibrated worth
     );
@@ -122,8 +119,8 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
         return;
     }
     // Require at least one non-BM25 channel (WSDM-MDL or EAT) to strictly favor winner over 0.
-    let non_bm25_favors = ch3_wsdm[hres.winner_idx] > ch3_wsdm[0]
-        || eat_sc[hres.winner_idx] > eat_sc[0];
+    let non_bm25_favors =
+        ch3_wsdm[hres.winner_idx] > ch3_wsdm[0] || eat_sc[hres.winner_idx] > eat_sc[0];
     if !non_bm25_favors {
         return;
     }
@@ -133,7 +130,11 @@ pub(in crate::retrieval) fn apply_qpp_hodgerank_calibration_q16(ctx: &mut RankCt
 
     // Sync winning turn's session strictly within Top-5 if it is already in Top-5 sessions.
     let ws = trw.session;
-    if let Some(sp) = ctx.final_session_indices.iter().take(5).position(|&s| s == ws)
+    if let Some(sp) = ctx
+        .final_session_indices
+        .iter()
+        .take(5)
+        .position(|&s| s == ws)
         && sp > 0
         && ctx.s_score[ws] * 5.0 >= ctx.s_score[ctx.final_session_indices[0]] * 3.0
     {

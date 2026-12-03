@@ -111,10 +111,10 @@ pub mod advanced;
 /// Codebase memory - Vestige's killer differentiator for AI code understanding
 pub mod codebase;
 pub mod projection;
-/// Pluggable public provider boundaries (`SeedGuardProvider`, `RerankProvider`).
-pub mod providers;
 /// Seven-field provenance receipts and `prove_causal_chain`.
 pub mod provenance;
+/// Pluggable public provider boundaries (`SeedGuardProvider`, `RerankProvider`).
+pub mod providers;
 
 /// Neuroscience-inspired memory mechanisms
 ///
@@ -124,7 +124,6 @@ pub mod provenance;
 /// - Spreading activation networks
 pub mod neuroscience;
 /// Zero-LLM, zero-vector, deterministic lexical retrieval engine (Total-Recall).
-#[allow(clippy::all)]
 pub mod retrieval;
 pub(crate) mod zero_overlap;
 /// Bundled sha256-pinned lexical graphs re-exported from the isolated `vestige-lexicons` leaf crate.

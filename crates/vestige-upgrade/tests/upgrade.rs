@@ -393,10 +393,7 @@ fn inflate_nodes(db: &Path, extra: usize) {
     let mut stmt = conn
         .prepare("SELECT * FROM knowledge_nodes LIMIT 1")
         .unwrap();
-    let cols: Vec<String> = stmt
-        .column_names()
-        .map(str::to_string)
-        .collect();
+    let cols: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let mut rows = stmt.query([]).unwrap();
     let row = rows.next().unwrap().unwrap();
     let mut values: Vec<rusqlite::types::Value> = Vec::new();

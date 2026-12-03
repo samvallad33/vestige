@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 pub(in crate::retrieval) fn stem_term(s: &str) -> String {
     format!("\u{1}stem:{s}")
 }
@@ -25,12 +24,18 @@ pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String
         if let Some((lhs, rhs)) = trimmed_line.split_once(':') {
             let key_words: Vec<&str> = lhs.split_whitespace().collect();
             if (1..=2).contains(&key_words.len())
-                && key_words.iter().all(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-'))
+                && key_words.iter().all(|w| {
+                    w.len() >= 2
+                        && w.chars()
+                            .all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-')
+                })
             {
                 let norm_key = key_words.join("_").to_lowercase();
                 if !SKIP_KEYS.contains(&norm_key.as_str()) {
                     for val in rhs
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '$')
+                        .split(|c: char| {
+                            !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '$'
+                        })
                         .filter(|w| !w.is_empty())
                         .take(2)
                     {
@@ -44,14 +49,20 @@ pub(in crate::retrieval) fn typed_slot_tokens(text: &str) -> Vec<(String, String
         }
         // Also check inline `key:value` tokens without spaces.
         for raw in trimmed_line.split_whitespace() {
-            let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '_' && c != '-');
-            let Some((key, value)) = tok.split_once(':') else { continue };
+            let tok = raw.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != ':' && c != '_' && c != '-'
+            });
+            let Some((key, value)) = tok.split_once(':') else {
+                continue;
+            };
             let kl = key.to_lowercase();
             if kl.len() >= 2
                 && kl.chars().all(|c| c.is_ascii_alphabetic())
                 && !SKIP_KEYS.contains(&kl.as_str())
                 && !value.is_empty()
-                && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             {
                 out.push((kl, value.to_lowercase()));
             }
@@ -67,7 +78,12 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
     let mut out = Vec::new();
     let mut seen = DetHashSet::default();
     for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '"' | '\'' | '`'));
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '"' | '\'' | '`'
+            )
+        });
         let tok_clean = tok.trim_end_matches('.');
         if tok_clean.len() < 3 {
             continue;
@@ -86,8 +102,12 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
                 && dom.contains('.')
                 && !dom.starts_with('.')
                 && !dom.ends_with('.')
-                && local.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
-                && dom.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                && local
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+                && dom
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
             {
                 let h = format!("\u{1}h:email:{}", tok_clean.to_lowercase());
                 if seen.insert(h.clone()) {
@@ -100,7 +120,9 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
         if let Some((proj, num)) = tok_clean.split_once('-') {
             if (2..=10).contains(&proj.len())
                 && proj.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && proj.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && proj
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
                 && !num.is_empty()
                 && num.len() <= 7
                 && num.chars().all(|c| c.is_ascii_digit())
@@ -116,20 +138,30 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
         if (7..=40).contains(&tok_clean.len())
             && tok_clean.chars().all(|c| c.is_ascii_hexdigit())
             && tok_clean.chars().any(|c| c.is_ascii_digit())
-            && tok_clean.chars().any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
+            && tok_clean
+                .chars()
+                .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
         {
-            let h = format!("\u{1}h:sha:{}", &tok_clean.to_lowercase()[..7.min(tok_clean.len())]);
+            let h = format!(
+                "\u{1}h:sha:{}",
+                &tok_clean.to_lowercase()[..7.min(tok_clean.len())]
+            );
             if seen.insert(h.clone()) {
                 out.push(h);
             }
             continue;
         }
         // 5. Version (`v1.2` or `1.2.3`)
-        let ver_cand = tok_clean.strip_prefix('v').or_else(|| tok_clean.strip_prefix('V')).unwrap_or(tok_clean);
+        let ver_cand = tok_clean
+            .strip_prefix('v')
+            .or_else(|| tok_clean.strip_prefix('V'))
+            .unwrap_or(tok_clean);
         let ver_parts: Vec<&str> = ver_cand.split('.').collect();
         if ver_parts.len() >= 2
             && (tok_clean.starts_with('v') || tok_clean.starts_with('V') || ver_parts.len() >= 3)
-            && ver_parts.iter().all(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))
+            && ver_parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))
         {
             let h = format!("\u{1}h:ver:{ver_cand}");
             if seen.insert(h.clone()) {
@@ -142,7 +174,10 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
         if norm_path.contains('/')
             && !norm_path.contains("://")
             && norm_path.chars().any(|c| c.is_ascii_alphabetic())
-            && norm_path.rsplit('/').next().is_some_and(|leaf| leaf.contains('.') && leaf.len() >= 3)
+            && norm_path
+                .rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.contains('.') && leaf.len() >= 3)
         {
             let h = format!("\u{1}h:path:{}", norm_path.to_lowercase());
             if seen.insert(h.clone()) {
@@ -156,7 +191,10 @@ pub(in crate::retrieval) fn extract_exact_technical_handles(text: &str) -> Vec<S
 /// Technical-handle term ids (`\u{1}h:…`) are linked only by backward RSB edges.
 /// Undirected PPR must not reactivate them, or a later zero-overlap session is pulled forward.
 pub(in crate::retrieval) fn is_technical_handle(vocab: &Vocab, id: u32) -> bool {
-    vocab.names.get(id as usize).is_some_and(|name| name.starts_with("\u{1}h:"))
+    vocab
+        .names
+        .get(id as usize)
+        .is_some_and(|name| name.starts_with("\u{1}h:"))
 }
 
 /// Episode prefix before `_s{digits}` when sub-sessions belong to one contiguous batch,
@@ -406,7 +444,8 @@ impl SpeakerNickIndex {
                     continue;
                 }
                 let p = &name[..len];
-                if exact_roles.contains(p) || common_speaker_token(p) || inflectional_tail(p, name) {
+                if exact_roles.contains(p) || common_speaker_token(p) || inflectional_tail(p, name)
+                {
                     continue;
                 }
                 hits.entry(p.to_string()).or_default().push(name.clone());
@@ -416,8 +455,10 @@ impl SpeakerNickIndex {
         for (p, mut names) in hits {
             names.sort();
             names.dedup();
-            if names.len() == 1 {
-                prefix_of.insert(p, names.pop().unwrap());
+            if names.len() == 1
+                && let Some(full) = names.pop()
+            {
+                prefix_of.insert(p, full);
             }
         }
         let mut witnessed: DetHashMap<String, DetHashSet<String>> = DetHashMap::default();
@@ -427,7 +468,9 @@ impl SpeakerNickIndex {
                     if !tok.title_case {
                         continue;
                     }
-                    let Some(full) = prefix_of.get(&tok.lower) else { continue };
+                    let Some(full) = prefix_of.get(&tok.lower) else {
+                        continue;
+                    };
                     if tok.sentence_initial && lower_attested.contains(&tok.lower) {
                         continue;
                     }
@@ -435,10 +478,18 @@ impl SpeakerNickIndex {
                 }
             }
         }
-        Self { prefix_of, witnessed, lower_attested }
+        Self {
+            prefix_of,
+            witnessed,
+            lower_attested,
+        }
     }
 
-    pub(in crate::retrieval) fn bind_token(&self, tok: &SurfaceTok, sentence_initial: bool) -> Option<&str> {
+    pub(in crate::retrieval) fn bind_token(
+        &self,
+        tok: &SurfaceTok,
+        sentence_initial: bool,
+    ) -> Option<&str> {
         if !tok.title_case || common_speaker_token(&tok.lower) {
             return None;
         }
@@ -479,7 +530,10 @@ pub(in crate::retrieval) fn digit_token_set(text: &str) -> DetHashSet<String> {
 }
 
 pub(in crate::retrieval) fn closed_locative(w: &str) -> bool {
-    matches!(w, "in" | "at" | "to" | "from" | "on" | "into" | "over" | "by")
+    matches!(
+        w,
+        "in" | "at" | "to" | "from" | "on" | "into" | "over" | "by"
+    )
 }
 
 /// Split an ASCII lowercase compound word (`len >= 7`) into two WordNet-attested

@@ -13,8 +13,8 @@ const Q16: u64 = 65_536;
 
 /// 17-knot LUT for `2^(-x)` over `x in [0, 1]` in Q16.16 (exact inverse of log2 mantissa).
 const EXP2_NEG_LUT_Q16: [u64; 17] = [
-    65_536, 62_757, 60_097, 57_549, 55_109, 52_773, 50_535, 48_393, 46_341, 44_376, 42_495,
-    40_693, 38_968, 37_316, 35_734, 34_219, 32_768,
+    65_536, 62_757, 60_097, 57_549, 55_109, 52_773, 50_535, 48_393, 46_341, 44_376, 42_495, 40_693,
+    38_968, 37_316, 35_734, 34_219, 32_768,
 ];
 
 #[inline]
@@ -160,7 +160,10 @@ pub(in crate::retrieval) fn score_turn_pool_scope_mdl_q16(
         let mut g_tf = vec![0u32; n_g];
         let mut hit_pos: Vec<(usize, usize)> = Vec::new();
         for (pos, &(ex_id, st_id)) in tr.seq.iter().enumerate() {
-            let g_hit = tid_to_g.get(&ex_id).or_else(|| tid_to_g.get(&st_id)).copied();
+            let g_hit = tid_to_g
+                .get(&ex_id)
+                .or_else(|| tid_to_g.get(&st_id))
+                .copied();
             if let Some(gi) = g_hit {
                 g_tf[gi] = g_tf[gi].saturating_add(1);
                 hit_pos.push((pos, gi));
@@ -256,7 +259,8 @@ pub(in crate::retrieval) fn score_turn_pool_scope_mdl_q16(
             let low = tr.body_for_headers.to_ascii_lowercase();
             if is_meta_prompt_frame(&low) {
                 voice_q16 = Q16 >> 1; // 0.50x
-            } else if tr.is_pure_info_question && !tr.is_personal_constraint && !tr.has_pref_clause {
+            } else if tr.is_pure_info_question && !tr.is_personal_constraint && !tr.has_pref_clause
+            {
                 voice_q16 = (Q16 * 11) / 20; // 0.55x
             }
         }

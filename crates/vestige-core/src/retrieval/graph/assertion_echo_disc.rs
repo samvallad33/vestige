@@ -11,7 +11,7 @@
 //!    scores turns by 1st-person past/perfective realization + timex/deictic cues while suppressing
 //!    3rd-person non-1SG steals and purely prospective advice lead-ins.
 
-use crate::retrieval::graph::fluent_defeasible::{classify_query_mode_and_eat, QueryMode};
+use crate::retrieval::graph::fluent_defeasible::{QueryMode, classify_query_mode_and_eat};
 use crate::retrieval::rank::context::RankCtx;
 use crate::retrieval::seating::c2::common::eff_summary_request;
 use crate::retrieval::*;
@@ -110,7 +110,10 @@ fn episodic_realization_q16(tr: &TurnIx) -> i32 {
     if tr.has_temporal || !tr.resolved_timex.is_empty() {
         sc += 16_384; // +0.25
     }
-    if low.contains("by the way") || low.contains("speaking of which") || low.contains("actually, i just") {
+    if low.contains("by the way")
+        || low.contains("speaking of which")
+        || low.contains("actually, i just")
+    {
         sc += 9_830; // +0.15
     }
     if !has_1sg_past && is_prospective_plan(&low) {
@@ -161,11 +164,19 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
                 if tot == 0 {
                     return true;
                 }
-                let nov_e = tr0.entities.iter().filter(|e| !tru.entities.contains(e)).count();
+                let nov_e = tr0
+                    .entities
+                    .iter()
+                    .filter(|e| !tru.entities.contains(e))
+                    .count();
                 let nov_a = tr0
                     .fluent_atoms
                     .iter()
-                    .filter(|a| !tru.fluent_atoms.iter().any(|u| u.norm_val_hash == a.norm_val_hash))
+                    .filter(|a| {
+                        !tru.fluent_atoms
+                            .iter()
+                            .any(|u| u.norm_val_hash == a.norm_val_hash)
+                    })
                     .count();
                 (nov_a * 2 + nov_e) * 4 < tot
             });
@@ -189,12 +200,11 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
                     .max_by(|&(_, &a), &(_, &b)| {
                         let ea = ctx.ix.turns[a].fluent_atoms.len();
                         let eb = ctx.ix.turns[b].fluent_atoms.len();
-                        ea.cmp(&eb)
-                            .then_with(|| {
-                                ctx.t_scene[a]
-                                    .partial_cmp(&ctx.t_scene[b])
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
+                        ea.cmp(&eb).then_with(|| {
+                            ctx.t_scene[a]
+                                .partial_cmp(&ctx.t_scene[b])
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                     })
                     .map(|(idx, _)| idx);
                 if let Some(pos) = best_u {
@@ -234,7 +244,8 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
 
         for &ti in &ctx.final_turn_indices[..win] {
             let tr = &ctx.ix.turns[ti];
-            if tr.field != 0 || tr.is_backchannel || tr.is_standing_policy || tr.is_meta_format_rule {
+            if tr.field != 0 || tr.is_backchannel || tr.is_standing_policy || tr.is_meta_format_rule
+            {
                 continue;
             }
             let top_hits = (ctx.t_mask[ti] & topical_mask).count_ones();
@@ -250,15 +261,11 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
                 || low.contains("never actually ");
             let is_neg = explicit_never || ((tr.modality_mask & 0x02) != 0 && top_hits >= 2);
             if is_neg && !is_embedded_reflection(&low) {
-                if best_neg_w.is_none_or(|(_, bh, bs)| {
-                    (top_hits, ctx.t_scene[ti]) > (bh, bs)
-                }) {
+                if best_neg_w.is_none_or(|(_, bh, bs)| (top_hits, ctx.t_scene[ti]) > (bh, bs)) {
                     best_neg_w = Some((ti, top_hits, ctx.t_scene[ti]));
                 }
             } else if !is_neg && !is_prospective_plan(&low) && episodic_realization_q16(tr) > 0 {
-                if best_pos_w.is_none_or(|(_, bh, bs)| {
-                    (top_hits, ctx.t_scene[ti]) > (bh, bs)
-                }) {
+                if best_pos_w.is_none_or(|(_, bh, bs)| (top_hits, ctx.t_scene[ti]) > (bh, bs)) {
                     best_pos_w = Some((ti, top_hits, ctx.t_scene[ti]));
                 }
             }
@@ -288,7 +295,11 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
             {
                 ctx.final_turn_indices[..=pos].rotate_right(1);
                 let ws = ctx.ix.turns[p1].session;
-                if let Some(sp) = ctx.final_session_indices.iter().take(5).position(|&s| s == ws)
+                if let Some(sp) = ctx
+                    .final_session_indices
+                    .iter()
+                    .take(5)
+                    .position(|&s| s == ws)
                     && sp > 0
                 {
                     ctx.final_session_indices[..=sp].rotate_right(1);
@@ -302,7 +313,9 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
     if (ctx.eff_it.temporal || ctx.eff_it.sniper_when) && !ctx.eff_it.assistant_attribution {
         let ql = ctx.q.text.to_ascii_lowercase();
         // hardcode-scan: closed-class (first-person autobiographical query cues)
-        let q_1sg = [" i ", " my ", " me ", "i've ", "i'm "].iter().any(|p| ql.contains(p));
+        let q_1sg = [" i ", " my ", " me ", "i've ", "i'm "]
+            .iter()
+            .any(|p| ql.contains(p));
         if q_1sg && !ctx.final_session_indices.is_empty() {
             let s0 = ctx.final_session_indices[0];
             let t0 = ctx.final_turn_indices[0];
@@ -312,13 +325,19 @@ pub(in crate::retrieval) fn apply_echo_and_episodic_grounding(
                 let mut best_ep: Option<(usize, i32, u32, f32)> = None;
                 for (pos, &ti) in ctx.final_turn_indices.iter().enumerate().take(5).skip(1) {
                     let tr = &ctx.ix.turns[ti];
-                    if tr.session != s0 || tr.field != 0 || tr.is_backchannel || tr.is_standing_policy {
+                    if tr.session != s0
+                        || tr.field != 0
+                        || tr.is_backchannel
+                        || tr.is_standing_policy
+                    {
                         continue;
                     }
                     let ep = episodic_realization_q16(tr);
                     let th = (ctx.t_mask[ti] & topical_mask).count_ones();
                     if ep >= 22_938 && th >= t0_top.max(1) {
-                        if best_ep.is_none_or(|(_, be, bh, bs)| (bh, ep, ctx.t_scene[ti]) > (bh, be, bs)) {
+                        if best_ep
+                            .is_none_or(|(_, be, bh, bs)| (bh, ep, ctx.t_scene[ti]) > (bh, be, bs))
+                        {
                             best_ep = Some((pos, ep, th, ctx.t_scene[ti]));
                         }
                     }

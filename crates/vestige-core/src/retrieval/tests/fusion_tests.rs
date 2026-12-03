@@ -2,14 +2,9 @@
 
 use super::*;
 
-
 #[test]
 fn kemeny_puts_the_condorcet_winner_first() {
-    let net = vec![
-        vec![0, 1, 1],
-        vec![-1, 0, 1],
-        vec![-1, -1, 0],
-    ];
+    let net = vec![vec![0, 1, 1], vec![-1, 0, 1], vec![-1, -1, 0]];
     assert_eq!(kemeny_young(&net, &[0, 1, 2]), vec![0, 1, 2]);
 }
 
@@ -26,7 +21,13 @@ fn kemeny_branch_and_bound_matches_brute_force() {
     let mut best = i64::MIN;
     let mut best_order = Vec::new();
     let mut perm = vec![0usize, 1, 2, 3];
-    fn walk(perm: &mut [usize], i: usize, net: &[Vec<i64>], best: &mut i64, best_order: &mut Vec<usize>) {
+    fn walk(
+        perm: &mut [usize],
+        i: usize,
+        net: &[Vec<i64>],
+        best: &mut i64,
+        best_order: &mut Vec<usize>,
+    ) {
         if i == perm.len() {
             let score = kemeny_pair_score(perm, net);
             if score > *best {
@@ -46,7 +47,13 @@ fn kemeny_branch_and_bound_matches_brute_force() {
     let solved_key: Vec<usize> = solved.iter().copied().collect();
     let mut lex_best = solved_key.clone();
     let mut perm = vec![0usize, 1, 2, 3];
-    fn walk_lex(perm: &mut [usize], i: usize, net: &[Vec<i64>], best: i64, lex_best: &mut Vec<usize>) {
+    fn walk_lex(
+        perm: &mut [usize],
+        i: usize,
+        net: &[Vec<i64>],
+        best: i64,
+        lex_best: &mut Vec<usize>,
+    ) {
         if i == perm.len() {
             if kemeny_pair_score(perm, net) == best && perm < lex_best {
                 *lex_best = perm.to_vec();
@@ -80,17 +87,32 @@ fn one_chat_cannot_fill_the_top_five_when_another_fact_exists() {
                 timestamp: 0,
                 turns: vec![
                     turn("user", walnut),
-                    turn("user", "More walnut cabinet oil notes about the second coat and the brush."),
-                    turn("user", "Still the walnut cabinet oil, now describing the rag and the cure."),
-                    turn("user", "Again the walnut cabinet oil, with the tin and the cloth."),
-                    turn("user", "Yet more walnut cabinet oil, including the shelf and the lid."),
+                    turn(
+                        "user",
+                        "More walnut cabinet oil notes about the second coat and the brush.",
+                    ),
+                    turn(
+                        "user",
+                        "Still the walnut cabinet oil, now describing the rag and the cure.",
+                    ),
+                    turn(
+                        "user",
+                        "Again the walnut cabinet oil, with the tin and the cloth.",
+                    ),
+                    turn(
+                        "user",
+                        "Yet more walnut cabinet oil, including the shelf and the lid.",
+                    ),
                 ],
             },
             Session {
                 id: "maple".into(),
                 date: "2024/03/04 (Mon) 09:00".into(),
                 timestamp: 0,
-                turns: vec![turn("user", "The maple drawer rails were cut, sanded, and fitted today.")],
+                turns: vec![turn(
+                    "user",
+                    "The maple drawer rails were cut, sanded, and fitted today.",
+                )],
             },
         ],
         queries: vec![Query {
@@ -102,10 +124,20 @@ fn one_chat_cannot_fill_the_top_five_when_another_fact_exists() {
     };
     let ranked = rank(&req);
     assert!(!ranked.results[0].intent.multi_hop);
-    let sessions: Vec<&str> = ranked.results[0].turns.iter().map(|t| t.session_id.as_str()).collect();
-    assert!(sessions.contains(&"maple"), "second fact was buried in one chat: {sessions:?}");
+    let sessions: Vec<&str> = ranked.results[0]
+        .turns
+        .iter()
+        .map(|t| t.session_id.as_str())
+        .collect();
+    assert!(
+        sessions.contains(&"maple"),
+        "second fact was buried in one chat: {sessions:?}"
+    );
     let walnut_n = sessions.iter().filter(|s| **s == "walnut").count();
-    assert_eq!(walnut_n, 3, "without a multi-hop phrase the walnut chat keeps three seats: {sessions:?}");
+    assert_eq!(
+        walnut_n, 3,
+        "without a multi-hop phrase the walnut chat keeps three seats: {sessions:?}"
+    );
 }
 
 #[test]

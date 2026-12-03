@@ -129,21 +129,21 @@ impl DetectedIntent {
     pub fn description(&self) -> String {
         match self {
             Self::Debugging { suspected_area, .. } => {
-                format!("Debugging issue in {}", suspected_area)
+                format!("Debugging issue in {suspected_area}")
             }
-            Self::Refactoring { target, goal } => format!("Refactoring {} to {}", target, goal),
+            Self::Refactoring { target, goal } => format!("Refactoring {target} to {goal}"),
             Self::NewFeature {
                 feature_description,
                 ..
-            } => format!("Building: {}", feature_description),
-            Self::Learning { topic, .. } => format!("Learning about {}", topic),
+            } => format!("Building: {feature_description}"),
+            Self::Learning { topic, .. } => format!("Learning about {topic}"),
             Self::Maintenance {
                 maintenance_type, ..
-            } => format!("{:?} maintenance", maintenance_type),
+            } => format!("{maintenance_type:?} maintenance"),
             Self::CodeReview { files, .. } => format!("Reviewing {} files", files.len()),
-            Self::Documentation { subject } => format!("Documenting {}", subject),
-            Self::Optimization { target, .. } => format!("Optimizing {}", target),
-            Self::Integration { system } => format!("Integrating with {}", system),
+            Self::Documentation { subject } => format!("Documenting {subject}"),
+            Self::Optimization { target, .. } => format!("Optimizing {target}"),
+            Self::Integration { system } => format!("Integrating with {system}"),
             Self::Unknown => "Unknown intent".to_string(),
         }
     }
@@ -153,13 +153,17 @@ impl DetectedIntent {
     pub fn relevant_tags(&self) -> Vec<String> {
         let named: Vec<&str> = match self {
             Self::Debugging { suspected_area, .. } => vec![suspected_area.as_str()],
-            Self::Refactoring { target, .. } => vec![target.as_str()],
-            Self::NewFeature { feature_description, .. } => vec![feature_description.as_str()],
+            Self::Refactoring { target, .. } | Self::Optimization { target, .. } => {
+                vec![target.as_str()]
+            }
+            Self::NewFeature {
+                feature_description,
+                ..
+            } => vec![feature_description.as_str()],
             Self::Learning { topic, .. } => vec![topic.as_str()],
             Self::Maintenance { target, .. } => target.iter().map(String::as_str).collect(),
             Self::CodeReview { files, .. } => files.iter().map(String::as_str).collect(),
             Self::Documentation { subject } => vec![subject.as_str()],
-            Self::Optimization { target, .. } => vec![target.as_str()],
             Self::Integration { system } => vec![system.as_str()],
             Self::Unknown => vec![],
         };
@@ -363,7 +367,10 @@ pub struct IntentDetector {
 }
 
 /// A pattern that suggests a specific intent
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "internal scorer callback type stored inside IntentPattern registry"
+)]
 struct IntentPattern {
     /// Name of the pattern
     name: String,
@@ -425,7 +432,7 @@ impl IntentDetector {
                 primary_intent: DetectedIntent::Unknown,
                 confidence: 0.0,
                 alternatives: vec![],
-                evidence: self.collect_evidence(&actions),
+                evidence: Self::collect_evidence(&actions),
                 detected_at: Utc::now(),
             };
         }
@@ -441,7 +448,7 @@ impl IntentDetector {
             primary_intent,
             confidence,
             alternatives,
-            evidence: self.collect_evidence(&actions),
+            evidence: Self::collect_evidence(&actions),
             detected_at: Utc::now(),
         }
     }
@@ -452,7 +459,7 @@ impl IntentDetector {
 
         IntentMemoryQuery {
             tags,
-            keywords: self.extract_intent_keywords(intent),
+            keywords: Self::extract_intent_keywords(intent),
             recency_boost: matches!(intent, DetectedIntent::Debugging { .. }),
         }
     }
@@ -466,7 +473,7 @@ impl IntentDetector {
 
     /// Get action count
     pub fn action_count(&self) -> usize {
-        self.actions.read().map(|a| a.len()).unwrap_or(0)
+        self.actions.read().map_or(0, |a| a.len())
     }
 
     // ========================================================================
@@ -476,16 +483,16 @@ impl IntentDetector {
     fn get_recent_actions(&self) -> Vec<UserAction> {
         let cutoff = Utc::now() - Duration::minutes(INTENT_WINDOW_MINUTES);
 
-        self.actions
-            .read()
-            .map(|actions| {
+        self.actions.read().map_or_else(
+            |_| Vec::new(),
+            |actions| {
                 actions
                     .iter()
                     .filter(|a| a.timestamp > cutoff)
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     fn build_patterns() -> Vec<IntentPattern> {
@@ -578,7 +585,7 @@ impl IntentDetector {
                         if action.action_type == ActionType::DocumentationViewed {
                             score += 0.3;
                             if let Some(content) = &action.content {
-                                topic = content.clone();
+                                topic.clone_from(content);
                             }
                         }
                     }
@@ -616,10 +623,9 @@ impl IntentDetector {
                         match &action.action_type {
                             ActionType::FileCreated => {
                                 if let Some(file) = &action.file {
-                                    description = file
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
+                                    description = file.file_name().map_or_else(String::new, |n| {
+                                        n.to_string_lossy().to_string()
+                                    });
                                 }
                             }
                             ActionType::FileOpened | ActionType::FileEdited => {
@@ -646,7 +652,7 @@ impl IntentDetector {
         ]
     }
 
-    fn collect_evidence(&self, actions: &[UserAction]) -> Vec<String> {
+    fn collect_evidence(actions: &[UserAction]) -> Vec<String> {
         actions
             .iter()
             .take(5)
@@ -657,22 +663,21 @@ impl IntentDetector {
                         a.action_type,
                         a.file
                             .as_ref()
-                            .map(|f| f.to_string_lossy().to_string())
-                            .unwrap_or_default()
+                            .map_or_else(String::new, |f| f.to_string_lossy().to_string())
                     )
                 }
                 ActionType::Search => {
-                    format!("Searched: {}", a.content.as_ref().unwrap_or(&String::new()))
+                    format!("Searched: {}", a.content.as_deref().unwrap_or(""))
                 }
                 ActionType::ErrorEncountered => {
-                    format!("Error: {}", a.content.as_ref().unwrap_or(&String::new()))
+                    format!("Error: {}", a.content.as_deref().unwrap_or(""))
                 }
                 _ => format!("{:?}", a.action_type),
             })
             .collect()
     }
 
-    fn extract_intent_keywords(&self, intent: &DetectedIntent) -> Vec<String> {
+    fn extract_intent_keywords(intent: &DetectedIntent) -> Vec<String> {
         match intent {
             DetectedIntent::Debugging {
                 suspected_area,

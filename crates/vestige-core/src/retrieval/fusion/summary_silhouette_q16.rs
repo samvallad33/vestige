@@ -112,8 +112,12 @@ pub(in crate::retrieval) fn is_short_ack_question(ix: &Index, ti: usize) -> bool
     }
     let low = t.body_for_headers.trim_start().to_ascii_lowercase();
     let toks = raw_tokens(&low);
-    toks.first().is_some_and(|w| matches!(w.as_str(), "ok" | "okay" | "cool" | "great" | "nice" | "got" | "sure" | "alright"))
-        || (t.is_question && t.content.len() <= 9)
+    toks.first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "ok" | "okay" | "cool" | "great" | "nice" | "got" | "sure" | "alright"
+        )
+    }) || (t.is_question && t.content.len() <= 9)
 }
 
 /// GeoRAG Multi-Clause Facility Location (`2606.29328`) for `summarization` and `event_ordering`:
@@ -142,7 +146,14 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
         .map(|(_, t)| t)
         .unwrap_or(low.as_str());
     let mut topic_cut = topic_raw;
-    for stop in [" across ", " throughout ", " during ", " over time", " in order", "?"] {
+    for stop in [
+        " across ",
+        " throughout ",
+        " during ",
+        " over time",
+        " in order",
+        "?",
+    ] {
         if let Some((head, _)) = topic_cut.split_once(stop)
             && head.trim().len() >= 6
         {
@@ -189,10 +200,10 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
         for (ci, toks) in clauses.iter().enumerate() {
             let mut sc = 0u64;
             for w in toks {
-                let exact_hit = ix
-                    .vocab
-                    .get(w)
-                    .is_some_and(|id| ix.session_content[si].contains(&id) || ix.session_bags[si].tf[0].contains_key(&id));
+                let exact_hit = ix.vocab.get(w).is_some_and(|id| {
+                    ix.session_content[si].contains(&id)
+                        || ix.session_bags[si].tf[0].contains_key(&id)
+                });
                 if exact_hit {
                     sc += 65_536;
                 } else {
@@ -261,8 +272,13 @@ pub(in crate::retrieval) fn select_multiclause_facility_sessions_q16(
                 }
             }
             let ph = (si.saturating_mul(3) / ns).min(2);
-            let rel_q = ((s_score.get(si).copied().unwrap_or(0.0).max(0.0) / smax) * 65_536.0) as u64;
-            let div_bonus = if phase_counts[ph] == 0 && gain > 0 { 16_384 } else { 0 };
+            let rel_q =
+                ((s_score.get(si).copied().unwrap_or(0.0).max(0.0) / smax) * 65_536.0) as u64;
+            let div_bonus = if phase_counts[ph] == 0 && gain > 0 {
+                16_384
+            } else {
+                0
+            };
             let tot = gain.saturating_add(rel_q >> 2).saturating_add(div_bonus);
             if best_i.is_none() || tot > best_gain {
                 best_gain = tot;

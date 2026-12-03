@@ -17,8 +17,8 @@ pub fn submodular_greedy_slots(
     for _ in 0..k.min(candidates.len()) {
         let mut best_idx = None;
         let mut best_gain = 0usize;
-        for (i, (_, facets)) in candidates.iter().enumerate() {
-            if !used[i] {
+        for (i, ((_, facets), &is_used)) in candidates.iter().zip(used.iter()).enumerate() {
+            if !is_used {
                 let gain = facets.difference(&covered).count();
                 if best_idx.is_none() || gain > best_gain {
                     best_gain = gain;
@@ -26,12 +26,15 @@ pub fn submodular_greedy_slots(
                 }
             }
         }
-        if let Some(idx) = best_idx {
-            used[idx] = true;
-            for f in &candidates[idx].1 {
+        if let Some(idx) = best_idx
+            && let Some(slot) = used.get_mut(idx)
+            && let Some((doc_id, facets)) = candidates.get(idx)
+        {
+            *slot = true;
+            for f in facets {
                 covered.insert(f.clone());
             }
-            chosen.push(candidates[idx].0.clone());
+            chosen.push(doc_id.clone());
         }
     }
     chosen
@@ -58,10 +61,12 @@ pub fn sinkhorn_doubly_stochastic(weights: &[Vec<f64>], iters: usize) -> Vec<Vec
         }
         // Column normalize
         for col in 0..n {
-            let s: f64 = (0..n).map(|r| m[r][col]).sum();
+            let s: f64 = m.iter().filter_map(|row| row.get(col)).sum();
             if s > 0.0 {
                 for row in &mut m {
-                    row[col] /= s;
+                    if let Some(cell) = row.get_mut(col) {
+                        *cell /= s;
+                    }
                 }
             }
         }
@@ -87,23 +92,38 @@ pub fn compute_dominators(
         .collect();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
     for &(u, v) in edges {
-        preds[v].push(u);
+        if let Some(p) = preds.get_mut(v) {
+            p.push(u);
+        }
     }
 
     let mut changed = true;
     while changed {
         changed = false;
         for v in 0..num_nodes {
-            if v == entry || preds[v].is_empty() {
+            if v == entry {
                 continue;
             }
-            let mut inter = dom[preds[v][0]].clone();
-            for &p in &preds[v][1..] {
-                inter = inter.intersection(&dom[p]).copied().collect();
+            let Some(v_preds) = preds.get(v) else {
+                continue;
+            };
+            let Some((&first_p, rest_p)) = v_preds.split_first() else {
+                continue;
+            };
+            let Some(first_dom) = dom.get(first_p) else {
+                continue;
+            };
+            let mut inter = first_dom.clone();
+            for &p in rest_p {
+                if let Some(dp) = dom.get(p) {
+                    inter = inter.intersection(dp).copied().collect();
+                }
             }
             inter.insert(v);
-            if inter != dom[v] {
-                dom[v] = inter;
+            if let Some(dv) = dom.get_mut(v)
+                && inter != *dv
+            {
+                *dv = inter;
                 changed = true;
             }
         }
@@ -112,21 +132,32 @@ pub fn compute_dominators(
 }
 
 /// #703: Tropical `(min, +)` shortest causal path times + Green provenance semiring `N[X]`.
-pub fn tropical_all_pairs_shortest(n: usize, weighted_edges: &[(usize, usize, u64)]) -> Vec<Vec<u64>> {
+pub fn tropical_all_pairs_shortest(
+    n: usize,
+    weighted_edges: &[(usize, usize, u64)],
+) -> Vec<Vec<u64>> {
     let inf = u64::MAX / 4;
     let mut dist = vec![vec![inf; n]; n];
     for (i, row) in dist.iter_mut().enumerate() {
-        row[i] = 0;
+        if let Some(diag) = row.get_mut(i) {
+            *diag = 0;
+        }
     }
     for &(u, v, w) in weighted_edges {
-        dist[u][v] = dist[u][v].min(w);
+        if let Some(cell) = dist.get_mut(u).and_then(|row| row.get_mut(v)) {
+            *cell = (*cell).min(w);
+        }
     }
     for k in 0..n {
         for i in 0..n {
             for j in 0..n {
-                let cand = dist[i][k] + dist[k][j];
-                if cand < dist[i][j] {
-                    dist[i][j] = cand;
+                let d_ik = dist.get(i).and_then(|r| r.get(k)).copied().unwrap_or(inf);
+                let d_kj = dist.get(k).and_then(|r| r.get(j)).copied().unwrap_or(inf);
+                let cand = d_ik.saturating_add(d_kj);
+                if let Some(d_ij) = dist.get_mut(i).and_then(|r| r.get_mut(j))
+                    && cand < *d_ij
+                {
+                    *d_ij = cand;
                 }
             }
         }
@@ -136,17 +167,22 @@ pub fn tropical_all_pairs_shortest(n: usize, weighted_edges: &[(usize, usize, u6
 
 /// Tropical `(max, +)` 2-hop semiring squaring: returns `M^2[i][j] = max_k (M[i][k] + M[k][j])`
 /// over non-zero directed edges (`0` marks unreachable / `-inf` in the tropical semiring).
-pub fn tropical_max_plus_two_hop(n: usize, weighted_edges: &[(usize, usize, u64)]) -> Vec<Vec<u64>> {
+pub fn tropical_max_plus_two_hop(
+    n: usize,
+    weighted_edges: &[(usize, usize, u64)],
+) -> Vec<Vec<u64>> {
     let mut adj = vec![vec![0u64; n]; n];
     for &(u, v, w) in weighted_edges {
-        if u < n && v < n && w > adj[u][v] {
-            adj[u][v] = w;
+        if let Some(cell) = adj.get_mut(u).and_then(|row| row.get_mut(v))
+            && w > *cell
+        {
+            *cell = w;
         }
     }
     let mut sq = vec![vec![0u64; n]; n];
-    for i in 0..n {
+    for (i, adj_i) in adj.iter().enumerate().take(n) {
         for (k, adj_k) in adj.iter().enumerate().take(n) {
-            let wik = adj[i][k];
+            let wik = adj_i.get(k).copied().unwrap_or(0);
             if wik == 0 {
                 continue;
             }
@@ -155,8 +191,10 @@ pub fn tropical_max_plus_two_hop(n: usize, weighted_edges: &[(usize, usize, u64)
                     continue;
                 }
                 let chain = wik.saturating_add(wkj);
-                if chain > sq[i][j] {
-                    sq[i][j] = chain;
+                if let Some(cell) = sq.get_mut(i).and_then(|row| row.get_mut(j))
+                    && chain > *cell
+                {
+                    *cell = chain;
                 }
             }
         }
@@ -177,21 +215,27 @@ pub fn hodgerank_potential_and_curl(
             let mut deg = 0.0;
             for &(i, j, y_ij) in comparisons {
                 if j == v {
-                    sum += s[i] + y_ij;
+                    sum += s.get(i).copied().unwrap_or(0.0) + y_ij;
                     deg += 1.0;
                 } else if i == v {
-                    sum += s[j] - y_ij;
+                    sum += s.get(j).copied().unwrap_or(0.0) - y_ij;
                     deg += 1.0;
                 }
             }
-            if deg > 0.0 {
-                s[v] = sum / deg;
+            if deg > 0.0
+                && let Some(slot) = s.get_mut(v)
+            {
+                *slot = sum / deg;
             }
         }
     }
     let curl_residual_sq: f64 = comparisons
         .iter()
-        .map(|&(i, j, y_ij)| ((s[j] - s[i]) - y_ij).powi(2))
+        .map(|&(i, j, y_ij)| {
+            let si = s.get(i).copied().unwrap_or(0.0);
+            let sj = s.get(j).copied().unwrap_or(0.0);
+            ((sj - si) - y_ij).powi(2)
+        })
         .sum();
     (s, curl_residual_sq)
 }
@@ -206,18 +250,25 @@ pub fn galois_attribute_closure(
         .filter(|(_, attrs)| seed_attrs.is_subset(attrs))
         .map(|(_, attrs)| attrs)
         .collect();
-    let Some(first) = matching_objs.first() else {
+    let Some((&first, rest)) = matching_objs.split_first() else {
         return seed_attrs.clone();
     };
-    let mut closed = (*first).clone();
-    for attrs in &matching_objs[1..] {
+    let mut closed = first.clone();
+    for attrs in rest {
         closed = closed.intersection(attrs).cloned().collect();
     }
     closed
 }
 
-pub fn mdl_setup_turn_bits(schema_bits: usize, explained_turns: usize, bits_saved_per_turn: usize) -> isize {
-    (schema_bits as isize) - ((explained_turns * bits_saved_per_turn) as isize)
+pub fn mdl_setup_turn_bits(
+    schema_bits: usize,
+    explained_turns: usize,
+    bits_saved_per_turn: usize,
+) -> isize {
+    let lhs = isize::try_from(schema_bits).unwrap_or(isize::MAX);
+    let rhs =
+        isize::try_from(explained_turns.saturating_mul(bits_saved_per_turn)).unwrap_or(isize::MAX);
+    lhs.saturating_sub(rhs)
 }
 
 /// #706: Congruence-closure e-graph for alias & function-application equivalence.
@@ -255,13 +306,10 @@ impl CongruenceEGraph {
         // Upward congruence closure: if f(x1)->r1 and f(x2)->r2 with x1 == x2, merge r1 & r2!
         loop {
             let mut pair_to_merge = None;
-            for i in 0..self.apps.len() {
-                for j in (i + 1)..self.apps.len() {
-                    if self.apps[i].0 == self.apps[j].0
-                        && self.apps[i].1 == self.apps[j].1
-                        && self.apps[i].2 != self.apps[j].2
-                    {
-                        pair_to_merge = Some((self.apps[i].2, self.apps[j].2));
+            for (i, app_i) in self.apps.iter().enumerate() {
+                for app_j in self.apps.get(i + 1..).unwrap_or(&[]) {
+                    if app_i.0 == app_j.0 && app_i.1 == app_j.1 && app_i.2 != app_j.2 {
+                        pair_to_merge = Some((app_i.2, app_j.2));
                         break;
                     }
                 }
@@ -294,7 +342,9 @@ impl CongruenceEGraph {
     }
 
     pub fn equiv(&self, a: &str, b: &str) -> bool {
-        self.classes.get(a).is_some_and(|ca| self.classes.get(b) == Some(ca))
+        self.classes
+            .get(a)
+            .is_some_and(|ca| self.classes.get(b) == Some(ca))
     }
 }
 
@@ -306,10 +356,13 @@ pub struct ZSet<T: Ord + Clone> {
 
 impl<T: Ord + Clone> ZSet<T> {
     pub fn apply_delta(&mut self, item: T, delta: i64) {
-        let entry = self.weights.entry(item.clone()).or_insert(0);
-        *entry += delta;
-        if *entry == 0 {
-            self.weights.remove(&item);
+        if let Some(weight) = self.weights.get_mut(&item) {
+            *weight += delta;
+            if *weight == 0 {
+                self.weights.remove(&item);
+            }
+        } else if delta != 0 {
+            self.weights.insert(item, delta);
         }
     }
 }

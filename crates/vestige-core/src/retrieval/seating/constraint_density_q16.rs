@@ -59,7 +59,11 @@ pub(in crate::retrieval) fn deontic_directive_density_q16(text: &str) -> u64 {
             hits += 1;
         }
     }
-    if low.contains("i'd like") || low.contains("i would like") || low.contains("make sure") || low.contains("keep it") {
+    if low.contains("i'd like")
+        || low.contains("i would like")
+        || low.contains("make sure")
+        || low.contains("keep it")
+    {
         hits += 2;
     }
     if hits == 0 {

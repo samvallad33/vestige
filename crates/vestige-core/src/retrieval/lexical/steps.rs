@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 // ---- moved verbatim from former `src/steps7_10.rs` (was `include!()`d into retrieval.rs) ----
 // Computer 2 lane: Steps 7-10 helpers (included from retrieval.rs right after rungs.rs).
 // Ingest-time extraction only reads `prose_body`; ranking helpers never read `TurnIx.body`
@@ -23,7 +22,10 @@ pub(in crate::retrieval) fn step7_query_proper_surfaces(q_text: &str) -> DetHash
     let mut sentence_start = true;
     for raw_word in q_text.split_whitespace() {
         let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric());
-        let word = word.strip_suffix("'s").or_else(|| word.strip_suffix("’s")).unwrap_or(word);
+        let word = word
+            .strip_suffix("'s")
+            .or_else(|| word.strip_suffix("’s"))
+            .unwrap_or(word);
         if !sentence_start && word.chars().next().is_some_and(|c| c.is_uppercase()) {
             out.insert(word.to_lowercase());
         }
@@ -54,7 +56,10 @@ pub(in crate::retrieval) fn apply_step7_lex_specialis(
         if gl.len() < 3 || stopwords().contains(gl.as_str()) {
             continue;
         }
-        let surf = gl.strip_prefix('\u{1}').and_then(|r| r.strip_prefix("ent:")).unwrap_or(&gl);
+        let surf = gl
+            .strip_prefix('\u{1}')
+            .and_then(|r| r.strip_prefix("ent:"))
+            .unwrap_or(&gl);
         if !surf.split('_').all(|part| proper.contains(part)) {
             continue;
         }
@@ -71,8 +76,12 @@ pub(in crate::retrieval) fn apply_step7_lex_specialis(
     let Some((mod_g, _)) = top_mod else {
         return;
     };
-    let mod_term_ids: DetHashSet<u32> =
-        plan.terms.iter().filter(|qt| qt.group == Some(mod_g)).map(|qt| qt.id).collect();
+    let mod_term_ids: DetHashSet<u32> = plan
+        .terms
+        .iter()
+        .filter(|qt| qt.group == Some(mod_g))
+        .map(|qt| qt.id)
+        .collect();
     let turn_has_mod: Vec<bool> = ix
         .turns
         .iter()
@@ -117,15 +126,32 @@ pub(in crate::retrieval) fn step8_anchor_set(ix: &Index, plan: &QueryPlan) -> De
 }
 
 /// T(t) restricted to the anchor set: content ids and length-counted feature ids.
-pub(in crate::retrieval) fn step8_anchor_hits(t: &TurnIx, anchors: &DetHashSet<u32>) -> std::collections::BTreeSet<u32> {
-    let mut out: std::collections::BTreeSet<u32> = t.content.iter().copied().filter(|id| anchors.contains(id)).collect();
-    out.extend(t.feats.iter().filter(|f| f.counts_len && anchors.contains(&f.id)).map(|f| f.id));
+pub(in crate::retrieval) fn step8_anchor_hits(
+    t: &TurnIx,
+    anchors: &DetHashSet<u32>,
+) -> std::collections::BTreeSet<u32> {
+    let mut out: std::collections::BTreeSet<u32> = t
+        .content
+        .iter()
+        .copied()
+        .filter(|id| anchors.contains(id))
+        .collect();
+    out.extend(
+        t.feats
+            .iter()
+            .filter(|f| f.counts_len && anchors.contains(&f.id))
+            .map(|f| f.id),
+    );
     out
 }
 
 /// Step 8A (Kelal u-ferat, NOVEL) at HOOK A: a later same-speaker particular that refines an
 /// earlier general statement on a shared anchor inherits part of the general's rank.
-pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(ix: &Index, plan: &QueryPlan, t_turn_raw: &mut [f32]) {
+pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(
+    ix: &Index,
+    plan: &QueryPlan,
+    t_turn_raw: &mut [f32],
+) {
     let anchors = step8_anchor_set(ix, plan);
     if anchors.is_empty() {
         return;
@@ -147,7 +173,11 @@ pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(ix: &Index, plan: &QueryPl
             if hits_j.is_empty() {
                 continue;
             }
-            if !(turn_j.slot_entities_clean >= 1 || turn_j.form_digit || turn_j.form_clock || turn_j.has_numeric) {
+            if !(turn_j.slot_entities_clean >= 1
+                || turn_j.form_digit
+                || turn_j.form_clock
+                || turn_j.has_numeric)
+            {
                 continue;
             }
             let mut best: Option<(f32, usize)> = None;
@@ -181,7 +211,11 @@ pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(ix: &Index, plan: &QueryPl
             }
             if let Some((excess, ti)) = best {
                 let src = &ix.turns[ti];
-                let beta = if src.slot_entities_clean == 0 && !src.form_digit { 0.55 } else { 0.35 };
+                let beta = if src.slot_entities_clean == 0 && !src.form_digit {
+                    0.55
+                } else {
+                    0.35
+                };
                 t_turn_raw[tj] += beta * excess;
             }
         }
@@ -191,7 +225,11 @@ pub(in crate::retrieval) fn apply_step8_kelal_u_ferat(ix: &Index, plan: &QueryPl
 /// Step 8B (Homeric ring composition, NOVEL) at HOOK A after 8A: when a speaker's anchored
 /// turns in a session open and close on the same stem, interior novel particulars get a lift
 /// proportional to the opener.
-pub(in crate::retrieval) fn apply_step8_homeric_ring(ix: &Index, plan: &QueryPlan, t_turn_raw: &mut [f32]) {
+pub(in crate::retrieval) fn apply_step8_homeric_ring(
+    ix: &Index,
+    plan: &QueryPlan,
+    t_turn_raw: &mut [f32],
+) {
     let anchors = step8_anchor_set(ix, plan);
     if anchors.is_empty() {
         return;
@@ -213,7 +251,8 @@ pub(in crate::retrieval) fn apply_step8_homeric_ring(ix: &Index, plan: &QueryPla
             }
             let a = ring[0];
             let k = ring[ring.len() - 1];
-            let stems_a: std::collections::BTreeSet<u32> = ix.turns[a].seq.iter().map(|&(_, s)| s).collect();
+            let stems_a: std::collections::BTreeSet<u32> =
+                ix.turns[a].seq.iter().map(|&(_, s)| s).collect();
             let closes = ix.turns[k].seq.iter().any(|&(_, s)| stems_a.contains(&s));
             let interior = &ring[1..ring.len() - 1];
             if !closes || !interior.iter().any(|&c| !ix.turns[c].is_question) {
@@ -225,10 +264,15 @@ pub(in crate::retrieval) fn apply_step8_homeric_ring(ix: &Index, plan: &QueryPla
                 if tc.is_question {
                     continue;
                 }
-                let novel = tc.content.iter().filter(|id| !ta.content.contains(id)).count();
+                let novel = tc
+                    .content
+                    .iter()
+                    .filter(|id| !ta.content.contains(id))
+                    .count();
                 let novel_ratio = novel as f32 / tc.content.len().max(1) as f32;
                 if novel_ratio >= 0.50
-                    && (tc.slot_entities_clean > ta.slot_entities_clean || (tc.form_digit && !ta.form_digit))
+                    && (tc.slot_entities_clean > ta.slot_entities_clean
+                        || (tc.form_digit && !ta.form_digit))
                 {
                     // v3: the center may rise toward the frame, never above the opener.
                     let lifted = t_turn_raw[c] + 0.18 * base[a] * novel_ratio;
@@ -245,7 +289,9 @@ pub(in crate::retrieval) fn step9_list_item_count(prose_body: &str) -> u8 {
     for line in prose_body.lines() {
         let l = line.trim_start();
         let digits = l.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let numbered = digits > 0 && digits <= 3 && matches!(l.as_bytes().get(digits), Some(b'.') | Some(b')'));
+        let numbered = digits > 0
+            && digits <= 3
+            && matches!(l.as_bytes().get(digits), Some(b'.') | Some(b')'));
         if numbered || l.starts_with("- ") || l.starts_with("* ") || l.starts_with('•') {
             n += 1;
         }
@@ -269,7 +315,9 @@ pub(in crate::retrieval) fn step9_first_move_num(prose_body: &str) -> u16 {
         let is_move = match mv {
             [b'O', b'-', b'O', ..] => true,
             [p, f, r, ..] if b"KQRBN".contains(p) => {
-                (f.is_ascii_lowercase() && (b'a'..=b'h').contains(f)) || *f == b'x' || (b'1'..=b'8').contains(r)
+                (f.is_ascii_lowercase() && (b'a'..=b'h').contains(f))
+                    || *f == b'x'
+                    || (b'1'..=b'8').contains(r)
             }
             [f, r, ..] => (b'a'..=b'h').contains(f) && ((b'1'..=b'8').contains(r) || *r == b'x'),
             _ => false,
@@ -303,7 +351,11 @@ pub(in crate::retrieval) fn step9_ordinal(w: &str) -> Option<u8> {
 
 /// Step 9B (Method of loci) at HOOK A: "the <ordinal>" item queries lift list turns long
 /// enough to hold that slot; "after/on move N" lifts the turn that opens move N+1 (or N).
-pub(in crate::retrieval) fn apply_step9_method_of_loci(ix: &Index, q_text: &str, t_turn_raw: &mut [f32]) {
+pub(in crate::retrieval) fn apply_step9_method_of_loci(
+    ix: &Index,
+    q_text: &str,
+    t_turn_raw: &mut [f32],
+) {
     let toks = raw_tokens(q_text);
     let mut ord_k: Option<u8> = None;
     let mut move_n: Option<u16> = None;
@@ -311,7 +363,10 @@ pub(in crate::retrieval) fn apply_step9_method_of_loci(ix: &Index, q_text: &str,
         if i > 0 && toks[i - 1] == "the" {
             if let Some(k) = step9_ordinal(w) {
                 let next = toks.get(i + 1).map(String::as_str);
-                let temporal = matches!(next, Some("time" | "day" | "week" | "month" | "year" | "session"));
+                let temporal = matches!(
+                    next,
+                    Some("time" | "day" | "week" | "month" | "year" | "session")
+                );
                 if !temporal && ord_k.is_none() {
                     ord_k = Some(k);
                 }
@@ -332,7 +387,10 @@ pub(in crate::retrieval) fn apply_step9_method_of_loci(ix: &Index, q_text: &str,
     }
     if let Some(n) = move_n {
         for (ti, t) in ix.turns.iter().enumerate() {
-            if t_turn_raw[ti] > 0.0 && t.first_move_num > 0 && (t.first_move_num == n + 1 || t.first_move_num == n) {
+            if t_turn_raw[ti] > 0.0
+                && t.first_move_num > 0
+                && (t.first_move_num == n + 1 || t.first_move_num == n)
+            {
                 t_turn_raw[ti] *= 1.35;
             }
         }
@@ -503,8 +561,7 @@ pub(in crate::retrieval) fn apply_step13_khipu_turn_bridge(
                 let replace = match best_src {
                     None => true,
                     Some((bsc, bsess, bti)) => {
-                        sc > bsc
-                            || (sc == bsc && (sess < bsess || (sess == bsess && ti < bti)))
+                        sc > bsc || (sc == bsc && (sess < bsess || (sess == bsess && ti < bti)))
                     }
                 };
                 if replace {
@@ -566,7 +623,9 @@ pub(in crate::retrieval) fn apply_step13_khipu_turn_bridge(
 /// Extracts content tokens governed by closed-class first-person possessive/preference markers
 /// (`my`, `our`, `i prefer`, `i'd rather`, `rather than`, `instead of`, `i enjoy`, `i like`, `i'm looking for`).
 // hardcode-scan: closed-class (first-person possessive & comparative stance frames)
-pub(in crate::retrieval) fn step14_extract_role_frames(prose_body: &str) -> (Vec<String>, Vec<String>) {
+pub(in crate::retrieval) fn step14_extract_role_frames(
+    prose_body: &str,
+) -> (Vec<String>, Vec<String>) {
     let mut objs: Vec<String> = Vec::new();
     for sentence in prose_body.split_inclusive(['.', '!', '?', '\n']) {
         let trimmed = sentence.trim();
@@ -585,13 +644,16 @@ pub(in crate::retrieval) fn step14_extract_role_frames(prose_body: &str) -> (Vec
                     Some(i + 1)
                 } else if w0 == "prefer"
                     || (matches!(w0, "rather" | "instead") && matches!(w1, "than" | "of"))
-                    || (matches!(w0, "i" | "i'd" | "i'm") && matches!(w1, "like" | "enjoy" | "love" | "use"))
+                    || (matches!(w0, "i" | "i'd" | "i'm")
+                        && matches!(w1, "like" | "enjoy" | "love" | "use"))
                 {
-                    Some(if matches!(w1, "than" | "of" | "like" | "enjoy" | "love" | "use") {
-                        i + 2
-                    } else {
-                        i + 1
-                    })
+                    Some(
+                        if matches!(w1, "than" | "of" | "like" | "enjoy" | "love" | "use") {
+                            i + 2
+                        } else {
+                            i + 1
+                        },
+                    )
                 } else {
                     None
                 };
@@ -753,7 +815,11 @@ pub(in crate::retrieval) fn apply_step14_bipartite_pref_boost(
             && base_sc >= 0.65 * global_max
             && t.is_personal_constraint
         {
-            let mult = if sess_bipartite_shared > 0 { 1.24 } else { 1.18 };
+            let mult = if sess_bipartite_shared > 0 {
+                1.24
+            } else {
+                1.18
+            };
             *sc_mut = base_sc * mult;
         }
     }
@@ -865,12 +931,11 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
     for &(_sc, _sess, ti) in &hop1 {
         let t = &ix.turns[ti];
         for &id in t.entities.iter().chain(t.content.iter()) {
-            if !hop1_cands.contains_key(&id) {
-                if let Some(is_ent) =
+            if let std::collections::btree_map::Entry::Vacant(entry) = hop1_cands.entry(id)
+                && let Some(is_ent) =
                     step17_is_rare_bridge_term(ix, id, &q_lower, &query_words, &query_stems)
-                {
-                    hop1_cands.insert(id, is_ent);
-                }
+            {
+                entry.insert(is_ent);
             }
         }
     }
@@ -945,7 +1010,11 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
     // (hop2_carry, s2, t2, parent_s1)
     let mut hop2_nodes: Vec<(f32, usize, usize, usize)> = Vec::new();
     for (t2, turn2) in ix.turns.iter().enumerate() {
-        if turn2.field != 0 || turn2.is_question || turn2.is_backchannel || turn_is_superseded(ix, t2) {
+        if turn2.field != 0
+            || turn2.is_question
+            || turn2.is_backchannel
+            || turn_is_superseded(ix, t2)
+        {
             continue;
         }
         let s2 = turn2.session;
@@ -953,9 +1022,8 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
             continue;
         }
         let base_sc = base_scene[t2];
-        let has_q_hit = base_sc >= min_target_sc
-            && t_own[t2] > 0.0
-            && (t_exact_mask[t2] & group_mask) != 0;
+        let has_q_hit =
+            base_sc >= min_target_sc && t_own[t2] > 0.0 && (t_exact_mask[t2] & group_mask) != 0;
 
         let mut best_carry: Option<(f32, usize)> = None;
         let mut content_idf_sum = 0.0f32;
@@ -983,8 +1051,8 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
         if has_q_hit && content_idf_sum > 0.0 && best_content_src > 0.0 {
             let hop2_ceiling = 0.82 * best_content_src;
             if base_sc < hop2_ceiling {
-                let boost = (base_sc * (0.04 * content_idf_sum).min(0.18))
-                    .min(0.16 * best_content_src);
+                let boost =
+                    (base_sc * (0.04 * content_idf_sum).min(0.18)).min(0.16 * best_content_src);
                 t_scene[t2] = (base_sc + boost).min(hop2_ceiling);
             }
         }
@@ -1111,8 +1179,7 @@ pub(in crate::retrieval) fn apply_step17_isnad_multihop_chain(
             // Hop 3 is strictly bounded below Hop 2 (`0.88 * 0.82 * src1 ~= 0.72 * src1 < 0.82 * src1`).
             let hop3_ceiling = 0.88 * best_hop2_carry;
             if *sc_mut < hop3_ceiling {
-                let boost = (base_sc * (0.03 * idf_sum).min(0.14))
-                    .min(0.12 * best_hop2_carry);
+                let boost = (base_sc * (0.03 * idf_sum).min(0.14)).min(0.12 * best_hop2_carry);
                 *sc_mut = (*sc_mut + boost).min(hop3_ceiling);
             }
         }

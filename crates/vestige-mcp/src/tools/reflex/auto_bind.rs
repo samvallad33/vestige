@@ -105,16 +105,14 @@ pub fn execute_remember_save_with_autobind(
         _ => auto_ctx.bound_files,
     };
 
-    let (parent_frame_digest, causal_edge) = match input.links {
-        Some(explicit_links) if !explicit_links.is_empty() => (
-            explicit_links[0],
-            input.causal_edge.unwrap_or(auto_ctx.causal_edge),
-        ),
-        _ => (
-            auto_ctx.parent_frame_digest,
-            input.causal_edge.unwrap_or(auto_ctx.causal_edge),
-        ),
-    };
+    let (parent_frame_digest, causal_edge) = (
+        input
+            .links
+            .as_deref()
+            .and_then(|links| links.first().copied())
+            .unwrap_or(auto_ctx.parent_frame_digest),
+        input.causal_edge.unwrap_or(auto_ctx.causal_edge),
+    );
 
     let writer_id = WriterId::from_bytes(signing_key.verifying_key().to_bytes());
     let tool_call_digest =

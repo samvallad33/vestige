@@ -3,8 +3,8 @@
 //! frame whose payload is `borsh(StoreOp)` and whose blake3 digest equals the
 //! admitting `EFFECT.payload_digest`.
 
-use crate::types::{AnchorRecord, ConnectionRecord, IntentionRecord, NodeRecord};
 use crate::BackfillAdjustment;
+use crate::types::{AnchorRecord, ConnectionRecord, IntentionRecord, NodeRecord};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 /// Frame kind: a store data frame (payload = `borsh(StoreOp)`).

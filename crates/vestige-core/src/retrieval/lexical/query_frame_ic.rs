@@ -19,7 +19,10 @@ pub(in crate::retrieval) enum SlotWitnessKind {
 /// When a query mixes rare high-surprisal anchors (`max_idf`) with broad low-IDF meta-discourse
 /// scaffolds (`idf < 0.48 * max_idf`), down-weight the broad terms to `[0.60, 0.80]` and gently
 /// sharpen the rarest anchors up to `1.18`.
-pub(in crate::retrieval) fn compute_query_surprisal_weights(ix: &Index, plan: &QueryPlan) -> Vec<f32> {
+pub(in crate::retrieval) fn compute_query_surprisal_weights(
+    ix: &Index,
+    plan: &QueryPlan,
+) -> Vec<f32> {
     let ng = plan.groups.len();
     let mut g_weights = vec![1.0f32; ng];
     if ng < 4 || ix.t_own_stats.n <= 8.0 {
@@ -85,12 +88,16 @@ pub(in crate::retrieval) fn query_slot_witness_kind(q_text: &str) -> SlotWitness
         return SlotWitnessKind::NumericOrTemporal;
     }
     if (q_low.starts_with("how did you ") || q_low.contains(" did you "))
-        && toks.iter().any(|t| matches!(t.as_str(), "suggest" | "recommend" | "advise" | "propose"))
+        && toks
+            .iter()
+            .any(|t| matches!(t.as_str(), "suggest" | "recommend" | "advise" | "propose"))
     {
         return SlotWitnessKind::AssistantRecommendation;
     }
     if (q_low.starts_with("what ") || q_low.starts_with("which "))
-        && toks.iter().any(|t| matches!(t.as_str(), "using" | "used" | "use"))
+        && toks
+            .iter()
+            .any(|t| matches!(t.as_str(), "using" | "used" | "use"))
     {
         return SlotWitnessKind::EntityListOrTech;
     }
@@ -135,7 +142,11 @@ pub(in crate::retrieval) fn slot_witness_bonus_q16(
             // Structural witness: version numbers, dots/slashes/underscores, or >= 2 clean entities.
             let body = &t.body_for_headers;
             let has_tech_shape = body.bytes().any(|b| b == b'/' || b == b'_' || b == b'+')
-                || (t.has_numeric && body.as_bytes().windows(2).any(|w| w[0] == b'v' && w[1].is_ascii_digit()));
+                || (t.has_numeric
+                    && body
+                        .as_bytes()
+                        .windows(2)
+                        .any(|w| w[0] == b'v' && w[1].is_ascii_digit()));
             if t.field == 0 && !t.is_question && (t.slot_entities_clean >= 2 || has_tech_shape) {
                 Q16_ONE + (Q16_ONE / 10)
             } else {

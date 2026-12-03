@@ -107,7 +107,7 @@ pub fn registry_package(path: &str) -> Option<(String, String, String)> {
         return None;
     }
     let ecosystem = registry_ecosystem(&parts)?;
-    let dirs = &parts[..parts.len() - 1];
+    let dirs = parts.get(..parts.len() - 1)?;
     if ecosystem == "go" {
         return go_module_from_path(dirs).map(|(name, version)| ("go".into(), name, version));
     }
@@ -140,11 +140,13 @@ fn registry_ecosystem(parts: &[&str]) -> Option<&'static str> {
 /// `github.com/stretchr/testify@v1.8.0` under `pkg/mod`.
 fn go_module_from_path(dirs: &[&str]) -> Option<(String, String)> {
     let mod_at = dirs.iter().position(|part| *part == "mod")?;
-    let rest = &dirs[mod_at + 1..];
+    let rest = dirs.get(mod_at + 1..)?;
     let at = rest.iter().position(|part| part.contains("@v"))?;
-    let (leaf, version) = split_go_version(rest[at])?;
-    let mut name: Vec<&str> = rest[..=at].to_vec();
-    name[at] = leaf;
+    let (leaf, version) = split_go_version(rest.get(at).copied()?)?;
+    let mut name: Vec<&str> = rest.get(..=at)?.to_vec();
+    if let Some(slot) = name.get_mut(at) {
+        *slot = leaf;
+    }
     let name = name.join("/");
     if name.is_empty() {
         return None;
@@ -251,8 +253,8 @@ pub fn lock_bumps_from_diff(diff: &str) -> Vec<LockBump> {
             let old = removed.get(&name).filter(|versions| versions.len() == 1);
             let new = added.get(&name).filter(|versions| versions.len() == 1);
             if let (Some(old), Some(new)) = (old, new) {
-                let old_version = old.iter().next().map(String::as_str).unwrap_or("");
-                let new_version = new.iter().next().map(String::as_str).unwrap_or("");
+                let old_version = old.iter().next().map_or("", String::as_str);
+                let new_version = new.iter().next().map_or("", String::as_str);
                 if !old_version.is_empty()
                     && old_version != new_version
                     && acceptable_package(&name)
@@ -261,7 +263,7 @@ pub fn lock_bumps_from_diff(diff: &str) -> Vec<LockBump> {
                 {
                     bumps.push(LockBump {
                         ecosystem: ecosystem.to_string(),
-                        package: name.to_string(),
+                        package: name,
                         old_version: old_version.to_string(),
                         new_version: new_version.to_string(),
                     });
@@ -363,9 +365,10 @@ fn diff_payload(line: &str) -> Option<(char, &str)> {
     {
         return None;
     }
-    let marker = line.as_bytes()[0] as char;
+    let &first = line.as_bytes().first()?;
+    let marker = first as char;
     if marker == '+' || marker == '-' || marker == ' ' {
-        Some((marker, &line[1..]))
+        Some((marker, line.get(1..).unwrap_or("")))
     } else {
         None
     }
@@ -501,7 +504,7 @@ fn parent_shas(field: &str) -> Vec<String> {
     field
         .split_whitespace()
         .filter(|sha| is_full_sha(sha))
-        .map(|sha| sha.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .collect()
 }
 
@@ -606,7 +609,7 @@ pub fn parse_git_log(raw: &str) -> Vec<GitCommit> {
                 match rest.split_once(" b/") {
                     // git C-quotes exotic paths; the +++ line below re-captures them
                     Some((_, b)) if !b.contains('"') => {
-                        push_file(&mut files, b.trim(), &mut extra_files, &mut files_capped)
+                        push_file(&mut files, b.trim(), &mut extra_files, &mut files_capped);
                     }
                     _ => {}
                 }
@@ -634,7 +637,7 @@ pub fn parse_git_log(raw: &str) -> Vec<GitCommit> {
                                 file: file.clone(),
                                 start,
                                 len,
-                                symbol: sym.clone(),
+                                symbol: sym,
                             });
                         } else {
                             extra_hunks += 1;
@@ -808,14 +811,16 @@ fn resolve_import(target: &str, kind: ImportKind, files: &[String]) -> Option<St
             // `crate` is the crate root and roots at src/; `self`/`super` and
             // external crates have no deterministic repo mapping and stay
             // unresolved unless their segments happen to match exactly
-            if segs.first() == Some(&"crate") {
-                segs[0] = "src";
+            if let Some(first) = segs.first_mut()
+                && *first == "crate"
+            {
+                *first = "src";
             }
             let joined = segs.join("/");
             if segs.len() >= 2 {
                 // `a::b::Item` — Item is an item in module a::b (the common
                 // reading of a CamelCase tail) or a module itself
-                let module = segs[..segs.len() - 1].join("/");
+                let module = segs.get(..segs.len() - 1).unwrap_or(&[]).join("/");
                 if module == "src" {
                     // item re-exported from the crate root
                     file_cands.push("src/lib.rs".into());
@@ -837,7 +842,7 @@ fn resolve_import(target: &str, kind: ImportKind, files: &[String]) -> Option<St
             // __init__.py variant; bare prefixes act as module dirs
             let segs: Vec<&str> = target.trim_start_matches('.').split('.').collect();
             for n in (1..=segs.len()).rev() {
-                let p = segs[..n].join("/");
+                let p = segs.get(..n).unwrap_or(&[]).join("/");
                 file_cands.push(format!("{p}.py"));
                 file_cands.push(format!("{p}/__init__.py"));
                 dir_cands.push(p);
@@ -899,22 +904,6 @@ fn leading_identifier(ctx: &str) -> Option<String> {
         "override",
         "final",
     ];
-    let mut ident = String::new();
-    for raw in ctx.split_whitespace() {
-        let word = raw.trim_start_matches('&');
-        if word.is_empty() {
-            continue;
-        }
-        if ident.is_empty() && KEYWORDS.contains(&word) {
-            continue;
-        }
-        // cut at the first non-identifier char: "write_event(self," -> "write_event"
-        ident = word
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        break;
-    }
     // value-taking keywords ("return None;", "return true") hand us a VALUE,
     // not a declaration name; language literals are never hunk symbols
     // hardcode-scan: protocol (programming-language literals)
@@ -932,6 +921,22 @@ fn leading_identifier(ctx: &str) -> Option<String> {
         "undefined",
         "return",
     ];
+    let mut ident = String::new();
+    for raw in ctx.split_whitespace() {
+        let word = raw.trim_start_matches('&');
+        if word.is_empty() {
+            continue;
+        }
+        if ident.is_empty() && KEYWORDS.contains(&word) {
+            continue;
+        }
+        // cut at the first non-identifier char: "write_event(self," -> "write_event"
+        ident = word
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        break;
+    }
     let lower = ident.to_lowercase();
     (!ident.is_empty()
         && ident.chars().any(|c| !c.is_ascii_digit())
@@ -943,12 +948,13 @@ fn leading_identifier(ctx: &str) -> Option<String> {
 /// edges are the handles the diff structure recorded. Changed-line
 /// identifiers are not copied onto a `mentions:` line.
 pub fn record_content(c: &GitCommit) -> String {
+    use std::fmt::Write as _;
     let mut s = format!("commit {} {}", c.sha, c.subject);
     if !c.files.is_empty() {
         s.push_str("\nfiles: ");
         s.push_str(&c.files.join(", "));
         if c.extra_files > 0 {
-            s.push_str(&format!(" (+{} more)", c.extra_files));
+            let _ = write!(s, " (+{} more)", c.extra_files);
         }
     }
     // Only multi-segment module paths pass the shape test; single-segment dirs
@@ -977,13 +983,13 @@ pub fn record_content(c: &GitCommit) -> String {
         // keep the joined list bounded (~400 chars); dropped spans are counted
         // together with extra_hunks so truncation stays visible
         let mut shown = items.len();
-        while shown > 1 && items[..shown].join(", ").len() > MAX_HUNK_LINE {
+        while shown > 1 && items.get(..shown).unwrap_or(&[]).join(", ").len() > MAX_HUNK_LINE {
             shown -= 1;
         }
-        s.push_str(&items[..shown].join(", "));
+        s.push_str(&items.get(..shown).unwrap_or(&[]).join(", "));
         let hidden = c.hunks.len() - shown + c.extra_hunks;
         if hidden > 0 {
-            s.push_str(&format!(" (+{hidden} more)"));
+            let _ = write!(s, " (+{hidden} more)");
         }
     }
     if !c.imports.is_empty() {
@@ -1033,20 +1039,20 @@ pub fn extract_versions(text: &str) -> Vec<String> {
     out
 }
 
-fn parse_version(v: &str) -> Vec<u64> {
-    v.split('.').map(|g| g.parse().unwrap_or(0)).collect()
+fn parse_version(ver: &str) -> Vec<u64> {
+    ver.split('.').map(|seg| seg.parse().unwrap_or(0)).collect()
 }
 
-fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
-    let (a, b) = (parse_version(a), parse_version(b));
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
+fn cmp_version(lhs_ver: &str, rhs_ver: &str) -> std::cmp::Ordering {
+    let (lhs_parts, rhs_parts) = (parse_version(lhs_ver), parse_version(rhs_ver));
+    let max_len = lhs_parts.len().max(rhs_parts.len());
+    for idx in 0..max_len {
+        let (lhs_num, rhs_num) = (
+            lhs_parts.get(idx).copied().unwrap_or(0),
+            rhs_parts.get(idx).copied().unwrap_or(0),
         );
-        if x != y {
-            return x.cmp(&y);
+        if lhs_num != rhs_num {
+            return lhs_num.cmp(&rhs_num);
         }
     }
     std::cmp::Ordering::Equal
@@ -1063,7 +1069,7 @@ pub fn match_version_tags(tags: &[&str], versions: &[String]) -> Vec<String> {
                     .any(|seg| extract_versions(seg).iter().any(|ev| ev == v))
             })
         })
-        .map(|t| t.to_string())
+        .map(ToString::to_string)
         .collect();
     matched.sort_by(|a, b| cmp_version(a, b));
     matched
@@ -1081,7 +1087,7 @@ pub fn version_range(matched_tags: &[String]) -> Option<(String, String)> {
     if versions.len() < 2 {
         return None;
     }
-    Some((versions[0].clone(), versions[versions.len() - 1].clone()))
+    versions.first().cloned().zip(versions.last().cloned())
 }
 
 /// SHAs from `git rev-list A..B` output, lowercased.

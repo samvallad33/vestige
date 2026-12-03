@@ -205,15 +205,16 @@ pub(in crate::retrieval) fn evaluate_epistemic_deficit_gate(
     let Some(&h0) = inp.final_turn_indices.first() else {
         return (false, false);
     };
-    let head0_cov = (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask)
-        .count_ones() as usize;
+    let head0_cov =
+        (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask).count_ones() as usize;
     let head0_full = inp.q_group_cnt > 0 && head0_cov >= inp.q_group_cnt;
     let head0_sup = turn_is_superseded(inp.ix, h0);
-    let head0_meta_echo = crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
-        inp.ix,
-        h0,
-        &inp.q.text,
-    );
+    let head0_meta_echo =
+        crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
+            inp.ix,
+            h0,
+            &inp.q.text,
+        );
     let head0_only_excl = !inp.plan.excluded_ids.is_empty()
         && inp.ix.turns[h0]
             .content
@@ -227,16 +228,8 @@ pub(in crate::retrieval) fn evaluate_epistemic_deficit_gate(
     let (lr_h0, dur_h0) = eval_li_roth_turn(inp.ix, spec, h0);
     let head0_type_miss = spec.has_wh_answer_class() && (lr_h0 < 0 || dur_h0 < 0);
     let head0_margin_strong = inp.final_turn_indices.get(1).is_none_or(|&h1| {
-        t_own_q16
-            .get(h0)
-            .copied()
-            .unwrap_or(0)
-            .saturating_mul(20)
-            >= t_own_q16
-                .get(h1)
-                .copied()
-                .unwrap_or(0)
-                .saturating_mul(23)
+        t_own_q16.get(h0).copied().unwrap_or(0).saturating_mul(20)
+            >= t_own_q16.get(h1).copied().unwrap_or(0).saturating_mul(23)
     });
 
     let is_contradiction_q = is_contradiction_or_audit_query(&inp.q.text);
@@ -424,7 +417,8 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         .map(|&v| ieee754_bits_to_q16(v.to_bits()))
         .collect();
     let spec = build_query_at1_spec(inp.ix, inp.plan, inp.q);
-    let (deficit_fired, can_override_slot0) = evaluate_epistemic_deficit_gate(inp, &spec, &t_own_q16);
+    let (deficit_fired, can_override_slot0) =
+        evaluate_epistemic_deficit_gate(inp, &spec, &t_own_q16);
     if !deficit_fired {
         return GhostCurrentResult::default();
     }
@@ -595,7 +589,11 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
             }
             let st_w = crate::retrieval::stem(&w);
             let in_vocab = inp.ix.vocab.get(&w).is_some()
-                || inp.ix.vocab.get(&crate::retrieval::stem_term(&st_w)).is_some();
+                || inp
+                    .ix
+                    .vocab
+                    .get(&crate::retrieval::stem_term(&st_w))
+                    .is_some();
             if !in_vocab && !oov.contains(&w) {
                 oov.push(w);
             }
@@ -658,7 +656,8 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
         let tr = &inp.ix.turns[st.turn];
         let is_sup = turn_is_superseded(inp.ix, st.turn);
         if !is_sup && !st.polarity_false && !tr.is_pure_info_question && !tr.is_backchannel {
-            union_live_mask |= inp.t_exact_mask.get(st.turn).copied().unwrap_or(0) & inp.q_group_mask;
+            union_live_mask |=
+                inp.t_exact_mask.get(st.turn).copied().unwrap_or(0) & inp.q_group_mask;
             if (spec.has_wh_answer_class() || required_wh_slot.is_some())
                 && turn_satisfies_wh_slot(st.turn)
             {
@@ -672,17 +671,16 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
             if st.sup_hops < MAX_SUP_HOPS
                 && let Some(nexts) = fwd_sup.get(&st.turn)
             {
-                let g_fwd_base = ((st.conductance_q16 as u128 * SUP_FORWARD_DECAY_Q16 as u128) >> 16)
-                    as u64;
+                let g_fwd_base =
+                    ((st.conductance_q16 as u128 * SUP_FORWARD_DECAY_Q16 as u128) >> 16) as u64;
                 if g_fwd_base >= MIN_CURRENT_Q16 {
                     for &nxt in nexts.iter().take(4) {
                         if path_contains(&paths, st.path_idx, nxt) {
                             continue;
                         }
                         let (m_q16, rcpts) = edge_outcome_plasticity_q16(inp.ix, st.turn, nxt);
-                        let g_fwd = crate::composition::apply_outcome_conductance_q16(
-                            g_fwd_base, m_q16,
-                        );
+                        let g_fwd =
+                            crate::composition::apply_outcome_conductance_q16(g_fwd_base, m_q16);
                         if g_fwd < MIN_CURRENT_Q16 {
                             continue;
                         }
@@ -734,8 +732,7 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                     sink_g >>= 1;
                 }
             }
-            let new_cov = ((inp.t_exact_mask.get(st.turn).copied().unwrap_or(0)
-                & inp.q_group_mask)
+            let new_cov = ((inp.t_exact_mask.get(st.turn).copied().unwrap_or(0) & inp.q_group_mask)
                 & !seed_mask)
                 .count_ones() as u64;
             if new_cov > 0 {
@@ -759,7 +756,10 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 let grounds_query = st.sup_hops > 0
                     || (path_full && wh_ok)
                     || (wh_sat && (new_cov > 0 || path_solved.count_ones() >= 1))
-                    || (!has_wh_req && oov_query_words.is_empty() && inp.q_group_cnt <= 1 && new_cov > 0);
+                    || (!has_wh_req
+                        && oov_query_words.is_empty()
+                        && inp.q_group_cnt <= 1
+                        && new_cov > 0);
                 if grounds_query {
                     grounded_sinks
                         .entry(st.turn)
@@ -873,8 +873,8 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 let v_phase = sess_phase.get(v_sess).copied().unwrap_or(0);
                 // #853 AC Reichenbach-Belnap phase transition: analepsis clash (prospective -> flashback
                 // or flashback target on current_state) or negated/refuted turn routes into `G_f`.
-                let analepsis_clash = (st.phase == 1 && v_phase == -1)
-                    || (inp.eff_it.current_state && v_phase == -1);
+                let analepsis_clash =
+                    (st.phase == 1 && v_phase == -1) || (inp.eff_it.current_state && v_phase == -1);
                 let v_negated = strict_false_channel
                     && !inp.eff_it.preference
                     && !q_is_neg
@@ -1007,7 +1007,8 @@ pub(in crate::retrieval) fn run_ghostcurrent_mdl_q16(
                 }
             }
             if gf >= BELNAP_BOTH_TAU_Q16
-                && best_antithesis.is_none_or(|(prev_ti, prev_g)| gf > prev_g || (gf == prev_g && ti < prev_ti))
+                && best_antithesis
+                    .is_none_or(|(prev_ti, prev_g)| gf > prev_g || (gf == prev_g && ti < prev_ti))
             {
                 best_antithesis = Some((ti, gf));
             }
@@ -1285,10 +1286,9 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
             for &p in &ctx.final_turn_indices[..s] {
                 prev_m |= ctx.t_exact_mask.get(p).copied().unwrap_or(0) & ctx.q_group_mask;
             }
-            let zero_marginal = ((ctx.t_exact_mask.get(inc_ti).copied().unwrap_or(0)
-                & ctx.q_group_mask)
-                & !prev_m)
-                == 0;
+            let zero_marginal =
+                ((ctx.t_exact_mask.get(inc_ti).copied().unwrap_or(0) & ctx.q_group_mask) & !prev_m)
+                    == 0;
             (turn_is_superseded(ctx.ix, inc_ti) && !ctx.eff_it.temporal)
                 || (dup_sess && zero_marginal)
         });
@@ -1311,9 +1311,7 @@ pub(in crate::retrieval) fn apply_ghostcurrent_stage11_injection(
 ///   2. `h0` has TRUE zero-signal deficit (`h0_cov == 0 && h0_any_mask == 0 && t_own[h0] <= 0.0`),
 ///      is a meta-echo/sign-off closure, only matches excluded terms, or is overridden by a proven
 ///      `#854` Strata outcome receipt spine.
-pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(
-    ctx: &mut GhostCurrentSlot0Ctx<'_>,
-) {
+pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(ctx: &mut GhostCurrentSlot0Ctx<'_>) {
     if !ctx.res.can_override_slot0 {
         return;
     }
@@ -1419,32 +1417,35 @@ pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(
 
     // Case 1: Proven live-leaf terminating h0's own forward supersession chain (strictly on current-state queries
     // where the live leaf shares query topic coverage so unrelated revision links never hijack IF/IE/MSR/KU heads)
-    let proven_sup_leaf = if h0_sup && ctx.eff_it.current_state && !ctx.eff_it.temporal && !h0_protected {
-        ctx.res.sup_live_leaf_of_h0.filter(|&leaf| {
-            let leaf_cov =
-                (ctx.t_exact_mask.get(leaf).copied().unwrap_or(0) & ctx.q_group_mask).count_ones();
-            leaf != h0
-                && leaf_cov >= 1
-                && !turn_is_superseded(ctx.ix, leaf)
-                && !ctx.ix.turns[leaf].is_pure_info_question
-                && !ctx.ix.turns[leaf].is_backchannel
-                && (allow_standing_policy_gc || !ctx.ix.turns[leaf].is_standing_policy)
-        })
-    } else {
-        None
-    };
+    let proven_sup_leaf =
+        if h0_sup && ctx.eff_it.current_state && !ctx.eff_it.temporal && !h0_protected {
+            ctx.res.sup_live_leaf_of_h0.filter(|&leaf| {
+                let leaf_cov = (ctx.t_exact_mask.get(leaf).copied().unwrap_or(0)
+                    & ctx.q_group_mask)
+                    .count_ones();
+                leaf != h0
+                    && leaf_cov >= 1
+                    && !turn_is_superseded(ctx.ix, leaf)
+                    && !ctx.ix.turns[leaf].is_pure_info_question
+                    && !ctx.ix.turns[leaf].is_backchannel
+                    && (allow_standing_policy_gc || !ctx.ix.turns[leaf].is_standing_policy)
+            })
+        } else {
+            None
+        };
 
     // Case 2: Un-handcuffed epistemic deficit rescue (`h0_non_sp_cov == 0`, meta-echo, or excluded-only head)
     // gated by speaker alignment and strict `>= 1.25x` integer Kirchhoff current margin over `h0`.
-    let zero_cov_rescue = if proven_sup_leaf.is_none()
-        && h0_deficit
-        && !h0_protected
-        && !pref_guard
+    let zero_cov_rescue = if proven_sup_leaf.is_none() && h0_deficit && !h0_protected && !pref_guard
     {
         let h0_g = ctx.res.target_scores.get(&h0).copied().unwrap_or(0);
         let spec = build_query_at1_spec(ctx.ix, ctx.plan, ctx.q);
-        ctx.res.ranked_targets.iter().copied().find_map(|(best_ti, best_g)| {
-            if best_ti == h0
+        ctx.res
+            .ranked_targets
+            .iter()
+            .copied()
+            .find_map(|(best_ti, best_g)| {
+                if best_ti == h0
                 || turn_is_superseded(ctx.ix, best_ti)
                 || ctx.ix.turns[best_ti].is_pure_info_question
                 || ctx.ix.turns[best_ti].is_backchannel
@@ -1457,56 +1458,56 @@ pub(in crate::retrieval) fn apply_ghostcurrent_slot0_promotion(
             {
                 return None;
             }
-            if let Some(&(gt, gf)) = ctx.res.target_admittance.get(&best_ti)
-                && gf >= gt
-            {
-                return None;
-            }
-            if !ctx.plan.excluded_ids.is_empty()
-                && ctx.ix.turns[best_ti]
-                    .content
-                    .iter()
-                    .any(|id| ctx.plan.excluded_ids.contains(id))
-            {
-                let b_ns = (ctx.t_exact_mask.get(best_ti).copied().unwrap_or(0)
+                if let Some(&(gt, gf)) = ctx.res.target_admittance.get(&best_ti)
+                    && gf >= gt
+                {
+                    return None;
+                }
+                if !ctx.plan.excluded_ids.is_empty()
+                    && ctx.ix.turns[best_ti]
+                        .content
+                        .iter()
+                        .any(|id| ctx.plan.excluded_ids.contains(id))
+                {
+                    let b_ns = (ctx.t_exact_mask.get(best_ti).copied().unwrap_or(0)
+                        & ctx.q_group_mask
+                        & non_sp_group_mask)
+                        .count_ones();
+                    if b_ns == 0 {
+                        return None;
+                    }
+                }
+                if let Some(sp) = sp_single.as_deref() {
+                    let sp_ok = ctx.ix.turns[best_ti].speaker.eq_ignore_ascii_case(sp)
+                        || ctx.ix.turns[best_ti]
+                            .body_for_headers
+                            .to_ascii_lowercase()
+                            .contains(sp);
+                    if !sp_ok {
+                        return None;
+                    }
+                }
+                if best_g.saturating_mul(4) < h0_g.saturating_mul(5) {
+                    return None;
+                }
+                let best_cov = (ctx.t_exact_mask.get(best_ti).copied().unwrap_or(0)
                     & ctx.q_group_mask
                     & non_sp_group_mask)
                     .count_ones();
-                if b_ns == 0 {
-                    return None;
-                }
-            }
-            if let Some(sp) = sp_single.as_deref() {
-                let sp_ok = ctx.ix.turns[best_ti].speaker.eq_ignore_ascii_case(sp)
-                    || ctx.ix.turns[best_ti]
-                        .body_for_headers
-                        .to_ascii_lowercase()
-                        .contains(sp);
-                if !sp_ok {
-                    return None;
-                }
-            }
-            if best_g.saturating_mul(4) < h0_g.saturating_mul(5) {
-                return None;
-            }
-            let best_cov = (ctx.t_exact_mask.get(best_ti).copied().unwrap_or(0)
-                & ctx.q_group_mask
-                & non_sp_group_mask)
-                .count_ones();
-            let (lr_b, dur_b) = eval_li_roth_turn(ctx.ix, &spec, best_ti);
-            let best_type_hit = spec.has_wh_answer_class() && (lr_b > 0 || dur_b > 0);
-            let has_proven_receipt = !ctx.res.witness_receipt_ids.is_empty()
-                && ctx.res.ranked_targets.first().is_some_and(|&(t0, _)| t0 == best_ti);
-            let strong_enough = best_cov >= 1
-                || (best_type_hit && best_g >= (Q16 * 3) / 4)
-                || (has_proven_receipt && best_g >= (Q16 >> 1))
-                || ((h0_is_meta_echo || h0_only_excluded) && best_g >= (Q16 >> 1));
-            if strong_enough {
-                Some(best_ti)
-            } else {
-                None
-            }
-        })
+                let (lr_b, dur_b) = eval_li_roth_turn(ctx.ix, &spec, best_ti);
+                let best_type_hit = spec.has_wh_answer_class() && (lr_b > 0 || dur_b > 0);
+                let has_proven_receipt = !ctx.res.witness_receipt_ids.is_empty()
+                    && ctx
+                        .res
+                        .ranked_targets
+                        .first()
+                        .is_some_and(|&(t0, _)| t0 == best_ti);
+                let strong_enough = best_cov >= 1
+                    || (best_type_hit && best_g >= (Q16 * 3) / 4)
+                    || (has_proven_receipt && best_g >= (Q16 >> 1))
+                    || ((h0_is_meta_echo || h0_only_excluded) && best_g >= (Q16 >> 1));
+                if strong_enough { Some(best_ti) } else { None }
+            })
     } else {
         None
     };
@@ -1594,7 +1595,14 @@ mod tests {
     fn single_hop_solved_head_seals_slot0() {
         let p = Params::default();
         let corpus = vec![
-            mk_sess("s0", vec![mk_turn("t0", "Alice", "I visited Kyoto in Japan last summer.")]),
+            mk_sess(
+                "s0",
+                vec![mk_turn(
+                    "t0",
+                    "Alice",
+                    "I visited Kyoto in Japan last summer.",
+                )],
+            ),
             mk_sess("s1", vec![mk_turn("t1", "Bob", "Kyoto has great temples.")]),
         ];
         let ix = build_index(&corpus, &p);
@@ -1620,7 +1628,10 @@ mod tests {
             is_encyclopedic_multi_doc: false,
         };
         let res = run_ghostcurrent_mdl_q16(&inp);
-        assert!(!res.deficit_fired, "solved single-hop head must seal GhostCurrent");
+        assert!(
+            !res.deficit_fired,
+            "solved single-hop head must seal GhostCurrent"
+        );
         assert!(!res.can_override_slot0);
     }
 
@@ -1628,10 +1639,34 @@ mod tests {
     fn four_hop_supersession_chain_forwards_to_live_leaf() {
         let p = Params::default();
         let corpus = vec![
-            mk_sess("s0", vec![mk_turn("t0", "user", "My favorite database is Postgres.")]),
-            mk_sess("s1", vec![mk_turn("t1", "user", "Actually I switched from Postgres to SQLite.")]),
-            mk_sess("s2", vec![mk_turn("t2", "user", "No longer SQLite, I moved to DuckDB.")]),
-            mk_sess("s3", vec![mk_turn("t3", "user", "Updated again: now I exclusively use ClickHouse.")]),
+            mk_sess(
+                "s0",
+                vec![mk_turn("t0", "user", "My favorite database is Postgres.")],
+            ),
+            mk_sess(
+                "s1",
+                vec![mk_turn(
+                    "t1",
+                    "user",
+                    "Actually I switched from Postgres to SQLite.",
+                )],
+            ),
+            mk_sess(
+                "s2",
+                vec![mk_turn(
+                    "t2",
+                    "user",
+                    "No longer SQLite, I moved to DuckDB.",
+                )],
+            ),
+            mk_sess(
+                "s3",
+                vec![mk_turn(
+                    "t3",
+                    "user",
+                    "Updated again: now I exclusively use ClickHouse.",
+                )],
+            ),
         ];
         let mut ix = build_index(&corpus, &p);
         ix.turns[1].supersedes_turns = vec![0];
@@ -1674,9 +1709,30 @@ mod tests {
     fn parallel_three_clue_convergence_beats_single_decoy() {
         let p = Params::default();
         let corpus = vec![
-            mk_sess("s0", vec![mk_turn("t0", "user", "AlphaBeacon joined CobaltGuild near ZephyrPeak.")]),
-            mk_sess("s1", vec![mk_turn("t1", "user", "AlphaBeacon wrote a note about DecoyBridge.")]),
-            mk_sess("s2", vec![mk_turn("t2", "user", "AlphaBeacon and CobaltGuild met at ZephyrPeak in Oslo.")]),
+            mk_sess(
+                "s0",
+                vec![mk_turn(
+                    "t0",
+                    "user",
+                    "AlphaBeacon joined CobaltGuild near ZephyrPeak.",
+                )],
+            ),
+            mk_sess(
+                "s1",
+                vec![mk_turn(
+                    "t1",
+                    "user",
+                    "AlphaBeacon wrote a note about DecoyBridge.",
+                )],
+            ),
+            mk_sess(
+                "s2",
+                vec![mk_turn(
+                    "t2",
+                    "user",
+                    "AlphaBeacon and CobaltGuild met at ZephyrPeak in Oslo.",
+                )],
+            ),
         ];
         let ix = build_index(&corpus, &p);
         let q = mk_q("Where did AlphaBeacon and CobaltGuild meet near ZephyrPeak?");
@@ -1713,8 +1769,14 @@ mod tests {
     fn hashimoto_non_backtracking_blocks_same_carrier_bounce() {
         let p = Params::default();
         let corpus = vec![
-            mk_sess("s0", vec![mk_turn("t0", "user", "QuasarToken started the experiment.")]),
-            mk_sess("s1", vec![mk_turn("t1", "user", "QuasarToken finished in Zurich.")]),
+            mk_sess(
+                "s0",
+                vec![mk_turn("t0", "user", "QuasarToken started the experiment.")],
+            ),
+            mk_sess(
+                "s1",
+                vec![mk_turn("t1", "user", "QuasarToken finished in Zurich.")],
+            ),
         ];
         let ix = build_index(&corpus, &p);
         let q = mk_q("Where did QuasarToken finish?");

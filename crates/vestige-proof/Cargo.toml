@@ -1,12 +1,12 @@
 [package]
 name = "vestige-proof"
-version = "7.1.0"
-edition = "2024"
-rust-version = "1.91"
-authors = ["Sam Valladares"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 description = "Proof-carrying pull requests: signed test witnesses bound to a git tree, as in-toto statements in DSSE envelopes, and an offline verifier that never opens a Vestige store"
-license = "AGPL-3.0-only"
-repository = "https://github.com/samvallad33/vestige"
+license.workspace = true
+repository.workspace = true
 # Built from source by the composite GitHub Action; never published.
 publish = false
 
@@ -26,7 +26,10 @@ sha2 = "0.11"
 blake3 = "1.8.8"
 ed25519-dalek = "3"
 fips204 = "0.5"
-base64 = "0.23"
+base64.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

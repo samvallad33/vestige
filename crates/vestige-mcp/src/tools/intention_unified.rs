@@ -165,7 +165,7 @@ pub fn schema() -> Value {
                 "minimum": 1,
                 "maximum": MAX_DURATION_MINUTES,
                 "default": 30,
-                "minimum": 1, "maximum": 525600,
+                "minimum": 1, "maximum": 525_600,
                 "description": "[update] Minutes to snooze for (when status is 'snooze')"
             },
             // CHECK action parameters
@@ -335,11 +335,11 @@ fn recurrence_minutes(value: &Value) -> Result<i64, String> {
         }
 
         let words: Vec<&str> = normalized.split_whitespace().collect();
-        if words.len() == 3 && words[0] == "every" {
-            let amount = words[1]
+        if let ["every", amount_str, unit] = words.as_slice() {
+            let amount = amount_str
                 .parse::<i64>()
                 .map_err(|_| "Recurrence must use a positive integer amount".to_string())?;
-            let multiplier = match words[2] {
+            let multiplier = match *unit {
                 "minute" | "minutes" => 1,
                 "hour" | "hours" => 60,
                 "day" | "days" => 1_440,
@@ -608,8 +608,10 @@ impl TriggerSpec {
                 if let Some(value) = &self.topic {
                     all.push(ContextPattern::TopicActive(value.clone()));
                 }
-                let context_match = if all.len() == 1 {
-                    all.pop().expect("one context pattern")
+                let context_match = if all.len() == 1
+                    && let Some(single) = all.pop()
+                {
+                    single
                 } else {
                     ContextPattern::Composite {
                         all,
@@ -892,6 +894,10 @@ fn trigger_matching(intention: &IntentionRecord) -> Option<Value> {
 /// The cognitive engine is accepted for the shared tool signature and not
 /// read: no intention action consults in-process state, so the same store and
 /// the same call give the same answer.
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -907,17 +913,17 @@ pub async fn execute(
                     "Arguments exceed the {MAX_ARGUMENT_BYTES}-byte limit"
                 ));
             }
-            serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?
+            serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?
         }
         None => return Err("Missing arguments".to_string()),
     };
 
     validate_inputs(&args)?;
     match args.action.as_str() {
-        "set" => execute_set(storage, &args).await,
-        "check" => execute_check(storage, &args).await,
-        "update" => execute_update(storage, &args).await,
-        "list" => execute_list(storage, &args).await,
+        "set" => execute_set(storage, &args),
+        "check" => execute_check(storage, &args),
+        "update" => execute_update(storage, &args),
+        "list" => execute_list(storage, &args),
         _ => Err(format!(
             "Unknown action: '{}'. Valid actions are: set, check, update, list",
             args.action
@@ -959,7 +965,7 @@ fn validate_inputs(args: &UnifiedIntentionArgs) -> Result<(), String> {
     }
     if args
         .snooze_minutes
-        .is_some_and(|minutes| !(1..=525600).contains(&minutes))
+        .is_some_and(|minutes| !(1..=525_600).contains(&minutes))
     {
         return Err("snooze_minutes must be between 1 and 525600".into());
     }
@@ -996,7 +1002,7 @@ fn validate_inputs(args: &UnifiedIntentionArgs) -> Result<(), String> {
         }
         if trigger
             .in_minutes
-            .is_some_and(|minutes| !(0..=525600).contains(&minutes))
+            .is_some_and(|minutes| !(0..=525_600).contains(&minutes))
         {
             return Err("trigger.in_minutes must be between 0 and 525600".into());
         }
@@ -1033,7 +1039,7 @@ fn attach_write_receipt(storage: &Arc<Storage>, body: &mut Value, id: &str) {
 }
 
 /// Execute "set" action - create a new intention
-async fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
+fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
     let description = args
         .description
         .as_ref()
@@ -1062,7 +1068,7 @@ async fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Res
             let trigger_type = trigger
                 .trigger_type
                 .clone()
-                .expect("normalization assigns trigger type");
+                .ok_or_else(|| "normalization did not assign trigger type".to_string())?;
             let trigger_at = if trigger_type == "time" {
                 if let Some(at) = &trigger.at {
                     Some(parse_rfc3339(at, "trigger.at")?)
@@ -1146,13 +1152,18 @@ async fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Res
         "deadline": deadline.map(|dt| dt.to_rfc3339()),
         "scope": record.effective_scope(),
     });
-    if let Some(matching) = trigger_matching(&record) {
-        response["triggerMatching"] = matching;
+    if let Some(matching) = trigger_matching(&record)
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("triggerMatching".to_string(), matching);
     }
-    if record.trigger_type == "manual" && deadline.is_none() {
+    if record.trigger_type == "manual"
+        && deadline.is_none()
+        && let Some(obj) = response.as_object_mut()
+    {
         // Said plainly, because a description such as "in 30 minutes" used to
         // become a time trigger and no longer does.
-        response["note"] = Value::String(NO_TRIGGER_NOTE.into());
+        obj.insert("note".to_string(), Value::String(NO_TRIGGER_NOTE.into()));
     }
     attach_write_receipt(storage, &mut response, &id);
     Ok(response)
@@ -1162,10 +1173,9 @@ async fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Res
 const NO_TRIGGER_NOTE: &str = "No trigger and no deadline were passed, so this intention never fires on its own; it stays in the list until it is completed or cancelled. The description is not parsed for a time or a condition: pass trigger (for example {\"type\":\"time\",\"in_minutes\":30}) or deadline.";
 
 /// Execute "check" action - find triggered intentions
-async fn execute_check(
-    storage: &Arc<Storage>,
-    args: &UnifiedIntentionArgs,
-) -> Result<Value, String> {
+fn execute_check(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
+    use std::collections::HashSet;
+
     let now = args
         .context
         .as_ref()
@@ -1186,7 +1196,7 @@ async fn execute_check(
                 ));
             }
         }
-        if ctx.topics.as_ref().map(Vec::len).unwrap_or(0) > MAX_CONTEXT_ITEMS {
+        if ctx.topics.as_ref().map_or(0, Vec::len) > MAX_CONTEXT_ITEMS {
             return Err(format!(
                 "'context.topics' is limited to {MAX_CONTEXT_ITEMS} items"
             ));
@@ -1219,9 +1229,9 @@ async fn execute_check(
             prospective_ctx.active_files = vec![file.clone()];
         }
         if let Some(topics) = &ctx.topics {
-            prospective_ctx.active_topics = topics.clone();
+            prospective_ctx.active_topics.clone_from(topics);
         }
-        prospective_ctx.recent_events = ctx.events.clone();
+        prospective_ctx.recent_events.clone_from(&ctx.events);
         if let Some(event) = &ctx.event {
             if event.len() > MAX_TRIGGER_TEXT_BYTES {
                 return Err("context.event is too long".into());
@@ -1243,16 +1253,12 @@ async fn execute_check(
         .get_intentions_by_status("snoozed")
         .map_err(|e| e.to_string())?;
     snoozed.sort_by(intention_order);
-    use std::collections::HashSet;
     let seen: HashSet<String> = intentions.iter().map(|i| i.id.clone()).collect();
     for intention in snoozed
         .into_iter()
         .filter(|intention| in_requested_scope(intention, scope))
     {
-        let expired = intention
-            .snoozed_until
-            .map(|until| now >= until)
-            .unwrap_or(true);
+        let expired = intention.snoozed_until.is_none_or(|until| now >= until);
         if (expired || args.include_snoozed.unwrap_or(false)) && !seen.contains(&intention.id) {
             intentions.push(intention);
         }
@@ -1265,10 +1271,7 @@ async fn execute_check(
     for mut intention in intentions {
         let original = intention.clone();
         let mut changed = false;
-        let snooze_in_force = intention
-            .snoozed_until
-            .map(|until| now < until)
-            .unwrap_or(false)
+        let snooze_in_force = intention.snoozed_until.is_some_and(|until| now < until)
             && intention.status == "snoozed";
         if intention.status == "snoozed" && !snooze_in_force {
             intention.status = "active".to_string();
@@ -1285,7 +1288,7 @@ async fn execute_check(
                         let mut nodes = 0;
                         match spec
                             .normalize(intention.created_at, 1, &mut nodes)
-                            .and_then(|_| spec.to_prospective(intention.created_at))
+                            .and_then(|()| spec.to_prospective(intention.created_at))
                         {
                             Ok(prospective) => (Some(spec), Some(prospective), None),
                             Err(error) => (Some(spec), None, Some(error)),
@@ -1299,35 +1302,25 @@ async fn execute_check(
                 }
             };
         let trigger_matched = !snooze_in_force
-            && prospective_trigger
-                .as_ref()
-                .map(|value| {
-                    value.is_triggered_at(&prospective_ctx, &prospective_ctx.recent_events, now)
-                })
-                .unwrap_or(false);
+            && prospective_trigger.as_ref().is_some_and(|value| {
+                value.is_triggered_at(&prospective_ctx, &prospective_ctx.recent_events, now)
+            });
 
         // Snooze suppresses both trigger and overdue delivery until it expires.
-        let is_overdue = !snooze_in_force
-            && intention
-                .deadline
-                .map(|deadline| deadline < now)
-                .unwrap_or(false);
+        let is_overdue =
+            !snooze_in_force && intention.deadline.is_some_and(|deadline| deadline < now);
         // Determine whether a recurring branch actually fired by advancing a
         // clone. Tree membership alone is insufficient: an `any_of` may match
         // its event branch while a sibling recurrence is still in the future.
-        let mut advanced_trigger = prospective_trigger.clone();
+        let mut advanced_trigger = prospective_trigger;
         let scheduled_recurrence = trigger_matched
-            && advanced_trigger
-                .as_mut()
-                .map(|value| {
-                    value.re_arm_triggered(&prospective_ctx, &prospective_ctx.recent_events, now)
-                })
-                .unwrap_or(false);
+            && advanced_trigger.as_mut().is_some_and(|value| {
+                value.re_arm_triggered(&prospective_ctx, &prospective_ctx.recent_events, now)
+            });
         let within_one_shot_limits = intention.reminder_count < MAX_ONE_SHOT_REMINDERS
-            && intention
-                .last_reminded_at
-                .map(|last| now - last >= Duration::minutes(MIN_ONE_SHOT_REMINDER_INTERVAL_MINUTES))
-                .unwrap_or(true);
+            && intention.last_reminded_at.is_none_or(|last| {
+                now - last >= Duration::minutes(MIN_ONE_SHOT_REMINDER_INTERVAL_MINUTES)
+            });
         let should_deliver =
             (trigger_matched || is_overdue) && (scheduled_recurrence || within_one_shot_limits);
 
@@ -1374,8 +1367,10 @@ async fn execute_check(
         });
         // The exact handles this trigger fires on, so a pending intention
         // shows what the next check has to declare.
-        if let Some(matching) = trigger_matching(&intention) {
-            item["triggerMatching"] = matching;
+        if let Some(matching) = trigger_matching(&intention)
+            && let Some(obj) = item.as_object_mut()
+        {
+            obj.insert("triggerMatching".to_string(), matching);
         }
 
         if should_deliver {
@@ -1410,10 +1405,7 @@ async fn execute_check(
 }
 
 /// Execute "update" action - complete, snooze, or cancel an intention
-async fn execute_update(
-    storage: &Arc<Storage>,
-    args: &UnifiedIntentionArgs,
-) -> Result<Value, String> {
+fn execute_update(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
     let intention_id = args.id.as_ref().ok_or("Missing 'id' for update action")?;
 
     let status = args
@@ -1438,7 +1430,7 @@ async fn execute_update(
                 attach_write_receipt(storage, &mut response, intention_id);
                 Ok(response)
             } else {
-                Err(format!("Intention not found: {}", intention_id))
+                Err(format!("Intention not found: {intention_id}"))
             }
         }
         "snooze" => {
@@ -1478,7 +1470,7 @@ async fn execute_update(
                 attach_write_receipt(storage, &mut response, intention_id);
                 Ok(response)
             } else {
-                Err(format!("Intention not found: {}", intention_id))
+                Err(format!("Intention not found: {intention_id}"))
             }
         }
         "cancel" => {
@@ -1497,21 +1489,17 @@ async fn execute_update(
                 attach_write_receipt(storage, &mut response, intention_id);
                 Ok(response)
             } else {
-                Err(format!("Intention not found: {}", intention_id))
+                Err(format!("Intention not found: {intention_id}"))
             }
         }
         _ => Err(format!(
-            "Unknown status: '{}'. Valid statuses are: complete, snooze, cancel",
-            status
+            "Unknown status: '{status}'. Valid statuses are: complete, snooze, cancel"
         )),
     }
 }
 
 /// Execute "list" action - list intentions with optional filtering
-async fn execute_list(
-    storage: &Arc<Storage>,
-    args: &UnifiedIntentionArgs,
-) -> Result<Value, String> {
+fn execute_list(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
     let filter_status = args.filter_status.as_deref().unwrap_or("active");
 
     // Every group is put in one total order here, whatever order the store
@@ -1537,23 +1525,21 @@ async fn execute_list(
     };
 
     let scope = requested_scope(args);
-    let intentions: Vec<_> = intentions
-        .into_iter()
-        .filter(|intention| in_requested_scope(intention, scope))
-        .collect();
-
     let requested_limit = args.limit.unwrap_or(20);
+    let Ok(limit) = usize::try_from(requested_limit) else {
+        return Err(format!("'limit' must be between 1 and {MAX_LIST_LIMIT}"));
+    };
     if !(1..=MAX_LIST_LIMIT).contains(&requested_limit) {
         return Err(format!("'limit' must be between 1 and {MAX_LIST_LIMIT}"));
     }
-    let limit = requested_limit as usize;
     let now = Utc::now();
 
     let items: Vec<Value> = intentions
         .into_iter()
+        .filter(|intention| in_requested_scope(intention, scope))
         .take(limit)
         .map(|i| {
-            let is_overdue = i.deadline.map(|d| d < now).unwrap_or(false);
+            let is_overdue = i.deadline.is_some_and(|d| d < now);
             let mut item = serde_json::json!({
                 "id": i.id,
                 "description": i.content,
@@ -1574,11 +1560,15 @@ async fn execute_list(
             // A stored trigger is never dropped from the list. One that
             // cannot be evaluated says why; one keyed on text says exactly
             // what a check has to declare for it to fire.
-            if let Err(reason) = stored_prospective_trigger(&i) {
-                item["invalid_trigger"] = Value::String(reason);
+            if let Err(reason) = stored_prospective_trigger(&i)
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("invalid_trigger".to_string(), Value::String(reason));
             }
-            if let Some(matching) = trigger_matching(&i) {
-                item["triggerMatching"] = matching;
+            if let Some(matching) = trigger_matching(&i)
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("triggerMatching".to_string(), matching);
             }
             item
         })

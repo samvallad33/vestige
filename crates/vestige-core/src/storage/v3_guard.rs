@@ -60,14 +60,16 @@ impl V3Info {
 /// and any file that does not carry the SQLite magic.
 pub fn detect_v3(path: &Path) -> Result<Option<V3Info>> {
     let mut header = [0u8; 100];
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
+    let Ok(mut file) = std::fs::File::open(path) else {
         // A missing file is not a v3 store; the real open path reports it.
-        Err(_) => return Ok(None),
+        return Ok(None);
     };
     let mut filled = 0usize;
     while filled < header.len() {
-        match std::io::Read::read(&mut file, &mut header[filled..]) {
+        let Some(buf) = header.get_mut(filled..) else {
+            break;
+        };
+        match std::io::Read::read(&mut file, buf) {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -100,7 +102,10 @@ pub fn detect_v3_strict(path: &Path) -> Result<Option<V3Info>> {
     };
     let mut filled = 0usize;
     while filled < header.len() {
-        match std::io::Read::read(&mut file, &mut header[filled..]) {
+        let Some(buf) = header.get_mut(filled..) else {
+            break;
+        };
+        match std::io::Read::read(&mut file, buf) {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}

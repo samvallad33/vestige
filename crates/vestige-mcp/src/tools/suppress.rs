@@ -64,9 +64,13 @@ struct SuppressArgs {
     cascade_derived_from: bool,
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: SuppressArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => return Err("Missing arguments".to_string()),
     };
 
@@ -110,7 +114,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                     },
                 }))
             }
-            Err(e) => Err(format!("Reverse failed: {}", e)),
+            Err(e) => Err(format!("Reverse failed: {e}")),
         }
     } else {
         // Forward path — suppress + log reason + tell the user what will happen.
@@ -120,9 +124,8 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         } else {
             storage
                 .get_node(&args.id)
-                .map_err(|e| format!("Failed to load memory: {}", e))?
-                .map(|n| n.suppression_count)
-                .unwrap_or(0)
+                .map_err(|e| format!("Failed to load memory: {e}"))?
+                .map_or(0, |n| n.suppression_count)
         };
 
         // Optional derived_from cascade: compute the exact blast set FIRST
@@ -134,14 +137,18 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         // Fast mode executes directly, Risk-Gated/Paranoid holds each behind
         // a pending Memory PR and suppresses nothing until approved.
         let cascade = if args.cascade_derived_from {
-            Some(derive_and_gate_cascade(storage, &args.id, args.reason.as_deref()).await?)
+            Some(derive_and_gate_cascade(
+                storage,
+                &args.id,
+                args.reason.as_deref(),
+            )?)
         } else {
             None
         };
 
         let node = storage
             .suppress_memory(&args.id)
-            .map_err(|e| format!("Suppress failed: {}", e))?;
+            .map_err(|e| format!("Suppress failed: {e}"))?;
 
         if strata {
             let receipt_id = node
@@ -165,8 +172,10 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 "message": "Retired; can't be retrieved.",
                 "reason": args.reason,
             });
-            if let Some(cascade) = cascade {
-                response["cascadeDerivedFrom"] = cascade;
+            if let Some(cascade) = cascade
+                && let Some(obj) = response.as_object_mut()
+            {
+                obj.insert("cascadeDerivedFrom".to_string(), cascade);
             }
             return Ok(response);
         }
@@ -182,8 +191,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
         let reversible_until = node
             .suppressed_at
-            .map(|t| sys.reversible_until(t))
-            .unwrap_or_else(chrono::Utc::now);
+            .map_or_else(chrono::Utc::now, |t| sys.reversible_until(t));
         let retrieval_penalty = sys.retrieval_penalty(node.suppression_count);
 
         tracing::info!(
@@ -220,14 +228,14 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 /// Exact derived_from blast from `id`, each target gated like a direct
 /// suppress. Returns a JSON summary for the tool response; suppression of
 /// held targets does NOT happen until their Memory PR is approved.
-async fn derive_and_gate_cascade(
+fn derive_and_gate_cascade(
     storage: &Arc<Storage>,
     id: &str,
     reason: Option<&str>,
 ) -> Result<Value, String> {
     let report = storage
         .blast_radius_with_link_types(id, false, &["derived_from"])
-        .map_err(|e| format!("cascade traversal failed: {}", e))?;
+        .map_err(|e| format!("cascade traversal failed: {e}"))?;
     let targets: Vec<_> = report.affected.into_iter().filter(|a| a.id != id).collect();
 
     let mode = crate::trace_recorder::read_review_mode(storage);
@@ -262,7 +270,7 @@ async fn derive_and_gate_cascade(
                     "depth": target.depth,
                     "outcome": "pending_review",
                     "requiresReview": true,
-                    "memoryPr": pending["memoryPrsOpened"][0]["id"],
+                    "memoryPr": pending.get("memoryPrsOpened").and_then(|v| v.get(0)).and_then(|v| v.get("id")).cloned().unwrap_or(Value::Null),
                 }));
             }
             Err(error) => {
@@ -284,13 +292,14 @@ async fn derive_and_gate_cascade(
     if !allowed.is_empty() {
         let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
         for outcome in storage.retire_affected(&refs, reason.unwrap_or("derived_from cascade")) {
-            let entry = entries
+            if let Some(entry) = entries
                 .iter_mut()
-                .find(|e| e["id"] == json!(outcome.id))
-                .expect("outcome id came from allowed set");
-            if !outcome.suppressed {
-                entry["outcome"] = json!("failed");
-                entry["error"] = json!(outcome.error);
+                .find(|e| e.get("id").is_some_and(|v| v == &json!(outcome.id)))
+                && !outcome.suppressed
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("outcome".to_string(), json!("failed"));
+                obj.insert("error".to_string(), json!(outcome.error));
             }
         }
     }

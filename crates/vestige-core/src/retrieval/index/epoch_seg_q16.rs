@@ -69,7 +69,9 @@ pub(in crate::retrieval) fn compute_unsupervised_epochs(
     let log_ns = log2_q16((ns as u64).saturating_add(1));
     let ic_of = |w: u32| -> u64 {
         let df = s_df.get(&w).copied().unwrap_or(1) as u64;
-        log_ns.saturating_sub(log2_q16(df.saturating_add(1))).max(Q16 >> 3)
+        log_ns
+            .saturating_sub(log2_q16(df.saturating_add(1)))
+            .max(Q16 >> 3)
     };
 
     let mut last_seen: DetHashMap<u32, usize> = DetHashMap::default();

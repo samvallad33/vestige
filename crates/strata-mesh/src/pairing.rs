@@ -5,12 +5,12 @@
 //! and a human confirms it before either device writes a grant. The test hook
 //! `VESTIGE_MESH_TEST_CONFIRM=1` confirms without a terminal.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use strata_store::{mesh_grant_context, StrataStore};
+use strata_store::{StrataStore, mesh_grant_context};
 
 use crate::protocol::MeshError;
 
@@ -72,7 +72,7 @@ pub fn offer_ticket(
     let signature = store.sign_bytes(&binding);
     let body = TicketBody {
         writer_did: store.writer_did(),
-        verifying_key: store_key(store)?,
+        verifying_key: store.verifying_key_bytes(),
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
@@ -80,7 +80,8 @@ pub fn offer_ticket(
     };
     let ticket = format!(
         "{TICKET_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
+        URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
     );
     let qr = render_qr(&ticket);
     Ok((
@@ -204,7 +205,7 @@ fn signed_ticket(
     let signature = store.sign_bytes(&binding);
     let body = TicketBody {
         writer_did: store.writer_did(),
-        verifying_key: store_key(store)?,
+        verifying_key: store.verifying_key_bytes(),
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
@@ -212,9 +213,8 @@ fn signed_ticket(
     };
     Ok(format!(
         "{TICKET_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?
-        )
+        URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
     ))
 }
 
@@ -295,7 +295,8 @@ pub fn save_peers(dir: &std::path::Path, peers: &[PeerRecord]) -> Result<(), Mes
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(peers).map_err(|err| MeshError::Export(err.to_string()))?;
+    let bytes =
+        serde_json::to_vec_pretty(peers).map_err(|err| MeshError::Export(err.to_string()))?;
     std::fs::write(path, bytes)?;
     Ok(())
 }
@@ -349,34 +350,35 @@ fn binding_message(endpoint_id: &str) -> Vec<u8> {
     message
 }
 
-fn store_key(store: &StrataStore) -> Result<[u8; 32], MeshError> {
-    Ok(store.verifying_key_bytes())
-}
-
 fn sas(shared: &[u8]) -> String {
     let digest = blake3::hash(shared);
-    hex32(&digest.as_bytes()[..4].try_into().unwrap_or([0; 4]))
+    hex32(digest.as_bytes().get(..4).unwrap_or_default())
 }
 
 fn hex32(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0xf) as usize] as char);
+    for &byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0xf)) {
+            out.push(char::from(lo));
+        }
     }
     out
 }
 
 fn render_qr(text: &str) -> String {
-    qrcode::QrCode::new(text.as_bytes())
-        .map(|code| {
+    qrcode::QrCode::new(text.as_bytes()).map_or_else(
+        |_| text.to_string(),
+        |code| {
             code.render::<char>()
                 .quiet_zone(false)
                 .module_dimensions(1, 1)
                 .build()
-        })
-        .unwrap_or_else(|_| text.to_string())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -400,7 +402,8 @@ mod tests {
     fn confirmed_code_grants_both_sides_and_a_bare_join_does_not() {
         let mut alice = StrataStore::open(dir("alice")).unwrap();
         let mut bob = StrataStore::open(dir("bob")).unwrap();
-        let (offer, state) = offer_ticket(&alice, "desk", "endpoint-a", &["127.0.0.1:1".into()]).unwrap();
+        let (offer, state) =
+            offer_ticket(&alice, "desk", "endpoint-a", &["127.0.0.1:1".into()]).unwrap();
         assert!(offer.ticket.starts_with("vm1."));
         assert!(!offer.qr.is_empty());
         let refused = respond_ticket(
@@ -429,7 +432,12 @@ mod tests {
         assert_eq!(alice.mesh_grants(), vec![bob.writer_did()]);
         assert_eq!(bob.mesh_grants(), vec![alice.writer_did()]);
         assert!(std::fs::read(alice.data_dir().join("log/strata.key")).is_ok());
-        assert!(!bob.data_dir().join("mesh/chains").join("strata.key").exists());
+        assert!(
+            !bob.data_dir()
+                .join("mesh/chains")
+                .join("strata.key")
+                .exists()
+        );
     }
 
     #[test]

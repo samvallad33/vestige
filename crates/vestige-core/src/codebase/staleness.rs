@@ -69,8 +69,8 @@ impl StalenessPredictor {
             return None;
         }
 
-        let mut sorted = usable.clone();
-        sorted.sort_by(|a, b| a.age_days.partial_cmp(&b.age_days).unwrap());
+        let mut sorted = usable;
+        sorted.sort_by(|a, b| a.age_days.total_cmp(&b.age_days));
 
         // Kaplan-Meier product-limit: at each distinct event age t with d
         // events and n at risk (age >= t), survival *= (1 - d/n).
@@ -78,19 +78,23 @@ impl StalenessPredictor {
         let mut survival = 1.0_f64;
         let total = sorted.len();
         let mut index = 0;
-        while index < sorted.len() {
-            let age = sorted[index].age_days;
+        while let Some(cur) = sorted.get(index) {
+            let age = cur.age_days;
             let mut events_here = 0usize;
             let mut group_end = index;
-            while group_end < sorted.len() && sorted[group_end].age_days == age {
-                if sorted[group_end].drifted {
+            while let Some(next_obs) = sorted.get(group_end)
+                && next_obs.age_days.total_cmp(&age) == std::cmp::Ordering::Equal
+            {
+                if next_obs.drifted {
                     events_here += 1;
                 }
                 group_end += 1;
             }
             if events_here > 0 {
                 let at_risk = total - index;
-                survival *= 1.0 - (events_here as f64 / at_risk as f64);
+                let events_f = f64::from(u32::try_from(events_here).unwrap_or(u32::MAX));
+                let risk_f = f64::from(u32::try_from(at_risk).unwrap_or(u32::MAX));
+                survival *= 1.0 - (events_f / risk_f);
                 steps.push((age, survival.max(0.0)));
             }
             index = group_end;

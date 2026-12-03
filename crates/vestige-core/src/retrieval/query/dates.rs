@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 // =========================================================================
 // DATE PARSING + DEICTIC TIME COMPILER
 // =========================================================================
@@ -26,11 +25,20 @@ pub fn parse_date(s: &str) -> i64 {
         }
     }
     if let Ok(d) = chrono::NaiveDate::parse_from_str(st, "%Y-%m-%d") {
-        return d.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp()).unwrap_or(0);
+        return d
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_utc().timestamp())
+            .unwrap_or(0);
     }
     let cleaned: String = s
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == ':' { c.to_ascii_lowercase() } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == ':' {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
         .collect();
     let toks: Vec<&str> = cleaned.split_whitespace().collect();
     let (mut year, mut month, mut hour, mut minute) = (None, None, 0u32, 0u32);
@@ -51,15 +59,21 @@ pub fn parse_date(s: &str) -> i64 {
             if let Ok(n) = t.parse::<u32>() {
                 nums.push(n);
             }
-        } else if t.len() >= 3 {
-            if let Some(m) = MONTHS.iter().position(|mn| mn.starts_with(&t[..3]) && mn.starts_with(t.get(..t.len().min(mn.len())).unwrap_or(""))) {
+        } else if t.is_ascii() && t.len() >= 3 {
+            if let Some(m) = MONTHS.iter().position(|mn| {
+                mn.starts_with(&t[..3])
+                    && mn.starts_with(t.get(..t.len().min(mn.len())).unwrap_or(""))
+            }) {
                 month = Some(m as u32 + 1);
             }
         }
     }
     let (m, d) = match month {
         Some(m) => (m, nums.first().copied().unwrap_or(1)),
-        None => (nums.first().copied().unwrap_or(1), nums.get(1).copied().unwrap_or(1)),
+        None => (
+            nums.first().copied().unwrap_or(1),
+            nums.get(1).copied().unwrap_or(1),
+        ),
     };
     let Some(y) = year else { return 0 };
     chrono::NaiveDate::from_ymd_opt(y, m, d)
@@ -79,10 +93,16 @@ pub(in crate::retrieval) fn season_code(month: u32) -> &'static str {
 
 pub(in crate::retrieval) fn calendar_tokens(ts: i64) -> Vec<String> {
     use chrono::Datelike;
-    let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) else { return Vec::new() };
+    let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) else {
+        return Vec::new();
+    };
     let d = dt.date_naive();
     let sc = season_code(d.month());
-    let sy = if d.month() == 12 { d.year() + 1 } else { d.year() };
+    let sy = if d.month() == 12 {
+        d.year() + 1
+    } else {
+        d.year()
+    };
     vec![
         d.day().to_string(),
         MONTHS[d.month0() as usize].to_string(),
@@ -101,7 +121,13 @@ pub(in crate::retrieval) fn calendar_tokens(ts: i64) -> Vec<String> {
 }
 
 pub(in crate::retrieval) fn month_band(day: u32) -> &'static str {
-    if day <= 10 { "EARLY" } else if day >= 21 { "LATE" } else { "MID" }
+    if day <= 10 {
+        "EARLY"
+    } else if day >= 21 {
+        "LATE"
+    } else {
+        "MID"
+    }
 }
 
 pub(in crate::retrieval) fn month_index(tok: &str) -> Option<(u32, bool)> {
@@ -194,7 +220,8 @@ pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
     // hardcode-scan: closed-class (temporal prepositions)
     const TEMP_PREPS: &[&str] = &[
         "in", "on", "of", "during", "since", "before", "after", "until", "by", "from", "through",
-        "around", "this", "last", "next", "past", "every", "each", "late", "early", "mid", "middle",
+        "around", "this", "last", "next", "past", "every", "each", "late", "early", "mid",
+        "middle",
     ];
 
     for i in 0..toks.len() {
@@ -232,28 +259,32 @@ pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
                 out.push(format!("__SEASON__{sc}"));
                 out.push(format!("__YEAR__{y}"));
             } else if !ambig_season
-                || matches!(prev1, "this" | "last" | "next" | "past" | "every" | "early" | "late" | "mid")
-                || (prev1 == "the" && matches!(prev2, "in" | "during" | "since" | "before" | "after"))
+                || matches!(
+                    prev1,
+                    "this" | "last" | "next" | "past" | "every" | "early" | "late" | "mid"
+                )
+                || (prev1 == "the"
+                    && matches!(prev2, "in" | "during" | "since" | "before" | "after"))
             {
                 out.push(format!("__SEASON__{sc}"));
             }
         }
 
-        let Some((m, ambig_month)) = month_index(&toks[i]) else { continue };
-        let band = i
-            .checked_sub(1)
-            .and_then(|k| match toks[k].as_str() {
-                "early" | "earlier" => Some("EARLY"),
-                "late" | "later" => Some("LATE"),
-                "mid" | "middle" => Some("MID"),
-                "of" if k >= 1 => match toks[k - 1].as_str() {
-                    "beginning" | "start" => Some("EARLY"),
-                    "middle" => Some("MID"),
-                    "end" => Some("LATE"),
-                    _ => None,
-                },
+        let Some((m, ambig_month)) = month_index(&toks[i]) else {
+            continue;
+        };
+        let band = i.checked_sub(1).and_then(|k| match toks[k].as_str() {
+            "early" | "earlier" => Some("EARLY"),
+            "late" | "later" => Some("LATE"),
+            "mid" | "middle" => Some("MID"),
+            "of" if k >= 1 => match toks[k - 1].as_str() {
+                "beginning" | "start" => Some("EARLY"),
+                "middle" => Some("MID"),
+                "end" => Some("LATE"),
                 _ => None,
-            });
+            },
+            _ => None,
+        });
         if let Some(b) = band {
             out.push(format!("__{b}__{m:02}"));
             out.push(format!("__MONTH__{m:02}"));
@@ -285,13 +316,17 @@ pub(in crate::retrieval) fn inline_date_tokens(text: &str) -> Vec<String> {
         let year_after_next = year_at(day_end_idx + 1);
 
         if let (Some(day), Some(y)) = (prev_num, year_after_month) {
-            if let Some(dt) = chrono::NaiveDate::from_ymd_opt(y, m, day).and_then(|d| d.and_hms_opt(0, 0, 0)) {
+            if let Some(dt) =
+                chrono::NaiveDate::from_ymd_opt(y, m, day).and_then(|d| d.and_hms_opt(0, 0, 0))
+            {
                 out.extend(calendar_tokens(dt.and_utc().timestamp()));
                 continue;
             }
         }
         if let (Some(day), Some(y)) = (next_num, year_after_next) {
-            if let Some(dt) = chrono::NaiveDate::from_ymd_opt(y, m, day).and_then(|d| d.and_hms_opt(0, 0, 0)) {
+            if let Some(dt) =
+                chrono::NaiveDate::from_ymd_opt(y, m, day).and_then(|d| d.and_hms_opt(0, 0, 0))
+            {
                 out.extend(calendar_tokens(dt.and_utc().timestamp()));
                 continue;
             }
@@ -353,33 +388,60 @@ pub(in crate::retrieval) fn deictic_weighted_tokens(raw: &[String], ts: i64) -> 
             "before" if prev == "week" => specs.push((-7 * DAY, 0.9, true)),
             "before" if prev == "month" => specs.push((-30 * DAY, 0.9, true)),
             "before" if prev == "year" => specs.push((-365 * DAY, 0.9, true)),
-            "after" | "later" if prev == "day" && (i < 2 || raw[i - 2] == "the" || raw[i - 2] == "a") => {
+            "after" | "later"
+                if prev == "day" && (i < 2 || raw[i - 2] == "the" || raw[i - 2] == "a") =>
+            {
                 specs.push((DAY, 0.9, false));
             }
-            "after" | "following" if prev == "week" && (i < 2 || raw[i - 2] == "the" || raw[i - 2] == "a") => {
+            "after" | "following"
+                if prev == "week" && (i < 2 || raw[i - 2] == "the" || raw[i - 2] == "a") =>
+            {
                 specs.push((7 * DAY, 0.9, true));
             }
             "tomorrow" => specs.push((DAY, 1.0, false)),
             "today" | "tonight" => specs.push((0, 1.0, false)),
-            "week" if matches!(prev, "last" | "past" | "previous") => specs.push((-7 * DAY, 1.0, true)),
-            "week" if matches!(prev, "next" | "coming" | "following") => specs.push((7 * DAY, 1.0, true)),
-            "week" if prev == "this" && i >= 2 && matches!(raw[i - 2].as_str(), "earlier" | "early") => {
+            "week" if matches!(prev, "last" | "past" | "previous") => {
+                specs.push((-7 * DAY, 1.0, true))
+            }
+            "week" if matches!(prev, "next" | "coming" | "following") => {
+                specs.push((7 * DAY, 1.0, true))
+            }
+            "week"
+                if prev == "this"
+                    && i >= 2
+                    && matches!(raw[i - 2].as_str(), "earlier" | "early") =>
+            {
                 specs.push((-2 * DAY, 0.9, true));
             }
-            "weekend" if matches!(prev, "last" | "this" | "past" | "previous") => specs.push((-2 * DAY, 1.0, true)),
+            "weekend" if matches!(prev, "last" | "this" | "past" | "previous") => {
+                specs.push((-2 * DAY, 1.0, true))
+            }
             "weekend" if matches!(prev, "next" | "coming") => specs.push((5 * DAY, 0.9, true)),
             "month" if matches!(prev, "last" | "past" | "previous") => {
                 specs.push((-30 * DAY, 1.0, true));
                 specs.push((-15 * DAY, 0.85, false));
             }
-            "month" if prev == "this" && i >= 2 && matches!(raw[i - 2].as_str(), "earlier" | "early") => {
+            "month"
+                if prev == "this"
+                    && i >= 2
+                    && matches!(raw[i - 2].as_str(), "earlier" | "early") =>
+            {
                 specs.push((-7 * DAY, 0.9, true));
             }
-            "month" if matches!(prev, "next" | "coming" | "following") => specs.push((30 * DAY, 1.0, true)),
-            "year" if matches!(prev, "last" | "past" | "previous") => specs.push((-365 * DAY, 1.0, true)),
-            "year" if matches!(prev, "next" | "coming" | "following") => specs.push((365 * DAY, 1.0, true)),
+            "month" if matches!(prev, "next" | "coming" | "following") => {
+                specs.push((30 * DAY, 1.0, true))
+            }
+            "year" if matches!(prev, "last" | "past" | "previous") => {
+                specs.push((-365 * DAY, 1.0, true))
+            }
+            "year" if matches!(prev, "next" | "coming" | "following") => {
+                specs.push((365 * DAY, 1.0, true))
+            }
             "ago" | "earlier" | "later" => {
-                if matches!(prev, "days" | "weeks" | "months" | "years" | "day" | "week" | "month" | "year") {
+                if matches!(
+                    prev,
+                    "days" | "weeks" | "months" | "years" | "day" | "week" | "month" | "year"
+                ) {
                     let q = if i >= 3 && raw[i - 2] == "of" {
                         raw[i - 3].as_str()
                     } else if i >= 2 {
@@ -404,7 +466,9 @@ pub(in crate::retrieval) fn deictic_weighted_tokens(raw: &[String], ts: i64) -> 
                     }
                 }
             }
-            "days" | "weeks" | "months" | "years" if !matches!(next, "ago" | "earlier" | "later") => {
+            "days" | "weeks" | "months" | "years"
+                if !matches!(next, "ago" | "earlier" | "later") =>
+            {
                 // Handle "for 3 years now", "past 2 weeks", "last 3 months"
                 let prep = if i >= 2 { raw[i - 2].as_str() } else { "" };
                 if matches!(prep, "for" | "past" | "last" | "in") || next == "now" {
@@ -421,8 +485,10 @@ pub(in crate::retrieval) fn deictic_weighted_tokens(raw: &[String], ts: i64) -> 
                 }
             }
             _ => {
-                if matches!(prev, "last" | "this" | "next" | "past" | "previous" | "coming" | "following")
-                    && WEEKDAYS.contains(&w.as_str())
+                if matches!(
+                    prev,
+                    "last" | "this" | "next" | "past" | "previous" | "coming" | "following"
+                ) && WEEKDAYS.contains(&w.as_str())
                 {
                     use chrono::Datelike;
                     if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
@@ -432,8 +498,16 @@ pub(in crate::retrieval) fn deictic_weighted_tokens(raw: &[String], ts: i64) -> 
                         let is_strict_past = matches!(prev, "last" | "past" | "previous");
                         let raw_back = (today - target + 7) % 7;
                         let raw_fwd = (target - today + 7) % 7;
-                        let back = if is_strict_past && raw_back == 0 { 7 } else { raw_back };
-                        let fwd = if is_future && raw_fwd == 0 { 7 } else { raw_fwd };
+                        let back = if is_strict_past && raw_back == 0 {
+                            7
+                        } else {
+                            raw_back
+                        };
+                        let fwd = if is_future && raw_fwd == 0 {
+                            7
+                        } else {
+                            raw_fwd
+                        };
                         let delta = if is_future { fwd } else { -back };
                         specs.push((delta * DAY, 1.0, false));
                     }

@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Mill's method of agreement (Step 35).
 ///
 /// If every instance of a phenomenon shares exactly one circumstance, that

@@ -1,7 +1,7 @@
 //! Stage 06: Weapon 4 submodular turn cover (`lin_bilmes`), Q4 quota, Jefferson/Rhodia, Step 10a, and Step 15 dual-slot.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -33,17 +33,16 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             >= 1.35 * (s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]]);
     // Weapon 4: Greedy Submodular Set Cover for Top-K Turn Selection
     let msr_active = !has_named_speakers_top
-        && crate::retrieval::fusion::msr_regime_cover_q16::detect_msr_regime(
-            &q.text,
-            eff_it,
-            ns,
-        ) != crate::retrieval::fusion::msr_regime_cover_q16::MsrRegime::None;
+        && crate::retrieval::fusion::msr_regime_cover_q16::detect_msr_regime(&q.text, eff_it, ns)
+            != crate::retrieval::fusion::msr_regime_cover_q16::MsrRegime::None;
     let max_per_session_top5 = if eff_it.is_event_sequence || msr_active {
         1
     } else if s0_dominant {
         3
     } else if eff_it.multi_hop
-        || (!pref_on && !eff_it.task_under_rules && (strong_top_sessions >= 2 || (has_named_speakers_top && ns >= 5)))
+        || (!pref_on
+            && !eff_it.task_under_rules
+            && (strong_top_sessions >= 2 || (has_named_speakers_top && ns >= 5)))
     {
         2
     } else {
@@ -70,14 +69,25 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && final_turn_indices.len() >= 5
         && smax > 0.0
     {
-        let eff_q4_sess = if eff_it.multi_hop { q4_sess_floor.min(0.42) } else { q4_sess_floor };
-        let eff_q4_turn = if eff_it.multi_hop { q4_turn_floor.min(0.38) } else { q4_turn_floor };
+        let eff_q4_sess = if eff_it.multi_hop {
+            q4_sess_floor.min(0.42)
+        } else {
+            q4_sess_floor
+        };
+        let eff_q4_turn = if eff_it.multi_hop {
+            q4_turn_floor.min(0.38)
+        } else {
+            q4_turn_floor
+        };
         let sess_limit = final_session_indices.len().min(5);
         for &si in &final_session_indices[1..sess_limit] {
             if s_score[si] + bridge_boost[si] < eff_q4_sess * smax {
                 continue;
             }
-            if final_turn_indices[..5].iter().any(|&t| ix.turns[t].session == si) {
+            if final_turn_indices[..5]
+                .iter()
+                .any(|&t| ix.turns[t].session == si)
+            {
                 continue;
             }
             let Some(best_ti) = ix.session_turns[si]
@@ -144,7 +154,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if cand_sight < 0.55 * smax {
                 continue;
             }
-            if final_turn_indices[..5].iter().any(|&ti| ix.turns[ti].session == cand_si) {
+            if final_turn_indices[..5]
+                .iter()
+                .any(|&ti| ix.turns[ti].session == cand_si)
+            {
                 continue;
             }
             let Some(best_cand_ti) = ix.session_turns[cand_si]
@@ -156,7 +169,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         && !turn_is_superseded(ix, ti)
                         && t_scene[ti] > 0.0
                 })
-                .max_by(|&a, &b| t_scene[a].partial_cmp(&t_scene[b]).unwrap_or(std::cmp::Ordering::Equal))
+                .max_by(|&a, &b| {
+                    t_scene[a]
+                        .partial_cmp(&t_scene[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
             else {
                 continue;
             };
@@ -169,14 +186,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     continue;
                 }
                 let vs = ix.turns[vti].session;
-                let s_cnt = final_turn_indices[..5].iter().filter(|&&t| ix.turns[t].session == vs).count();
+                let s_cnt = final_turn_indices[..5]
+                    .iter()
+                    .filter(|&&t| ix.turns[t].session == vs)
+                    .count();
                 if s_cnt < 2 {
                     continue;
                 }
                 let over_quotient = (s_score[vs] + bridge_boost[vs]) / (s_cnt as f32);
                 if cand_sight >= over_quotient {
                     let vsc = t_scene[vti];
-                    if shed_target.is_none_or(|(_, bcnt, bsc)| s_cnt > bcnt || (s_cnt == bcnt && vsc < bsc)) {
+                    if shed_target
+                        .is_none_or(|(_, bcnt, bsc)| s_cnt > bcnt || (s_cnt == bcnt && vsc < bsc))
+                    {
                         shed_target = Some((slot, s_cnt, vsc));
                     }
                 }

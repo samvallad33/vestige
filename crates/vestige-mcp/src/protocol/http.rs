@@ -33,10 +33,10 @@ use vestige_core::Storage;
 const MAX_SESSIONS: usize = 100;
 
 /// Sessions idle longer than this are reaped.
-const SESSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const SESSION_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// How often the reaper task runs.
-const REAPER_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const REAPER_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Concurrency limit for the tower middleware.
 const CONCURRENCY_LIMIT: usize = 50;
@@ -318,7 +318,7 @@ fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .filter(|s| uuid::Uuid::parse_str(s).is_ok())
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
 }
 
 // ---------------------------------------------------------------------------
@@ -388,47 +388,41 @@ async fn post_mcp(
             sess.server.handle_request(request).await
         };
 
-        match response {
-            Some(resp) => {
-                let Some(protocol_version) = response_protocol_version(&resp) else {
-                    // Not a usable initialize result: release the reservation
-                    // instead of leaving a session nobody can address.
-                    state.sessions.write().await.remove(&session_id);
-                    return (StatusCode::OK, HeaderMap::new(), Json(resp)).into_response();
-                };
-                {
-                    let mut sess = session.lock().await;
-                    sess.protocol_version = protocol_version.clone();
-                }
-                let mut resp_headers = HeaderMap::new();
-                resp_headers.insert(
-                    "mcp-session-id",
-                    session_id
-                        .parse()
-                        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("invalid")),
-                );
-                if let Ok(value) = HeaderValue::from_str(&protocol_version) {
-                    resp_headers.insert("mcp-protocol-version", value);
-                }
-                (StatusCode::OK, resp_headers, Json(resp)).into_response()
-            }
-            None => {
-                // No response body means no usable session; release the slot.
+        if let Some(resp) = response {
+            let Some(protocol_version) = response_protocol_version(&resp) else {
+                // Not a usable initialize result: release the reservation
+                // instead of leaving a session nobody can address.
                 state.sessions.write().await.remove(&session_id);
-                (StatusCode::ACCEPTED, HeaderMap::new()).into_response()
+                return (StatusCode::OK, HeaderMap::new(), Json(resp)).into_response();
+            };
+            {
+                let mut sess = session.lock().await;
+                sess.protocol_version.clone_from(&protocol_version);
             }
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                "mcp-session-id",
+                session_id
+                    .parse()
+                    .unwrap_or_else(|_| axum::http::HeaderValue::from_static("invalid")),
+            );
+            if let Ok(value) = HeaderValue::from_str(&protocol_version) {
+                resp_headers.insert("mcp-protocol-version", value);
+            }
+            (StatusCode::OK, resp_headers, Json(resp)).into_response()
+        } else {
+            // No response body means no usable session; release the slot.
+            state.sessions.write().await.remove(&session_id);
+            (StatusCode::ACCEPTED, HeaderMap::new()).into_response()
         }
     } else {
         // ── Existing session ──
-        let session_id = match session_id_from_headers(&headers) {
-            Some(id) => id,
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "Missing or invalid Mcp-Session-Id header",
-                )
-                    .into_response();
-            }
+        let Some(session_id) = session_id_from_headers(&headers) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Missing or invalid Mcp-Session-Id header",
+            )
+                .into_response();
         };
 
         let session = {
@@ -436,11 +430,8 @@ async fn post_mcp(
             sessions.get(&session_id).cloned()
         };
 
-        let session = match session {
-            Some(s) => s,
-            None => {
-                return (StatusCode::NOT_FOUND, "Session not found or expired").into_response();
-            }
+        let Some(session) = session else {
+            return (StatusCode::NOT_FOUND, "Session not found or expired").into_response();
         };
 
         let session_protocol_version;
@@ -485,15 +476,12 @@ async fn delete_mcp(
         return (status, msg).into_response();
     }
 
-    let session_id = match session_id_from_headers(&headers) {
-        Some(id) => id,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Missing or invalid Mcp-Session-Id header",
-            )
-                .into_response();
-        }
+    let Some(session_id) = session_id_from_headers(&headers) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Missing or invalid Mcp-Session-Id header",
+        )
+            .into_response();
     };
 
     let session = {

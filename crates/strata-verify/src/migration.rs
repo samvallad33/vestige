@@ -53,8 +53,7 @@ fn expected_counts(
             .counts
             .iter()
             .find(|(n, _)| *n == name)
-            .map(|(_, c)| *c)
-            .unwrap_or(0)
+            .map_or(0, |(_, c)| *c)
     };
     // NODE frames carry knowledge_nodes PLUS walk-receipt reference nodes.
     let nodes = count_of("knowledge_nodes") + count_of("walk_receipts");
@@ -88,8 +87,7 @@ fn expected_fsrs_states(
             .counts
             .iter()
             .find(|(n, _)| *n == name)
-            .map(|(_, c)| *c)
-            .unwrap_or(0)
+            .map_or(0, |(_, c)| *c)
     };
     Some(count_of("knowledge_nodes").saturating_sub(count_of("fsrs_cards")))
 }
@@ -111,7 +109,9 @@ pub fn verify_migrated_log(dir: &Path) -> Result<MigrationVerifyReport, String> 
         .iter()
         .rposition(|f| f.kind == KIND_MIGRATION_RECEIPT)
         .ok_or_else(|| "no MIGRATION_RECEIPT (frame 46) in the log".to_string())?;
-    let receipt_frame = &frames[receipt_index];
+    let Some(receipt_frame) = frames.get(receipt_index) else {
+        return Err("missing MIGRATION_RECEIPT frame".to_string());
+    };
     let receipt =
         decode_receipt(&receipt_frame.payload).map_err(|e| format!("receipt decode: {e}"))?;
 
@@ -137,8 +137,8 @@ pub fn verify_migrated_log(dir: &Path) -> Result<MigrationVerifyReport, String> 
     // the receipt last, so only frames before it are the migration's; memory
     // written after the upgrade (a new node is also kind 0x20) is not part of
     // what the receipt counted.
-    let mut counts: std::collections::BTreeMap<u8, u64> = Default::default();
-    for frame in &frames[..receipt_index] {
+    let mut counts: std::collections::BTreeMap<u8, u64> = std::collections::BTreeMap::default();
+    for frame in frames.get(..receipt_index).unwrap_or(frames.as_slice()) {
         *counts.entry(frame.kind).or_default() += 1;
     }
     let mut counts_match = true;

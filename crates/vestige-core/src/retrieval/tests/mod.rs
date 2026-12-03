@@ -3,23 +3,26 @@
 use crate::retrieval::*;
 
 #[cfg(test)]
-mod query_tests;
+mod fusion_tests;
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
 mod lexical_tests;
 #[cfg(test)]
-mod graph_tests;
-#[cfg(test)]
-mod fusion_tests;
-#[cfg(test)]
-mod seating_tests;
+mod query_tests;
 #[cfg(test)]
 mod rank_tests;
+#[cfg(test)]
+mod seating_tests;
 
 #[cfg(test)]
 pub(in crate::retrieval) fn deictic_tokens(raw: &[String], ts: i64) -> Vec<String> {
-    deictic_weighted_tokens(raw, ts).into_iter().map(|(t, _)| t).collect()
+    deictic_weighted_tokens(raw, ts)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect()
 }
 
 /// BoundaryPrimacy (event-boundary primacy; Zheng 2022, Ezzyat & Davachi 2011). If rank 1 is not
@@ -27,7 +30,11 @@ pub(in crate::retrieval) fn deictic_tokens(raw: &[String], ts: i64) -> Vec<Strin
 /// already inside the top `PRIMACY_WINDOW` and carries every cue rank 1 matched, the opener takes
 /// slot 1 and the rest keep their order. Never crosses sessions; never changes the top-5 set.
 #[cfg(test)]
-pub(in crate::retrieval) fn boundary_primacy(ix: &Index, q_cues: &[u32], list: &mut Vec<usize>) -> bool {
+pub(in crate::retrieval) fn boundary_primacy(
+    ix: &Index,
+    q_cues: &[u32],
+    list: &mut Vec<usize>,
+) -> bool {
     boundary_primacy_with_plan(ix, q_cues, list, None)
 }
 
@@ -46,7 +53,11 @@ pub(in crate::retrieval) fn given_new(ix: &Index, q_cues: &[u32], list: &mut Vec
 /// `SESSION_OPENER_LIFT_WINDOW` that opens any session and whose cues cover every cue rank 1
 /// matched. That opener takes slot 1 and the rest keep their order. Never changes the top-5 set.
 #[cfg(test)]
-pub(in crate::retrieval) fn session_opener_lift(ix: &Index, q_cues: &[u32], list: &mut Vec<usize>) -> bool {
+pub(in crate::retrieval) fn session_opener_lift(
+    ix: &Index,
+    q_cues: &[u32],
+    list: &mut Vec<usize>,
+) -> bool {
     session_opener_lift_with_plan(ix, q_cues, list, None)
 }
 
@@ -60,13 +71,27 @@ pub(in crate::retrieval) fn hearsay(ix: &Index, q_cues: &[u32], list: &mut Vec<u
 }
 
 pub(in crate::retrieval) fn turn(role: &str, content: &str) -> Turn {
-    Turn { role: role.into(), content: content.into(), ..Turn::default() }
+    Turn {
+        role: role.into(),
+        content: content.into(),
+        ..Turn::default()
+    }
 }
 pub(in crate::retrieval) fn t(id: &str, role: &str, content: &str) -> Turn {
-    Turn { id: id.into(), role: role.into(), content: content.into(), ..Turn::default() }
+    Turn {
+        id: id.into(),
+        role: role.into(),
+        content: content.into(),
+        ..Turn::default()
+    }
 }
 pub(in crate::retrieval) fn s(id: &str, turns: Vec<Turn>) -> Session {
-    Session { id: id.into(), date: String::new(), timestamp: 0, turns }
+    Session {
+        id: id.into(),
+        date: String::new(),
+        timestamp: 0,
+        turns,
+    }
 }
 pub(in crate::retrieval) fn ix_of(sessions: &[Session]) -> Index {
     build_index(sessions, &Params::default())
@@ -79,61 +104,103 @@ pub(in crate::retrieval) fn ids(ix: &Index, list: &[usize]) -> Vec<String> {
 }
 pub(in crate::retrieval) fn haystack() -> Vec<Session> {
     vec![
-        s("a", vec![
-            t("a0", "user", "My new camera is a Sony A7 and I shoot street photos."),
-            t("a1", "assistant", "Nice choice for street work."),
-            t("a2", "user", "The Sony camera battery dies fast though."),
-        ]),
-        s("b", vec![
-            t("b0", "user", "Let's talk about gardening tomatoes."),
-            t("b1", "user", "My Sony camera takes great tomato shots."),
-        ]),
+        s(
+            "a",
+            vec![
+                t(
+                    "a0",
+                    "user",
+                    "My new camera is a Sony A7 and I shoot street photos.",
+                ),
+                t("a1", "assistant", "Nice choice for street work."),
+                t("a2", "user", "The Sony camera battery dies fast though."),
+            ],
+        ),
+        s(
+            "b",
+            vec![
+                t("b0", "user", "Let's talk about gardening tomatoes."),
+                t("b1", "user", "My Sony camera takes great tomato shots."),
+            ],
+        ),
     ]
 }
 
 pub(in crate::retrieval) fn chat() -> Vec<Session> {
     vec![
-        s("c", vec![
-            t("c0", "user", "Morning! Planning a trip."),
-            t("c1", "user", "I booked a flight to Lisbon for March."),
-            t("c2", "assistant", "Great, Lisbon in March is lovely."),
-            t("c3", "user", "Remind me later about the Lisbon flight in March."),
-        ]),
-        s("e", vec![t("e0", "user", "Lisbon flight prices in March are high.")]),
+        s(
+            "c",
+            vec![
+                t("c0", "user", "Morning! Planning a trip."),
+                t("c1", "user", "I booked a flight to Lisbon for March."),
+                t("c2", "assistant", "Great, Lisbon in March is lovely."),
+                t(
+                    "c3",
+                    "user",
+                    "Remind me later about the Lisbon flight in March.",
+                ),
+            ],
+        ),
+        s(
+            "e",
+            vec![t("e0", "user", "Lisbon flight prices in March are high.")],
+        ),
     ]
 }
 
 pub(in crate::retrieval) fn haystack_two_openers() -> Vec<Session> {
     vec![
-        s("a", vec![
-            t("a0", "user", "My new camera is a Sony A7 and I shoot street photos."),
-            t("a1", "assistant", "Nice choice for street work."),
-            t("a2", "user", "The Sony camera battery dies fast though."),
-        ]),
-        s("b", vec![
-            t("b0", "user", "Let's talk about gardening tomatoes."),
-            t("b1", "user", "My Sony camera takes great tomato shots."),
-        ]),
-        s("c", vec![
-            t("c0", "user", "The Sony camera I keep in the bag is an A7."),
-        ]),
+        s(
+            "a",
+            vec![
+                t(
+                    "a0",
+                    "user",
+                    "My new camera is a Sony A7 and I shoot street photos.",
+                ),
+                t("a1", "assistant", "Nice choice for street work."),
+                t("a2", "user", "The Sony camera battery dies fast though."),
+            ],
+        ),
+        s(
+            "b",
+            vec![
+                t("b0", "user", "Let's talk about gardening tomatoes."),
+                t("b1", "user", "My Sony camera takes great tomato shots."),
+            ],
+        ),
+        s(
+            "c",
+            vec![t(
+                "c0",
+                "user",
+                "The Sony camera I keep in the bag is an A7.",
+            )],
+        ),
     ]
 }
 
 pub(in crate::retrieval) fn hearsay_haystack() -> Vec<Session> {
     vec![
-        s("a", vec![
-            t("a0", "user", "I booked a flight to Lisbon for March."),
-            t("a1", "assistant", "Lisbon March looks great."),
-            t("a2", "assistant", "I can also look at hotels later."),
-        ]),
-        s("b", vec![
-            t("b0", "user", "Lisbon March works on my side too."),
-            t("b1", "assistant", "Noted for the Lisbon March trip."),
-        ]),
-        s("c", vec![
-            t("c0", "user", "Lisbon March is already on the calendar."),
-        ]),
+        s(
+            "a",
+            vec![
+                t("a0", "user", "I booked a flight to Lisbon for March."),
+                t("a1", "assistant", "Lisbon March looks great."),
+                t("a2", "assistant", "I can also look at hotels later."),
+            ],
+        ),
+        s(
+            "b",
+            vec![
+                t("b0", "user", "Lisbon March works on my side too."),
+                t("b1", "assistant", "Noted for the Lisbon March trip."),
+            ],
+        ),
+        s(
+            "c",
+            vec![t("c0", "user", "Lisbon March is already on the calendar.")],
+        ),
     ]
 }
 pub(in crate::retrieval) fn sess(id: &str, turns: &[(&str, &str)]) -> Session {
@@ -144,12 +211,15 @@ pub(in crate::retrieval) fn sess(id: &str, turns: &[(&str, &str)]) -> Session {
         turns: turns
             .iter()
             .enumerate()
-            .map(|(i, (r, c))| Turn { id: format!("{id}#{i}"), role: (*r).into(), content: (*c).into(), ..Turn::default() })
+            .map(|(i, (r, c))| Turn {
+                id: format!("{id}#{i}"),
+                role: (*r).into(),
+                content: (*c).into(),
+                ..Turn::default()
+            })
             .collect(),
     }
 }
-
-
 
 pub(in crate::retrieval) fn sess_at(id: &str, ts: i64, turns: &[(&str, &str)]) -> Session {
     Session {

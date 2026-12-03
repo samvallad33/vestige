@@ -6,9 +6,9 @@
 //! turns in the same session to bind the most salient non-framing antecedent entity
 //! (`dist = 1 > 2 > 3`, preferring question subjects and explicit entities).
 
+use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;
 use crate::retrieval::is_technical_handle;
-use crate::retrieval::QueryPlan;
 
 pub(in crate::retrieval) const Q16: u64 = 1 << 16;
 
@@ -22,12 +22,18 @@ pub(in crate::retrieval) struct HobbsResolution {
 
 /// Walk backward inside each session (`dist = 1..=3`) to bind anaphoric turns
 /// to preceding non-framing entities/rare nouns matching `plan.focal_ids`.
-pub(in crate::retrieval) fn resolve_hobbs_pronouns(ix: &Index, plan: &QueryPlan) -> HobbsResolution {
+pub(in crate::retrieval) fn resolve_hobbs_pronouns(
+    ix: &Index,
+    plan: &QueryPlan,
+) -> HobbsResolution {
     let nt = ix.turns.len();
     let mut turn_score_q16 = vec![0u64; nt];
     let mut bindings = Vec::new();
     if nt <= 2 || plan.focal_ids.is_empty() {
-        return HobbsResolution { turn_score_q16, bindings };
+        return HobbsResolution {
+            turn_score_q16,
+            bindings,
+        };
     }
 
     let n_docs = (ix.t_own_stats.n as u32).max(1);
@@ -50,7 +56,10 @@ pub(in crate::retrieval) fn resolve_hobbs_pronouns(ix: &Index, plan: &QueryPlan)
         .collect();
 
     if query_focal.is_empty() {
-        return HobbsResolution { turn_score_q16, bindings };
+        return HobbsResolution {
+            turn_score_q16,
+            bindings,
+        };
     }
 
     for members in &ix.session_turns {
@@ -109,7 +118,10 @@ pub(in crate::retrieval) fn resolve_hobbs_pronouns(ix: &Index, plan: &QueryPlan)
         }
     }
 
-    HobbsResolution { turn_score_q16, bindings }
+    HobbsResolution {
+        turn_score_q16,
+        bindings,
+    }
 }
 
 #[cfg(test)]

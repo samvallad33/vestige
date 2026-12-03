@@ -5,21 +5,21 @@
 //! and copulas stripped from `t.feats`), corroborated by `t.role_objs`, speaker identity, entity
 //! rarity, and high-fanout disagreement weights. Zero floats, zero open-class wordlists.
 
-use crate::retrieval::index::Index;
 use crate::retrieval::QueryPlan;
+use crate::retrieval::index::Index;
 use std::collections::{BTreeMap, BTreeSet};
 
 const Q16_ONE: u64 = 65_536;
 const Q16_SHIFT: u32 = 16;
-const W_POSS_PROX_Q16: i64 = 131_072;           // +2.0: <poss_det> <role_noun> near proper entity
-const W_COPULA_BRIDGE_Q16: i64 = 98_304;        // +1.5: copula/naming verb or role_objs attestation
-const W_MULTI_TURN_Q16: i64 = 65_536;           // +1.0: corroborated across >=2 turns by same speaker
-const W_RARE_ENT_Q16: i64 = 65_536;             // +1.0: proper entity session df <= 10
+const W_POSS_PROX_Q16: i64 = 131_072; // +2.0: <poss_det> <role_noun> near proper entity
+const W_COPULA_BRIDGE_Q16: i64 = 98_304; // +1.5: copula/naming verb or role_objs attestation
+const W_MULTI_TURN_Q16: i64 = 65_536; // +1.0: corroborated across >=2 turns by same speaker
+const W_RARE_ENT_Q16: i64 = 65_536; // +1.0: proper entity session df <= 10
 const DISAGREE_HIGH_FANOUT_Q16: i64 = -196_608; // -3.0: generic noun binding >4 distinct entities
-const MATCH_THRESHOLD_Q16: i64 = 294_912;       // >= 4.5: explicit naming plus rarity or corroboration
+const MATCH_THRESHOLD_Q16: i64 = 294_912; // >= 4.5: explicit naming plus rarity or corroboration
 const MAX_FANOUT_ENTITIES: usize = 4;
 const MAX_WORD_WINDOW: usize = 5;
-const ALIAS_COEFF_Q16: u64 = 22_938;            // 0.35 in Q16.16
+const ALIAS_COEFF_Q16: u64 = 22_938; // 0.35 in Q16.16
 
 #[derive(Default)]
 struct AliasEvidenceAcc {
@@ -53,8 +53,14 @@ pub(in crate::retrieval) fn fellegi_sunter_llr_q16(
 
 // Closed-class copula/naming grammar, bounded to the actual role-name span.
 fn explicit_naming_link(words: &[(String, bool)], poss: usize, role: usize, entity: usize) -> bool {
-    let naming = |i: usize| words.get(i).is_some_and(|(w, _)|
-        matches!(w.as_str(), "is" | "was" | "are" | "were" | "named" | "called"));
+    let naming = |i: usize| {
+        words.get(i).is_some_and(|(w, _)| {
+            matches!(
+                w.as_str(),
+                "is" | "was" | "are" | "were" | "named" | "called"
+            )
+        })
+    };
     (entity == role + 2 && naming(role + 1))
         || (entity + 2 == poss && naming(entity + 1) && role == poss + 1)
 }
@@ -92,7 +98,6 @@ fn discover_fellegi_sunter_aliases_uncached(ix: &Index) -> Vec<(u32, u32)> {
             continue;
         }
 
-
         // Locate proper entity token positions inside `words` attested in `t.entities`.
         let mut ent_pos: Vec<(usize, u32)> = Vec::new();
         for (idx, (w, cap)) in words.iter().enumerate() {
@@ -104,7 +109,10 @@ fn discover_fellegi_sunter_aliases_uncached(ix: &Index) -> Vec<(u32, u32)> {
             };
             let ent_tag = format!("\u{1}ent:{w}");
             let is_ent = t.entities.contains(&vid)
-                || ix.vocab.get(&ent_tag).is_some_and(|eid| t.entities.contains(&eid));
+                || ix
+                    .vocab
+                    .get(&ent_tag)
+                    .is_some_and(|eid| t.entities.contains(&eid));
             if is_ent {
                 ent_pos.push((idx, vid));
             }
@@ -250,17 +258,39 @@ mod raw_alias_tests {
     use crate::retrieval::tests::{ix_of, s, turn};
     #[test]
     fn raw_naming_requires_connecting_verb_and_possessive() {
-        let words = |text: &str| text.split_whitespace().map(|w| (w.to_lowercase(), false)).collect::<Vec<_>>();
+        let words = |text: &str| {
+            text.split_whitespace()
+                .map(|w| (w.to_lowercase(), false))
+                .collect::<Vec<_>>()
+        };
         assert!(explicit_naming_link(&words("my sister is alice"), 0, 1, 3));
         assert!(explicit_naming_link(&words("alice is my sister"), 2, 3, 0));
-        assert!(!explicit_naming_link(&words("my sister visited alice who is happy"), 0, 1, 3));
-        assert!(!explicit_naming_link(&words("my sister alice is happy"), 0, 1, 2));
+        assert!(!explicit_naming_link(
+            &words("my sister visited alice who is happy"),
+            0,
+            1,
+            3
+        ));
+        assert!(!explicit_naming_link(
+            &words("my sister alice is happy"),
+            0,
+            1,
+            2
+        ));
         assert!(fellegi_sunter_llr_q16(false, false, true, 1) < MATCH_THRESHOLD_Q16);
     }
     #[test]
     fn aliases_visible_when_possessive_is_a_stopword() {
-        let mut sessions = vec![s("a", vec![turn("user", "My sister is Alice. Alice paints murals.")])];
-        for i in 0..7 { sessions.push(s(&format!("b{i}"), vec![turn("user", "Quiet weather arrived today.")])); }
+        let mut sessions = vec![s(
+            "a",
+            vec![turn("user", "My sister is Alice. Alice paints murals.")],
+        )];
+        for i in 0..7 {
+            sessions.push(s(
+                &format!("b{i}"),
+                vec![turn("user", "Quiet weather arrived today.")],
+            ));
+        }
         let ix = ix_of(&sessions);
         let role = ix.vocab.get("sister").unwrap();
         let entity = ix.vocab.get("alice").unwrap();

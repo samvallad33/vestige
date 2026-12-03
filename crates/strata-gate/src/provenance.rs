@@ -114,11 +114,9 @@ pub fn check_monotonic_ts(
 /// Rejects backward clock jumps with `ClockSpoofRejected` and quarantines
 /// completely unanchored writes with `MissingProvenanceReceipt`.
 pub fn verify_or_autobind(input: ProvenanceInput) -> ProvenanceOutcome {
-    if let Err(spoof) = check_monotonic_ts(
-        &input.session_id,
-        input.prev_session_ts,
-        input.session_ts,
-    ) {
+    if let Err(spoof) =
+        check_monotonic_ts(&input.session_id, input.prev_session_ts, input.session_ts)
+    {
         return ProvenanceOutcome::ClockSpoofRejected(spoof);
     }
 

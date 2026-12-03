@@ -1,7 +1,7 @@
 //! #827: Anderson (1974) ACT-R Fan Effect associative strength multiplier
 //! in pure Q16.16 fixed-point integer arithmetic. Zero floats, zero open-class word lists.
 
-use crate::retrieval::lexical::dph::{log2_q16, Q16};
+use crate::retrieval::lexical::dph::{Q16, log2_q16};
 
 /// Anderson (1974) ACT-R Fan Effect associative strength multiplier in `Q16.16`:
 ///
@@ -35,7 +35,13 @@ mod tests {
         let mid = actr_fan_strength_q16(10, 200);
         let hub = actr_fan_strength_q16(150, 200);
         assert!(rare > 65_536, "unique anchor should exceed 1.0x: {rare}");
-        assert!(rare > mid && mid > hub, "strict fan monotonicity failed: {rare}, {mid}, {hub}");
-        assert!(hub < 65_536, "high-fan cue should attenuate below 1.0x: {hub}");
+        assert!(
+            rare > mid && mid > hub,
+            "strict fan monotonicity failed: {rare}, {mid}, {hub}"
+        );
+        assert!(
+            hub < 65_536,
+            "high-fan cue should attenuate below 1.0x: {hub}"
+        );
     }
 }

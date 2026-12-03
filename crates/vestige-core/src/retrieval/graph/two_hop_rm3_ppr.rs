@@ -63,19 +63,23 @@ pub(in crate::retrieval) fn lexical_anchored_rrf_kemeny_q16(
         .iter()
         .map(|&sid| {
             let lr = lex_pos.get(&sid).copied().unwrap_or(fallback);
-            let mut rrf = ((w_lex as u128).saturating_mul(Q16_ONE as u128)
-                / ((RRF_K + lr) as u128)) as u64;
+            let mut rrf =
+                ((w_lex as u128).saturating_mul(Q16_ONE as u128) / ((RRF_K + lr) as u128)) as u64;
             for (m, w) in &aux_pos {
                 let r = m.get(&sid).copied().unwrap_or(fallback);
-                let term = ((*w as u128).saturating_mul(Q16_ONE as u128)
-                    / ((RRF_K + r) as u128)) as u64;
+                let term =
+                    ((*w as u128).saturating_mul(Q16_ONE as u128) / ((RRF_K + r) as u128)) as u64;
                 rrf = rrf.saturating_add(term);
             }
             (sid, rrf, lr)
         })
         .collect();
 
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+    scored.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let mut ord: Vec<usize> = scored.into_iter().map(|(sid, _, _)| sid).collect();
 
     // Weighted Local Kemenization (Dwork et al. 2001): adjacent swaps while pairwise majority strictly prefers b > a.

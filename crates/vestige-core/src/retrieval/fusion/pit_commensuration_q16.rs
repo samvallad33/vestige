@@ -48,7 +48,9 @@ pub(in crate::retrieval) fn empirical_pit_surprisal_q16(raw_q16: &[u64]) -> Vec<
         // Average 1-indexed rank across tie group `[i..j]` (`(i + 1 + j) / 2`).
         let avg_rank = ((i + 1 + j) as u64) >> 1;
         let tail_num = n.saturating_add(1).saturating_sub(avg_rank).max(1);
-        let surprisal = log_n_plus_1.saturating_sub(log2_u64_q16(tail_num)).max(Q16_ONE >> 4);
+        let surprisal = log_n_plus_1
+            .saturating_sub(log2_u64_q16(tail_num))
+            .max(Q16_ONE >> 4);
         for &(_, doc_idx) in &active[i..j] {
             out[doc_idx] = surprisal;
         }
@@ -125,7 +127,9 @@ pub(in crate::retrieval) fn fuse_channels_pit_nqc_q16(
                 let norm_r = ((raw[i] as u128) << 16) / (max_r as u128);
                 // Geometric PIT x linear magnitude blend in Q16: resists extreme outlier
                 // collapse while preventing 1%-magnitude tail noise from inflating to 70% cap.
-                let blended = integer_sqrt(norm_s.saturating_mul(norm_r).min(u64::MAX as u128) as u64) as u128;
+                let blended =
+                    integer_sqrt(norm_s.saturating_mul(norm_r).min(u64::MAX as u128) as u64)
+                        as u128;
                 acc[i] = acc[i].saturating_add((blended.saturating_mul(eff_w as u128)) >> 16);
             }
         }
@@ -140,7 +144,8 @@ pub(in crate::retrieval) fn fuse_channels_pit_nqc_q16(
     }
     for i in 0..len {
         if acc[i] > 0 {
-            fused[i] = ((acc[i].saturating_mul(cap_q16 as u128)) / max_acc).min(cap_q16 as u128) as u64;
+            fused[i] =
+                ((acc[i].saturating_mul(cap_q16 as u128)) / max_acc).min(cap_q16 as u128) as u64;
         }
     }
     fused
@@ -159,13 +164,30 @@ mod tests {
         raw[1] = 100 * Q16_ONE;
         let surp = empirical_pit_surprisal_q16(&raw);
         assert!(surp[0] > surp[1]);
-        assert!(surp[1] > surp[2] * 3, "surp[1]={} vs surp[2]={}", surp[1], surp[2]);
+        assert!(
+            surp[1] > surp[2] * 3,
+            "surp[1]={} vs surp[2]={}",
+            surp[1],
+            surp[2]
+        );
     }
 
     #[test]
     fn nqc_weights_peaked_channel_higher_than_flat_noise_channel() {
-        let peaked = [100 * Q16_ONE, 20 * Q16_ONE, 10 * Q16_ONE, 5 * Q16_ONE, 5 * Q16_ONE];
-        let flat = [11 * Q16_ONE, 10 * Q16_ONE, 10 * Q16_ONE, 10 * Q16_ONE, 9 * Q16_ONE];
+        let peaked = [
+            100 * Q16_ONE,
+            20 * Q16_ONE,
+            10 * Q16_ONE,
+            5 * Q16_ONE,
+            5 * Q16_ONE,
+        ];
+        let flat = [
+            11 * Q16_ONE,
+            10 * Q16_ONE,
+            10 * Q16_ONE,
+            10 * Q16_ONE,
+            9 * Q16_ONE,
+        ];
         assert!(channel_nqc_weight_q16(&peaked, 5) > channel_nqc_weight_q16(&flat, 5) * 2);
     }
 }

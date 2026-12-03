@@ -62,18 +62,22 @@ function tokenize(content: string): string[] {
 		.slice(0, 80);
 }
 
-function mismatchTokens(memories: DuplicateClusterMemory[]): string[] {
-	if (memories.length < 2) return [];
+function analyzeMismatches(memories: DuplicateClusterMemory[]): {
+	clusterMismatch: string[];
+	tokenSets: Set<string>[];
+} {
 	const tokenSets = memories.map((m) => new Set(tokenize(m.content)));
+	if (memories.length < 2) return { clusterMismatch: [], tokenSets };
 	const counts = new Map<string, number>();
 	for (const tokenSet of tokenSets) {
 		for (const token of tokenSet) counts.set(token, (counts.get(token) ?? 0) + 1);
 	}
-	return Array.from(counts.entries())
+	const clusterMismatch = Array.from(counts.entries())
 		.filter(([, count]) => count > 0 && count < memories.length)
 		.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
 		.slice(0, 12)
 		.map(([token]) => token);
+	return { clusterMismatch, tokenSets };
 }
 
 function normalizeCluster(
@@ -85,7 +89,7 @@ function normalizeCluster(
 	if (members.length < 2) return null;
 	const id = clusterKey(members);
 	const winner = pickWinner(members);
-	const clusterMismatch = mismatchTokens(members);
+	const { clusterMismatch, tokenSets } = analyzeMismatches(members);
 	return {
 		id,
 		index,
@@ -98,7 +102,7 @@ function normalizeCluster(
 			index: memoryIndex,
 			preview: preview(memory.content),
 			winner: memory.id === (winner?.id ?? members[0].id),
-			mismatchTokens: clusterMismatch.filter((token) => tokenize(memory.content).includes(token)).slice(0, 8)
+			mismatchTokens: clusterMismatch.filter((token) => tokenSets[memoryIndex].has(token)).slice(0, 8)
 		})),
 		mismatchTokens: clusterMismatch,
 		source: source('pair', id)

@@ -71,10 +71,10 @@ const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmn
 pub fn base58btc_encode(bytes: &[u8]) -> String {
     let zeros = bytes.iter().take_while(|&&b| b == 0).count();
     let mut digits: Vec<u8> = Vec::with_capacity(bytes.len() * 138 / 100 + 1);
-    for &byte in &bytes[zeros..] {
-        let mut carry = byte as u32;
-        for digit in digits.iter_mut() {
-            carry += (*digit as u32) * 256;
+    for &byte in bytes.get(zeros..).unwrap_or(&[]) {
+        let mut carry = u32::from(byte);
+        for digit in &mut digits {
+            carry += u32::from(*digit) * 256;
             *digit = (carry % 58) as u8;
             carry /= 58;
         }
@@ -86,7 +86,9 @@ pub fn base58btc_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(zeros + digits.len());
     out.extend(std::iter::repeat_n('1', zeros));
     for digit in digits.iter().rev() {
-        out.push(B58_ALPHABET[*digit as usize] as char);
+        if let Some(&b) = B58_ALPHABET.get(usize::from(*digit)) {
+            out.push(b as char);
+        }
     }
     out
 }
@@ -98,9 +100,9 @@ pub fn base58btc_decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes: Vec<u8> = Vec::with_capacity(text.len());
     for ch in text.chars().skip(zeros) {
         let index = B58_ALPHABET.iter().position(|&a| a as char == ch)?;
-        let mut carry = index as u32;
-        for byte in bytes.iter_mut() {
-            carry += (*byte as u32) * 58;
+        let mut carry = u32::try_from(index).ok()?;
+        for byte in &mut bytes {
+            carry += u32::from(*byte) * 58;
             *byte = (carry & 0xFF) as u8;
             carry >>= 8;
         }
@@ -156,13 +158,18 @@ pub fn ed25519_public_key_from_did_key(did: &str) -> Result<[u8; 32], ActorIdent
             ActorIdentityError::InvalidDid("multibase must be base58btc 'z'".into())
         })?)
         .ok_or_else(|| ActorIdentityError::InvalidDid("invalid base58btc payload".into()))?;
-    if payload.len() != 34 || payload[..2] != ED25519_MULTICODEC_PREFIX {
+    let Some(tail) = payload.get(2..) else {
+        return Err(ActorIdentityError::InvalidDid(
+            "payload must be exactly the 0xed01 Ed25519 multicodec prefix plus 32 key bytes".into(),
+        ));
+    };
+    if payload.get(..2) != Some(ED25519_MULTICODEC_PREFIX.as_slice()) || tail.len() != 32 {
         return Err(ActorIdentityError::InvalidDid(
             "payload must be exactly the 0xed01 Ed25519 multicodec prefix plus 32 key bytes".into(),
         ));
     }
     let mut public_key = [0_u8; 32];
-    public_key.copy_from_slice(&payload[2..]);
+    public_key.copy_from_slice(tail);
     Ok(public_key)
 }
 
@@ -432,10 +439,11 @@ pub fn bounded_aggregate(independent_priors: &[f64]) -> f64 {
 /// Bind an endorsement to the exact content revision it supported.
 pub fn revision_digest(content: &str) -> String {
     use sha2::Digest;
+    use std::fmt::Write as _;
     let hash = sha2::Sha256::digest(content.as_bytes());
     let mut hex = String::with_capacity(hash.len() * 2);
     for byte in hash {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(hex, "{byte:02x}");
     }
     hex
 }
@@ -445,6 +453,7 @@ pub fn revision_digest(content: &str) -> String {
 /// storage layer instead of accumulating votes.
 pub fn endorsement_event_id(actor_did: &str, memory_id: &str, digest: &str, kind: &str) -> String {
     use sha2::Digest;
+    use std::fmt::Write as _;
     let mut hasher = sha2::Sha256::new();
     hasher.update(actor_did.as_bytes());
     hasher.update([0]);
@@ -455,8 +464,8 @@ pub fn endorsement_event_id(actor_did: &str, memory_id: &str, digest: &str, kind
     hasher.update(kind.as_bytes());
     let hash = hasher.finalize();
     let mut hex = String::with_capacity(32);
-    for byte in &hash[..16] {
-        hex.push_str(&format!("{byte:02x}"));
+    for byte in hash.get(..16).unwrap_or(&hash) {
+        let _ = write!(hex, "{byte:02x}");
     }
     format!("ae_{hex}")
 }

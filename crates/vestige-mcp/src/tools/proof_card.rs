@@ -100,8 +100,8 @@ pub fn collect_proof_card(data_dir: &Path, repo: Option<&Path>, since: &str) -> 
     let firings = u64_at(&rep, &["firings"]);
     let chain_checked = u64_at(&rep, &["chain", "checked"]);
     let chain_breaks = u64_at(&rep, &["chain", "breaks"]);
-    let stops_recorded = u64_at(&rep, &["stopsRecorded"])
-        .max(u64_at(&rep, &["receipts", "stopsRecorded"]));
+    let stops_recorded =
+        u64_at(&rep, &["stopsRecorded"]).max(u64_at(&rep, &["receipts", "stopsRecorded"]));
     let resolutions_recorded = u64_at(&rep, &["resolutionsRecorded"]);
     let folds = u64_at(&rep, &["context", "folds"]);
     let chars_saved = u64_at(&rep, &["context", "charsSaved"]);
@@ -113,7 +113,7 @@ pub fn collect_proof_card(data_dir: &Path, repo: Option<&Path>, since: &str) -> 
         .map_or(0, |a| a.len() as u64);
 
     let (strata_segments, strata_bytes) = dir_stats(&data_dir.join("log"));
-    let proof_notes_commits = repo.map(count_git_proof_notes).unwrap_or(0);
+    let proof_notes_commits = repo.map_or(0, count_git_proof_notes);
 
     let active_lease = lease::load_lease(data_dir).filter(|l| l.active);
     let (lease_active, lease_halted, lease_guards_count) = match active_lease {
@@ -168,11 +168,22 @@ fn ascii_bar(pct: u64, width: usize) -> String {
     s
 }
 
+fn format_scaled_tenths(bytes: u64, unit_size: u64, suffix: &str) -> String {
+    let whole = bytes / unit_size;
+    let rem = bytes % unit_size;
+    let tenths = (rem.saturating_mul(10) + unit_size / 2) / unit_size;
+    if tenths >= 10 {
+        format!("{}.0 {suffix}", whole.saturating_add(1))
+    } else {
+        format!("{whole}.{tenths} {suffix}")
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        format_scaled_tenths(bytes, 1024 * 1024, "MB")
     } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+        format_scaled_tenths(bytes, 1024, "KB")
     } else {
         format!("{bytes} B")
     }
@@ -188,7 +199,11 @@ fn fold_efficiency_pct(saved: u64, told: u64) -> u64 {
 fn pad_row(content: &str, inner_width: usize) -> String {
     let char_len = content.chars().count();
     let trimmed: String = if char_len > inner_width {
-        content.chars().take(inner_width.saturating_sub(1)).collect::<String>() + "…"
+        content
+            .chars()
+            .take(inner_width.saturating_sub(1))
+            .collect::<String>()
+            + "…"
     } else {
         content.to_string()
     };
@@ -206,7 +221,10 @@ pub fn render_proof_card_ascii(m: &ProofCardMetrics) -> String {
     let chain_status = if m.chain_breaks == 0 {
         format!("VERIFIED ({} links, 0 breaks)", m.chain_checked)
     } else {
-        format!("ALERT ({} breaks / {} links)", m.chain_breaks, m.chain_checked)
+        format!(
+            "ALERT ({} breaks / {} links)",
+            m.chain_breaks, m.chain_checked
+        )
     };
     let fold_pct = fold_efficiency_pct(m.chars_saved, m.chars_told);
     let est_tokens = m.chars_saved / 4;
@@ -262,7 +280,11 @@ pub fn render_proof_card_ascii(m: &ProofCardMetrics) -> String {
             INNER,
         ),
         pad_row(
-            &format!("Fold Bar       : [{}] {:>3}% kept out", ascii_bar(fold_pct, 20), fold_pct),
+            &format!(
+                "Fold Bar       : [{}] {:>3}% kept out",
+                ascii_bar(fold_pct, 20),
+                fold_pct
+            ),
             INNER,
         ),
         pad_row(
@@ -293,7 +315,10 @@ pub fn render_proof_card_markdown(m: &ProofCardMetrics) -> String {
     let chain = if m.chain_breaks == 0 {
         format!("🟢 VERIFIED (`{}` links, `0` breaks)", m.chain_checked)
     } else {
-        format!("🔴 `{}` breaks across `{}` links", m.chain_breaks, m.chain_checked)
+        format!(
+            "🔴 `{}` breaks across `{}` links",
+            m.chain_breaks, m.chain_checked
+        )
     };
     let lease = if m.lease_halted {
         "🛑 HALTED".to_string()

@@ -13,9 +13,7 @@ use serde::Serialize;
 use strata_kernel::canonical::from_q32_32;
 use strata_kernel::checkpoint::{Checkpoint, checkpoint_hash, state_root};
 use strata_kernel::event::ReviewEvent;
-use strata_kernel::fsrs::{
-    ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FsrsFold, is_known_algo_version,
-};
+use strata_kernel::fsrs::{ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FsrsFold, is_known_algo_version};
 use strata_kernel::kernel::Kernel;
 use strata_kernel::state::State;
 use vestige_core::fsrs::{
@@ -99,11 +97,11 @@ pub fn run_bench_proof() -> BenchProofReport {
             params: Params::default(),
         };
         let res = rank(&req);
-        let top1 = res.results[0]
-            .turns
+        let top1 = res
+            .results
             .first()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
+            .and_then(|r| r.turns.first())
+            .map_or_default(|t| t.id.clone());
         cases.push(BenchProofCase {
             id: "supersession_update".into(),
             category: "Bi-Temporal Supersession".into(),
@@ -124,7 +122,11 @@ pub fn run_bench_proof() -> BenchProofReport {
                     date: "2026-06-01".into(),
                     timestamp: 1,
                     turns: vec![
-                        mk_turn("t_noise", "user", "Let us check the general settings before launch."),
+                        mk_turn(
+                            "t_noise",
+                            "user",
+                            "Let us check the general settings before launch.",
+                        ),
                         mk_turn(
                             "t_gold",
                             "user",
@@ -151,11 +153,11 @@ pub fn run_bench_proof() -> BenchProofReport {
             params: Params::default(),
         };
         let res = rank(&req);
-        let top1 = res.results[0]
-            .turns
+        let top1 = res
+            .results
             .first()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
+            .and_then(|r| r.turns.first())
+            .map_or_default(|t| t.id.clone());
         cases.push(BenchProofCase {
             id: "exact_entity_anchor".into(),
             category: "Exact Entity Anchor".into(),
@@ -195,11 +197,11 @@ pub fn run_bench_proof() -> BenchProofReport {
             params: Params::default(),
         };
         let res = rank(&req);
-        let top1 = res.results[0]
-            .turns
+        let top1 = res
+            .results
             .first()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
+            .and_then(|r| r.turns.first())
+            .map_or_default(|t| t.id.clone());
         cases.push(BenchProofCase {
             id: "causal_source_snap".into(),
             category: "Source-Attribution Snap".into(),
@@ -244,11 +246,11 @@ pub fn run_bench_proof() -> BenchProofReport {
             params: Params::default(),
         };
         let res = rank(&req);
-        let top1 = res.results[0]
-            .turns
+        let top1 = res
+            .results
             .first()
-            .map(|t| t.id.clone())
-            .unwrap_or_default();
+            .and_then(|r| r.turns.first())
+            .map_or_default(|t| t.id.clone());
         cases.push(BenchProofCase {
             id: "standing_policy_rule".into(),
             category: "Standing Policy Recall".into(),
@@ -262,38 +264,69 @@ pub fn run_bench_proof() -> BenchProofReport {
     // Case 5: FSRS-7 (`ALGO_V4`) bit-exact dual-stability replay & monotonicity
     {
         let c_start = Instant::now();
-        let k = Kernel::<ReviewEvent>::for_version(ALGO_V4).expect("ALGO_V4 registered");
-        let events = [
-            ReviewEvent { card_id: 1, rating: 3, event_seq: 1 },
-            ReviewEvent { card_id: 1, rating: 4, event_seq: 5 },
-            ReviewEvent { card_id: 1, rating: 1, event_seq: 20 },
-            ReviewEvent { card_id: 1, rating: 3, event_seq: 23 },
-        ];
-        let mut s1 = State::default();
-        let mut s2 = State::default();
-        for e in &events {
-            k.apply(&mut s1, e);
-            k.apply(&mut s2, e);
+        if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
+            let events = [
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 3,
+                    event_seq: 1,
+                },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 4,
+                    event_seq: 5,
+                },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 1,
+                    event_seq: 20,
+                },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 3,
+                    event_seq: 23,
+                },
+            ];
+            let mut s1 = State::default();
+            let mut s2 = State::default();
+            for e in &events {
+                k.apply(&mut s1, e);
+                k.apply(&mut s2, e);
+            }
+            let r1 = state_root(&s1);
+            let r2 = state_root(&s2);
+            let ok = if let Some(c) = s1.cards.get(&1) {
+                let ret_now =
+                    FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 23);
+                let ret_30d =
+                    FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 53);
+                r1 == r2 && (ret_now - 1.0).abs() < 1e-12 && ret_30d < ret_now && ret_30d > 0.0
+            } else {
+                false
+            };
+            cases.push(BenchProofCase {
+                id: "fsrs7_strata_replay".into(),
+                category: "FSRS-7 Bit-Exact Replay".into(),
+                passed: ok,
+                top1_id: hex_prefix(&r1, 16),
+                expected_id: hex_prefix(&r2, 16),
+                latency_us: c_start.elapsed().as_micros(),
+            });
+        } else {
+            cases.push(BenchProofCase {
+                id: "fsrs7_strata_replay".into(),
+                category: "FSRS-7 Bit-Exact Replay".into(),
+                passed: false,
+                top1_id: "kernel-error".into(),
+                expected_id: "ok".into(),
+                latency_us: c_start.elapsed().as_micros(),
+            });
         }
-        let r1 = state_root(&s1);
-        let r2 = state_root(&s2);
-        let c = &s1.cards[&1];
-        let ret_now = FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 23);
-        let ret_30d = FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 53);
-        let ok = r1 == r2 && ret_now == 1.0 && ret_30d < ret_now && ret_30d > 0.0;
-        cases.push(BenchProofCase {
-            id: "fsrs7_strata_replay".into(),
-            category: "FSRS-7 Bit-Exact Replay".into(),
-            passed: ok,
-            top1_id: hex_prefix(&r1, 16),
-            expected_id: hex_prefix(&r2, 16),
-            latency_us: c_start.elapsed().as_micros(),
-        });
     }
 
     let passed = cases.iter().filter(|c| c.passed).count();
     let total = cases.len();
-    let total_latency_ms = (t_start.elapsed().as_micros() as f64) / 1000.0;
+    let total_latency_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"vestige-bench-proof-v1:");
@@ -317,55 +350,66 @@ pub fn run_bench_proof() -> BenchProofReport {
 }
 
 pub fn render_bench_proof_ascii(r: &BenchProofReport) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     out.push_str("+------------------------------------------------------------------+\n");
-    out.push_str(&format!(
-        "| VESTIGE v{:<8} DETERMINISTIC BENCH-PROOF ({}/{} PASSED)          |\n",
+    let _ = writeln!(
+        out,
+        "| VESTIGE v{:<8} DETERMINISTIC BENCH-PROOF ({}/{} PASSED)          |",
         r.version, r.passed, r.total
-    ));
+    );
     out.push_str("+------------------------------------------------------------------+\n");
     for c in &r.cases {
         let status = if c.passed { "PASS" } else { "FAIL" };
-        out.push_str(&format!(
-            "| [{}] {:<26} top1={:<16} {:>6} us |\n",
+        let _ = writeln!(
+            out,
+            "| [{}] {:<26} top1={:<16} {:>6} us |",
             status, c.category, c.top1_id, c.latency_us
-        ));
+        );
     }
     out.push_str("+------------------------------------------------------------------+\n");
-    out.push_str(&format!(
-        "| Latency: {:>6.2} ms | Vectors: {} | LLM Calls: 0 | Cost: $0.00   |\n",
+    let _ = writeln!(
+        out,
+        "| Latency: {:>6.2} ms | Vectors: {} | LLM Calls: 0 | Cost: $0.00   |",
         r.total_latency_ms, r.vectors
-    ));
-    out.push_str(&format!(
-        "| BLAKE3 Receipt: {:<48} |\n",
+    );
+    let _ = writeln!(
+        out,
+        "| BLAKE3 Receipt: {:<48} |",
         &r.receipt_blake3[..48.min(r.receipt_blake3.len())]
-    ));
+    );
     out.push_str("+------------------------------------------------------------------+\n");
     out
 }
 
 pub fn render_bench_proof_markdown(r: &BenchProofReport) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
-    out.push_str(&format!(
-        "## Vestige v{} Bench-Proof ({}/{} Passed)\n\n",
+    let _ = writeln!(
+        out,
+        "## Vestige v{} Bench-Proof ({}/{} Passed)\n",
         r.version, r.passed, r.total
-    ));
+    );
     out.push_str("| Check | Category | Result | Top-1 | Latency |\n");
     out.push_str("| :--- | :--- | :---: | :--- | ---: |\n");
     for c in &r.cases {
-        out.push_str(&format!(
-            "| `{}` | {} | {} | `{}` | {} us |\n",
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | `{}` | {} us |",
             c.id,
             c.category,
             if c.passed { "PASS" } else { "FAIL" },
             c.top1_id,
             c.latency_us
-        ));
+        );
     }
-    out.push_str(&format!(
-        "\n- Total latency: `{:.2} ms` | Vectors: `0` | LLM calls: `0` | API cost: `$0.00`\n- BLAKE3 receipt: `{}`\n",
+    let _ = writeln!(
+        out,
+        "\n- Total latency: `{:.2} ms` | Vectors: `0` | LLM calls: `0` | API cost: `$0.00`\n- BLAKE3 receipt: `{}`",
         r.total_latency_ms, r.receipt_blake3
-    ));
+    );
     out
 }
 
@@ -423,11 +467,11 @@ pub fn run_demo() -> DemoReport {
     };
     let ranked = rank(&req);
     let retrieval_latency_us = t0.elapsed().as_micros();
-    let winner_id = ranked.results[0]
-        .turns
+    let winner_id = ranked
+        .results
         .first()
-        .map(|t| t.id.clone())
-        .unwrap_or_default();
+        .and_then(|r| r.turns.first())
+        .map_or_default(|t| t.id.clone());
     let winner_excerpt = if winner_id == "m_verified_fix" {
         "Root cause confirmed: switched the Redis session TTL to 900 seconds with jittered refresh; checkout timeouts dropped to zero.".to_string()
     } else {
@@ -443,12 +487,36 @@ pub fn run_demo() -> DemoReport {
     let next_ivl = next_interval_fsrs7(fs7_1, 0.90);
 
     // Real Strata ALGO_V4 checkpoint seal
-    let k = Kernel::<ReviewEvent>::for_version(ALGO_V4).expect("ALGO_V4");
-    let mut state = State::default();
-    k.apply(&mut state, &ReviewEvent { card_id: 101, rating: 3, event_seq: 1 });
-    k.apply(&mut state, &ReviewEvent { card_id: 101, rating: 4, event_seq: 4 });
-    let genesis = Checkpoint::genesis(ALGO_V4);
-    let sealed = Checkpoint::seal(ALGO_V4, 4, checkpoint_hash(&genesis), &state);
+    let (strata_state_root, checkpoint_hash) =
+        if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
+            let mut state = State::default();
+            k.apply(
+                &mut state,
+                &ReviewEvent {
+                    card_id: 101,
+                    rating: 3,
+                    event_seq: 1,
+                },
+            );
+            k.apply(
+                &mut state,
+                &ReviewEvent {
+                    card_id: 101,
+                    rating: 4,
+                    event_seq: 4,
+                },
+            );
+            let genesis = Checkpoint::genesis(ALGO_V4);
+            let sealed = Checkpoint::seal(ALGO_V4, 4, checkpoint_hash(&genesis), &state);
+            (
+                blake3::Hash::from_bytes(sealed.state_root)
+                    .to_hex()
+                    .to_string(),
+                blake3::Hash::from_bytes(sealed.hash()).to_hex().to_string(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
 
     DemoReport {
         winner_turn_id: winner_id,
@@ -460,8 +528,8 @@ pub fn run_demo() -> DemoReport {
         fsrs7_r_day7: r7,
         fsrs7_r_day30: r30,
         fsrs7_next_review_days: next_ivl,
-        strata_state_root: blake3::Hash::from_bytes(sealed.state_root).to_hex().to_string(),
-        checkpoint_hash: blake3::Hash::from_bytes(sealed.hash()).to_hex().to_string(),
+        strata_state_root,
+        checkpoint_hash,
     }
 }
 
@@ -532,12 +600,7 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
     let mut strongest = Vec::new();
 
     for n in &nodes {
-        let excerpt: String = n
-            .content
-            .replace('\n', " ")
-            .chars()
-            .take(88)
-            .collect();
+        let excerpt: String = n.content.replace('\n', " ").chars().take(88).collect();
         let item = MindDiffItem {
             id: n.id.clone(),
             node_type: n.node_type.clone(),
@@ -549,15 +612,27 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
             added.push(item.clone());
         }
         if n.retention_strength < 0.60 {
-            fading.push(item.clone());
+            fading.push(item);
         } else {
             strongest.push(item);
         }
     }
 
-    added.sort_by(|a, b| b.stability_days.partial_cmp(&a.stability_days).unwrap_or(std::cmp::Ordering::Equal));
-    fading.sort_by(|a, b| a.retention_pct.partial_cmp(&b.retention_pct).unwrap_or(std::cmp::Ordering::Equal));
-    strongest.sort_by(|a, b| b.stability_days.partial_cmp(&a.stability_days).unwrap_or(std::cmp::Ordering::Equal));
+    added.sort_by(|a, b| {
+        b.stability_days
+            .partial_cmp(&a.stability_days)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    fading.sort_by(|a, b| {
+        a.retention_pct
+            .partial_cmp(&b.retention_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    strongest.sort_by(|a, b| {
+        b.stability_days
+            .partial_cmp(&a.stability_days)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let added_count = added.len();
     let fading_count = fading.len();
@@ -579,49 +654,57 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
 }
 
 pub fn render_diff_mind_text(r: &DiffMindReport, markdown: bool) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     if markdown {
-        out.push_str(&format!(
-            "## Vestige Cognitive Diff (last {}d | {} total memories)\n\n",
+        let _ = writeln!(
+            out,
+            "## Vestige Cognitive Diff (last {}d | {} total memories)\n",
             r.since_days, r.total_memories
-        ));
+        );
     } else {
-        out.push_str(&format!(
-            "=== VESTIGE DIFF-MIND (last {}d | {} total memories) ===\n",
+        let _ = writeln!(
+            out,
+            "=== VESTIGE DIFF-MIND (last {}d | {} total memories) ===",
             r.since_days, r.total_memories
-        ));
+        );
     }
-    out.push_str(&format!(
-        "+ Newly Anchored: {} | Strong Core: {} | Fading (<60%): {}\n\n",
+    let _ = writeln!(
+        out,
+        "+ Newly Anchored: {} | Strong Core: {} | Fading (<60%): {}\n",
         r.added_count, r.strongest_count, r.fading_count
-    ));
+    );
     if !r.added.is_empty() {
         out.push_str("--- Newly Anchored (+) ---\n");
         for it in &r.added {
-            out.push_str(&format!(
-                "  + [{}] ({}, {:.0}% ret) {}\n",
+            let _ = writeln!(
+                out,
+                "  + [{}] ({}, {:.0}% ret) {}",
                 it.id, it.node_type, it.retention_pct, it.excerpt
-            ));
+            );
         }
         out.push('\n');
     }
     if !r.fading.is_empty() {
         out.push_str("--- Fading Memories Due For Review (-) ---\n");
         for it in &r.fading {
-            out.push_str(&format!(
-                "  - [{}] ({:.0}% ret, S={:.1}d) {}\n",
+            let _ = writeln!(
+                out,
+                "  - [{}] ({:.0}% ret, S={:.1}d) {}",
                 it.id, it.retention_pct, it.stability_days, it.excerpt
-            ));
+            );
         }
         out.push('\n');
     }
     if !r.strongest.is_empty() {
         out.push_str("--- Strongest Load-Bearing Invariants (^) ---\n");
         for it in &r.strongest {
-            out.push_str(&format!(
-                "  ^ [{}] (S={:.1}d, {:.0}% ret) {}\n",
+            let _ = writeln!(
+                out,
+                "  ^ [{}] (S={:.1}d, {:.0}% ret) {}",
                 it.id, it.stability_days, it.retention_pct, it.excerpt
-            ));
+            );
         }
     }
     out
@@ -687,7 +770,7 @@ pub fn run_vaccine(
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("===COMMIT===") {
             commits_scanned += 1;
-            let subj = rest.split_once('|').map(|(_, s)| s).unwrap_or("");
+            let subj = rest.split_once('|').map_or("", |(_, s)| s);
             let low = subj.to_ascii_lowercase();
             cur_is_revert = low.starts_with("revert ") || low.contains("revert \"");
             cur_is_bug = cur_is_revert
@@ -762,20 +845,24 @@ pub fn run_vaccine(
 }
 
 pub fn render_vaccine_text(r: &VaccineReport, markdown: bool) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     if markdown {
-        out.push_str(&format!(
-            "## Vestige Regression Vaccine ({} commits scanned, {} antibodies)\n\n",
+        let _ = writeln!(
+            out,
+            "## Vestige Regression Vaccine ({} commits scanned, {} antibodies)\n",
             r.commits_scanned,
             r.antibodies.len()
-        ));
+        );
     } else {
-        out.push_str(&format!(
-            "=== VESTIGE VACCINE ({} commits scanned | {} regression antibodies | injected={}) ===\n",
+        let _ = writeln!(
+            out,
+            "=== VESTIGE VACCINE ({} commits scanned | {} regression antibodies | injected={}) ===",
             r.commits_scanned,
             r.antibodies.len(),
             r.injected
-        ));
+        );
     }
     if r.antibodies.is_empty() {
         out.push_str("No repeat regression hotspots found in the scanned commit window.\n");
@@ -785,12 +872,12 @@ pub fn render_vaccine_text(r: &VaccineReport, markdown: bool) -> String {
         let id_tag = a
             .anchored_memory_id
             .as_deref()
-            .map(|id| format!(" [anchored: {id}]"))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "- `{}` ({} fixes, {} reverts){}\n  {}\n",
+            .map_or_default(|id| format!(" [anchored: {id}]"));
+        let _ = writeln!(
+            out,
+            "- `{}` ({} fixes, {} reverts){}\n  {}",
             a.file, a.bug_commits, a.revert_commits, id_tag, a.rule
-        ));
+        );
     }
     out
 }
@@ -841,15 +928,41 @@ fn algo_name(v: u32) -> &'static str {
 /// Deterministic time-travel replay of a Strata review trace under `algo_version` (`1..=4`).
 pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, String> {
     if !is_known_algo_version(algo_version) {
-        return Err(format!("unknown algorithm version {algo_version} (supported: 1, 2, 3, 4)"));
+        return Err(format!(
+            "unknown algorithm version {algo_version} (supported: 1, 2, 3, 4)"
+        ));
     }
     let trace = [
-        ReviewEvent { card_id: 1, rating: 3, event_seq: 1 },
-        ReviewEvent { card_id: 1, rating: 3, event_seq: 5 },
-        ReviewEvent { card_id: 1, rating: 4, event_seq: 16 },
-        ReviewEvent { card_id: 1, rating: 1, event_seq: 40 },
-        ReviewEvent { card_id: 1, rating: 3, event_seq: 42 },
-        ReviewEvent { card_id: 1, rating: 4, event_seq: 56 },
+        ReviewEvent {
+            card_id: 1,
+            rating: 3,
+            event_seq: 1,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 3,
+            event_seq: 5,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 4,
+            event_seq: 16,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 1,
+            event_seq: 40,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 3,
+            event_seq: 42,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 4,
+            event_seq: 56,
+        },
     ];
     let kernel = Kernel::<ReviewEvent>::for_version(algo_version)
         .map_err(|e| format!("kernel error: {e}"))?;
@@ -859,8 +972,16 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
     let mut steps = Vec::with_capacity(trace.len());
     for (idx, ev) in trace.iter().enumerate() {
         kernel.apply(&mut state, ev);
-        let cp = Checkpoint::seal(algo_version, ev.event_seq, checkpoint_hash(&prev_cp), &state);
-        let card = &state.cards[&1];
+        let cp = Checkpoint::seal(
+            algo_version,
+            ev.event_seq,
+            checkpoint_hash(&prev_cp),
+            &state,
+        );
+        let card = state
+            .cards
+            .get(&1)
+            .ok_or_else(|| "missing card 1 after replay".to_string())?;
         steps.push(ReplayStep {
             step: idx + 1,
             event_seq: ev.event_seq,
@@ -884,16 +1005,24 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
 
     let mut fsrs6_vs_fsrs7 = Vec::new();
     if compare {
-        let k3 = Kernel::<ReviewEvent>::for_version(ALGO_V3).expect("v3");
-        let k4 = Kernel::<ReviewEvent>::for_version(ALGO_V4).expect("v4");
+        let k3 = Kernel::<ReviewEvent>::for_version(ALGO_V3)
+            .map_err(|e| format!("kernel v3 error: {e}"))?;
+        let k4 = Kernel::<ReviewEvent>::for_version(ALGO_V4)
+            .map_err(|e| format!("kernel v4 error: {e}"))?;
         let mut s3 = State::default();
         let mut s4 = State::default();
         for ev in &trace {
             k3.apply(&mut s3, ev);
             k4.apply(&mut s4, ev);
         }
-        let c3 = &s3.cards[&1];
-        let c4 = &s4.cards[&1];
+        let c3 = s3
+            .cards
+            .get(&1)
+            .ok_or_else(|| "missing v3 card 1".to_string())?;
+        let c4 = s4
+            .cards
+            .get(&1)
+            .ok_or_else(|| "missing v4 card 1".to_string())?;
         let ss4 = s4.short_stability_q.get(&1).copied();
         for elapsed in [1u64, 3, 7, 14, 30, 90] {
             let r3 = FsrsFold::retrievability(c3, c3.last_seq + elapsed, ALGO_V3).unwrap_or(0.0);
@@ -917,31 +1046,42 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
 }
 
 pub fn render_replay_text(r: &ReplayReport) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
-    out.push_str(&format!(
-        "=== VESTIGE STRATA REPLAY | {} | bit-exact={} ===\n",
+    let _ = writeln!(
+        out,
+        "=== VESTIGE STRATA REPLAY | {} | bit-exact={} ===",
         r.algo_label, r.deterministic_verified
-    ));
+    );
     for s in &r.steps {
         let ss = s
             .s_short_days
-            .map(|v| format!(" S_short={v:>6.2}d"))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "  step {:>2} | seq={:<3} G={} | S={:>6.2}d{} D={:.2} | root={} cp={}\n",
-            s.step, s.event_seq, s.rating, s.s_long_days, ss, s.difficulty, s.state_root, s.checkpoint_hash
-        ));
+            .map_or_default(|v| format!(" S_short={v:>6.2}d"));
+        let _ = writeln!(
+            out,
+            "  step {:>2} | seq={:<3} G={} | S={:>6.2}d{} D={:.2} | root={} cp={}",
+            s.step,
+            s.event_seq,
+            s.rating,
+            s.s_long_days,
+            ss,
+            s.difficulty,
+            s.state_root,
+            s.checkpoint_hash
+        );
     }
-    out.push_str(&format!("Final BLAKE3 state_root: {}\n", r.final_state_root));
+    let _ = writeln!(out, "Final BLAKE3 state_root: {}", r.final_state_root);
     if !r.fsrs6_vs_fsrs7.is_empty() {
         out.push_str("\n--- FSRS-6 (ALGO_V3) vs FSRS-7 (ALGO_V4) Retention Curve ---\n");
         for cmp in &r.fsrs6_vs_fsrs7 {
-            out.push_str(&format!(
-                "  +{:>2}d | FSRS-6 R = {:>5.1}% | FSRS-7 R = {:>5.1}%\n",
+            let _ = writeln!(
+                out,
+                "  +{:>2}d | FSRS-6 R = {:>5.1}% | FSRS-7 R = {:>5.1}%",
                 cmp.elapsed_days,
                 cmp.fsrs6_v3_r * 100.0,
                 cmp.fsrs7_v4_r * 100.0
-            ));
+            );
         }
     }
     out
@@ -959,7 +1099,11 @@ mod tests {
     #[test]
     fn bench_proof_passes_all_five_deterministic_checks() {
         let r = run_bench_proof();
-        assert_eq!(r.passed, r.total, "expected 5/5 bench-proof checks to pass: {:#?}", r.cases);
+        assert_eq!(
+            r.passed, r.total,
+            "expected 5/5 bench-proof checks to pass: {:#?}",
+            r.cases
+        );
         assert_eq!(r.vectors, 0);
         assert_eq!(r.cost_usd, 0.0);
         assert_eq!(r.receipt_blake3.len(), 64);

@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::Context;
 
-use super::text::{head, stop, strip};
+use super::text::{head, stop, strip, write_stderr};
 
 /// The variable git passes `-c` settings to its own subprocesses in. The
 /// test is not one of them: it runs with the configuration the user has.
@@ -281,11 +281,11 @@ pub(super) fn remove_worktree() {
         git_ok(&repo, &["worktree", "prune"]);
     }
     if worktree.exists() {
-        eprintln!(
+        write_stderr(&format!(
             "warning: could not remove the temporary worktree {}; delete it and run `git worktree prune` in {}",
             worktree.display(),
             repo.display()
-        );
+        ));
     }
 }
 
@@ -325,7 +325,7 @@ impl ScratchGuard {
     }
 
     /// From here on there is a worktree to remove.
-    pub fn worktree_added(&self, worktree: &Path) {
+    pub fn worktree_added(worktree: &Path) {
         if let Some(scratch) = SCRATCH
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -351,12 +351,22 @@ extern "C" fn on_signal(_signal: libc::c_int) {
 /// in its own process group, so the run that is waiting for it sees the
 /// flag, kills that group and returns; the cleanup then runs as usual.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX signal(2) FFI registers an async-signal-safe interrupt flag"
+)]
 pub(super) fn watch_signals() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
     unsafe {
         libc::signal(libc::SIGINT, handler);
+    }
+    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    unsafe {
         libc::signal(libc::SIGTERM, handler);
+    }
+    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    unsafe {
         libc::signal(libc::SIGHUP, handler);
     }
 }

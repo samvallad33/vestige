@@ -117,15 +117,40 @@ pub(in crate::retrieval) fn classify_query_mode_and_eat(
 
     // Closed-class EAT detection.
     // hardcode-scan: closed-class (grammatical measure and slot-type interrogative cues)
-    let eat = if ql.contains("percentage") || ql.contains("percent") || ql.contains("accuracy") || ql.contains("tax rate") || ql.contains("rate ") {
+    let eat = if ql.contains("percentage")
+        || ql.contains("percent")
+        || ql.contains("accuracy")
+        || ql.contains("tax rate")
+        || ql.contains("rate ")
+    {
         EatSlot::Percent
-    } else if ql.contains("how much") || ql.contains("price") || ql.contains("cost") || ql.contains("budget") || ql.contains("fee") {
+    } else if ql.contains("how much")
+        || ql.contains("price")
+        || ql.contains("cost")
+        || ql.contains("budget")
+        || ql.contains("fee")
+    {
         EatSlot::Currency
-    } else if ql.contains("when is") || ql.contains("by what date") || ql.contains("what date") || ql.contains("deadline") || ql.contains("what time") {
+    } else if ql.contains("when is")
+        || ql.contains("by what date")
+        || ql.contains("what date")
+        || ql.contains("deadline")
+        || ql.contains("what time")
+    {
         EatSlot::DateOrClock
-    } else if ql.contains("how long") || ql.contains("response time") || ql.contains("duration") || ql.contains("hours") || ql.contains("timeline") {
+    } else if ql.contains("how long")
+        || ql.contains("response time")
+        || ql.contains("duration")
+        || ql.contains("hours")
+        || ql.contains("timeline")
+    {
         EatSlot::Duration
-    } else if ql.contains("how many") || ql.contains("quota") || ql.contains("word count") || ql.contains("total ") || ql.contains("score") {
+    } else if ql.contains("how many")
+        || ql.contains("quota")
+        || ql.contains("word count")
+        || ql.contains("total ")
+        || ql.contains("score")
+    {
         EatSlot::CountOrRate
     } else if ql.contains("format") || ql.contains("password") || ql.contains("code") {
         EatSlot::CodeOrFormat
@@ -210,7 +235,10 @@ pub(in crate::retrieval) fn apply_ecfl_grounded_extension(
             let tr = &ctx.ix.turns[ti];
             !tr.is_meta_format_rule
                 && !tr.is_standing_policy
-                && tr.fluent_atoms.iter().any(|a| val_kind_matches_eat(a.kind, eat))
+                && tr
+                    .fluent_atoms
+                    .iter()
+                    .any(|a| val_kind_matches_eat(a.kind, eat))
         })
         .collect();
 
@@ -304,7 +332,8 @@ pub(in crate::retrieval) fn apply_ecfl_grounded_extension(
             if ((accepted | defeated) & bit) != 0 {
                 continue;
             }
-            let is_attacked = (0..m).any(|u| ((defeated & (1u32 << u)) == 0) && ((defeats[u] & bit) != 0));
+            let is_attacked =
+                (0..m).any(|u| ((defeated & (1u32 << u)) == 0) && ((defeats[u] & bit) != 0));
             if !is_attacked {
                 newly_acc |= bit;
             }

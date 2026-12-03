@@ -73,7 +73,10 @@ impl ConceptListQ16 {
                     add(fnv1a_32(2, &h), w);
                 }
             }
-            for gl in crate::wordnet::gloss_and_compound_concepts(&low).into_iter().take(6) {
+            for gl in crate::wordnet::gloss_and_compound_concepts(&low)
+                .into_iter()
+                .take(6)
+            {
                 if gl.len() >= 3 && is_content(&gl) {
                     add(fnv1a_32(2, &gl), (Q16 * 3) / 5);
                 }
@@ -178,9 +181,12 @@ mod tests {
 
     #[test]
     fn bal_apinc_rewards_directional_inclusion_and_rejects_disjoint() {
-        let q = ConceptListQ16::from_words(&["drink".into(), "afternoon".into(), "beverage".into()]);
-        let c_hit = ConceptListQ16::from_words(&["coffee".into(), "caffeine".into(), "afternoon".into()]);
-        let c_miss = ConceptListQ16::from_words(&["telescope".into(), "crater".into(), "nebula".into()]);
+        let q =
+            ConceptListQ16::from_words(&["drink".into(), "afternoon".into(), "beverage".into()]);
+        let c_hit =
+            ConceptListQ16::from_words(&["coffee".into(), "caffeine".into(), "afternoon".into()]);
+        let c_miss =
+            ConceptListQ16::from_words(&["telescope".into(), "crater".into(), "nebula".into()]);
         let (sc_hit, cnt_hit) = bidirectional_bal_apinc_q16(&q, &c_hit);
         let (sc_miss, _) = bidirectional_bal_apinc_q16(&q, &c_miss);
         assert!(cnt_hit >= 1);

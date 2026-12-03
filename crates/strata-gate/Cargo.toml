@@ -1,7 +1,8 @@
 [package]
 name = "strata-gate"
 version = "7.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "Strata gate runtime: the model proposes, the deterministic checker decides; change+verdict land as one signed record"
 publish = false
@@ -13,3 +14,6 @@ publish = false
 # borsh >= 1.8 no longer enables `derive` by default.
 borsh = { version = "1", features = ["derive"] }
 blake3 = "1"
+
+[lints]
+workspace = true

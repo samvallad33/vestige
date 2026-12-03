@@ -344,10 +344,16 @@ pub(in crate::retrieval) fn build_hypothetical_concept_cone_q16(
 
     // 1. Multi-word hypothetical phrases (e.g. "dr seuss", "national park") -> WordNet & Wikidata closures!
     for ph in csq.focal_phrases.iter().take(4) {
-        for lem in crate::wordnet::phrase_and_lemma_closure(ph, 2).into_iter().take(24) {
+        for lem in crate::wordnet::phrase_and_lemma_closure(ph, 2)
+            .into_iter()
+            .take(24)
+        {
             add_term(lem, Q16_ONE);
         }
-        for cont in crate::wikidata::upward_containers(ph, 2).into_iter().take(12) {
+        for cont in crate::wikidata::upward_containers(ph, 2)
+            .into_iter()
+            .take(12)
+        {
             add_term(cont, Q16_ONE);
         }
         for (dst, _) in crate::wikidata::direct_typed_edges(ph).into_iter().take(8) {
@@ -359,7 +365,10 @@ pub(in crate::retrieval) fn build_hypothetical_concept_cone_q16(
     for w in csq.focal_words.iter().take(6) {
         add_term(w, Q16_ONE + (Q16_ONE >> 1));
 
-        for lem in crate::wordnet::phrase_and_lemma_closure(w, 2).into_iter().take(20) {
+        for lem in crate::wordnet::phrase_and_lemma_closure(w, 2)
+            .into_iter()
+            .take(20)
+        {
             add_term(lem, (Q16_ONE * 3) >> 2);
         }
         for (lem, wt) in crate::wordnet::dual_gloss_hypernym_bridge(w, 20) {
@@ -477,9 +486,8 @@ pub(in crate::retrieval) fn score_speaker_disposition_candidates_q16(
             continue;
         }
 
-        let total_q16 = ((cone_q16 as u128)
-            .saturating_mul(disp_q16.max(Q16_ONE >> 2) as u128)
-            >> 16) as u64;
+        let total_q16 =
+            ((cone_q16 as u128).saturating_mul(disp_q16.max(Q16_ONE >> 2) as u128) >> 16) as u64;
         if total_q16 > 0 {
             cands.push(SpeakerDispositionCandidate {
                 turn_idx: ti,
@@ -528,7 +536,8 @@ pub(in crate::retrieval) fn apply_speaker_disposition_cone_slices(
     }
     let h0 = final_turn_indices[0];
     let h0_full_cov = inp.q_group_cnt > 0
-        && (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask).count_ones() as usize
+        && (inp.t_exact_mask.get(h0).copied().unwrap_or(0) & inp.q_group_mask).count_ones()
+            as usize
             >= inp.q_group_cnt;
     if h0_full_cov {
         return;
@@ -543,9 +552,8 @@ pub(in crate::retrieval) fn apply_speaker_disposition_cone_slices(
         .map(|c| c.speaker_low)
         .unwrap_or_default();
     let h0_tr = &inp.ix.turns[h0];
-    let h0_is_target_sp_decl = h0_tr.speaker.eq_ignore_ascii_case(&csq_sp)
-        && !h0_tr.is_question
-        && !h0_tr.is_backchannel;
+    let h0_is_target_sp_decl =
+        h0_tr.speaker.eq_ignore_ascii_case(&csq_sp) && !h0_tr.is_question && !h0_tr.is_backchannel;
     // Protect calibrated `implicit_bridge` + BM25F Slots 0..2 when incumbent Slot 0 is already
     // a substantive declarative turn by the queried speaker; co-seat disposition winners into Slots 2..4.
     let mut next_slot = if h0_is_target_sp_decl {
@@ -610,7 +618,8 @@ pub(in crate::retrieval) fn apply_speaker_disposition_cone_seating(ctx: &mut Ran
     }
     let h0 = ctx.final_turn_indices[0];
     let h0_full_cov = ctx.q_group_cnt > 0
-        && (ctx.t_exact_mask.get(h0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones() as usize
+        && (ctx.t_exact_mask.get(h0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones()
+            as usize
             >= ctx.q_group_cnt;
     if h0_full_cov {
         return;
@@ -742,7 +751,10 @@ mod tests {
             make_session(
                 "s_caroline_indoor",
                 "2026-01-07T10:00:00Z",
-                &[("Caroline", "I spend most evenings studying psychology textbooks at home.")],
+                &[(
+                    "Caroline",
+                    "I spend most evenings studying psychology textbooks at home.",
+                )],
             ),
         ];
         let p = Params::default();
@@ -764,7 +776,10 @@ mod tests {
             turns[0], 0,
             "expected Melanie's wilderness/forest hiking disposition turn 0 promoted to Slot 0, got {turns:?}"
         );
-        assert_eq!(sess[0], 0, "expected Melanie's session synced to Slot 0, got {sess:?}");
+        assert_eq!(
+            sess[0], 0,
+            "expected Melanie's session synced to Slot 0, got {sess:?}"
+        );
     }
 
     #[test]
@@ -772,13 +787,17 @@ mod tests {
         let sessions = vec![make_session(
             "s1",
             "2026-01-05T10:00:00Z",
-            &[("Caroline", "I love hiking in the forest and reading children's books.")],
+            &[(
+                "Caroline",
+                "I love hiking in the forest and reading children's books.",
+            )],
         )];
         let p = Params::default();
         let ix = build_index(&sessions, &p);
 
         assert!(
-            score_speaker_disposition_candidates_q16(&ix, "When did Caroline go hiking?").is_empty()
+            score_speaker_disposition_candidates_q16(&ix, "When did Caroline go hiking?")
+                .is_empty()
         );
 
         let inp = SpeakerDispositionSliceInput {
@@ -813,7 +832,10 @@ mod tests {
             make_session(
                 "s1",
                 "2026-01-01T10:00:00Z",
-                &[("user", "I'm looking to upgrade my camera flash for photography.")],
+                &[(
+                    "user",
+                    "I'm looking to upgrade my camera flash for photography.",
+                )],
             ),
             make_session(
                 "s2",

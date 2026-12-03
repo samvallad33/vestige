@@ -188,7 +188,7 @@ pub trait SeedGuardProvider: Send + Sync {
 pub struct DeterministicRuleGuardProvider;
 
 impl SeedGuardProvider for DeterministicRuleGuardProvider {
-    fn provider_id(&self) -> &str {
+    fn provider_id(&self) -> &'static str {
         "vestige-deterministic-rules"
     }
 
@@ -284,8 +284,16 @@ pub trait RerankProvider: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IdentityRerankProvider;
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "base_score is clamped to +-1e12 before Q16.16 conversion so result fits in i64"
+)]
+fn score_to_q16(base_score: f64) -> i64 {
+    (base_score.clamp(-1e12, 1e12) * 65_536.0).round() as i64
+}
+
 impl RerankProvider for IdentityRerankProvider {
-    fn provider_id(&self) -> &str {
+    fn provider_id(&self) -> &'static str {
         "vestige-total-recall-identity"
     }
 
@@ -301,7 +309,7 @@ impl RerankProvider for IdentityRerankProvider {
             .take(limit)
             .map(|c| RerankScore {
                 id: c.id.clone(),
-                score_q16: (c.base_score * 65_536.0).round() as i64,
+                score_q16: score_to_q16(c.base_score),
                 calibrated_score: c.base_score,
                 rationale: None,
             })
@@ -333,7 +341,7 @@ pub fn enforce_slot0_lock(req: &RerankRequest, resp: &mut RerankResponse) {
     } else {
         let item = RerankScore {
             id: slot0.id.clone(),
-            score_q16: (slot0.base_score * 65_536.0).round() as i64,
+            score_q16: score_to_q16(slot0.base_score),
             calibrated_score: slot0.base_score,
             rationale: None,
         };
@@ -470,7 +478,10 @@ mod tests {
 
     #[test]
     fn authority_and_decision_wire_strings_match_serde() {
-        assert_eq!(GuardAuthority::UntrustedExternal.as_str(), "untrusted_external");
+        assert_eq!(
+            GuardAuthority::UntrustedExternal.as_str(),
+            "untrusted_external"
+        );
         assert_eq!(GuardDecision::Deny.as_str(), "deny");
         let json = serde_json::to_string(&GuardAuthority::Subagent).unwrap();
         assert_eq!(json, "\"subagent\"");

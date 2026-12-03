@@ -189,7 +189,10 @@ fn consolidate_is_withheld_not_a_zero_success() {
     // The six-tool catalog does not advertise maintain. The call below still
     // refuses consolidate with the stable code.
     let tools = server.list_tools();
-    let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
     assert!(
         !names.contains(&"maintain") && !names.contains(&"consolidate"),
         "{names:?}"

@@ -122,7 +122,10 @@ pub type ConnectorResult<T> = Result<T, ConnectorError>;
 /// page through them, and (separately) enumerate currently-live ids for the
 /// deletion-reconcile pass. The driver owns persistence, embedding, and cursor
 /// checkpointing — a connector is just a typed, incremental reader.
-#[allow(async_fn_in_trait)]
+#[allow(
+    async_fn_in_trait,
+    reason = "Connector trait intentionally uses RPITIT async fn on Rust 2024"
+)]
 pub trait Connector {
     /// Stable system identifier written into every envelope (`github`, …).
     fn source_system(&self) -> &str;
@@ -168,7 +171,10 @@ const MAX_RATE_LIMIT_BACKOFF: std::time::Duration = std::time::Duration::from_se
 /// One page fetch with rate-limit respect: a single bounded retry after the
 /// server's `Retry-After` when that wait is short enough to sleep through.
 /// Anything longer (or a second consecutive 429) aborts so the caller decides.
-#[allow(dead_code)] // same profile note as MAX_RATE_LIMIT_BACKOFF
+#[allow(
+    dead_code,
+    reason = "used by optional HTTP connector backends when enabled"
+)]
 async fn fetch_page_with_retry<C: Connector>(
     connector: &C,
     since: Option<DateTime<Utc>>,
@@ -295,7 +301,7 @@ pub async fn run_sync<C: Connector>(
                         SourceUpsertOutcome::Unchanged => report.unchanged += 1,
                     }
                     if let Some(ts) = observed
-                        && max_seen.map(|m| ts > m).unwrap_or(true)
+                        && max_seen.is_none_or(|m| ts > m)
                     {
                         max_seen = Some(ts);
                     }
@@ -303,7 +309,7 @@ pub async fn run_sync<C: Connector>(
                 Err(e) => {
                     report.warnings.push(format!("upsert failed: {e}"));
                     if let Some(ts) = observed
-                        && oldest_failure.map(|f| ts < f).unwrap_or(true)
+                        && oldest_failure.is_none_or(|f| ts < f)
                     {
                         oldest_failure = Some(ts);
                     }
@@ -316,7 +322,7 @@ pub async fn run_sync<C: Connector>(
                 skipped.reason
             ));
             if let Some(ts) = skipped.source_updated_at
-                && oldest_failure.map(|f| ts < f).unwrap_or(true)
+                && oldest_failure.is_none_or(|f| ts < f)
             {
                 oldest_failure = Some(ts);
             }

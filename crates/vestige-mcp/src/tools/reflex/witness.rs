@@ -42,8 +42,7 @@ fn read_config(path: &Path) -> WitnessConfig {
         .ok()
         .filter(|m| m.is_file() && m.len() <= CONFIG_MAX_BYTES)
         .and_then(|_| std::fs::read_to_string(path).ok())
-        .map(|t| WitnessConfig::parse(&t))
-        .unwrap_or_default()
+        .map_or_default(|t| WitnessConfig::parse(&t))
 }
 
 /// The allowlist in force for a repository: the owner's `vestige.toml`, then
@@ -266,10 +265,7 @@ pub(super) async fn on_event(
     };
     let (output_sha256, output_bytes) = output_digest(&inp.stdout, &inp.stderr, error);
     let printed = if failed {
-        inp.error_raw
-            .split_once('\n')
-            .map(|(_, rest)| rest)
-            .unwrap_or("")
+        inp.error_raw.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
         inp.stdout.as_str()
     };

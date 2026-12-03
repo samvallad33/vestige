@@ -1002,10 +1002,9 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
         "round",
     ];
 
-    let has_iso_date = (full_low.contains("mm/")
-        || full_low.contains("/mm")
-        || full_low.contains("mm-"))
-        && (full_low.contains("dd") || full_low.contains("yyyy"));
+    let has_iso_date =
+        (full_low.contains("mm/") || full_low.contains("/mm") || full_low.contains("mm-"))
+            && (full_low.contains("dd") || full_low.contains("yyyy"));
     let has_clock_fmt = CLOCK_FMT_CUES.iter().any(|p| full_low.contains(p));
     let cal_units = ["month", "day", "year"]
         .iter()
@@ -1031,9 +1030,7 @@ fn classify_rule_output_and_focus(rule_text: &str) -> (DeonticOutputType, Answer
             .iter()
             .filter(|w| is_content(w))
             .any(|w| has_wn_hypernym_in(w, MONEY_WN_ROOTS, 3));
-    let act_mentions_qty = QTY_FMT_CUES
-        .iter()
-        .any(|u| act_toks.iter().any(|t| t == u));
+    let act_mentions_qty = QTY_FMT_CUES.iter().any(|u| act_toks.iter().any(|t| t == u));
 
     let is_format_verify = has_iso_date
         || has_clock_fmt
@@ -1449,7 +1446,10 @@ fn score_standing_rule_with_cache(
 /// True when `r2` strictly defeats `r1` under Poole's Specificity Principle:
 /// `r2` subsumes all of `r1`'s grounded query evidence and covers an extra grounded restrictor
 /// with zero abduction (`H == 0`) and zero contraction (`G == 0`).
-pub(in crate::retrieval) fn poole_strictly_defeats(r2: &CorgiRuleScore, r1: &CorgiRuleScore) -> bool {
+pub(in crate::retrieval) fn poole_strictly_defeats(
+    r2: &CorgiRuleScore,
+    r1: &CorgiRuleScore,
+) -> bool {
     r2.k_gate_q16 > 0
         && r2.h_norm_q16 == 0
         && r2.g_norm_q16 == 0
@@ -1707,7 +1707,11 @@ pub(in crate::retrieval) fn extract_semantic_frame(text: &str) -> SemanticFrame 
 }
 
 /// Best pairwise slot similarity between two Frame Element token lists in `Q16.16`.
-fn best_slot_bridge_q16(q_slot: &[String], p_slot: &[String], require_specific_target: bool) -> i64 {
+fn best_slot_bridge_q16(
+    q_slot: &[String],
+    p_slot: &[String],
+    require_specific_target: bool,
+) -> i64 {
     if q_slot.is_empty() || p_slot.is_empty() {
         return 0;
     }
@@ -1931,7 +1935,11 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
                 .then_with(|| b.1.score_ddl_q16.cmp(&a.1.score_ddl_q16))
                 .then_with(|| b.1.spec_norm_q16.cmp(&a.1.spec_norm_q16))
                 .then_with(|| ix.standing_rules[b.0].ts.cmp(&ix.standing_rules[a.0].ts))
-                .then_with(|| ix.standing_rules[b.0].turn.cmp(&ix.standing_rules[a.0].turn))
+                .then_with(|| {
+                    ix.standing_rules[b.0]
+                        .turn
+                        .cmp(&ix.standing_rules[a.0].turn)
+                })
         });
 
         // If a Poole-defeated general rule sits in Top-5, promote its strictly more specific winner ahead of it.
@@ -2017,13 +2025,14 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
     // -------------------------------------------------------------------------
     // PHASE 3: FRAME-QCL + CP-NET PREFERENCE RERANKING
     // -------------------------------------------------------------------------
-    let run_pref_qcl = (modal == QueryModalBase::ChoicePref || ctx.pref_on || ctx.eff_it.preference)
-        && modal != QueryModalBase::EpisodicFact
-        && !ctx.eff_it.assistant_attribution
-        && !ctx.eff_it.sniper_how_many
-        && !ctx.eff_it.sniper_when
-        && !ctx.eff_it.current_state
-        && ix.session_turns.len() >= 16;
+    let run_pref_qcl =
+        (modal == QueryModalBase::ChoicePref || ctx.pref_on || ctx.eff_it.preference)
+            && modal != QueryModalBase::EpisodicFact
+            && !ctx.eff_it.assistant_attribution
+            && !ctx.eff_it.sniper_how_many
+            && !ctx.eff_it.sniper_when
+            && !ctx.eff_it.current_state
+            && ix.session_turns.len() >= 16;
     if !run_pref_qcl {
         return;
     }
@@ -2066,10 +2075,7 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
     let mut passing_prefs: Vec<(usize, FramePrefScore)> = Vec::new();
     for ti in cand_turns {
         let tr = &ix.turns[ti];
-        if tr.field != 0
-            || tr.is_backchannel
-            || tr.is_standing_policy
-            || turn_is_superseded(ix, ti)
+        if tr.field != 0 || tr.is_backchannel || tr.is_standing_policy || turn_is_superseded(ix, ti)
         {
             continue;
         }
@@ -2132,7 +2138,12 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
         if slot4_weak {
             let target_slot = 4usize.min(ctx.final_turn_indices.len());
             seat_at(&mut ctx.final_turn_indices, best_ti, target_slot, cap);
-            if !ctx.final_session_indices.iter().take(5).any(|&s| s == best_si) {
+            if !ctx
+                .final_session_indices
+                .iter()
+                .take(5)
+                .any(|&s| s == best_si)
+            {
                 let s_slot = 4usize.min(ctx.final_session_indices.len());
                 seat_at(&mut ctx.final_session_indices, best_si, s_slot, cap);
             }
@@ -2415,8 +2426,7 @@ mod tests {
         let it_gen = classify(&q_gen.text);
         let plan_gen = plan_query(&ix, &q_gen, &p);
         let sc_gen_1 = score_standing_rule_corgi_ddl(&ix, r_gen, &q_gen.text, &plan_gen, &it_gen);
-        let sc_comp_1 =
-            score_standing_rule_corgi_ddl(&ix, r_comp, &q_gen.text, &plan_gen, &it_gen);
+        let sc_comp_1 = score_standing_rule_corgi_ddl(&ix, r_comp, &q_gen.text, &plan_gen, &it_gen);
         assert_eq!(sc_gen_1.h_norm_q16, 0);
         assert!(
             sc_comp_1.h_norm_q16 > 0,

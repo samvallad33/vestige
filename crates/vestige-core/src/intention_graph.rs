@@ -286,6 +286,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    #[allow(
+        clippy::expect_used,
+        reason = "validated Plan invariant: plans always carry at least one PlanVersion"
+    )]
     pub fn current(&self) -> &PlanVersion {
         self.versions
             .last()
@@ -500,13 +504,11 @@ impl IntentionGraph {
     }
 
     fn reject_historical_read(&self, now: DateTime<Utc>) -> Result<(), String> {
-        if self
-            .last_mutation_at
-            .is_some_and(|last_mutation_at| now < last_mutation_at)
+        if let Some(last_mutation_at) = self.last_mutation_at
+            && now < last_mutation_at
         {
             return Err(format!(
-                "historical evaluation is unsupported: requested {now}, current state is from {}",
-                self.last_mutation_at.expect("checked as some")
+                "historical evaluation is unsupported: requested {now}, current state is from {last_mutation_at}",
             ));
         }
         Ok(())
@@ -836,7 +838,7 @@ impl IntentionGraph {
                 min_attention_interval_seconds,
                 conflict_keys,
             } => self.plan(
-                id,
+                &id,
                 description,
                 priority,
                 requirements,
@@ -853,7 +855,7 @@ impl IntentionGraph {
                 min_attention_interval_seconds,
                 conflict_keys,
             } => self.revise(
-                id,
+                &id,
                 expected_version,
                 description,
                 priority,
@@ -887,23 +889,26 @@ impl IntentionGraph {
                 id,
                 expected_version,
                 basis,
-            } => self.complete(id, expected_version, basis, now),
+            } => self.complete(&id, expected_version, basis, now),
             Command::Cancel {
                 id,
                 expected_version,
                 reason,
-            } => self.cancel(id, expected_version, reason, now),
-            Command::Acknowledge { queue_id } => self.acknowledge(queue_id, now),
+            } => self.cancel(&id, expected_version, reason, now),
+            Command::Acknowledge { queue_id } => self.acknowledge(&queue_id, now),
             Command::Explain { .. } | Command::Portfolio => {
                 Err("read-only command reached mutating dispatcher".to_owned())
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal intention graph plan command mirrors schema fields directly"
+    )]
     fn plan(
         &mut self,
-        id: String,
+        id: &str,
         description: String,
         priority: Priority,
         requirements: Vec<Requirement>,
@@ -911,21 +916,21 @@ impl IntentionGraph {
         conflict_keys: Vec<String>,
         now: DateTime<Utc>,
     ) -> Result<Value, String> {
-        validate_id("plan id", &id)?;
+        validate_id("plan id", id)?;
         validate_description(&description)?;
-        if self.plans.contains_key(&id) {
+        if self.plans.contains_key(id) {
             return Err(format!("plan '{id}' already exists"));
         }
         if self.plans.len() >= MAX_PLANS {
             return Err(format!("plan limit of {MAX_PLANS} reached"));
         }
         validate_plan_fields(
-            &id,
+            id,
             &requirements,
             min_attention_interval_seconds,
             &conflict_keys,
         )?;
-        self.validate_dependency_graph(&id, &requirements)?;
+        self.validate_dependency_graph(id, &requirements)?;
 
         let version = PlanVersion {
             version: 1,
@@ -937,9 +942,9 @@ impl IntentionGraph {
             conflict_keys: normalized_unique(conflict_keys),
         };
         self.plans.insert(
-            id.clone(),
+            id.to_owned(),
             Plan {
-                id: id.clone(),
+                id: id.to_owned(),
                 original_description: description,
                 versions: vec![version],
                 lifecycle: PlanLifecycle::Active,
@@ -949,18 +954,21 @@ impl IntentionGraph {
             },
         );
 
-        let evaluations = self.evaluate_plan_set([id.clone()].into_iter().collect(), now)?;
+        let evaluations = self.evaluate_plan_set(&[id.to_owned()].into_iter().collect(), now)?;
         Ok(json!({
-            "plan": self.plans.get(&id),
+            "plan": self.plans.get(id),
             "evaluations": evaluations,
             "attention": self.queue_partition(now),
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal intention graph revise command mirrors optional update fields"
+    )]
     fn revise(
         &mut self,
-        id: String,
+        id: &str,
         expected_version: u32,
         description: Option<String>,
         priority: Option<Priority>,
@@ -969,10 +977,10 @@ impl IntentionGraph {
         conflict_keys: Option<Vec<String>>,
         now: DateTime<Utc>,
     ) -> Result<Value, String> {
-        validate_id("plan id", &id)?;
+        validate_id("plan id", id)?;
         let plan = self
             .plans
-            .get(&id)
+            .get(id)
             .ok_or_else(|| format!("unknown plan '{id}'"))?;
         if plan.lifecycle == PlanLifecycle::Cancelled {
             return Err(format!("cancelled plan '{id}' cannot be revised"));
@@ -991,8 +999,8 @@ impl IntentionGraph {
         let next_interval =
             min_attention_interval_seconds.unwrap_or(current.min_attention_interval_seconds);
         let next_conflicts = conflict_keys.unwrap_or(current.conflict_keys);
-        validate_plan_fields(&id, &next_requirements, next_interval, &next_conflicts)?;
-        self.validate_dependency_graph(&id, &next_requirements)?;
+        validate_plan_fields(id, &next_requirements, next_interval, &next_conflicts)?;
+        self.validate_dependency_graph(id, &next_requirements)?;
 
         let next_version = current
             .version
@@ -1003,7 +1011,10 @@ impl IntentionGraph {
                 "plan '{id}' reached version limit of {MAX_VERSIONS_PER_PLAN}; start a new scoped plan and retain this graph for audit"
             ));
         }
-        let plan = self.plans.get_mut(&id).expect("plan existence checked");
+        let plan = self
+            .plans
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown plan '{id}'"))?;
         plan.versions.push(PlanVersion {
             version: next_version,
             revised_at: now,
@@ -1027,16 +1038,19 @@ impl IntentionGraph {
             }
         }
 
-        let affected = self.dependent_closure([id.clone()].into_iter().collect());
-        let evaluations = self.evaluate_plan_set(affected, now)?;
+        let affected = self.dependent_closure([id.to_owned()].into_iter().collect());
+        let evaluations = self.evaluate_plan_set(&affected, now)?;
         Ok(json!({
-            "plan": self.plans.get(&id),
+            "plan": self.plans.get(id),
             "evaluations": evaluations,
             "attention": self.queue_partition(now),
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal intention graph observe command mirrors evidence observation fields"
+    )]
     fn observe(
         &mut self,
         event_id: String,
@@ -1131,7 +1145,7 @@ impl IntentionGraph {
             .collect();
         let affected = self.dependent_closure(direct);
         let affected_plan_ids: Vec<String> = affected.iter().cloned().collect();
-        let evaluations = self.evaluate_plan_set(affected, now)?;
+        let evaluations = self.evaluate_plan_set(&affected, now)?;
 
         let response = json!({
             "event_id": event_id,
@@ -1166,7 +1180,7 @@ impl IntentionGraph {
         } else {
             self.plans.keys().cloned().collect()
         };
-        let evaluations = self.evaluate_plan_set(roots, now)?;
+        let evaluations = self.evaluate_plan_set(&roots, now)?;
         Ok(json!({
             "evaluations": evaluations,
             "attention": self.queue_partition(now),
@@ -1175,15 +1189,15 @@ impl IntentionGraph {
 
     fn complete(
         &mut self,
-        id: String,
+        id: &str,
         expected_version: u32,
         basis: CompletionBasis,
         now: DateTime<Utc>,
     ) -> Result<Value, String> {
-        validate_id("plan id", &id)?;
+        validate_id("plan id", id)?;
         let plan = self
             .plans
-            .get(&id)
+            .get(id)
             .ok_or_else(|| format!("unknown plan '{id}'"))?;
         if plan.lifecycle == PlanLifecycle::Cancelled {
             return Err(format!("cancelled plan '{id}' cannot be completed"));
@@ -1218,7 +1232,7 @@ impl IntentionGraph {
         validate_completion_basis(&basis)?;
 
         if let CompletionBasis::Evidence { requirement_ids } = &basis {
-            let snapshot = self.evaluate_plan_read_only(&id, now)?;
+            let snapshot = self.evaluate_plan_read_only(id, now)?;
             let by_id: BTreeMap<&str, RequirementState> = snapshot
                 .requirements
                 .iter()
@@ -1251,7 +1265,10 @@ impl IntentionGraph {
             }
         }
 
-        let plan = self.plans.get_mut(&id).expect("plan existence checked");
+        let plan = self
+            .plans
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown plan '{id}'"))?;
         plan.lifecycle = PlanLifecycle::Fulfilled;
         plan.completion = Some(CompletionRecord {
             basis,
@@ -1262,10 +1279,10 @@ impl IntentionGraph {
         });
         plan.cancellation = None;
 
-        let affected = self.dependent_closure([id.clone()].into_iter().collect());
-        let evaluations = self.evaluate_plan_set(affected, now)?;
+        let affected = self.dependent_closure([id.to_owned()].into_iter().collect());
+        let evaluations = self.evaluate_plan_set(&affected, now)?;
         Ok(json!({
-            "plan": self.plans.get(&id),
+            "plan": self.plans.get(id),
             "evaluations": evaluations,
             "attention": self.queue_partition(now),
         }))
@@ -1273,16 +1290,16 @@ impl IntentionGraph {
 
     fn cancel(
         &mut self,
-        id: String,
+        id: &str,
         expected_version: u32,
         reason: String,
         now: DateTime<Utc>,
     ) -> Result<Value, String> {
-        validate_id("plan id", &id)?;
+        validate_id("plan id", id)?;
         validate_bounded_nonempty("cancellation reason", &reason, MAX_TEXT_BYTES)?;
         let plan = self
             .plans
-            .get(&id)
+            .get(id)
             .ok_or_else(|| format!("unknown plan '{id}'"))?;
         if plan.current().version != expected_version {
             return Err(format!(
@@ -1302,7 +1319,10 @@ impl IntentionGraph {
                 "plan '{id}' is already cancelled with a different reason"
             ));
         }
-        let plan = self.plans.get_mut(&id).expect("plan existence checked");
+        let plan = self
+            .plans
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown plan '{id}'"))?;
         plan.lifecycle = PlanLifecycle::Cancelled;
         plan.cancellation = Some(CancellationRecord {
             reason,
@@ -1310,20 +1330,20 @@ impl IntentionGraph {
             cancelled_at: now,
         });
 
-        let affected = self.dependent_closure([id.clone()].into_iter().collect());
-        let evaluations = self.evaluate_plan_set(affected, now)?;
+        let affected = self.dependent_closure([id.to_owned()].into_iter().collect());
+        let evaluations = self.evaluate_plan_set(&affected, now)?;
         Ok(json!({
-            "plan": self.plans.get(&id),
+            "plan": self.plans.get(id),
             "evaluations": evaluations,
             "attention": self.queue_partition(now),
         }))
     }
 
-    fn acknowledge(&mut self, queue_id: String, now: DateTime<Utc>) -> Result<Value, String> {
-        validate_id("queue id", &queue_id)?;
+    fn acknowledge(&mut self, queue_id: &str, now: DateTime<Utc>) -> Result<Value, String> {
+        validate_id("queue id", queue_id)?;
         let event = self
             .attention_queue
-            .get_mut(&queue_id)
+            .get_mut(queue_id)
             .ok_or_else(|| format!("unknown attention queue id '{queue_id}'"))?;
         if event.superseded_at.is_some() {
             return Err(format!(
@@ -1337,7 +1357,7 @@ impl IntentionGraph {
             }
         }
         Ok(json!({
-            "attention_event": self.attention_queue.get(&queue_id),
+            "attention_event": self.attention_queue.get(queue_id),
             "attention": self.queue_partition(now),
         }))
     }
@@ -1403,13 +1423,11 @@ impl IntentionGraph {
             let a_priority = self
                 .plans
                 .get(a_id)
-                .map(|plan| plan.current().priority)
-                .unwrap_or(Priority::Low);
+                .map_or(Priority::Low, |plan| plan.current().priority);
             let b_priority = self
                 .plans
                 .get(b_id)
-                .map(|plan| plan.current().priority)
-                .unwrap_or(Priority::Low);
+                .map_or(Priority::Low, |plan| plan.current().priority);
             b_priority.cmp(&a_priority).then_with(|| a_id.cmp(b_id))
         });
 
@@ -1487,10 +1505,10 @@ impl IntentionGraph {
 
     fn evaluate_plan_set(
         &mut self,
-        plan_ids: BTreeSet<String>,
+        plan_ids: &BTreeSet<String>,
         now: DateTime<Utc>,
     ) -> Result<Vec<EvaluationRecord>, String> {
-        let ordered = self.topological_plan_ids(&plan_ids);
+        let ordered = self.topological_plan_ids(plan_ids);
         let mut records = Vec::with_capacity(ordered.len());
         for plan_id in ordered {
             records.push(self.evaluate_and_record(&plan_id, now)?);
@@ -1509,9 +1527,7 @@ impl IntentionGraph {
                 .plans
                 .get(plan_id)
                 .ok_or_else(|| format!("unknown plan '{plan_id}'"))?;
-            if plan.lifecycle != PlanLifecycle::Fulfilled {
-                None
-            } else {
+            if plan.lifecycle == PlanLifecycle::Fulfilled {
                 match plan.completion.as_ref().map(|record| &record.basis) {
                     Some(CompletionBasis::Evidence { .. }) => initial
                         .requirements
@@ -1520,10 +1536,15 @@ impl IntentionGraph {
                         .map(|evaluation| evaluation.requirement_id.clone()),
                     _ => None,
                 }
+            } else {
+                None
             }
         };
         if let Some(requirement_id) = dispute_requirement {
-            let plan = self.plans.get_mut(plan_id).expect("plan existence checked");
+            let plan = self
+                .plans
+                .get_mut(plan_id)
+                .ok_or_else(|| format!("unknown plan '{plan_id}'"))?;
             plan.lifecycle = PlanLifecycle::Disputed;
             if let Some(completion) = &mut plan.completion {
                 completion.disputed_at = Some(now);
@@ -1629,8 +1650,10 @@ impl IntentionGraph {
                         RequirementState::Missing,
                         "source was observed without a value",
                     ),
-                    (EvidenceCondition::Equals { .. }, None)
-                    | (EvidenceCondition::NotEquals { .. }, None) => (
+                    (
+                        EvidenceCondition::Equals { .. } | EvidenceCondition::NotEquals { .. },
+                        None,
+                    ) => (
                         RequirementState::Missing,
                         "source was observed without a comparable value",
                     ),
@@ -1822,7 +1845,9 @@ impl IntentionGraph {
                 "sequence": sequence,
             }))?
         );
-        let interval = Duration::seconds(plan.current().min_attention_interval_seconds as i64);
+        let interval = Duration::seconds(
+            i64::try_from(plan.current().min_attention_interval_seconds).unwrap_or(i64::MAX),
+        );
         let deliver_after = match plan.last_attention_acknowledged_at {
             Some(last) => last
                 .checked_add_signed(interval)
@@ -1916,17 +1941,6 @@ impl IntentionGraph {
         candidate_id: &str,
         candidate_requirements: &[Requirement],
     ) -> Result<(), String> {
-        for prerequisite_id in candidate_requirements
-            .iter()
-            .filter_map(Requirement::prerequisite_plan_id)
-        {
-            if !self.plans.contains_key(prerequisite_id) {
-                return Err(format!(
-                    "plan '{candidate_id}' references unknown prerequisite plan '{prerequisite_id}'"
-                ));
-            }
-        }
-
         fn visit(
             graph: &IntentionGraph,
             candidate_id: &str,
@@ -1942,15 +1956,18 @@ impl IntentionGraph {
                 visiting.remove(current);
                 return false;
             }
-            let requirements = if current == candidate_id {
+
+            let requirements: &[Requirement] = if current == candidate_id {
                 candidate_requirements
             } else if let Some(plan) = graph.plans.get(current) {
                 &plan.current().requirements
             } else {
                 visiting.remove(current);
+                visited.insert(current.to_owned());
                 return false;
             };
-            for next in requirements
+
+            for prerequisite in requirements
                 .iter()
                 .filter_map(Requirement::prerequisite_plan_id)
             {
@@ -1958,16 +1975,28 @@ impl IntentionGraph {
                     graph,
                     candidate_id,
                     candidate_requirements,
-                    next,
+                    prerequisite,
                     visiting,
                     visited,
                 ) {
                     return true;
                 }
             }
+
             visiting.remove(current);
             visited.insert(current.to_owned());
             false
+        }
+
+        for prerequisite_id in candidate_requirements
+            .iter()
+            .filter_map(Requirement::prerequisite_plan_id)
+        {
+            if !self.plans.contains_key(prerequisite_id) {
+                return Err(format!(
+                    "plan '{candidate_id}' references unknown prerequisite plan '{prerequisite_id}'"
+                ));
+            }
         }
 
         let mut visiting = BTreeSet::new();
@@ -2460,15 +2489,17 @@ fn normalized_unique(mut values: Vec<String>) -> Vec<String> {
 }
 
 fn stable_digest<T: Serialize>(value: &T) -> Result<String, String> {
+    use std::fmt::Write as _;
     let bytes = serde_json::to_vec(value)
         .map_err(|error| format!("failed to serialize deterministic digest input: {error}"))?;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>())
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 fn requirement_signature(requirement: &Requirement) -> Result<String, String> {
@@ -2541,7 +2572,9 @@ fn event_coverage_complete(
     match (window_start, window_end) {
         (Some(required_start), Some(required_end)) => {
             let grace_elapsed = required_end
-                .checked_add_signed(Duration::seconds(grace_seconds as i64))
+                .checked_add_signed(Duration::seconds(
+                    i64::try_from(grace_seconds).unwrap_or(i64::MAX),
+                ))
                 .is_some_and(|deadline| now >= deadline);
             let covers_window = source.coverage_start.zip(source.coverage_end).is_some_and(
                 |(actual_start, actual_end)| {

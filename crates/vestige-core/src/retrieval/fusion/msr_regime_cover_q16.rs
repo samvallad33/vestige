@@ -141,7 +141,9 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
     let max_rare_df = ((ns / 3).max(3)) as u32;
     let ic_of = |w: u32| -> u64 {
         let df = ix.s_stats.df.get(&w).copied().unwrap_or(1) as u64;
-        log_ns.saturating_sub(log2_q16(df.saturating_add(1))).max(Q16 >> 3)
+        log_ns
+            .saturating_sub(log2_q16(df.saturating_add(1)))
+            .max(Q16 >> 3)
     };
 
     let cands: Vec<usize> = s_ord_base.iter().copied().take(40).collect();
@@ -177,7 +179,12 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                 if !qt.exact_hit {
                     continue;
                 }
-                let name = ix.vocab.names.get(qt.id as usize).map(String::as_str).unwrap_or("");
+                let name = ix
+                    .vocab
+                    .names
+                    .get(qt.id as usize)
+                    .map(String::as_str)
+                    .unwrap_or("");
                 if name.starts_with('\u{1}') || name.starts_with("__") || is_quant_frame(name) {
                     continue;
                 }
@@ -208,7 +215,11 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                     if tr.is_backchannel || tr.is_standing_policy {
                         continue;
                     }
-                    let bag_set = if tr.field == 0 { &mut u_seen } else { &mut a_seen };
+                    let bag_set = if tr.field == 0 {
+                        &mut u_seen
+                    } else {
+                        &mut a_seen
+                    };
                     for &w in &tr.content {
                         bag_set.insert(w);
                     }
@@ -275,7 +286,8 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                     } else {
                         (0, 0)
                     };
-                    let sight_tie = ((s_score[cands[ci]] + bridge_boost[cands[ci]]).max(0.0) * 1024.0) as u64;
+                    let sight_tie =
+                        ((s_score[cands[ci]] + bridge_boost[cands[ci]]).max(0.0) * 1024.0) as u64;
                     let gain = p_val
                         .saturating_add(inst_gain)
                         .saturating_add(ep_gain)
@@ -315,7 +327,8 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                         }
                         if let Some(id) = ix.vocab.get(&w) {
                             let df = ix.s_stats.df.get(&id).copied().unwrap_or(0);
-                            if (1..=max_rare_df).contains(&df) && !ids.iter().any(|&(x, _)| x == id) {
+                            if (1..=max_rare_df).contains(&df) && !ids.iter().any(|&(x, _)| x == id)
+                            {
                                 ids.push((id, ic_of(id)));
                             }
                         }
@@ -355,7 +368,8 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                             hit = hit.saturating_add((ic * 3) >> 2);
                         }
                     }
-                    cov[ci][r] = ((hit as u128 * Q16 as u128) / denom as u128).min(Q16 as u128) as u64;
+                    cov[ci][r] =
+                        ((hit as u128 * Q16 as u128) / denom as u128).min(Q16 as u128) as u64;
                 }
             }
 
@@ -368,7 +382,8 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                 let tot: u64 = cov[0].iter().sum::<u64>().max(1);
                 for r in 0..nc {
                     seats[r] = seats[r].saturating_add((cov[0][r] * Q16) / tot);
-                    res[r] = ((res[r] as u128 * Q16.saturating_sub(cov[0][r]) as u128) >> 16) as u64;
+                    res[r] =
+                        ((res[r] as u128 * Q16.saturating_sub(cov[0][r]) as u128) >> 16) as u64;
                 }
             }
 
@@ -397,9 +412,11 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                             continue;
                         }
                         let cr = ((cov[ci][r] as u128 * res[r] as u128) >> 16) as u64;
-                        secondary = secondary.saturating_add(((quot[r] as u128 * cr as u128) >> 16) as u64);
+                        secondary =
+                            secondary.saturating_add(((quot[r] as u128 * cr as u128) >> 16) as u64);
                     }
-                    let sight_tie = ((s_score[cands[ci]] + bridge_boost[cands[ci]]).max(0.0) * 512.0) as u64;
+                    let sight_tie =
+                        ((s_score[cands[ci]] + bridge_boost[cands[ci]]).max(0.0) * 512.0) as u64;
                     let total = ((primary * 13) / 20)
                         .saturating_add((secondary * 7) / 20)
                         .saturating_add(sight_tie >> 2);
@@ -414,7 +431,8 @@ pub(in crate::retrieval) fn select_msr_sessions_q16(
                 let tot: u64 = cov[win_ci].iter().sum::<u64>().max(1);
                 for r in 0..nc {
                     seats[r] = seats[r].saturating_add((cov[win_ci][r] * Q16) / tot);
-                    res[r] = ((res[r] as u128 * Q16.saturating_sub(cov[win_ci][r]) as u128) >> 16) as u64;
+                    res[r] = ((res[r] as u128 * Q16.saturating_sub(cov[win_ci][r]) as u128) >> 16)
+                        as u64;
                 }
             }
 

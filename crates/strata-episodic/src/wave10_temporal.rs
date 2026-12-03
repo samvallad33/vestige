@@ -81,7 +81,12 @@ pub struct DeceptiveCadenceView {
     pub diverged: bool,
 }
 
-pub fn compare_expected_actual(exp_id: &str, exp_val: &str, act_id: &str, act_val: &str) -> DeceptiveCadenceView {
+pub fn compare_expected_actual(
+    exp_id: &str,
+    exp_val: &str,
+    act_id: &str,
+    act_val: &str,
+) -> DeceptiveCadenceView {
     DeceptiveCadenceView {
         expectation_id: exp_id.to_string(),
         actual_outcome_id: act_id.to_string(),

@@ -83,8 +83,7 @@ impl OutputProfile {
     pub fn limit(self) -> Option<i32> {
         match self {
             Self::Lean => Some(5),
-            Self::Default => None,
-            Self::Audit => None,
+            Self::Default | Self::Audit => None,
             Self::Research => Some(25),
         }
     }
@@ -250,9 +249,7 @@ impl OutputConfig {
     /// Resolve the detail level to use, given an optional explicit MCP param.
     /// Explicit param always wins (precedence layer 1).
     pub fn resolve_detail_level(&self, explicit: Option<&str>) -> String {
-        explicit
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.detail_level.clone())
+        explicit.map_or_else(|| self.detail_level.clone(), ToString::to_string)
     }
 
     /// Resolve the limit to use, given an optional explicit MCP param and the
@@ -278,12 +275,10 @@ fn strip_comment(line: &str) -> &str {
 
 /// Remove a single layer of matching surrounding double quotes, if present.
 fn unquote(value: &str) -> String {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        value[1..value.len() - 1].to_string()
-    } else {
-        value.to_string()
-    }
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map_or_else(|| value.to_string(), ToString::to_string)
 }
 
 #[cfg(test)]

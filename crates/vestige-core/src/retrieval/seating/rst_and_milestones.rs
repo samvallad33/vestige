@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Issue #810: Stede RST Nucleus/Satellite preference at Rank 1 (`0..5` membership unchanged).
 /// If slot 0 is a structural Satellite (backchannel, short reply, or zero-rare-payload turn)
 /// and a Nucleus within slots `1..5` covers at least the same exact query groups with
@@ -17,7 +16,9 @@ pub(in crate::retrieval) fn apply_rst_nucleus_preference(
         return;
     }
     let head = list[0];
-    if crate::retrieval::query::rst::classify_rst_role(ix, head) != crate::retrieval::query::rst::RstRole::Satellite {
+    if crate::retrieval::query::rst::classify_rst_role(ix, head)
+        != crate::retrieval::query::rst::RstRole::Satellite
+    {
         return;
     }
     let head_sc = t_scene.get(head).copied().unwrap_or(0.0);
@@ -28,7 +29,8 @@ pub(in crate::retrieval) fn apply_rst_nucleus_preference(
     let search_end = list.len().min(5);
     if let Some(pos) = (1..search_end).find(|&idx| {
         let cand = list[idx];
-        crate::retrieval::query::rst::classify_rst_role(ix, cand) == crate::retrieval::query::rst::RstRole::Nucleus
+        crate::retrieval::query::rst::classify_rst_role(ix, cand)
+            == crate::retrieval::query::rst::RstRole::Nucleus
             && (t_exact_mask.get(cand).copied().unwrap_or(0) & head_exact) == head_exact
             && t_scene.get(cand).copied().unwrap_or(0.0) >= 0.90 * head_sc
     }) {
@@ -66,7 +68,10 @@ pub(in crate::retrieval) fn apply_w2_milestone_admission(
     }
 
     for slot in dup_slots {
-        let dup_sc = t_scene.get(final_turn_indices[slot]).copied().unwrap_or(0.0);
+        let dup_sc = t_scene
+            .get(final_turn_indices[slot])
+            .copied()
+            .unwrap_or(0.0);
         if let Some(cand_pos) = (top_n..final_turn_indices.len()).find(|&idx| {
             let cti = final_turn_indices[idx];
             let cts = ix.session_ts[ix.turns[cti].session];

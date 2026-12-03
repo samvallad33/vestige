@@ -63,7 +63,10 @@ pub(in crate::retrieval) fn apply_adjacency_pair_elaboration_handoff(
     let q_nick_bind = ix.nicks.bindings_in(query);
     let mut non_sp_mask = 0u64;
     for (g_idx, g_name) in plan.groups.iter().take(64).enumerate() {
-        if !ix.turns.iter().any(|t| t.speaker.eq_ignore_ascii_case(g_name))
+        if !ix
+            .turns
+            .iter()
+            .any(|t| t.speaker.eq_ignore_ascii_case(g_name))
             && !q_nick_bind.contains_key(g_name.as_str())
         {
             non_sp_mask |= 1u64 << g_idx;
@@ -83,19 +86,16 @@ pub(in crate::retrieval) fn apply_adjacency_pair_elaboration_handoff(
 
     // Witness A: Partner's follow-up question `t1` introduces at least one non-speaker query
     // concept that `t0` missed, and `t2` is a live reply candidate.
-    let witness_new_q_concept = t1_new_bits != 0
-        && (t2_in_top10 || t2_new_bits != 0 || (sc0 > 0.0 && sc2 >= 0.30 * sc0));
+    let witness_new_q_concept =
+        t1_new_bits != 0 && (t2_in_top10 || t2_new_bits != 0 || (sc0 > 0.0 && sc2 >= 0.30 * sc0));
 
     // Witness B: Partner's follow-up question `t1` echoes a specific WH-slot from the query
     // (`WHERE` / `WHO` / `WHY` / `HOW MANY`) and `t2` is already a strong Top-6 candidate.
     let specific_wh = WH_PLACE | WH_PERSON | WH_CAUSE | WH_QTY;
     let q_wh = wh_slots(query) & specific_wh;
     let t1_wh = wh_slots(&tr1.body_for_headers) & specific_wh;
-    let witness_wh_echo = q_wh != 0
-        && (q_wh & t1_wh) != 0
-        && t2_in_top6
-        && sc0 > 0.0
-        && sc2 >= 0.45 * sc0;
+    let witness_wh_echo =
+        q_wh != 0 && (q_wh & t1_wh) != 0 && t2_in_top6 && sc0 > 0.0 && sc2 >= 0.45 * sc0;
 
     if witness_new_q_concept || witness_wh_echo {
         // Pure intra-top-10 promotion (zero eviction of any Top-10 candidate).

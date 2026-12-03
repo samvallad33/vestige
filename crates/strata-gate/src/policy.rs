@@ -46,6 +46,10 @@ pub struct Policy {
 
 /// blake3(borsh(policy)).
 pub fn policy_hash(policy: &Policy) -> [u8; 32] {
+    #[allow(
+        clippy::expect_used,
+        reason = "borsh serialization of Policy to Vec<u8> is infallible"
+    )]
     let bytes = borsh::to_vec(policy).expect("borsh Policy is infallible");
     hash32(&bytes)
 }

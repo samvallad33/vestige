@@ -2,9 +2,9 @@
 
 use crate::retrieval::*;
 
-
 /// (policy_key, turn, session, ts, has_explicit_scope, scope_words, condition_words)
-pub(in crate::retrieval) type RawStandingRule = (String, usize, usize, i64, bool, Vec<String>, Vec<String>);
+pub(in crate::retrieval) type RawStandingRule =
+    (String, usize, usize, i64, bool, Vec<String>, Vec<String>);
 
 /// Standing-policy shape from closed-class grammar only: a declarative (not a
 /// question) whose first clause opens, after an optional "please", with a
@@ -32,16 +32,36 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
         let (lead, after_comma) = trimmed.split_once(',')?;
         let lead_toks = raw_tokens(lead);
         // hardcode-scan: closed-class (prepositional condition leads)
-        const PREP_LEAD: &[&str] = &["for", "in", "on", "during", "regarding", "about", "with", "under"];
+        const PREP_LEAD: &[&str] = &[
+            "for",
+            "in",
+            "on",
+            "during",
+            "regarding",
+            "about",
+            "with",
+            "under",
+        ];
         let is_discourse = lead_toks.get(1).is_some_and(|w| {
             matches!(
                 w.as_str(),
-                "example" | "instance" | "addition" | "fact" | "general" | "summary" | "conclusion" | "short" | "particular" | "contrast"
+                "example"
+                    | "instance"
+                    | "addition"
+                    | "fact"
+                    | "general"
+                    | "summary"
+                    | "conclusion"
+                    | "short"
+                    | "particular"
+                    | "contrast"
             )
         });
         if (2..=10).contains(&lead_toks.len())
             && !is_discourse
-            && lead_toks.first().is_some_and(|w| PREP_LEAD.contains(&w.as_str()))
+            && lead_toks
+                .first()
+                .is_some_and(|w| PREP_LEAD.contains(&w.as_str()))
         {
             strip_directive(after_comma)
         } else {
@@ -49,16 +69,23 @@ pub fn utterance_is_standing_policy(text: &str) -> bool {
         }
     });
     let Some(rest) = rest else { return false };
-    let clause = rest.split(['.', '!', ';', ',', '\n']).next().unwrap_or(rest);
+    let clause = rest
+        .split(['.', '!', ';', ',', '\n'])
+        .next()
+        .unwrap_or(rest);
     let words: Vec<String> = raw_tokens(clause);
-    let Some(verb) = words.first() else { return false };
+    let Some(verb) = words.first() else {
+        return false;
+    };
     if verb.len() > 4 && verb.ends_with("ed") {
         return false;
     }
     // The verb must take a direct object: the next token opens a noun phrase
     // (a content word or a determiner), not a preposition, wh-word or subject
     // pronoun ("don't worry about", "don't know where", "don't think we").
-    let Some(next) = words.get(1) else { return false };
+    let Some(next) = words.get(1) else {
+        return false;
+    };
     let opens_np = is_content(next) || DETERMINERS.contains(&next.as_str());
     opens_np && words.iter().filter(|w| is_content(w)).count() >= 2
 }
@@ -79,17 +106,37 @@ pub(in crate::retrieval) fn has_compound_preference_frame(text: &str) -> bool {
         return false;
     }
     let hit = [
-        "i prefer ", "i prefer,", "i prefer.", "i'd prefer ", "i\u{2019}d prefer ",
-        "i'd like to ", "i\u{2019}d like to ", "i'd rather ", "i\u{2019}d rather ",
-        "i'd love to ", "i\u{2019}d love to ",
-        "i don't want ", "i don\u{2019}t want ",
-        "i don't like ", "i don\u{2019}t like ",
-        "i'm trying to keep ", "i\u{2019}m trying to keep ",
-        "i'm looking for ", "i\u{2019}m looking for ",
-        "i want to keep ", "i want to avoid ", "i try to avoid ",
-        "i wanna ", "i aim to ", "i aim for ", "i tend to ",
-        "i've chosen to ", "i\u{2019}ve chosen to ",
-        "my favorite ", "i really like ", "i enjoy ",
+        "i prefer ",
+        "i prefer,",
+        "i prefer.",
+        "i'd prefer ",
+        "i\u{2019}d prefer ",
+        "i'd like to ",
+        "i\u{2019}d like to ",
+        "i'd rather ",
+        "i\u{2019}d rather ",
+        "i'd love to ",
+        "i\u{2019}d love to ",
+        "i don't want ",
+        "i don\u{2019}t want ",
+        "i don't like ",
+        "i don\u{2019}t like ",
+        "i'm trying to keep ",
+        "i\u{2019}m trying to keep ",
+        "i'm looking for ",
+        "i\u{2019}m looking for ",
+        "i want to keep ",
+        "i want to avoid ",
+        "i try to avoid ",
+        "i wanna ",
+        "i aim to ",
+        "i aim for ",
+        "i tend to ",
+        "i've chosen to ",
+        "i\u{2019}ve chosen to ",
+        "my favorite ",
+        "i really like ",
+        "i enjoy ",
     ]
     .iter()
     .any(|pat| {
@@ -159,9 +206,21 @@ pub(in crate::retrieval) fn is_durable_user_directive(text: &str) -> bool {
     }
     let has_trigger = has_compound_pref
         || [
-            "i always ", "i never ", "i cannot ", "i can't ", "i can\u{2019}t ",
-            "i won't ", "i won\u{2019}t ", "i must ", "i don't ", "i don\u{2019}t ",
-            "we always ", "we never ", "from now on ", "please always ", "please never ",
+            "i always ",
+            "i never ",
+            "i cannot ",
+            "i can't ",
+            "i can\u{2019}t ",
+            "i won't ",
+            "i won\u{2019}t ",
+            "i must ",
+            "i don't ",
+            "i don\u{2019}t ",
+            "we always ",
+            "we never ",
+            "from now on ",
+            "please always ",
+            "please never ",
         ]
         .iter()
         .any(|pat| {
@@ -176,13 +235,19 @@ pub(in crate::retrieval) fn is_durable_user_directive(text: &str) -> bool {
 /// Closed-class English determiners (articles, demonstratives, possessives, quantifiers).
 pub(in crate::retrieval) const DETERMINERS: &[&str] =
     // hardcode-scan: closed-class (determiners)
-    &["a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "its", "his", "her", "every", "each", "all", "any", "no", "some"];
+    &[
+        "a", "an", "the", "this", "that", "these", "those", "my", "your", "our", "their", "its",
+        "his", "her", "every", "each", "all", "any", "no", "some",
+    ];
 
 /// Scope words are the turn's own content tokens (including `<alpha><digit>` base splits
 /// such as `HTML5` -> `html`). No directive-verb list.
 pub(in crate::retrieval) fn extract_rule_scope(text: &str) -> (bool, Vec<String>) {
     let (prose, _) = split_blip_caption(text);
-    let mut out: Vec<String> = raw_tokens(prose).into_iter().filter(|w| is_content(w)).collect();
+    let mut out: Vec<String> = raw_tokens(prose)
+        .into_iter()
+        .filter(|w| is_content(w))
+        .collect();
     for raw_word in prose.split_whitespace() {
         let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
         if word.is_empty() {
@@ -206,13 +271,35 @@ pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
     let (prose, _) = split_blip_caption(text);
     let clean = prose.split("->").next().unwrap_or(prose);
     // hardcode-scan: closed-class (subordinating conjunctions)
-    const SUBORD: &[&str] = &["when", "whenever", "if", "while", "during", "once", "anytime", "unless", "until"];
+    const SUBORD: &[&str] = &[
+        "when", "whenever", "if", "while", "during", "once", "anytime", "unless", "until",
+    ];
     // hardcode-scan: closed-class (topic prepositions)
-    const TOPIC_PREP: &[&str] = &["about", "regarding", "on", "for", "with", "of", "concerning", "involving"];
+    const TOPIC_PREP: &[&str] = &[
+        "about",
+        "regarding",
+        "on",
+        "for",
+        "with",
+        "of",
+        "concerning",
+        "involving",
+    ];
     // hardcode-scan: closed-class (prepositional condition leads)
-    const PREP_LEAD: &[&str] = &["for", "in", "on", "during", "regarding", "about", "with", "under"];
+    const PREP_LEAD: &[&str] = &[
+        "for",
+        "in",
+        "on",
+        "during",
+        "regarding",
+        "about",
+        "with",
+        "under",
+    ];
     // hardcode-scan: closed-class (deontic directive heads)
-    const DEONTIC_HEAD: &[&str] = &["always", "never", "please", "avoid", "ensure", "prefer", "must", "should"];
+    const DEONTIC_HEAD: &[&str] = &[
+        "always", "never", "please", "avoid", "ensure", "prefer", "must", "should",
+    ];
     let mut out = Vec::new();
     for sent in clean.split(['.', '!', ';', '\n']) {
         let toks = raw_tokens(sent);
@@ -237,17 +324,31 @@ pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
             let is_discourse_lead = lead_toks.get(1).is_some_and(|w| {
                 matches!(
                     w.as_str(),
-                    "example" | "instance" | "addition" | "fact" | "general" | "summary" | "conclusion" | "short" | "particular" | "contrast"
+                    "example"
+                        | "instance"
+                        | "addition"
+                        | "fact"
+                        | "general"
+                        | "summary"
+                        | "conclusion"
+                        | "short"
+                        | "particular"
+                        | "contrast"
                 )
             });
-            let has_directive_rest = rest_toks.iter().take(4).any(|w| DEONTIC_HEAD.contains(&w.as_str()))
+            let has_directive_rest = rest_toks
+                .iter()
+                .take(4)
+                .any(|w| DEONTIC_HEAD.contains(&w.as_str()))
                 || rest_low.starts_with("don't ")
                 || rest_low.starts_with("do not ")
                 || rest_low.starts_with("make sure ")
                 || rest_low.starts_with("be sure ");
             if (2..=10).contains(&lead_toks.len())
                 && !is_discourse_lead
-                && lead_toks.first().is_some_and(|w| PREP_LEAD.contains(&w.as_str()))
+                && lead_toks
+                    .first()
+                    .is_some_and(|w| PREP_LEAD.contains(&w.as_str()))
                 && has_directive_rest
             {
                 for w in lead_toks[1..].iter().filter(|w| is_content(w)) {
@@ -260,7 +361,6 @@ pub(in crate::retrieval) fn extract_rule_condition(text: &str) -> Vec<String> {
     }
     out
 }
-
 
 /// Stable plan id for one normalized standing-policy utterance.
 pub fn standing_policy_id(text: &str) -> String {

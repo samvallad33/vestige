@@ -1,7 +1,7 @@
 //! Stage 03: Scene pooling, anaphoric focus/Hobbs/coref, speaker alignment, scene refinements, and lexical steps.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 fn apply_scene_refinements(
     ctx: &RankCtx<'_>,
@@ -45,9 +45,23 @@ fn apply_scene_refinements(
     let has_past_comp_cue = q_toks_local.iter().any(|w| {
         matches!(
             w.as_str(),
-            "before" | "previously" | "originally" | "earlier" | "initial" | "initially" | "former" | "formerly" | "changed" | "change" | "both" | "history" | "first"
+            "before"
+                | "previously"
+                | "originally"
+                | "earlier"
+                | "initial"
+                | "initially"
+                | "former"
+                | "formerly"
+                | "changed"
+                | "change"
+                | "both"
+                | "history"
+                | "first"
         )
-    }) || q_toks_local.windows(2).any(|p| p[0] == "used" && p[1] == "to");
+    }) || q_toks_local
+        .windows(2)
+        .any(|p| p[0] == "used" && p[1] == "to");
     let present_state_local = !has_past_comp_cue && !it.temporal && !it.is_event_sequence;
     let has_named_corpus = ix
         .turns
@@ -78,13 +92,17 @@ fn apply_scene_refinements(
         crate::retrieval::graph::bitemporal_heideltime::query_has_historical_override(&q_refs_bt);
 
     for ti in 0..nt {
-        let is_sup = ix.torrens_superseded.get(ti).copied().unwrap_or(false)
-            || turn_is_superseded(ix, ti);
-        if hist_override_local && (!ctx.has_named_speakers_eff || it.temporal) && is_sup && t_scene[ti] > 0.0 {
-            let factor_q16 = crate::retrieval::graph::bitemporal_heideltime::bitemporal_validity_factor_q16(
-                true,
-                true,
-            );
+        let is_sup =
+            ix.torrens_superseded.get(ti).copied().unwrap_or(false) || turn_is_superseded(ix, ti);
+        if hist_override_local
+            && (!ctx.has_named_speakers_eff || it.temporal)
+            && is_sup
+            && t_scene[ti] > 0.0
+        {
+            let factor_q16 =
+                crate::retrieval::graph::bitemporal_heideltime::bitemporal_validity_factor_q16(
+                    true, true,
+                );
             t_scene[ti] *= (factor_q16 as f32) / 65_536.0;
         } else if present_state_local && ix.torrens_superseded.get(ti).copied().unwrap_or(false) {
             if is_monologue_stream {
@@ -107,7 +125,11 @@ fn apply_scene_refinements(
             t_scene[ti] *= 0.18;
             continue;
         }
-        if policy_boost_ok && t.is_standing_policy && live_policy_turns.contains(&ti) && t_scene[ti] > 0.0 {
+        if policy_boost_ok
+            && t.is_standing_policy
+            && live_policy_turns.contains(&ti)
+            && t_scene[ti] > 0.0
+        {
             t_scene[ti] *= 2.5;
         }
         if advisory_modal_local
@@ -150,16 +172,24 @@ fn apply_scene_refinements(
             } else {
                 None
             };
-            let has_declarative_peer = members.iter().any(|&m| !ix.turns[m].is_question && !ix.turns[m].is_backchannel);
+            let has_declarative_peer = members
+                .iter()
+                .any(|&m| !ix.turns[m].is_question && !ix.turns[m].is_backchannel);
             let has_declarative_user_peer = members.iter().any(|&m| {
-                ix.turns[m].speaker == "user" && !ix.turns[m].is_question && !ix.turns[m].is_backchannel
+                ix.turns[m].speaker == "user"
+                    && !ix.turns[m].is_question
+                    && !ix.turns[m].is_backchannel
             });
             for &ti in members {
                 if t_scene[ti] <= 0.0 {
                     continue;
                 }
                 let t = &ix.turns[ti];
-                let novel_entities = t.entities.iter().filter(|&&eid| !q_ids.contains(&eid)).count();
+                let novel_entities = t
+                    .entities
+                    .iter()
+                    .filter(|&&eid| !q_ids.contains(&eid))
+                    .count();
                 let lacks_novel_assertion = !t.has_numeric && !t.form_clock && novel_entities < 2;
                 if it.sniper_when {
                     if t.has_temporal {
@@ -172,20 +202,37 @@ fn apply_scene_refinements(
                     }
                     // Phase 4 Step 12A (T38 Realis/Irrealis Tense Gate): on past-tense "When did/was..." queries,
                     // gently demote purely prospective/future-plan mentions that carry NO realized past-deixis marker.
-                    let q_past_when = ql_low.starts_with("when did ") || ql_low.starts_with("when was ") || ql_low.starts_with("when were ");
+                    let q_past_when = ql_low.starts_with("when did ")
+                        || ql_low.starts_with("when was ")
+                        || ql_low.starts_with("when were ");
                     if has_named_dialogue && q_past_when && !t.is_question {
                         let body_low = t.body_for_headers.to_ascii_lowercase();
                         // hardcode-scan: closed-class (irrealis/prospective planning markers)
                         let irrealis_plan = [
-                            "thinking about ", "going to ", "gonna ", "plan to ", "planning to ",
-                            "next month", "next week", "next year",
+                            "thinking about ",
+                            "going to ",
+                            "gonna ",
+                            "plan to ",
+                            "planning to ",
+                            "next month",
+                            "next week",
+                            "next year",
                         ]
                         .iter()
                         .any(|m| body_low.contains(m));
                         // hardcode-scan: closed-class (past temporal deixis & past auxiliaries)
                         let has_realized_past = [
-                            "yesterday", "last week", "last weekend", "last month", "last year",
-                            " ago", " went ", " was ", " were ", " had ", " did ",
+                            "yesterday",
+                            "last week",
+                            "last weekend",
+                            "last month",
+                            "last year",
+                            " ago",
+                            " went ",
+                            " was ",
+                            " were ",
+                            " had ",
+                            " did ",
                         ]
                         .iter()
                         .any(|m| body_low.contains(m));
@@ -194,7 +241,10 @@ fn apply_scene_refinements(
                             .split(|c: char| !c.is_ascii_alphanumeric())
                             .filter(|s| !s.is_empty())
                             .collect();
-                        let tp = crate::retrieval::event_ordering::inspect_closed_class_tense_tokens(&body_toks);
+                        let tp =
+                            crate::retrieval::event_ordering::inspect_closed_class_tense_tokens(
+                                &body_toks,
+                            );
                         if (tp.prospective_prolepsis || irrealis_plan)
                             && !tp.pluperfect_analepsis
                             && !has_realized_past
@@ -284,16 +334,18 @@ fn apply_scene_refinements(
                 }
                 let novel_temp = qt.has_temporal && !query_has_temp;
                 let novel_num = qt.has_numeric && !query_has_num;
-                let novel_ent = qt
-                    .entities
-                    .iter()
-                    .any(|eid| !q_ents_and_vocatives.contains(eid) && !sess_speaker_ents.contains(eid));
+                let novel_ent = qt.entities.iter().any(|eid| {
+                    !q_ents_and_vocatives.contains(eid) && !sess_speaker_ents.contains(eid)
+                });
                 if novel_temp || novel_num || novel_ent {
                     continue;
                 }
                 if let Some(&ai) = members.get(pos + 1) {
                     let ans = &ix.turns[ai];
-                    if named_partner(&qt.speaker, &ans.speaker) && !ans.is_question && !ans.is_backchannel {
+                    if named_partner(&qt.speaker, &ans.speaker)
+                        && !ans.is_question
+                        && !ans.is_backchannel
+                    {
                         t_mask[ai] |= t_mask[qi];
                         t_exact_mask[ai] |= t_exact_mask[qi];
                         if t_scene[qi] > t_scene[ai] {
@@ -319,7 +371,8 @@ fn apply_scene_refinements(
             let t_max = t_scene[t0];
             let t0_mask = t_mask[t0];
             if t_max > 0.0 {
-                let mut activation: std::collections::BTreeMap<u32, f32> = std::collections::BTreeMap::new();
+                let mut activation: std::collections::BTreeMap<u32, f32> =
+                    std::collections::BTreeMap::new();
                 let max_df = ((ix.t_stats.n * 0.12).max(4.0)) as u32;
 
                 // Pass 1: Normalized Seed Turn -> Discriminative Bridge Entities + Rare Exact Symbols
@@ -327,7 +380,8 @@ fn apply_scene_refinements(
                     if t_scene[s] < 0.15 * t_max {
                         break;
                     }
-                    let seed_norm = (t_scene[s] / t_max) / ((ix.turns[s].content.len() + 4) as f32).sqrt();
+                    let seed_norm =
+                        (t_scene[s] / t_max) / ((ix.turns[s].content.len() + 4) as f32).sqrt();
                     for &e in &ix.turns[s].entities {
                         if is_technical_handle(&ix.vocab, e) {
                             continue;
@@ -368,9 +422,14 @@ fn apply_scene_refinements(
                             }
                         }
                         if ppr_sum > 0.0 && (t_scene[ti] > 0.0 || ent_hit > 0.0) {
-                            let target_norm = ppr_sum / ((ix.turns[ti].content.len() + 4) as f32).sqrt();
+                            let target_norm =
+                                ppr_sum / ((ix.turns[ti].content.len() + 4) as f32).sqrt();
                             let sat = target_norm / (target_norm + 0.45);
-                            let mult = if (t_mask[ti] & !t0_mask) != 0 { 1.65 } else { 1.0 };
+                            let mult = if (t_mask[ti] & !t0_mask) != 0 {
+                                1.65
+                            } else {
+                                1.0
+                            };
                             let boost = t_max * 0.25 * mult * sat;
                             t_scene[ti] += boost;
                         }
@@ -399,7 +458,11 @@ fn apply_scene_refinements(
                 if !ix.turns[b].answers_question && !ix.turns[b].is_short_reply {
                     continue;
                 }
-                let partner_ratio = if ix.turns[b].answers_question { p.dyad_partner } else { 0.84 };
+                let partner_ratio = if ix.turns[b].answers_question {
+                    p.dyad_partner
+                } else {
+                    0.84
+                };
                 let (hi, lo) = if base[a] >= base[b] { (a, b) } else { (b, a) };
                 if base[hi] <= 0.0 {
                     continue;
@@ -411,7 +474,6 @@ fn apply_scene_refinements(
             }
         }
     }
-
 }
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
@@ -461,14 +523,31 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     None
                 };
                 for (pos, &ti) in members.iter().enumerate() {
-                    let prev_own = if pos > 0 { t_own[members[pos - 1]] } else { 0.0 };
-                    let prev2_own = if pos >= 2 { t_own[members[pos - 2]] } else { 0.0 };
-                    let next_own = if pos + 1 < members.len() { t_own[members[pos + 1]] } else { 0.0 };
-                    let ti_is_target = target_sp.is_none_or(|tsp| ix.turns[ti].speaker.eq_ignore_ascii_case(tsp));
+                    let prev_own = if pos > 0 {
+                        t_own[members[pos - 1]]
+                    } else {
+                        0.0
+                    };
+                    let prev2_own = if pos >= 2 {
+                        t_own[members[pos - 2]]
+                    } else {
+                        0.0
+                    };
+                    let next_own = if pos + 1 < members.len() {
+                        t_own[members[pos + 1]]
+                    } else {
+                        0.0
+                    };
+                    let ti_is_target =
+                        target_sp.is_none_or(|tsp| ix.turns[ti].speaker.eq_ignore_ascii_case(tsp));
                     let prev_is_target = pos > 0
-                        && target_sp.is_some_and(|tsp| ix.turns[members[pos - 1]].speaker.eq_ignore_ascii_case(tsp));
+                        && target_sp.is_some_and(|tsp| {
+                            ix.turns[members[pos - 1]].speaker.eq_ignore_ascii_case(tsp)
+                        });
                     let next_is_target = pos + 1 < members.len()
-                        && target_sp.is_some_and(|tsp| ix.turns[members[pos + 1]].speaker.eq_ignore_ascii_case(tsp));
+                        && target_sp.is_some_and(|tsp| {
+                            ix.turns[members[pos + 1]].speaker.eq_ignore_ascii_case(tsp)
+                        });
                     let base_prev_w = if ix.turns[ti].is_backchannel {
                         0.22
                     } else if pos > 0 && ix.turns[members[pos - 1]].is_question {
@@ -476,7 +555,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     } else {
                         0.48
                     };
-                    let mut prev_w = if pos > 0 && ix.turns[members[pos - 1]].is_question && ti_is_target && !ix.turns[ti].is_question {
+                    let mut prev_w = if pos > 0
+                        && ix.turns[members[pos - 1]].is_question
+                        && ti_is_target
+                        && !ix.turns[ti].is_question
+                    {
                         // T63 Q->A Adjacency: declarative answer by queried speaker inherits strong credit from partner's question.
                         0.88
                     } else {
@@ -493,21 +576,34 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     }
                     let base_prev2_w = if !ix.turns[ti].is_question
                         && !ix.turns[ti].is_backchannel
-                        && (ix.turns[ti].answers_question || ix.turns[ti].anaphoric || prev_own > 0.0)
+                        && (ix.turns[ti].answers_question
+                            || ix.turns[ti].anaphoric
+                            || prev_own > 0.0)
                     {
                         (NAMED_PREV2_CARRY_Q16 as f32) / Q16_SCALE_F32
                     } else {
                         0.0
                     };
-                    let prev2_w = if ti_is_target { base_prev2_w } else { base_prev2_w * 0.55 };
-                    let self_score = if ix.turns[ti].answers_question || ix.turns[ti].is_short_reply || ix.turns[ti].anaphoric {
+                    let prev2_w = if ti_is_target {
+                        base_prev2_w
+                    } else {
+                        base_prev2_w * 0.55
+                    };
+                    let self_score = if ix.turns[ti].answers_question
+                        || ix.turns[ti].is_short_reply
+                        || ix.turns[ti].anaphoric
+                    {
                         t_raw[ti]
                     } else {
                         t_own[ti] + 0.18 * (t_raw[ti] - t_own[ti]).max(0.0)
                     };
-                    t_scene[ti] = self_score + prev_w * prev_own + prev2_w * prev2_own + next_w * next_own;
+                    t_scene[ti] =
+                        self_score + prev_w * prev_own + prev2_w * prev2_own + next_w * next_own;
                     // Keep `t_scene_sess` on symmetric named-dialogue pooling so Single-Hop session peak blend never dips.
-                    t_scene_sess[ti] = self_score + base_prev_w * prev_own + base_prev2_w * prev2_own + 0.42 * next_own;
+                    t_scene_sess[ti] = self_score
+                        + base_prev_w * prev_own
+                        + base_prev2_w * prev2_own
+                        + 0.42 * next_own;
                     if pos > 0 && !ix.turns[ti].is_backchannel {
                         t_mask[ti] |= t_mask[members[pos - 1]];
                     }
@@ -542,7 +638,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             } else {
                 for (pos, &ti) in members.iter().enumerate() {
                     let own_m = rung_own_qmask(ix, &plan, ti);
-                    let prev_adds = pos > 0 && (rung_own_qmask(ix, &plan, members[pos - 1]) & !own_m) != 0;
+                    let prev_adds =
+                        pos > 0 && (rung_own_qmask(ix, &plan, members[pos - 1]) & !own_m) != 0;
                     let next_adds = pos + 1 < members.len()
                         && (rung_own_qmask(ix, &plan, members[pos + 1]) & !own_m) != 0;
                     let prev_w = if ix.turns[ti].speaker == "user" && !ix.turns[ti].is_short_reply {
@@ -569,11 +666,27 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     } else {
                         next_w
                     };
-                    let prev_sess = if pos > 0 { t_raw[members[pos - 1]] } else { 0.0 };
-                    let next_sess = if pos + 1 < members.len() { t_raw[members[pos + 1]] } else { 0.0 };
+                    let prev_sess = if pos > 0 {
+                        t_raw[members[pos - 1]]
+                    } else {
+                        0.0
+                    };
+                    let next_sess = if pos + 1 < members.len() {
+                        t_raw[members[pos + 1]]
+                    } else {
+                        0.0
+                    };
                     t_scene_sess[ti] = 1.0 * t_raw[ti] + prev_w * prev_sess + next_w * next_sess;
-                    let prev_tr = if pos > 0 { t_turn_raw[members[pos - 1]] } else { 0.0 };
-                    let next_tr = if pos + 1 < members.len() { t_turn_raw[members[pos + 1]] } else { 0.0 };
+                    let prev_tr = if pos > 0 {
+                        t_turn_raw[members[pos - 1]]
+                    } else {
+                        0.0
+                    };
+                    let next_tr = if pos + 1 < members.len() {
+                        t_turn_raw[members[pos + 1]]
+                    } else {
+                        0.0
+                    };
                     t_scene[ti] = 1.0 * t_turn_raw[ti] + prev_w * prev_tr + next_tr_w * next_tr;
                     if pos > 0 && !ix.turns[ti].is_backchannel {
                         t_mask[ti] |= t_mask[members[pos - 1]];
@@ -597,11 +710,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let hobbs_res = crate::retrieval::query::hobbs::resolve_hobbs_pronouns(ix, &plan);
         let coref_q16 = crate::retrieval::query::coref::coref_class_affinity_q16(ix, &plan);
         let t_max_sc = t_scene.iter().cloned().fold(0.0f32, f32::max);
-        let t_max_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(t_max_sc.to_bits());
+        let t_max_q16 =
+            crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(t_max_sc.to_bits());
         // Stage-03 runs before stage-04 rebinds `smax`; read the live session scores from `ctx`.
         let s_score_s03 = &ctx.s_score;
         let smax_s03 = s_score_s03.iter().copied().fold(0.0f32, f32::max);
-        let smax_s03_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(smax_s03.to_bits());
+        let smax_s03_q16 =
+            crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(smax_s03.to_bits());
         if t_max_q16 > 0 {
             // Pure Q16.16 integer weights: ANA_W=3932 (~0.06), COREF_W=7864 (~0.12), RESCUE_W=15729 (~0.24)
             const ANA_W_Q16: u64 = 3_932;
@@ -618,7 +733,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 if t_scene[ti] > 0.0 {
                     let ana_part = (ANA_W_Q16.saturating_mul(fq.max(hq))) >> 16;
                     let coref_part = (COREF_W_Q16.saturating_mul(cq)) >> 16;
-                    let boost_q16 = (t_max_q16.saturating_mul(ana_part.saturating_add(coref_part))) >> 16;
+                    let boost_q16 =
+                        (t_max_q16.saturating_mul(ana_part.saturating_add(coref_part))) >> 16;
                     if boost_q16 > 0 {
                         let boost_f32 = (boost_q16 as f32) / Q16_SCALE_F32;
                         t_scene[ti] += boost_f32;
@@ -629,9 +745,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     // grounded sessions in Q16.16 (t_own and t_raw remain 100% untouched).
                     let tr = &ix.turns[ti];
                     let sess_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
-                        s_score_s03.get(tr.session).copied().unwrap_or(0.0).to_bits(),
+                        s_score_s03
+                            .get(tr.session)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .to_bits(),
                     );
-                    let sess_ok = smax_s03_q16 > 0 && sess_q16.saturating_mul(20) >= smax_s03_q16.saturating_mul(7);
+                    let sess_ok = smax_s03_q16 > 0
+                        && sess_q16.saturating_mul(20) >= smax_s03_q16.saturating_mul(7);
                     if sess_ok
                         && !tr.is_question
                         && !tr.is_backchannel
@@ -663,7 +784,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             first.eq_ignore_ascii_case(sp_low)
                 && second.len() >= 2
                 && second.chars().next().is_some_and(char::is_uppercase)
-                && !ix.turns.iter().take(64).any(|t| t.speaker.eq_ignore_ascii_case(second))
+                && !ix
+                    .turns
+                    .iter()
+                    .take(64)
+                    .any(|t| t.speaker.eq_ignore_ascii_case(second))
         })
     };
     let mut queried_speakers: Vec<String> = Vec::new();
@@ -679,7 +804,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             queried_speakers.push(sp.to_ascii_lowercase());
         }
     }
-    let sp_mult = if queried_speakers.len() == 1 { 1.16 } else { 1.06 };
+    let sp_mult = if queried_speakers.len() == 1 {
+        1.16
+    } else {
+        1.06
+    };
     // Strict Speaker-Attributed Predicates: collect exact non-speaker query content term IDs
     // so a turn by the queried speaker that ONLY mentions those terms inside 2nd-person
     // ("you"/"your") clauses about the interlocutor does NOT receive the queried-speaker boost.
@@ -688,11 +817,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         .iter()
         .filter(|qt| {
             qt.exact_hit
-                && ix
-                    .vocab
-                    .names
-                    .get(qt.id as usize)
-                    .is_some_and(|nm| !queried_speakers.iter().any(|qs| qs.eq_ignore_ascii_case(nm)))
+                && ix.vocab.names.get(qt.id as usize).is_some_and(|nm| {
+                    !queried_speakers
+                        .iter()
+                        .any(|qs| qs.eq_ignore_ascii_case(nm))
+                })
         })
         .map(|qt| qt.id)
         .collect();
@@ -706,7 +835,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if !sp.is_empty()
                 && sp != "user"
                 && sp != "assistant"
-                && queried_speakers.iter().any(|qs| qs.eq_ignore_ascii_case(sp))
+                && queried_speakers
+                    .iter()
+                    .any(|qs| qs.eq_ignore_ascii_case(sp))
             {
                 let mut matched_any = false;
                 let mut all_in_other = true;
@@ -732,27 +863,47 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
-
     // Commit intermediate masks/vecs so apply_scene_refinements sees unchanged `ctx` fields;
     // wait: apply_scene_refinements only reads `ctx.{ix,q,p,plan,nt,smax,s_score,user_role,episodic_user_quote}`!
     // Compute derived internal intent flags without mutating `plan.intent` (preserving public Skeptic-Audit contract).
     let q_toks_eff = raw_tokens(&q.text);
     let seq_mode_eff = it.is_event_sequence
         || q_toks_eff.windows(2).any(|p| {
-            (p[0] == "in" && p[1] == "order" && q_toks_eff.windows(3).all(|w3| !(w3[0] == "in" && w3[1] == "order" && w3[2] == "to")))
+            (p[0] == "in"
+                && p[1] == "order"
+                && q_toks_eff
+                    .windows(3)
+                    .all(|w3| !(w3[0] == "in" && w3[1] == "order" && w3[2] == "to")))
                 || (p[0] == "order" && (p[1] == "in" || p[1] == "of"))
                 || ((p[0] == "what" || p[0] == "which") && p[1] == "order")
                 || (p[0] == "sequence" && p[1] == "of")
         })
-        || q_toks_eff
-            .iter()
-            .any(|w| matches!(w.as_str(), "chronological" | "chronologically" | "timeline" | "progression"));
+        || q_toks_eff.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "chronological" | "chronologically" | "timeline" | "progression"
+            )
+        });
     let past_cue_eff = q_toks_eff.iter().any(|w| {
         matches!(
             w.as_str(),
-            "before" | "previously" | "originally" | "earlier" | "initial" | "initially" | "former" | "formerly" | "changed" | "change" | "both" | "history" | "first"
+            "before"
+                | "previously"
+                | "originally"
+                | "earlier"
+                | "initial"
+                | "initially"
+                | "former"
+                | "formerly"
+                | "changed"
+                | "change"
+                | "both"
+                | "history"
+                | "first"
         )
-    }) || q_toks_eff.windows(2).any(|p| p[0] == "used" && p[1] == "to");
+    }) || q_toks_eff
+        .windows(2)
+        .any(|p| p[0] == "used" && p[1] == "to");
     let has_named_speakers_eff = ix
         .turns
         .iter()
@@ -761,9 +912,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let is_monologue_corpus = !ix.turns.iter().any(|t| t.field == 1) && !has_named_speakers_eff;
     let large_or_mono = ix.session_turns.len() >= 16 || ix.turns.len() >= 64 || is_monologue_corpus;
     let q_trim_low = q.text.trim().to_ascii_lowercase();
-    let is_when_participial = q_toks_eff
-        .first()
-        .is_some_and(|w| w == "when")
+    let is_when_participial = q_toks_eff.first().is_some_and(|w| w == "when")
         && q_toks_eff
             .get(1)
             .is_some_and(|w| w.len() >= 5 && w.ends_with("ing"));
@@ -776,13 +925,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             )
             && matches!(
                 w3[2].as_str(),
-                "recommended"
-                    | "suggested"
-                    | "provided"
-                    | "told"
-                    | "gave"
-                    | "mentioned"
-                    | "shared"
+                "recommended" | "suggested" | "provided" | "told" | "gave" | "mentioned" | "shared"
             )
     });
     let has_retro_user_cue = q_trim_low.contains("i told you")
@@ -921,7 +1064,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && !seq_mode_eff
         && !eff_summary_request(&q.text)
         && !is_factual_retro_query
-        && !( !has_personal_poss && !q_trim_low.starts_with("i'm ") && rule_condition_live )
+        && !(!has_personal_poss && !q_trim_low.starts_with("i'm ") && rule_condition_live)
         && (advice_shape_eff
             || (crate::retrieval::step14_is_rec_request(&q.text)
                 && !is_how_what_task_shape
@@ -943,7 +1086,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             || is_simple_when_date_q
             || q_toks_eff.windows(2).any(|p| {
                 ((p[0] == "could" || p[0] == "can" || p[0] == "would") && p[1] == "you")
-                    || (p[0] == "how" && (p[1] == "to" || p[1] == "can" || p[1] == "should" || p[1] == "do"))
+                    || (p[0] == "how"
+                        && (p[1] == "to" || p[1] == "can" || p[1] == "should" || p[1] == "do"))
                     || (p[0] == "what" && (p[1] == "should" || p[1] == "are" || p[1] == "typical"))
                     || (p[0] == "which" && p[1] != "session")
                     || (p[0] == "should" && (p[1] == "i" || p[1] == "we"))
@@ -984,7 +1128,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         current_state: it.current_state
             || (!past_cue_eff && !it.temporal && !seq_mode_eff && !it.sniper_how_many),
         multi_hop: mh_eff,
-        is_event_sequence: if large_or_mono { seq_mode_eff } else { it.is_event_sequence },
+        is_event_sequence: if large_or_mono {
+            seq_mode_eff
+        } else {
+            it.is_event_sequence
+        },
         task_under_rules: it.task_under_rules || task_live_eff,
         ..it.clone()
     };
@@ -1019,10 +1167,24 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // turn-path refinements so PPR seeds see pre-dyad masks (floor behavior).
     let t_mask_snap = t_mask.clone();
     let t_exact_snap = t_exact_mask.clone();
-    apply_scene_refinements(ctx, policy_boost_ok, &live_policy_turns, &mut t_scene_sess, &mut t_mask, &mut t_exact_mask);
+    apply_scene_refinements(
+        ctx,
+        policy_boost_ok,
+        &live_policy_turns,
+        &mut t_scene_sess,
+        &mut t_mask,
+        &mut t_exact_mask,
+    );
     t_mask.copy_from_slice(&t_mask_snap);
     t_exact_mask.copy_from_slice(&t_exact_snap);
-    apply_scene_refinements(ctx, policy_boost_ok, &live_policy_turns, &mut t_scene, &mut t_mask, &mut t_exact_mask);
+    apply_scene_refinements(
+        ctx,
+        policy_boost_ok,
+        &live_policy_turns,
+        &mut t_scene,
+        &mut t_mask,
+        &mut t_exact_mask,
+    );
     if eff_it.current_state && is_monologue_corpus {
         for (ti, &sup) in ix.torrens_superseded.iter().enumerate() {
             if sup {
@@ -1105,7 +1267,6 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     // Isolated 2-hop Meet-in-the-Middle WordNet + Haystack PPMI channel (`t_bridge`).
     // Borrow-checker clean; never mutates `t_own`, `t_raw`, `t_scene`, or `s_score`.
     let (t_bridge, t_bridge_hits) = score_bridge(ix, q, p, &plan, nt);
-
 
     ctx.s_score = s_score;
     ctx.t_own = t_own;

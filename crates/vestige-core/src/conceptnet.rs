@@ -13,8 +13,7 @@ use std::sync::OnceLock;
 
 const DATA_TSV: &str = include_str!("../data/conceptnet-5.7-4rel.tsv");
 
-pub const DATA_SHA256: &str =
-    "440bab391f707506677d24236ace7ba17cb7905c6e56c11ae4bb0ed83d2d766f";
+pub const DATA_SHA256: &str = "440bab391f707506677d24236ace7ba17cb7905c6e56c11ae4bb0ed83d2d766f";
 
 struct Graph {
     fwd: HashMap<&'static str, Vec<(&'static str, u16)>>,
@@ -177,7 +176,10 @@ mod tests {
         let n1 = two_hop_neighbors("accommodation", 8);
         let n2 = two_hop_neighbors("accommodation", 8);
         assert_eq!(n1, n2);
-        assert!(!n1.is_empty(), "expected ConceptNet neighbors for accommodation");
+        assert!(
+            !n1.is_empty(),
+            "expected ConceptNet neighbors for accommodation"
+        );
     }
 
     #[test]

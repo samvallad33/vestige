@@ -142,18 +142,15 @@ fn comment_content(issue: &IssueRef, author: &str, body: &str) -> String {
 /// `(author, body)` for every comment with a non-blank body. Anything other
 /// than a list of comments yields none.
 fn comment_bodies(comments: &Value) -> Vec<(String, String)> {
-    comments
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|c| {
-                    let who = c["user"]["login"].as_str()?.to_string();
-                    let body = c["body"].as_str()?.trim().to_string();
-                    (!body.is_empty()).then_some((who, body))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    comments.as_array().map_or_default(|a| {
+        a.iter()
+            .filter_map(|c| {
+                let who = c.get("user")?.get("login")?.as_str()?.to_string();
+                let body = c.get("body")?.as_str()?.trim().to_string();
+                (!body.is_empty()).then_some((who, body))
+            })
+            .collect()
+    })
 }
 
 /// Join each record gather wrote to the scope's memories it shares an exact
@@ -209,7 +206,11 @@ async fn ingest_page(
     // The version window bounds the walk's structural ranking; the tags make
     // both ends recallable by handle.
     let _ = (worked_in, broke_in);
-    let back = summary["pageBackWith"]["rev"].as_str().map(String::from);
+    let back = summary
+        .get("pageBackWith")
+        .and_then(|v| v.get("rev"))
+        .and_then(Value::as_str)
+        .map(String::from);
     Ok((summary, back))
 }
 
@@ -249,15 +250,29 @@ async fn run(
     args: Option<Value>,
 ) -> Result<Value, String> {
     let args = args.ok_or("gather requires arguments: url, repoPath (optional), workedIn/brokeIn (optional), scope (optional)")?;
-    let url = args["url"]
-        .as_str()
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
         .ok_or("gather requires `url`: the GitHub issue URL")?
         .to_string();
-    let repo_path = args["repoPath"].as_str().map(PathBuf::from);
-    let worked_in = args["workedIn"].as_str().map(String::from);
-    let broke_in = args["brokeIn"].as_str().map(String::from);
-    let scope = args["scope"].as_str().map(String::from);
-    let max_comments = args["maxComments"].as_u64().unwrap_or(50) as usize;
+    let repo_path = args
+        .get("repoPath")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let worked_in = args
+        .get("workedIn")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let broke_in = args
+        .get("brokeIn")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let scope = args.get("scope").and_then(Value::as_str).map(String::from);
+    let max_comments = args
+        .get("maxComments")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(50);
 
     let issue = parse_issue_url(&url)?;
     let scope = scope.unwrap_or_else(|| issue.scope.clone());
@@ -270,16 +285,25 @@ async fn run(
             issue.owner, issue.name, issue.number
         ),
     ])?;
-    let title = issue_json["title"]
-        .as_str()
+    let title = issue_json
+        .get("title")
+        .and_then(Value::as_str)
         .unwrap_or("untitled")
         .to_string();
-    let body = issue_json["body"].as_str().unwrap_or("").to_string();
-    let state = issue_json["state"].as_str().unwrap_or("open").to_string();
+    let body = issue_json
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state = issue_json
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .to_string();
     let mut labels: Vec<String> = Vec::new();
-    if let Some(arr) = issue_json["labels"].as_array() {
+    if let Some(arr) = issue_json.get("labels").and_then(Value::as_array) {
         for l in arr {
-            if let Some(n) = l["name"].as_str() {
+            if let Some(n) = l.get("name").and_then(Value::as_str) {
                 labels.push(n.to_string());
             }
         }
@@ -313,13 +337,17 @@ async fn run(
     ]) && let Some(events) = timeline.as_array()
     {
         for ev in events {
-            let cross = ev["event"].as_str() == Some("cross-referenced");
-            let is_pr = ev["source"]["issue"]["pull_request"].is_object();
+            let cross = ev.get("event").and_then(Value::as_str) == Some("cross-referenced");
+            let issue_obj = ev.get("source").and_then(|s| s.get("issue"));
+            let is_pr = issue_obj
+                .and_then(|i| i.get("pull_request"))
+                .is_some_and(Value::is_object);
             if cross
                 && is_pr
+                && let Some(issue_obj) = issue_obj
                 && let (Some(n), Some(t)) = (
-                    ev["source"]["issue"]["number"].as_u64(),
-                    ev["source"]["issue"]["title"].as_str(),
+                    issue_obj.get("number").and_then(Value::as_u64),
+                    issue_obj.get("title").and_then(Value::as_str),
                 )
             {
                 linked_prs.push((n, t.to_string()));
@@ -347,9 +375,18 @@ async fn run(
             commit_pages += 1;
             // True coverage: new writes AND commits the scope already held
             // (a re-run counts the window it verified, not just new writes).
-            commits_created += summary["commits"]["created"].as_u64().unwrap_or(0);
-            commits_covered += summary["commits"]["created"].as_u64().unwrap_or(0)
-                + summary["commits"]["alreadyIngested"].as_u64().unwrap_or(0);
+            let created = summary
+                .get("commits")
+                .and_then(|c| c.get("created"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let already = summary
+                .get("commits")
+                .and_then(|c| c.get("alreadyIngested"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            commits_created += created;
+            commits_covered += created + already;
             match back {
                 Some(rev) if commit_pages < 10 => page_back = Some(rev),
                 _ => break,
@@ -442,7 +479,7 @@ async fn run(
             Some(json!({"mode": "propose", "lens": "bridge", "scope": scope})),
         )
         .await
-        && let Some(list) = pairs["candidates"].as_array()
+        && let Some(list) = pairs.get("candidates").and_then(Value::as_array)
     {
         ghostlink_pairs = list.len();
         if ghostlink_pairs > 0 {
@@ -458,8 +495,12 @@ async fn run(
         })),
     )
     .await?;
-    let walk_causes = walk["causes"].as_array().map(|a| a.len()).unwrap_or(0);
-    let empty_because = walk["emptyBecause"].as_str().map(String::from);
+    let walk_causes_arr = walk.get("causes").and_then(Value::as_array);
+    let walk_causes = walk_causes_arr.map_or(0, std::vec::Vec::len);
+    let empty_because = walk
+        .get("emptyBecause")
+        .and_then(Value::as_str)
+        .map(String::from);
 
     // The honesty clause: name what was missing instead of inventing a cause.
     let missing_receipts: Vec<String> = {
@@ -511,7 +552,7 @@ async fn run(
         },
         "walk": {
             "causes": walk_causes,
-            "top": walk["causes"].as_array().and_then(|a| a.first().cloned()),
+            "top": walk_causes_arr.and_then(|a| a.first().cloned()),
             "emptyBecause": empty_because,
         },
         "missingReceipts": missing_receipts,

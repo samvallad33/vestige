@@ -109,16 +109,20 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
                 top2 = v;
             }
         }
-        let nqc_q16 = ((std_dev as u128 * Q16_U as u128) / mean.max(1) as u128).min(Q16_U as u128 * 3) as u64;
-        let gap_q16 = (((top1.saturating_sub(top2)) as u128 * Q16_U as u128) / top1.max(1) as u128) as u64;
+        let nqc_q16 =
+            ((std_dev as u128 * Q16_U as u128) / mean.max(1) as u128).min(Q16_U as u128 * 3) as u64;
+        let gap_q16 =
+            (((top1.saturating_sub(top2)) as u128 * Q16_U as u128) / top1.max(1) as u128) as u64;
         let qpp_scale = nqc_q16.clamp(16_384, 163_840); // [0.25, 2.50]
         let gap_mult = Q16_U.saturating_add(gap_q16 >> 2);
-        let rho = ((((prior_q16 as u128 * qpp_scale as u128) >> 16) * gap_mult as u128) >> 16) as u64;
+        let rho =
+            ((((prior_q16 as u128 * qpp_scale as u128) >> 16) * gap_mult as u128) >> 16) as u64;
 
         let mut z = vec![0i64; m];
         for i in 0..m {
             let diff = (vals[i] as i128) - (mean as i128);
-            let zi = ((diff * Q16 as i128) / (std_dev.max(1) as i128)).clamp(-3 * Q16 as i128, 4 * Q16 as i128) as i64;
+            let zi = ((diff * Q16 as i128) / (std_dev.max(1) as i128))
+                .clamp(-3 * Q16 as i128, 4 * Q16 as i128) as i64;
             z[i] = zi;
         }
         z_mat.push(z);
@@ -218,7 +222,11 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
         for c2 in (r + 1)..dim {
             sum -= a[r][c2] * sol[c2];
         }
-        sol[r] = if a[r][r].abs() > 1e-12 { sum / a[r][r] } else { 0.0 };
+        sol[r] = if a[r][r].abs() > 1e-12 {
+            sum / a[r][r]
+        } else {
+            0.0
+        };
         s_star[r + 1] = (sol[r] * (Q16 as f64)).round() as i64;
     }
 
@@ -289,7 +297,13 @@ mod tests {
         let c1 = [40_000u64, 90_000, 20_000, 10_000];
         let c2 = [30_000u64, 95_000, 15_000, 10_000];
         let c3 = [50_000u64, 85_000, 20_000, 10_000];
-        let res = solve_qpp_hodgerank_btl_q16(4, &[(&c1, 65_536), (&c2, 65_536), (&c3, 65_536)], 2, 14_418, 19_661);
+        let res = solve_qpp_hodgerank_btl_q16(
+            4,
+            &[(&c1, 65_536), (&c2, 65_536), (&c3, 65_536)],
+            2,
+            14_418,
+            19_661,
+        );
         assert!(res.promote);
         assert_eq!(res.winner_idx, 1);
         assert!(res.curl_ratio_q16 <= 14_418);
@@ -298,7 +312,13 @@ mod tests {
         let cyc1 = [90_000u64, 50_000, 10_000];
         let cyc2 = [10_000u64, 90_000, 50_000];
         let cyc3 = [50_000u64, 10_000, 90_000];
-        let res_cyc = solve_qpp_hodgerank_btl_q16(3, &[(&cyc1, 65_536), (&cyc2, 65_536), (&cyc3, 65_536)], 2, 14_418, 19_661);
+        let res_cyc = solve_qpp_hodgerank_btl_q16(
+            3,
+            &[(&cyc1, 65_536), (&cyc2, 65_536), (&cyc3, 65_536)],
+            2,
+            14_418,
+            19_661,
+        );
         assert!(!res_cyc.promote);
     }
 }

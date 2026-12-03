@@ -193,8 +193,8 @@ function startStore(binaryPath, { clientVersion = '0.0.0', timeoutMs = 30000 } =
         if (message.error) return finish({ ok: false, reason: message.error.message || 'tools/list failed' });
         const tools = (message.result && message.result.tools) || [];
         const EXPECTED_TOOLS = ['session', 'remember', 'recall', 'causal_walk', 'curate', 'precedent'];
-        const names = tools.map((t) => t.name);
-        const missing = EXPECTED_TOOLS.filter((name) => !names.includes(name));
+        const nameSet = new Set(tools.map((t) => t.name));
+        const missing = EXPECTED_TOOLS.filter((name) => !nameSet.has(name));
         if (missing.length > 0) {
           return finish({ ok: false, reason: `missing unified tools: ${missing.join(', ')}` });
         }

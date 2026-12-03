@@ -635,12 +635,8 @@ fn plan_edges(
             }
         }
     }
-    let carrying = |tag: &Identity| -> &[usize] {
-        open_carriers
-            .get(tag)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-    };
+    let carrying =
+        |tag: &Identity| -> &[usize] { open_carriers.get(tag).map_or_default(Vec::as_slice) };
 
     let mut skipped: Vec<SkippedTag> = Vec::new();
     // In play: every reference, and each tag that is neither a hub nor wider
@@ -672,9 +668,10 @@ fn plan_edges(
             .map(|candidate| candidate.id.as_str())
             .collect();
         let all_kept = |tag: &Identity| {
-            carrying(tag)
-                .iter()
-                .all(|position| kept.contains(open[*position].id.as_str()))
+            carrying(tag).iter().all(|position| {
+                open.get(*position)
+                    .is_some_and(|holder| kept.contains(holder.id.as_str()))
+            })
         };
 
         // 2. The least specific tag some carrier of which missed the cut.
@@ -709,7 +706,10 @@ fn plan_edges(
         let fits = taken_out.iter().position(|tag| {
             let mut added = 0usize;
             for position in carrying(tag) {
-                let id = open[*position].id.as_str();
+                let Some(holder) = open.get(*position) else {
+                    return false;
+                };
+                let id = holder.id.as_str();
                 if !in_ranking.contains(id) {
                     added += 1;
                 } else if !kept.contains(id) {
@@ -731,7 +731,10 @@ fn plan_edges(
     for tag in taken_out {
         let needed = carrying(tag)
             .iter()
-            .filter(|position| !kept.contains(open[**position].id.as_str()))
+            .filter(|position| {
+                open.get(**position)
+                    .is_some_and(|holder| !kept.contains(holder.id.as_str()))
+            })
             .count();
         skipped.push(SkippedTag {
             tag: tag.value.clone(),
