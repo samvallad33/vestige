@@ -1,6 +1,7 @@
 <script lang="ts">
 	import '../app.css';
 	import { onMount } from 'svelte';
+	import { browser } from '$app/environment';
 	import { page } from '$app/stores';
 	import { goto, onNavigate } from '$app/navigation';
 	import { base } from '$app/paths';
@@ -37,11 +38,20 @@
 	let dashboardPath = $derived(
 		$page.url.pathname.startsWith(base) ? $page.url.pathname.slice(base.length) || '/' : $page.url.pathname
 	);
+	const MARKETING_PREFIXES = [
+		'/waitlist',
+		'/benchmark',
+		'/benchmarks',
+		'/vs',
+		'/hooks',
+		'/proof-carrying-pr',
+		'/audit-log'
+	];
 	let isMarketingRoute = $derived(
-		dashboardPath === '/waitlist' ||
-			dashboardPath.startsWith('/waitlist/') ||
-			dashboardPath === '/benchmark' ||
-			dashboardPath.startsWith('/benchmark/')
+		(__VESTIGE_PUBLIC_SITE__ && dashboardPath === '/') ||
+			MARKETING_PREFIXES.some(
+				(prefix) => dashboardPath === prefix || dashboardPath.startsWith(`${prefix}/`)
+			)
 	);
 	// The organs are full-bleed WebGPU canvases. The OS shell (persistent dock +
 	// ⌘K palette) is NOT the old flex-sidebar — it FLOATS over the canvas as an
@@ -53,8 +63,9 @@
 	// still capture) both hide ALL chrome so hero footage / ?frame captures stay
 	// pure canvas. The old MobileNav had no such gate and leaked into captures.
 	let isCaptureMode = $derived(
-		($page.url.searchParams.has('capture') && $page.url.searchParams.get('capture') !== '0') ||
-			$page.url.searchParams.has('frame')
+		browser &&
+			(($page.url.searchParams.has('capture') && $page.url.searchParams.get('capture') !== '0') ||
+				$page.url.searchParams.has('frame'))
 	);
 	// Show the floating OS shell on real dashboard routes (not marketing, not capture).
 	let showShell = $derived(!isMarketingRoute && !isCaptureMode);
@@ -247,25 +258,27 @@
 	{@render children()}
 </div>
 
-<!-- Root-owned portal veil: it stays mounted while Palace is destroyed and the
-     destination organ boots behind it, so the singularity never falls into a
-     dead black route gap. -->
-<div
-	class="route-burst-veil route-burst-{$routeBurst.phase}"
-	class:route-burst-reduced={$routeBurst.reduced}
-	style:--burst-x="{$routeBurst.x}%"
-	style:--burst-y="{$routeBurst.y}%"
-	style:--burst-color={$routeBurst.color}
-	aria-hidden="true"
-></div>
+{#if !isMarketingRoute}
+	<!-- Root-owned portal veil: it stays mounted while Palace is destroyed and the
+	     destination organ boots behind it, so the singularity never falls into a
+	     dead black route gap. -->
+	<div
+		class="route-burst-veil route-burst-{$routeBurst.phase}"
+		class:route-burst-reduced={$routeBurst.reduced}
+		style:--burst-x="{$routeBurst.x}%"
+		style:--burst-y="{$routeBurst.y}%"
+		style:--burst-color={$routeBurst.color}
+		aria-hidden="true"
+	></div>
 
-<!-- The Palace dive: the clicked organ's own particles carried into the destination. -->
-<HandoffVeil />
-<WordGravity />
+	<!-- The Palace dive: the clicked organ's own particles carried into the destination. -->
+	<HandoffVeil />
+	<WordGravity />
 
-<!-- One pointer everywhere (Memory Cinema keeps its own). -->
-{#if dashboardPath !== '/cinema'}
-	<CursorLight />
+	<!-- One pointer everywhere (Memory Cinema keeps its own). -->
+	{#if dashboardPath !== '/cinema'}
+		<CursorLight />
+	{/if}
 {/if}
 
 {#if showShell}
