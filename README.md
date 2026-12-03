@@ -1,8 +1,6 @@
 # Vestige
 
-**Stop coding agents from breaking your repo, leaking secrets, or forgetting yesterday's decisions.**
-
-Local-first Rust command guardrails, signed audit logs, and cross-session memory for **Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity** — zero vectors, zero cloud, `$0` API cost.
+Vestige stops AI coding agents from breaking your repository, leaking secrets, or forgetting yesterday's architecture decisions. It runs locally in Rust as a command guardrail, signed audit log, and cross-session memory layer for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity without needing embeddings or paid cloud APIs.
 
 [![Rust](https://img.shields.io/badge/Rust-000000)](https://github.com/samvallad33/vestige)
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
@@ -11,58 +9,60 @@ Local-first Rust command guardrails, signed audit logs, and cross-session memory
 [![Add to Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000)](cursor://anysphere.cursor-deeplink/mcp/install?name=vestige&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInZlc3RpZ2UtbWNwLXNlcnZlciJdfQ==)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF)](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%7B%22name%22%3A%22vestige%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22vestige-mcp-server%22%5D%7D)
 
-## Install (1 Command)
+## Install in one command
 
 ```bash
 npx @vestige/init
 ```
 
-Auto-detects Antigravity, Claude Code, Cursor, Codex, and Windsurf, configures the local MCP server, and wires pre-execution safety hooks. Restart your editor once done.
+The installer detects Antigravity, Claude Code, Cursor, Codex, and Windsurf on your machine, sets up the local MCP server, and connects the pre-execution safety hooks. Restart your editor once it finishes.
 
 <details>
-<summary>Homebrew, standalone binaries, manual MCP JSON, Nix & GitHub PR Actions</summary>
+<summary>Homebrew, standalone binaries, manual MCP JSON, Nix, and GitHub Actions</summary>
 
-- **Homebrew (macOS / Linux):** `brew install samvallad33/tap/vestige`
-- **macOS / Linux script:** `curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh`
-- **Windows / prebuilt binaries:** [GitHub Releases](https://github.com/samvallad33/vestige/releases/tag/v7.1.0)
-- **Nix:** `nix run github:samvallad33/vestige`
-- **Manual MCP JSON:** `{"mcpServers":{"vestige":{"command":"npx","args":["-y","vestige-mcp-server"]}}}`
-- **Proof-Carrying PR Action (in-toto/DSSE):** `uses: samvallad33/proof-carrying-pr-action@v1`
-- **Causal Gate & Shield PR Action (SARIF):** `uses: samvallad33/vestige@v7.1.0`
+- Homebrew on macOS and Linux: `brew install samvallad33/tap/vestige`
+- Shell installer on macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh`
+- Windows and prebuilt binaries: [GitHub Releases](https://github.com/samvallad33/vestige/releases/tag/v7.1.0)
+- Nix: `nix run github:samvallad33/vestige`
+- Manual MCP config: `{"mcpServers":{"vestige":{"command":"npx","args":["-y","vestige-mcp-server"]}}}`
+- Proof-Carrying PR Action: `uses: samvallad33/proof-carrying-pr-action@v1`
+- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.1.0`
 
 </details>
 
-## What It Fixes
+## What Vestige fixes
 
-- **Stops destructive commands before they run:** 102 deterministic local rules block `rm -rf`, `git reset --hard`, `.env` secret leaks, and concealed Unicode smuggling before execution — no LLM judge and no cloud latency.
-- **Fixes coding-agent amnesia across sessions:** Automatically loads pinned rules, active plans, and past architectural decisions before every turn so agents stop re-breaking yesterday's fixes.
-- **Tamper-evident coding agent audit log & Proof-Carrying PRs:** Writes every decision, commit, and safety stop to a local append-only BLAKE3 hash-chained log (`Strata`). Signs local test runs as standard **in-toto Statement v1 DSSE envelopes (`Ed25519`)** so CI verifies AI-authored pull requests offline with [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action) — ready for SOC 2 and EU AI Act audit trails.
-- **Breaks debugging spirals:** Traces failures backward across edits, tests, and commits (`causal_walk`) instead of letting your agent guess blindly in loops.
+- **Stops destructive commands before they execute:** Vestige enforces 102 deterministic local rules that block commands like `rm -rf`, `git reset --hard`, `.env` secret leaks, and concealed Unicode smuggling before the shell runs them. Every check happens locally in Rust without calling an LLM judge or waiting on a cloud service.
+- **Fixes agent amnesia across sessions:** Vestige loads your pinned rules, active plans, and past architectural decisions before each turn so your coding agent stops breaking code you already fixed yesterday.
+- **Creates a tamper-evident coding agent audit log and proof-carrying PRs:** Every decision, commit, and blocked command is appended to a local BLAKE3 hash-chained log called Strata. Vestige also signs local test runs as standard in-toto Statement v1 DSSE envelopes using Ed25519 keys, allowing CI to verify AI-authored pull requests offline with [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action) for SOC 2 and EU AI Act audit trails.
+- **Breaks blind debugging loops:** When a test fails or a build breaks, `causal_walk` traces the failure backward through recorded edits, tool calls, and commits so the agent inspects the real cause instead of guessing.
 
 ## Tools
 
 | Tool | Purpose |
 | :--- | :--- |
-| `session` | Boot session context, active plans, and live reflex state |
-| `remember` | Save code-anchored decisions, facts, and fixes |
-| `recall` | Deterministic handle and exact-token BM25 lookup |
-| `causal_walk` | Trace root cause across failures, edits, and commits |
-| `curate` | Edit, supersede, link, or hide stale memories |
-| `precedent` | Inspect safety stops, scan secrets, verify receipts |
+| `session` | Loads session context, active plans, and live reflex state |
+| `remember` | Saves code-anchored decisions, facts, and verified fixes |
+| `recall` | Looks up records by exact handle or exact-token BM25 |
+| `causal_walk` | Traces root cause across failures, edits, and commits |
+| `curate` | Edits, supersedes, links, or hides outdated memories |
+| `precedent` | Inspects safety stops, scans secrets, and verifies receipts |
 
-## Benchmarks (`v7.1.0`, CPU-Only, `$0.00` Cost)
+## Benchmarks
+
+All results below were measured on `v7.1.0` running purely on a local CPU with no paid API calls.
 
 | Benchmark | Metric | Score |
 | :--- | :--- | :--- |
-| **InMind** (`125` q) | Implicit Turn R@1 / R@5 | **97.6%** / **97.6%** |
-| **LongMemEval-S** (`470` q) | Session Any@5 / Any@10 | **97.66%** / **99.57%** |
-| **LoCoMo-10** (`1,982` q) | Session R@5 / Turn Exact R@5 | **93.95%** / **83.35%** |
-| **BEAM 100K** (`355` q) | Session Any@5 / Any@10 | **80.56%** / **88.45%** |
-| **STATE-Bench** (`86` episodes) | Turn Exact R@5 / R@10 | **95.35%** / **100.0%** |
-| **ConvoMem** (`100` q) | Turn Exact R@5 / Sess@5 | **93.0%** / **100.0%** |
+| **InMind** (125 queries) | Implicit Turn R@1 / R@5 | **97.6%** / **97.6%** |
+| **LongMemEval-S** (470 queries) | Session Any@5 / Any@10 | **97.66%** / **99.57%** |
+| **LoCoMo-10** (1,982 queries) | Session R@5 / Turn Exact R@5 | **93.95%** / **83.35%** |
+| **BEAM 100K** (355 queries) | Session Any@5 / Any@10 | **80.56%** / **88.45%** |
+| **STATE-Bench** (86 episodes) | Turn Exact R@5 / R@10 | **95.35%** / **100.0%** |
+| **ConvoMem** (100 queries) | Turn Exact R@5 / Sess@5 | **93.0%** / **100.0%** |
 
-Reproduce locally: `bash benchmarks/run_all.sh` · Full tables: [benchmarks/README.md](benchmarks/README.md) · [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset)
+You can reproduce every number locally with `bash benchmarks/run_all.sh`, read the full tables in [benchmarks/README.md](benchmarks/README.md), or explore the [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset).
 
-## Docs & License
+## Docs and license
 
-[Proof-Carrying PRs (in-toto/DSSE)](docs/PROOF-CARRYING-PRS.md) · [Decision Receipts](docs/DECISION_RECEIPTS.md) · [Cursor Setup](docs/integrations/cursor.md) · [Codex Setup](docs/integrations/codex.md) · [Storage & Backups](docs/STORAGE.md) · [Cognitive Sandwich](docs/COGNITIVE_SANDWICH.md) · [Changelog](CHANGELOG.md) · [AGPL-3.0](LICENSE) by [@samvallad33](https://github.com/samvallad33)
+[Proof-Carrying PRs](docs/PROOF-CARRYING-PRS.md) · [Decision Receipts](docs/DECISION_RECEIPTS.md) · [Cursor Setup](docs/integrations/cursor.md) · [Codex Setup](docs/integrations/codex.md) · [Storage and Backups](docs/STORAGE.md) · [Cognitive Sandwich](docs/COGNITIVE_SANDWICH.md) · [Changelog](CHANGELOG.md) · [AGPL-3.0](LICENSE) by [@samvallad33](https://github.com/samvallad33)

@@ -1,27 +1,27 @@
 # Vestige
 
-> Stop AI coding agents from running destructive commands, leaking secrets, or forgetting yesterday's architecture decisions. Vestige is a local-first Rust MCP server, command guardrail, signed audit log, and cross-session memory engine for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity. Zero vectors, zero cloud, $0 API cost.
+> Vestige stops AI coding agents from running destructive commands, leaking secrets, or forgetting yesterday's architecture decisions. It runs locally in Rust as an MCP server, command guardrail, signed audit log, and cross-session memory engine for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity without embeddings or cloud API calls.
 
-## Problems Vestige Solves
+## Problems Vestige solves
 
-- **Blocking destructive agent commands before execution**: 102 deterministic local STOP rules catch `rm -rf`, `git reset --hard`, `.env` exfiltration, and concealed Unicode/Bidi smuggling in microseconds without an LLM judge.
-- **Fixing agent amnesia across sessions**: Loads pinned rules, active intentions, and code-anchored decisions automatically before each turn using exact handles and exact-token BM25 (no embeddings or vector drift).
-- **Tamper-evident coding agent audit logs (SOC 2 / ISO 27001 / EU AI Act)**: Every memory write, tool decision, and safety stop is appended to a local BLAKE3 hash-chained log (`Strata`).
-- **Proof-Carrying PRs (offline in-toto Statement v1 + DSSE)**: Signs local test runs with Ed25519 `did:key` keys and verifies them offline in GitHub Actions via `samvallad33/proof-carrying-pr-action` (`vestige-verify-proof`).
+- **Blocking destructive commands before they run:** Vestige enforces 102 deterministic local rules that stop commands like `rm -rf`, `git reset --hard`, `.env` secret leaks, and concealed Unicode smuggling in microseconds without calling an LLM judge.
+- **Fixing agent amnesia across sessions:** Vestige loads pinned rules, active plans, and code-anchored architectural decisions before every turn using exact handles and exact-token BM25 lookup rather than vector embeddings.
+- **Keeping a tamper-evident coding agent audit log:** Every memory write, tool decision, and safety stop is appended to a local BLAKE3 hash-chained log called Strata to support SOC 2, ISO 27001, and EU AI Act audit trails.
+- **Verifying proof-carrying pull requests offline:** Vestige signs local test runs as standard in-toto Statement v1 DSSE envelopes with Ed25519 keys so GitHub Actions can verify AI-authored pull requests offline through `samvallad33/proof-carrying-pr-action`.
 
-## Quick Install
+## Quick install
 
-- Auto-configure editors: `npx @vestige/init`
-- Homebrew (macOS/Linux): `brew install samvallad33/tap/vestige`
-- Manual MCP server: `npx -y vestige-mcp-server`
-- Proof-Carrying PR GitHub Action: `uses: samvallad33/proof-carrying-pr-action@v1`
+- Auto-configure supported editors: `npx @vestige/init`
+- Install via Homebrew on macOS or Linux: `brew install samvallad33/tap/vestige`
+- Run the MCP server directly: `npx -y vestige-mcp-server`
+- Verify pull requests in GitHub Actions: `uses: samvallad33/proof-carrying-pr-action@v1`
 
-## Key Documentation
+## Key documentation
 
-- [README](https://github.com/samvallad33/vestige/blob/main/README.md): Overview, install commands, 6 MCP tools, and reproducible CPU-only benchmarks.
-- [Proof-Carrying PRs (in-toto/DSSE)](https://github.com/samvallad33/vestige/blob/main/docs/PROOF-CARRYING-PRS.md): How Vestige signs local test witnesses and verifies PRs offline in CI.
-- [Decision Receipts](https://github.com/samvallad33/vestige/blob/main/docs/DECISION_RECEIPTS.md): BLAKE3 hash-chained receipts and provenance guarantees.
-- [Cursor Integration](https://github.com/samvallad33/vestige/blob/main/docs/integrations/cursor.md): Adding guardrails, audit logs, and persistent memory to Cursor.
-- [Codex Integration](https://github.com/samvallad33/vestige/blob/main/docs/integrations/codex.md): Wiring Vestige into Codex CLI.
-- [Storage & Backups](https://github.com/samvallad33/vestige/blob/main/docs/STORAGE.md): Local append-only Strata storage layout and backup semantics.
-- [Benchmarks](https://github.com/samvallad33/vestige/blob/main/benchmarks/README.md): Reproducible CPU-only results on InMind, LongMemEval-S, LoCoMo-10, BEAM 100K, STATE-Bench, and ConvoMem.
+- [README](https://github.com/samvallad33/vestige/blob/main/README.md): Overview, install instructions, the six MCP tools, and reproducible local CPU benchmarks.
+- [Proof-Carrying PRs](https://github.com/samvallad33/vestige/blob/main/docs/PROOF-CARRYING-PRS.md): How Vestige signs local test runs as in-toto DSSE bundles and verifies pull requests offline in CI.
+- [Decision Receipts](https://github.com/samvallad33/vestige/blob/main/docs/DECISION_RECEIPTS.md): Details on BLAKE3 hash-chained receipts and provenance guarantees.
+- [Cursor Setup](https://github.com/samvallad33/vestige/blob/main/docs/integrations/cursor.md): How to add guardrails, audit logs, and persistent memory to Cursor.
+- [Codex Setup](https://github.com/samvallad33/vestige/blob/main/docs/integrations/codex.md): How to connect Vestige to Codex CLI.
+- [Storage and Backups](https://github.com/samvallad33/vestige/blob/main/docs/STORAGE.md): Local append-only Strata storage layout and backup semantics.
+- [Benchmarks](https://github.com/samvallad33/vestige/blob/main/benchmarks/README.md): Reproducible CPU-only benchmark tables across InMind, LongMemEval-S, LoCoMo-10, BEAM 100K, STATE-Bench, and ConvoMem.
