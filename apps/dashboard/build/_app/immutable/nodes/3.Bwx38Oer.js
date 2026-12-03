@@ -1,0 +1,1 @@
+import"../chunks/gIMPt_x2.js";import{A as e,S as t,Z as n,j as r,pt as i}from"../chunks/C30ycVZ-.js";var a=i({prerender:()=>!0,trailingSlash:()=>o}),o=`always`;function s(i,a){var o=r(),s=n(o);t(s,()=>a.children),e(i,o)}export{s as component,a as universal};

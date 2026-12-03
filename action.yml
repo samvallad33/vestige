@@ -1,5 +1,5 @@
 name: "Vestige Causal Gate & Shield"
-description: "Deterministic local Rust PR proof gate with native SARIF 2.1.0 for zombie regressions, Chesterton's Fence, concealed Unicode smuggling, secrets, and cross-language safety checks. Zero cloud, zero LLMs."
+description: "Deterministic local Rust PR gate with SARIF 2.1.0 for zombie regressions, secrets, Unicode smuggling & safety checks."
 author: "samvallad33"
 branding:
   icon: "shield"

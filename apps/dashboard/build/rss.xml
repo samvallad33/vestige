@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Vestige Releases, Benchmarks, and Security Notes</title>
+    <link>https://samvallad33.github.io/vestige/</link>
+    <atom:link href="https://samvallad33.github.io/vestige/rss.xml" rel="self" type="application/rss+xml" />
+    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks (2026-11-29, https://github.com/samvallad33/vestige).</description>
+    <language>en-us</language>
+    <item>
+      <title>Vestige v7.1.0: Native Rust Hooks, Windows Named Pipes, and CPU-Only Benchmarks</title>
+      <link>https://samvallad33.github.io/vestige/benchmarks/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/benchmarks/</guid>
+      <pubDate>Sun, 29 Nov 2026 07:36:33 GMT</pubDate>
+      <description>Vestige v7.1.0 ships the sub-10ms native Rust vestige-hook binary alongside verified CPU-only scores of 97.6% on InMind, 97.66% Any@5 on LongMemEval-S, and 93.95% Sess@5 on LoCoMo-10.</description>
+    </item>
+    <item>
+      <title>Comparing Vestige and Mem0 Without Vector Databases or Embedding Costs</title>
+      <link>https://samvallad33.github.io/vestige/vs/mem0/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/vs/mem0/</guid>
+      <pubDate>Sun, 29 Nov 2026 07:00:00 GMT</pubDate>
+      <description>How deterministic exact handles, BM25, and BLAKE3 Strata receipts replace OpenAI embeddings, Qdrant, and LLM extraction loops.</description>
+    </item>
+    <item>
+      <title>Stopping Claude Code and Cursor Destructive Commands With vestige-hook</title>
+      <link>https://samvallad33.github.io/vestige/hooks/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/hooks/</guid>
+      <pubDate>Sat, 28 Nov 2026 12:00:00 GMT</pubDate>
+      <description>How 102 deterministic pre-execution rules block git reset --hard, supply-chain script execution, test exit-code masking, and secret leaks before commands run.</description>
+    </item>
+    <item>
+      <title>Offline in-toto DSSE Proof-Carrying Pull Requests for Coding Agents</title>
+      <link>https://samvallad33.github.io/vestige/proof-carrying-pr/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/proof-carrying-pr/</guid>
+      <pubDate>Fri, 27 Nov 2026 12:00:00 GMT</pubDate>
+      <description>Bind local test runs and safety stops to git tree hashes in signed Ed25519 in-toto Statement v1 bundles verified offline in GitHub Actions.</description>
+    </item>
+  </channel>
+</rss>

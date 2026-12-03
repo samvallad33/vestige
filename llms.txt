@@ -1,0 +1,28 @@
+# Vestige
+
+> Vestige stops AI coding agents from running destructive commands, leaking secrets, or forgetting yesterday's architecture decisions. It runs locally in Rust as an MCP server, command guardrail, signed audit log, and cross-session memory engine for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity without embeddings or cloud API calls.
+
+## Problems Vestige solves
+
+- **Blocking destructive commands before they run:** Vestige enforces 102 deterministic local rules that stop commands like `rm -rf`, `git reset --hard`, `.env` secret leaks, and concealed Unicode smuggling in microseconds without calling an LLM judge.
+- **Fixing agent amnesia across sessions:** Vestige loads pinned rules, active plans, and code-anchored architectural decisions before every turn using exact handles and exact-token BM25 lookup rather than vector embeddings.
+- **Keeping a tamper-evident coding agent audit log:** Every memory write, tool decision, and safety stop is appended to a local BLAKE3 hash-chained log called Strata to support SOC 2, ISO 27001, and EU AI Act audit trails.
+- **Verifying proof-carrying pull requests offline:** Vestige signs local test runs as standard in-toto Statement v1 DSSE envelopes with Ed25519 keys so GitHub Actions can verify AI-authored pull requests offline through `samvallad33/proof-carrying-pr-action`.
+
+## Quick install
+
+- Auto-configure supported editors: `npx @vestige/init`
+- Install via Homebrew on macOS or Linux: `brew install samvallad33/tap/vestige`
+- Run the MCP server directly: `npx -y vestige-mcp-server`
+- Verify pull requests in GitHub Actions: `uses: samvallad33/proof-carrying-pr-action@v1`
+
+## Key documentation
+
+- [README](https://github.com/samvallad33/vestige/blob/main/README.md): Overview, install instructions, live hook session behavior, the six MCP tools, and reproducible local CPU benchmarks.
+- [How Hooks and Strata Work](https://github.com/samvallad33/vestige/blob/main/docs/HOW-HOOKS-AND-STRATA-WORK.md): Walkthrough of how `vestige-hook` blocks dangerous commands before execution, saves owner directives and git commit receipts automatically to Strata, enforces Chesterton's Fence and Anti-Spiral checks, and verifies receipts before turns end.
+- [Proof-Carrying PRs](https://github.com/samvallad33/vestige/blob/main/docs/PROOF-CARRYING-PRS.md): How Vestige signs local test runs as in-toto DSSE bundles and verifies pull requests offline in CI.
+- [Decision Receipts](https://github.com/samvallad33/vestige/blob/main/docs/DECISION_RECEIPTS.md): Details on BLAKE3 hash-chained receipts and provenance guarantees.
+- [Cursor Setup](https://github.com/samvallad33/vestige/blob/main/docs/integrations/cursor.md): How to add guardrails, audit logs, and persistent memory to Cursor.
+- [Codex Setup](https://github.com/samvallad33/vestige/blob/main/docs/integrations/codex.md): How to connect Vestige to Codex CLI.
+- [Storage and Backups](https://github.com/samvallad33/vestige/blob/main/docs/STORAGE.md): Local append-only Strata storage layout and backup semantics.
+- [Benchmarks](https://github.com/samvallad33/vestige/blob/main/benchmarks/README.md): Reproducible CPU-only benchmark tables across InMind, LongMemEval-S, LoCoMo-10, BEAM 100K, STATE-Bench, and ConvoMem.

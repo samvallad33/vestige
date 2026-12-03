@@ -1,0 +1,16 @@
+# Remote Lefthook configuration for Vestige safety and proof-carrying checks.
+# Add to any repository's lefthook.yml via:
+# remotes:
+#   - git_url: https://github.com/samvallad33/vestige
+#     configs:
+#       - .lefthook/vestige.yml
+
+pre-commit:
+  commands:
+    vestige-shield:
+      run: vestige shield --base HEAD --sarif-out /tmp/vestige-shield.sarif --fail-on-finding
+
+pre-push:
+  commands:
+    vestige-verify-proof:
+      run: vestige verify-proof --repo .

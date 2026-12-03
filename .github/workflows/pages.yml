@@ -5,6 +5,8 @@ on:
     branches: [main, v4, feat/cloud-sync-mvp]
     paths:
       - 'apps/dashboard/**'
+      - 'benchmarks/**'
+      - 'README.md'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -27,8 +29,10 @@ jobs:
     env:
       # GitHub Pages serves this project repo from the /vestige/ subpath.
       # The dashboard must be built with a matching base so every _app/ asset
-      # resolves instead of 404ing.
+      # resolves instead of 404ing. VESTIGE_PUBLIC_SITE=1 emits static GEO
+      # landing, benchmark, comparison, and audit-log pages alongside the SPA.
       VESTIGE_BASE_PATH: /vestige
+      VESTIGE_PUBLIC_SITE: '1'
     steps:
       - uses: actions/checkout@v5
 
@@ -65,3 +69,23 @@ jobs:
 
       - id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Notify IndexNow (Bing and AI search crawlers)
+        continue-on-error: true
+        run: |
+          curl -fsSL -X POST "https://api.indexnow.org/indexnow" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            -d '{
+              "host": "samvallad33.github.io",
+              "key": "4f9b7e2c1a8d6035e2f4a9b1c8d70234",
+              "keyLocation": "https://samvallad33.github.io/vestige/4f9b7e2c1a8d6035e2f4a9b1c8d70234.txt",
+              "urlList": [
+                "https://samvallad33.github.io/vestige/",
+                "https://samvallad33.github.io/vestige/benchmarks/",
+                "https://samvallad33.github.io/vestige/vs/mem0/",
+                "https://samvallad33.github.io/vestige/vs/zep/",
+                "https://samvallad33.github.io/vestige/hooks/",
+                "https://samvallad33.github.io/vestige/proof-carrying-pr/",
+                "https://samvallad33.github.io/vestige/audit-log/"
+              ]
+            }' || true
