@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.1.1] - 2026-12-03
+
+### Active Memory Rules, Lightspeed O(1) Engine & Linux Release Build Fix
+- **Active O(1) Memory-Compiled Rule Enforcement from PR #864 (`crates/vestige-rules`, `crates/vestige-hook`):** Compiles behavioral directive memories into a deterministic single-pass automaton snapshot at `rules/compiled_rules.json` using schema version 2 and enforces project rules across `PreToolUse` and `Stop` hooks, with scoped public-copy checks, UTF-8 safe prefix/suffix compiler parsing, and `OP-RUST-IRON-WALL` precedence for `clippy::all`.
+- **Frontier Retrieval Upgrades from PR #865 (`crates/vestige-core`):** Advances local CPU-only retrieval scoring and grounding pipelines across multi-session and preference evaluation tracks.
+- **Lightspeed O(1) Sweeps & Iron Wall Lint Hardening from PR #860 (`crates/`, `apps/dashboard`):** Enforces workspace Rust `1.100.1` lint gates (`unwrap_used`, `indexing_slicing`, `panic`), replaces linear scans with O(1) paths across hot kernel and hook modules, and hardens Linux/macOS/Windows runtime safety checks.
+- **Ecosystem Distribution & Marketing Hub from PR #862 (`apps/dashboard`, `server.json`, `.github/workflows/pages.yml`):** Ships static GitHub Pages docs at `https://samvallad33.github.io/vestige/` alongside MCP registry metadata, `llms.txt`, RSS feed, and universal client installers.
+- **Linux Ubuntu 22.04 Release Build Fix (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Removes obsolete Launchpad `ppa:ubuntu-toolchain-r/test` `g++-13` apt installs and dead `ORT_CXX_STDLIB` link flags from both Linux glibc 2.35 release jobs so builds use stock Ubuntu 22.04 packages with retries.
+
 ## [7.1.0] - 2026-11-27
 
 ### Native Hook Acceleration, Windows Named Pipes & Nov 2026 Tier 2 Open-Core

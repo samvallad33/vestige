@@ -1,7 +1,7 @@
 {
   "name": "vestige",
   "description": "Vestige marketplace. One plugin installs the Causal Proof Engine MCP server, the Reflex hook fragments, and the Operator Lite gate.",
-  "version": "7.1.0",
+  "version": "7.1.1",
   "owner": {
     "name": "Sam Valladares",
     "email": "143034159+samvallad33@users.noreply.github.com",

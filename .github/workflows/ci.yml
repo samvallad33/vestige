@@ -430,9 +430,19 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          bash -lc "apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake python3 perl xz-utils unzip binutils libssl-dev software-properties-common gnupg"
-          bash -lc "add-apt-repository -y ppa:ubuntu-toolchain-r/test && apt-get update"
-          bash -lc "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-13"
+          bash -lc '
+            opts="-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+            for attempt in 1 2 3 4; do
+              if timeout 120 apt-get $opts update && DEBIAN_FRONTEND=noninteractive timeout 240 apt-get $opts install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake python3 perl xz-utils unzip binutils libssl-dev; then
+                exit 0
+              fi
+              echo "::warning::apt build-deps attempt $attempt failed or timed out; clearing lists and retrying..."
+              apt-get clean || true
+              rm -rf /var/lib/apt/lists/*
+              sleep 5
+            done
+            exit 1
+          '
 
       - uses: actions/checkout@v4
 
@@ -457,17 +467,6 @@ jobs:
           key: linux-gnu-glibc235-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release
-        env:
-          CXX: g++-13
-          # ort-sys emits its libstdc++ link from ORT_CXX_STDLIB/CXXSTDLIB;
-          # 'static=stdc++' makes it a static-kind link resolved from GCC-13's
-          # archive (-L native), so the binary records no libstdc++.so.6 NEEDED
-          # and the dynamic GLIBCXX set is empty (floor: Debian 12 / Ubuntu 22.04).
-          # Verified in the docker build lab: objdump GLIBCXX refs = none,
-          # ceiling check passes, smoke passes on aarch64.
-          ORT_CXX_STDLIB: static=stdc++
-          CXXSTDLIB: static=stdc++
-          RUSTFLAGS: -C link-arg=-static-libstdc++ -L native=/usr/lib/gcc/x86_64-linux-gnu/13
         run: |
           cargo build --release --target x86_64-unknown-linux-gnu -p vestige-mcp
           cargo build --release --target x86_64-unknown-linux-gnu -p vestige-upgrade
@@ -547,9 +546,19 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          bash -lc "apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake python3 perl xz-utils unzip binutils libssl-dev software-properties-common gnupg"
-          bash -lc "add-apt-repository -y ppa:ubuntu-toolchain-r/test && apt-get update"
-          bash -lc "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-13"
+          bash -lc '
+            opts="-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+            for attempt in 1 2 3 4; do
+              if timeout 120 apt-get $opts update && DEBIAN_FRONTEND=noninteractive timeout 240 apt-get $opts install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake python3 perl xz-utils unzip binutils libssl-dev; then
+                exit 0
+              fi
+              echo "::warning::apt build-deps attempt $attempt failed or timed out; clearing lists and retrying..."
+              apt-get clean || true
+              rm -rf /var/lib/apt/lists/*
+              sleep 5
+            done
+            exit 1
+          '
 
       - uses: actions/checkout@v4
 
@@ -574,17 +583,6 @@ jobs:
           key: linux-gnu-arm64-glibc235-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release
-        env:
-          CXX: g++-13
-          # ort-sys emits its libstdc++ link from ORT_CXX_STDLIB/CXXSTDLIB;
-          # 'static=stdc++' makes it a static-kind link resolved from GCC-13's
-          # archive (-L native), so the binary records no libstdc++.so.6 NEEDED
-          # and the dynamic GLIBCXX set is empty (floor: Debian 12 / Ubuntu 22.04).
-          # Verified in the docker build lab: objdump GLIBCXX refs = none,
-          # ceiling check passes, smoke passes on aarch64.
-          ORT_CXX_STDLIB: static=stdc++
-          CXXSTDLIB: static=stdc++
-          RUSTFLAGS: -C link-arg=-static-libstdc++ -L native=/usr/lib/gcc/aarch64-linux-gnu/13
         run: |
           cargo build --release --target aarch64-unknown-linux-gnu -p vestige-mcp
           cargo build --release --target aarch64-unknown-linux-gnu -p vestige-upgrade
