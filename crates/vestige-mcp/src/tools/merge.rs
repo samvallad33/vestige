@@ -157,26 +157,30 @@ pub fn merge_policy_schema() -> Value {
 // ============================================================================
 
 /// Route a merge/supersede tool call by tool name.
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     tool: &str,
     args: Option<Value>,
 ) -> Result<Value, String> {
+    let args_ref = args.as_ref();
     match tool {
-        "merge_candidates" => merge_candidates(storage, args),
+        "merge_candidates" => Ok(merge_candidates(storage, args_ref)),
         "plan_merge" => plan_merge(storage, args),
         "plan_supersede" => plan_supersede(storage, args),
         "apply_plan" => apply_plan(storage, args),
-        "merge_undo" => merge_undo(storage, args),
-        "protect" => protect(storage, args),
-        "merge_policy" => merge_policy(storage, args),
+        "merge_undo" => merge_undo(storage, args_ref),
+        "protect" => protect(storage, args_ref),
+        "merge_policy" => merge_policy(storage, args_ref),
         other => Err(format!("unknown merge tool: {other}")),
     }
 }
 
-fn obj(args: &Option<Value>) -> serde_json::Map<String, Value> {
-    args.as_ref()
-        .and_then(|v| v.as_object().cloned())
+fn obj(args: Option<&Value>) -> serde_json::Map<String, Value> {
+    args.and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
 }
 
@@ -184,15 +188,13 @@ fn obj(args: &Option<Value>) -> serde_json::Map<String, Value> {
 // merge_candidates
 // ============================================================================
 
-fn merge_candidates(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    {
-        let _ = (storage, args);
-        // Not `{"candidates": []}`: an empty list reads as "looked and found none".
-        Ok(super::unavailable::part(
-            super::unavailable::EMBEDDINGS_UNAVAILABLE,
-            "merge candidates are scored by similarity, which this build does not ship; exact duplicates are listed under duplicateClusters",
-        ))
-    }
+fn merge_candidates(storage: &Arc<Storage>, args: Option<&Value>) -> Value {
+    let _ = (storage, args);
+    // Not `{"candidates": []}`: an empty list reads as "looked and found none".
+    super::unavailable::part(
+        super::unavailable::EMBEDDINGS_UNAVAILABLE,
+        "merge candidates are scored by similarity, which this build does not ship; exact duplicates are listed under duplicateClusters",
+    )
 }
 
 // ============================================================================
@@ -232,77 +234,77 @@ fn apply_plan(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, Stri
 // merge_undo (also lists the reflog when no id given)
 // ============================================================================
 
-fn merge_undo(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let a = obj(&args);
-    match a.get("operation_id").and_then(|v| v.as_str()) {
-        Some(op_id) => {
-            let original = storage
-                .get_merge_operation(op_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("operation {op_id} not found"))?;
-            if matches!(original.op_type.as_str(), "tag_rename" | "tag_merge") {
-                let op = storage
-                    .undo_tag_mutation(op_id)
-                    .map_err(|e| e.to_string())?;
-                return Ok(json!({
-                    "undoOperationId": op.id,
-                    "revertedOperationId": op.reverts_op_id,
-                    "status": "reverted",
-                    "affectedIds": op.affected_ids,
-                    "reason": op.reason,
-                    "note": "The exact prior tag arrays were restored atomically. Undo refuses if any affected memory's tags changed after the original operation."
-                }));
-            }
-
-            // Strata has no embedding runtime. Undo appends a compensating
-            // UpsertNode; it does not take the SQLite merge_undo path.
-            if crate::strata_memory::is_strata_backend(storage.as_ref()) {
-                // An undo changes which version of a memory reads return and
-                // cannot itself be undone, so it applies only when confirmed.
-                let confirm = a.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false);
-                if !confirm {
-                    return Err(format!(
-                        "Undoing {op_id} changes which version of {} reads return, and an undo cannot itself be undone. Nothing was changed. Re-run with confirm=true to apply it.",
-                        original.affected_ids.join(", ")
-                    ));
-                }
-                let op = storage.merge_undo(op_id).map_err(|e| e.to_string())?;
-                return Ok(json!({
-                    "undoOperationId": op.id,
-                    "revertedOperationId": op.reverts_op_id,
-                    "status": "reverted",
-                    "affectedIds": op.affected_ids,
-                    "reason": op.reason,
-                    "note": "The append-only log gained a compensating record. The undone change is no longer visible to reads."
-                }));
-            }
-
-            {
-                Err("Undoing merge/supersede operations requires embeddings and vector-search features; tag operation undo is available in this build.".into())
-            }
-        }
-        None => {
-            // No id => return the mixed reflog plus a dedicated tag-operation
-            // window. Tag audits are queried directly so a busy merge/supersede
-            // log cannot bury the operation an agent needs to undo.
-            const TAG_UNDO_LIST_WINDOW: usize = 50;
-            let ops = storage
-                .list_merge_operations(20)
+fn merge_undo(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
+    let a = obj(args);
+    if let Some(op_id) = a.get("operation_id").and_then(|v| v.as_str()) {
+        let original = storage
+            .get_merge_operation(op_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("operation {op_id} not found"))?;
+        if matches!(original.op_type.as_str(), "tag_rename" | "tag_merge") {
+            let op = storage
+                .undo_tag_mutation(op_id)
                 .map_err(|e| e.to_string())?;
-            let mut tag_ops = storage
-                .list_tag_operations(TAG_UNDO_LIST_WINDOW + 1, None)
-                .map_err(|e| e.to_string())?;
-            let tag_operations_truncated = tag_ops.len() > TAG_UNDO_LIST_WINDOW;
-            tag_ops.truncate(TAG_UNDO_LIST_WINDOW);
-            Ok(json!({
-                "operations": ops.iter().map(operation_log_entry).collect::<Vec<_>>(),
-                "totalOperations": ops.len(),
-                "tagOperations": tag_ops.iter().map(operation_log_entry).collect::<Vec<_>>(),
-                "tagOperationsReturned": tag_ops.len(),
-                "tagOperationsTruncated": tag_operations_truncated,
-                "note": "operations is the mixed reversible log (newest 20). tagOperations lists tag_rename/tag_merge directly so merge activity cannot hide them. Pass operation_id to reverse one."
-            }))
+            return Ok(json!({
+                "undoOperationId": op.id,
+                "revertedOperationId": op.reverts_op_id,
+                "status": "reverted",
+                "affectedIds": op.affected_ids,
+                "reason": op.reason,
+                "note": "The exact prior tag arrays were restored atomically. Undo refuses if any affected memory's tags changed after the original operation."
+            }));
         }
+
+        // Strata has no embedding runtime. Undo appends a compensating
+        // UpsertNode; it does not take the SQLite merge_undo path.
+        if crate::strata_memory::is_strata_backend(storage.as_ref()) {
+            // An undo changes which version of a memory reads return and
+            // cannot itself be undone, so it applies only when confirmed.
+            let confirm = a
+                .get("confirm")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !confirm {
+                return Err(format!(
+                    "Undoing {op_id} changes which version of {} reads return, and an undo cannot itself be undone. Nothing was changed. Re-run with confirm=true to apply it.",
+                    original.affected_ids.join(", ")
+                ));
+            }
+            let op = storage.merge_undo(op_id).map_err(|e| e.to_string())?;
+            return Ok(json!({
+                "undoOperationId": op.id,
+                "revertedOperationId": op.reverts_op_id,
+                "status": "reverted",
+                "affectedIds": op.affected_ids,
+                "reason": op.reason,
+                "note": "The append-only log gained a compensating record. The undone change is no longer visible to reads."
+            }));
+        }
+
+        {
+            Err("Undoing merge/supersede operations requires embeddings and vector-search features; tag operation undo is available in this build.".into())
+        }
+    } else {
+        // No id => return the mixed reflog plus a dedicated tag-operation
+        // window. Tag audits are queried directly so a busy merge/supersede
+        // log cannot bury the operation an agent needs to undo.
+        const TAG_UNDO_LIST_WINDOW: usize = 50;
+        let ops = storage
+            .list_merge_operations(20)
+            .map_err(|e| e.to_string())?;
+        let mut tag_ops = storage
+            .list_tag_operations(TAG_UNDO_LIST_WINDOW + 1, None)
+            .map_err(|e| e.to_string())?;
+        let tag_operations_truncated = tag_ops.len() > TAG_UNDO_LIST_WINDOW;
+        tag_ops.truncate(TAG_UNDO_LIST_WINDOW);
+        Ok(json!({
+            "operations": ops.iter().map(operation_log_entry).collect::<Vec<_>>(),
+            "totalOperations": ops.len(),
+            "tagOperations": tag_ops.iter().map(operation_log_entry).collect::<Vec<_>>(),
+            "tagOperationsReturned": tag_ops.len(),
+            "tagOperationsTruncated": tag_operations_truncated,
+            "note": "operations is the mixed reversible log (newest 20). tagOperations lists tag_rename/tag_merge directly so merge activity cannot hide them. Pass operation_id to reverse one."
+        }))
     }
 }
 
@@ -318,7 +320,7 @@ fn operation_log_entry(op: &vestige_core::advanced::MergeOperation) -> Value {
         "status": op.status,
         "survivorId": op.survivor_id,
         "affectedIds": op.affected_ids,
-        "confidence": op.confidence.map(|c| format!("{:.3}", c)),
+        "confidence": op.confidence.map(|c| format!("{c:.3}")),
         "reason": op.reason,
         "createdAt": op.created_at,
         "revertedAt": op.reverted_at,
@@ -332,13 +334,16 @@ fn operation_log_entry(op: &vestige_core::advanced::MergeOperation) -> Value {
     })
 }
 
-fn protect(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let a = obj(&args);
+fn protect(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
+    let a = obj(args);
     let id = a
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or("id is required")?;
-    let protected = a.get("protected").and_then(|v| v.as_bool()).unwrap_or(true);
+    let protected = a
+        .get("protected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     storage
         .set_protected(id, protected)
         .map_err(|e| e.to_string())?;
@@ -357,8 +362,16 @@ fn protect(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String>
 // merge_policy (get when no args, set otherwise)
 // ============================================================================
 
-fn merge_policy(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
-    let a = obj(&args);
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "policy similarity thresholds are bounded f32-precision parameters"
+)]
+fn f64_to_f32(v: f64) -> f32 {
+    v as f32
+}
+
+fn merge_policy(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
+    let a = obj(args);
     let current = storage.get_merge_policy().map_err(|e| e.to_string())?;
 
     let has_update = a.contains_key("match_threshold")
@@ -368,17 +381,15 @@ fn merge_policy(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, St
     if has_update {
         let match_t = a
             .get("match_threshold")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(current.match_threshold);
+            .and_then(serde_json::Value::as_f64)
+            .map_or(current.match_threshold, f64_to_f32);
         let possible_t = a
             .get("possible_threshold")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(current.possible_threshold);
+            .and_then(serde_json::Value::as_f64)
+            .map_or(current.possible_threshold, f64_to_f32);
         let auto = a
             .get("auto_apply")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(current.auto_apply);
         let policy = vestige_core::MergePolicy::new(match_t, possible_t, auto);
         storage
@@ -438,7 +449,7 @@ mod strata_undo_tests {
         let id = ingest(&storage, "guarded undo fixture");
         let op_id = write_op_for(&storage, &id);
 
-        let refused = merge_undo(&storage, Some(json!({ "operation_id": op_id })));
+        let refused = merge_undo(&storage, Some(&json!({ "operation_id": op_id })));
         assert!(refused.is_err(), "an unconfirmed undo must be refused");
         assert!(
             storage.get_node(&id).unwrap().is_some(),
@@ -447,7 +458,7 @@ mod strata_undo_tests {
 
         let applied = merge_undo(
             &storage,
-            Some(json!({ "operation_id": op_id, "confirm": true })),
+            Some(&json!({ "operation_id": op_id, "confirm": true })),
         )
         .unwrap();
         assert_eq!(applied["status"], "reverted");
@@ -473,7 +484,7 @@ mod strata_undo_tests {
 
         let applied = merge_undo(
             &storage,
-            Some(json!({ "operation_id": op_id, "confirm": true })),
+            Some(&json!({ "operation_id": op_id, "confirm": true })),
         )
         .unwrap();
         let affected = applied["affectedIds"].as_array().unwrap();

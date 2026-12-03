@@ -209,8 +209,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
     }
 
     let repo_cfg = git::show_file(&root, &commit, vestige_proof::REPO_CONFIG)
-        .map(|t| config::WitnessConfig::parse(&t))
-        .unwrap_or_default();
+        .map_or_default(|t| config::WitnessConfig::parse(&t));
     let allowlist = reflex::config_for(storage.data_dir(), None)
         .merge(repo_cfg)
         .commands;
@@ -237,11 +236,21 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {PROOF_DIR}: {e}"))?;
         let path = dir.join(bundle_file_name(&tree));
         std::fs::write(&path, &text).map_err(|e| format!("could not write the bundle: {e}"))?;
-        written["file"] = json!(format!("{PROOF_DIR}/{}", bundle_file_name(&tree)));
+        if let Some(obj) = written.as_object_mut() {
+            obj.insert(
+                "file".to_string(),
+                json!(format!("{PROOF_DIR}/{}", bundle_file_name(&tree))),
+            );
+        }
     }
     if matches!(out, Out::Notes | Out::Both) {
         git::write_note(&root, &commit, text.trim_end()).map_err(|e| e.to_string())?;
-        written["note"] = json!(format!("{NOTES_REF} on {commit}"));
+        if let Some(obj) = written.as_object_mut() {
+            obj.insert(
+                "note".to_string(),
+                json!(format!("{NOTES_REF} on {commit}")),
+            );
+        }
     }
 
     let p = &statement.predicate;

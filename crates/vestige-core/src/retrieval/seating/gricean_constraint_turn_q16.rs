@@ -141,7 +141,8 @@ pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize)
     let Some(tr) = ix.turns.get(ti) else {
         return 0;
     };
-    if tr.field != 0 || tr.is_backchannel || tr.is_pure_info_question || turn_is_superseded(ix, ti) {
+    if tr.field != 0 || tr.is_backchannel || tr.is_pure_info_question || turn_is_superseded(ix, ti)
+    {
         return 0;
     }
     let low = tr.body_for_headers.to_ascii_lowercase();
@@ -245,9 +246,8 @@ pub(in crate::retrieval) fn constraint_frame_strength_q16(ix: &Index, ti: usize)
         .filter(|&&m| low.contains(m))
         .count();
     if hits > 0 {
-        frame_q16 = frame_q16.saturating_add(
-            Q16_ONE.saturating_add(((hits - 1).min(2) as u64) * (Q16_ONE >> 2)),
-        );
+        frame_q16 = frame_q16
+            .saturating_add(Q16_ONE.saturating_add(((hits - 1).min(2) as u64) * (Q16_ONE >> 2)));
     }
 
     frame_q16.min(Q16_ONE.saturating_mul(3))
@@ -270,7 +270,11 @@ fn isqrt_u64(n: u64) -> u64 {
 }
 
 /// Extract exact query token IDs and query focal entity IDs (rare high-IDF or capitalized tokens).
-fn extract_query_sets(ix: &Index, plan: &QueryPlan, query: &str) -> (DetHashSet<u32>, DetHashSet<u32>) {
+fn extract_query_sets(
+    ix: &Index,
+    plan: &QueryPlan,
+    query: &str,
+) -> (DetHashSet<u32>, DetHashSet<u32>) {
     let mut q_ids: DetHashSet<u32> = DetHashSet::default();
     let mut focal_ids: DetHashSet<u32> = DetHashSet::default();
     let sw = stopwords();
@@ -288,7 +292,8 @@ fn extract_query_sets(ix: &Index, plan: &QueryPlan, query: &str) -> (DetHashSet<
                 q_ids.insert(id);
                 let df = ix.s_stats.df.get(&id).copied().unwrap_or(0);
                 // Focal anchors: non-hub tokens appearing in <= 35% of sessions (or rare corpus terms).
-                if df > 0 && (ns_total <= 3 || df.saturating_mul(20) <= ns_total.saturating_mul(7)) {
+                if df > 0 && (ns_total <= 3 || df.saturating_mul(20) <= ns_total.saturating_mul(7))
+                {
                     focal_ids.insert(id);
                 }
             }
@@ -296,9 +301,7 @@ fn extract_query_sets(ix: &Index, plan: &QueryPlan, query: &str) -> (DetHashSet<
     }
     // Also include capitalized proper nouns from the raw query string as high-priority focal entities.
     for raw_w in query.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if raw_w.len() >= 3
-            && raw_w.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        {
+        if raw_w.len() >= 3 && raw_w.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
             let low = raw_w.to_ascii_lowercase();
             if !sw.contains(low.as_str()) {
                 if let Some(id) = ix.vocab.get(&low) {
@@ -477,21 +480,20 @@ fn discourse_push_multiplier_q16(ix: &Index, si: usize, ti: usize) -> u64 {
     };
 
     // Forward validation cohesion with immediately following assistant turn `ti + 1`.
-    let fwd_coh_q16: u64 = if ti + 1 < ix.turns.len()
-        && ix.turns[ti + 1].session == si
-        && ix.turns[ti + 1].field == 1
-    {
-        let next_c = &ix.turns[ti + 1].content;
-        if next_c.is_empty() {
-            0
+    let fwd_coh_q16: u64 =
+        if ti + 1 < ix.turns.len() && ix.turns[ti + 1].session == si && ix.turns[ti + 1].field == 1
+        {
+            let next_c = &ix.turns[ti + 1].content;
+            if next_c.is_empty() {
+                0
+            } else {
+                let inter = tr.content.iter().filter(|id| next_c.contains(id)).count() as u64;
+                let denom = (tr.content.len().min(next_c.len()).max(1)) as u64;
+                ((inter.saturating_mul(Q16_ONE)) / denom).min(Q16_ONE)
+            }
         } else {
-            let inter = tr.content.iter().filter(|id| next_c.contains(id)).count() as u64;
-            let denom = (tr.content.len().min(next_c.len()).max(1)) as u64;
-            ((inter.saturating_mul(Q16_ONE)) / denom).min(Q16_ONE)
-        }
-    } else {
-        0
-    };
+            0
+        };
 
     // `(0.40 + 0.60 * back_surp) * (0.75 + 0.50 * fwd_coh) * cont_factor` in Q16.16.
     let b_term = ((Q16_ONE * 2) / 5).saturating_add((back_surp_q16.saturating_mul(3)) / 5);
@@ -561,16 +563,81 @@ fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
     let is_qasa_wrapper = |w: &str| -> bool {
         matches!(
             w,
-            "some" | "any" | "more" | "most" | "many" | "much" | "very" | "just" | "really"
-                | "actually" | "finally" | "lately" | "recently" | "currently" | "soon"
-                | "good" | "great" | "best" | "better" | "nice" | "little" | "short" | "long"
-                | "first" | "last" | "next" | "other" | "another" | "sure" | "want" | "need"
-                | "like" | "love" | "feel" | "feeling" | "think" | "thinking" | "looking"
-                | "going" | "coming" | "getting" | "make" | "take" | "give" | "help" | "know"
-                | "tell" | "asked" | "suggest" | "suggestions" | "recommend" | "recommendations"
-                | "ideas" | "advice" | "tips" | "options" | "thing" | "things" | "ways"
-                | "time" | "about" | "before" | "after" | "into" | "onto" | "from" | "with"
-                | "have" | "been" | "should" | "would" | "could" | "might" | "start" | "mood"
+            "some"
+                | "any"
+                | "more"
+                | "most"
+                | "many"
+                | "much"
+                | "very"
+                | "just"
+                | "really"
+                | "actually"
+                | "finally"
+                | "lately"
+                | "recently"
+                | "currently"
+                | "soon"
+                | "good"
+                | "great"
+                | "best"
+                | "better"
+                | "nice"
+                | "little"
+                | "short"
+                | "long"
+                | "first"
+                | "last"
+                | "next"
+                | "other"
+                | "another"
+                | "sure"
+                | "want"
+                | "need"
+                | "like"
+                | "love"
+                | "feel"
+                | "feeling"
+                | "think"
+                | "thinking"
+                | "looking"
+                | "going"
+                | "coming"
+                | "getting"
+                | "make"
+                | "take"
+                | "give"
+                | "help"
+                | "know"
+                | "tell"
+                | "asked"
+                | "suggest"
+                | "suggestions"
+                | "recommend"
+                | "recommendations"
+                | "ideas"
+                | "advice"
+                | "tips"
+                | "options"
+                | "thing"
+                | "things"
+                | "ways"
+                | "time"
+                | "about"
+                | "before"
+                | "after"
+                | "into"
+                | "onto"
+                | "from"
+                | "with"
+                | "have"
+                | "been"
+                | "should"
+                | "would"
+                | "could"
+                | "might"
+                | "start"
+                | "mood"
         )
     };
     let mut seeds: Vec<String> = Vec::new();
@@ -627,7 +694,10 @@ fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
             for &lem in crate::wordnet::expansion_lemmas(probe).iter().take(16) {
                 insert_word(lem);
             }
-            for &lem in crate::wordnet::gloss_and_compound_concepts(probe).iter().take(16) {
+            for &lem in crate::wordnet::gloss_and_compound_concepts(probe)
+                .iter()
+                .take(16)
+            {
                 insert_word(lem);
             }
             for &(lem, w) in crate::wordnet::dual_gloss_hypernym_bridge(probe, 16).iter() {
@@ -638,7 +708,10 @@ fn build_qasa_concept_ids(ix: &Index, query: &str) -> DetHashSet<u32> {
             for &lem in crate::wordnet::upward_hypernyms(probe, 2).iter().take(12) {
                 insert_word(lem);
             }
-            for &lem in crate::wordnet::strict_co_hyponym_siblings(probe).iter().take(12) {
+            for &lem in crate::wordnet::strict_co_hyponym_siblings(probe)
+                .iter()
+                .take(12)
+            {
                 insert_word(lem);
             }
         }
@@ -658,7 +731,8 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
     pref_on: bool,
     target_sessions: &[usize],
 ) -> Vec<GriceanTurnScore> {
-    if target_sessions.is_empty() || !is_implicit_constraint_planning_query(query, eff_it, pref_on) {
+    if target_sessions.is_empty() || !is_implicit_constraint_planning_query(query, eff_it, pref_on)
+    {
         return Vec::new();
     }
 
@@ -667,13 +741,68 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
     let trop_q_toks = raw_tokens(query);
     // hardcode-scan: closed-class (request wrappers, quantifiers, light verbs, and temporal fillers)
     let trop_skip: DetHashSet<String> = [
-        "some", "any", "more", "most", "many", "much", "very", "just", "really", "actually",
-        "finally", "lately", "recently", "currently", "soon", "good", "great", "best", "better",
-        "nice", "little", "short", "long", "first", "last", "next", "other", "another", "sure",
-        "want", "need", "like", "love", "feel", "feeling", "think", "thinking", "looking",
-        "going", "coming", "getting", "make", "take", "give", "help", "know", "tell", "asked",
-        "suggest", "suggestions", "recommend", "recommendations", "ideas", "advice", "tips",
-        "options", "thing", "things", "ways", "time", "start", "mood",
+        "some",
+        "any",
+        "more",
+        "most",
+        "many",
+        "much",
+        "very",
+        "just",
+        "really",
+        "actually",
+        "finally",
+        "lately",
+        "recently",
+        "currently",
+        "soon",
+        "good",
+        "great",
+        "best",
+        "better",
+        "nice",
+        "little",
+        "short",
+        "long",
+        "first",
+        "last",
+        "next",
+        "other",
+        "another",
+        "sure",
+        "want",
+        "need",
+        "like",
+        "love",
+        "feel",
+        "feeling",
+        "think",
+        "thinking",
+        "looking",
+        "going",
+        "coming",
+        "getting",
+        "make",
+        "take",
+        "give",
+        "help",
+        "know",
+        "tell",
+        "asked",
+        "suggest",
+        "suggestions",
+        "recommend",
+        "recommendations",
+        "ideas",
+        "advice",
+        "tips",
+        "options",
+        "thing",
+        "things",
+        "ways",
+        "time",
+        "start",
+        "mood",
     ]
     .into_iter()
     .map(String::from)
@@ -820,7 +949,9 @@ pub(in crate::retrieval) fn score_gricean_constraint_turns_q16(
                 ((Q16_ONE * 7) >> 2)
                     .saturating_add((trop_total_q16.min(Q16_ONE * 3)) >> 1)
                     .saturating_add((qasa_hits.min(2) as u64) * (Q16_ONE >> 3))
-            } else if qasa_hits > 0 && (anaphoric_val || has_first_person || tr.is_personal_constraint) {
+            } else if qasa_hits > 0
+                && (anaphoric_val || has_first_person || tr.is_personal_constraint)
+            {
                 let base_qasa = if qasa_hits >= 2 {
                     (Q16_ONE * 7) >> 2 // 1.75x
                 } else {
@@ -1192,8 +1323,9 @@ pub(in crate::retrieval) fn apply_gricean_constraint_turn_seating(ctx: &mut Rank
             if !seated_turns.insert(cand.turn_idx) {
                 continue;
             }
-            let allow_second_s0 =
-                cand.session_idx == s0_top && s0_count < 2 && cand.entity_bind_q16 >= (Q16_ONE << 1);
+            let allow_second_s0 = cand.session_idx == s0_top
+                && s0_count < 2
+                && cand.entity_bind_q16 >= (Q16_ONE << 1);
             if !seated_sess.insert(cand.session_idx) && !allow_second_s0 {
                 continue;
             }
@@ -1379,7 +1511,10 @@ mod tests {
             "s_habit",
             100,
             &[
-                ("user", "We talked briefly about going somewhere this weekend."),
+                (
+                    "user",
+                    "We talked briefly about going somewhere this weekend.",
+                ),
                 (
                     "user",
                     "Since I always over-schedule my weekdays with strict itineraries, I need to avoid overly structured plans and unwind spontaneously.",
@@ -1410,11 +1545,17 @@ mod tests {
 
         let q_past = "When did I mention the university account?";
         let (plan_p, eff_p) = plan_for(&ix, q_past, &p);
-        assert!(score_gricean_constraint_turns_q16(&ix, &plan_p, &eff_p, q_past, false, &[0]).is_empty());
+        assert!(
+            score_gricean_constraint_turns_q16(&ix, &plan_p, &eff_p, q_past, false, &[0])
+                .is_empty()
+        );
 
         ix.turn_superseded[0] = true;
         let q_plan = "What's the optimal time to launch a campaign for the university account?";
         let (plan_q, eff_q) = plan_for(&ix, q_plan, &p);
-        assert!(score_gricean_constraint_turns_q16(&ix, &plan_q, &eff_q, q_plan, false, &[0]).is_empty());
+        assert!(
+            score_gricean_constraint_turns_q16(&ix, &plan_q, &eff_q, q_plan, false, &[0])
+                .is_empty()
+        );
     }
 }

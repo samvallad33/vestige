@@ -50,7 +50,9 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.inputs.tag || github.ref }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
 
       - name: Reject reqwest in every release feature set
         run: bash scripts/check-release-no-reqwest.sh
@@ -100,8 +102,9 @@ jobs:
           node-version: 22
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       # rust-toolchain.toml pins the toolchain, so cargo runs the pinned version
@@ -298,8 +301,9 @@ jobs:
           '
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: x86_64-unknown-linux-gnu
 
       - name: Add target to the pinned toolchain
@@ -537,8 +541,9 @@ jobs:
           '
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-unknown-linux-gnu
 
       - name: Add target to the pinned toolchain
@@ -843,8 +848,9 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.inputs.tag || github.ref }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-linux-android
 
       - name: Add target to the pinned toolchain

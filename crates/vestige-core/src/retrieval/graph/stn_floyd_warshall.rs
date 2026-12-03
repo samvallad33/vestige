@@ -4,9 +4,9 @@
 //! plus virtual origin `0`, executes exact `25^3` Floyd-Warshall (`< 4 us`), prunes
 //! negative-cycle contradictions, and co-seats metric endpoint pairs on interval queries.
 
+use crate::retrieval::QueryIntent;
 use crate::retrieval::index::Index;
 use crate::retrieval::query::tokens::raw_tokens;
-use crate::retrieval::QueryIntent;
 
 const MAX_STN_NODES: usize = 24;
 const SECS_PER_DAY: i64 = 86_400;
@@ -144,8 +144,8 @@ pub(in crate::retrieval) fn solve_stn_floyd_warshall(
             let sts = eff_ts.get(tr.session).copied().unwrap_or(0);
             if sts > 0 {
                 let day = sts.div_euclid(SECS_PER_DAY);
-                let off_d = extract_relative_day_offset(&raw_tokens(&tr.body_for_headers))
-                    .unwrap_or(0);
+                let off_d =
+                    extract_relative_day_offset(&raw_tokens(&tr.body_for_headers)).unwrap_or(0);
                 let tol = if off_d == 0 {
                     0
                 } else if off_d.abs() >= 30 {
@@ -259,7 +259,10 @@ pub(in crate::retrieval) fn solve_stn_floyd_warshall(
         }
     }
 
-    StnSolution { consistent, endpoint_pair }
+    StnSolution {
+        consistent,
+        endpoint_pair,
+    }
 }
 
 pub(in crate::retrieval) fn apply_stn_temporal_seating(
@@ -333,9 +336,18 @@ mod tests {
 
     #[test]
     fn stn_extracts_relative_day_offsets_and_metric_queries() {
-        assert_eq!(extract_relative_day_offset(&raw_tokens("went yesterday")), Some(-1));
-        assert_eq!(extract_relative_day_offset(&raw_tokens("three weeks ago")), Some(-21));
-        assert_eq!(extract_relative_day_offset(&raw_tokens("2 days later")), Some(2));
+        assert_eq!(
+            extract_relative_day_offset(&raw_tokens("went yesterday")),
+            Some(-1)
+        );
+        assert_eq!(
+            extract_relative_day_offset(&raw_tokens("three weeks ago")),
+            Some(-21)
+        );
+        assert_eq!(
+            extract_relative_day_offset(&raw_tokens("2 days later")),
+            Some(2)
+        );
         assert!(is_metric_interval_query(
             "How many days passed between Alice's trip and Bob's concert?"
         ));

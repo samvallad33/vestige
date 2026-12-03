@@ -3,7 +3,6 @@
 
 use crate::retrieval::*;
 
-
 // =========================================================================
 // LEXICONS (fixed, deterministic, domain-general)
 // =========================================================================
@@ -11,20 +10,161 @@ use crate::retrieval::*;
 /// Closed-class function words only. Open-class and domain tokens are not listed;
 /// a token that is merely frequent is demoted from the corpus document frequency.
 pub(in crate::retrieval) const STOPWORDS: &[&str] = &[
-    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
-    "arent", "as", "at", "be", "because", "been", "before", "being", "below", "between", "both",
-    "but", "by", "can", "cant", "could", "couldnt", "did", "didnt", "do", "does", "doesnt",
-    "doing", "dont", "down", "during", "each", "few", "for", "from", "further", "had", "hadnt",
-    "has", "hasnt", "have", "havent", "having", "he", "her", "here", "hers", "herself", "him",
-    "himself", "his", "how", "i", "id", "if", "ill", "im", "in", "into", "is", "isnt", "it",
-    "its", "itself", "ive", "just", "me", "more", "most", "my", "myself", "no", "nor", "not",
-    "now", "of", "off", "on", "once", "only", "or", "other", "our", "ours", "ourselves", "out",
-    "over", "own", "same", "she", "should", "shouldnt", "so", "some", "such", "than", "that",
-    "thats", "the", "their", "theirs", "them", "themselves", "then", "there", "these", "they",
-    "theyre", "this", "those", "through", "to", "too", "under", "until", "up", "very", "was",
-    "wasnt", "we", "were", "werent", "what", "when", "where", "which", "while", "who", "whom",
-    "why", "will", "with", "wont", "would", "wouldnt", "you", "your", "youre", "yours",
-    "yourself", "yourselves", "also", "may", "might", "must", "shall", "us", "let",
+    "a",
+    "about",
+    "above",
+    "after",
+    "again",
+    "against",
+    "all",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "arent",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "cant",
+    "could",
+    "couldnt",
+    "did",
+    "didnt",
+    "do",
+    "does",
+    "doesnt",
+    "doing",
+    "dont",
+    "down",
+    "during",
+    "each",
+    "few",
+    "for",
+    "from",
+    "further",
+    "had",
+    "hadnt",
+    "has",
+    "hasnt",
+    "have",
+    "havent",
+    "having",
+    "he",
+    "her",
+    "here",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "i",
+    "id",
+    "if",
+    "ill",
+    "im",
+    "in",
+    "into",
+    "is",
+    "isnt",
+    "it",
+    "its",
+    "itself",
+    "ive",
+    "just",
+    "me",
+    "more",
+    "most",
+    "my",
+    "myself",
+    "no",
+    "nor",
+    "not",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "only",
+    "or",
+    "other",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "same",
+    "she",
+    "should",
+    "shouldnt",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "thats",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "theyre",
+    "this",
+    "those",
+    "through",
+    "to",
+    "too",
+    "under",
+    "until",
+    "up",
+    "very",
+    "was",
+    "wasnt",
+    "we",
+    "were",
+    "werent",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "wont",
+    "would",
+    "wouldnt",
+    "you",
+    "your",
+    "youre",
+    "yours",
+    "yourself",
+    "yourselves",
+    "also",
+    "may",
+    "might",
+    "must",
+    "shall",
+    "us",
+    "let",
 ];
 
 // hardcode-scan: closed-class (pronouns/anaphors)
@@ -34,11 +174,27 @@ pub(in crate::retrieval) const ANAPHORS: &[&str] = &[
 ];
 
 pub(in crate::retrieval) const MONTHS: [&str; 12] = [
-    "january", "february", "march", "april", "may", "june", "july", "august", "september",
-    "october", "november", "december",
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
 ];
 pub(in crate::retrieval) const WEEKDAYS: [&str; 7] = [
-    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
 ];
 
 pub(in crate::retrieval) fn stopwords() -> &'static DetHashSet<&'static str> {
@@ -59,22 +215,40 @@ pub(in crate::retrieval) fn corpus_frame(n_docs: usize, df: u32) -> bool {
 
 pub(in crate::retrieval) fn clean_contraction(raw_lower: &str) -> &str {
     let trimmed = raw_lower.trim_matches(|c: char| c == '\'' || c == '’');
-    if let Some(stem_part) = trimmed.strip_suffix("'s").or_else(|| trimmed.strip_suffix("’s")) {
+    if let Some(stem_part) = trimmed
+        .strip_suffix("'s")
+        .or_else(|| trimmed.strip_suffix("’s"))
+    {
         return stem_part;
     }
-    if let Some(stem_part) = trimmed.strip_suffix("'ve").or_else(|| trimmed.strip_suffix("’ve")) {
+    if let Some(stem_part) = trimmed
+        .strip_suffix("'ve")
+        .or_else(|| trimmed.strip_suffix("’ve"))
+    {
         return stem_part;
     }
-    if let Some(stem_part) = trimmed.strip_suffix("'re").or_else(|| trimmed.strip_suffix("’re")) {
+    if let Some(stem_part) = trimmed
+        .strip_suffix("'re")
+        .or_else(|| trimmed.strip_suffix("’re"))
+    {
         return stem_part;
     }
-    if let Some(stem_part) = trimmed.strip_suffix("'ll").or_else(|| trimmed.strip_suffix("’ll")) {
+    if let Some(stem_part) = trimmed
+        .strip_suffix("'ll")
+        .or_else(|| trimmed.strip_suffix("’ll"))
+    {
         return stem_part;
     }
-    if let Some(stem_part) = trimmed.strip_suffix("'m").or_else(|| trimmed.strip_suffix("’m")) {
+    if let Some(stem_part) = trimmed
+        .strip_suffix("'m")
+        .or_else(|| trimmed.strip_suffix("’m"))
+    {
         return stem_part;
     }
-    if let Some(stem_part) = trimmed.strip_suffix("'d").or_else(|| trimmed.strip_suffix("’d")) {
+    if let Some(stem_part) = trimmed
+        .strip_suffix("'d")
+        .or_else(|| trimmed.strip_suffix("’d"))
+    {
         return stem_part;
     }
     trimmed
@@ -178,21 +352,109 @@ pub(in crate::retrieval) fn is_content(w: &str) -> bool {
 /// date deictics that are calendar words rather than names.
 // hardcode-scan: closed-class (question words and function words)
 pub(in crate::retrieval) const STARTER_STOP: &[&str] = &[
-    "what", "when", "where", "why", "which", "who", "whom", "whose", "how",
-    "are", "is", "was", "were", "do", "does", "did", "can", "could", "will",
-    "would", "should", "shall", "may", "might", "have", "has", "had", "the",
-    "this", "that", "these", "those", "there", "here", "no",
-    "if", "so", "but", "and", "or",
-    "my", "your", "our", "his", "her", "their", "its", "i", "we", "you", "they", "he", "she", "it",
-    "also", "just", "now", "then", "still", "even",
-    "however", "though", "although", "because", "since", "after", "before", "during", "while",
-    "today", "yesterday", "tomorrow", "tonight", "always", "never", "let",
-    "not", "only", "very",
-    "another", "other", "more", "some", "many", "most", "every", "each", "both", "all", "any",
-    "from", "with", "into", "over", "under", "about", "again", "once", "twice",
+    "what",
+    "when",
+    "where",
+    "why",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "how",
+    "are",
+    "is",
+    "was",
+    "were",
+    "do",
+    "does",
+    "did",
+    "can",
+    "could",
+    "will",
+    "would",
+    "should",
+    "shall",
+    "may",
+    "might",
+    "have",
+    "has",
+    "had",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "there",
+    "here",
+    "no",
+    "if",
+    "so",
+    "but",
+    "and",
+    "or",
+    "my",
+    "your",
+    "our",
+    "his",
+    "her",
+    "their",
+    "its",
+    "i",
+    "we",
+    "you",
+    "they",
+    "he",
+    "she",
+    "it",
+    "also",
+    "just",
+    "now",
+    "then",
+    "still",
+    "even",
+    "however",
+    "though",
+    "although",
+    "because",
+    "since",
+    "after",
+    "before",
+    "during",
+    "while",
+    "today",
+    "yesterday",
+    "tomorrow",
+    "tonight",
+    "always",
+    "never",
+    "let",
+    "not",
+    "only",
+    "very",
+    "another",
+    "other",
+    "more",
+    "some",
+    "many",
+    "most",
+    "every",
+    "each",
+    "both",
+    "all",
+    "any",
+    "from",
+    "with",
+    "into",
+    "over",
+    "under",
+    "about",
+    "again",
+    "once",
+    "twice",
 ];
 
-pub(in crate::retrieval) const TITLE_CONNECTORS: &[&str] = &["and", "of", "the", "for", "in", "on", "at"];
+pub(in crate::retrieval) const TITLE_CONNECTORS: &[&str] =
+    &["and", "of", "the", "for", "in", "on", "at"];
 
 /// Extract leading document title/header line when a multi-line passage starts with a compact
 /// header (`"{Title}\n{Body}"`, excluding trailing bracketed attachment/caption blocks), stripping
@@ -271,14 +533,22 @@ pub(in crate::retrieval) fn extract_header_titles(text: &str) -> Option<(&str, &
     if !(1..=10).contains(&word_count) {
         return None;
     }
-    if !header.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+    if !header
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
         return None;
     }
     let core = match header.find(" (") {
         Some(idx) if header.ends_with(')') && idx > 0 => header[..idx].trim(),
         _ => header,
     };
-    if core.is_empty() { None } else { Some((header, core)) }
+    if core.is_empty() {
+        None
+    } else {
+        Some((header, core))
+    }
 }
 
 pub(in crate::retrieval) fn extract_header_title(text: &str) -> Option<&str> {
@@ -345,7 +615,8 @@ pub(in crate::retrieval) fn proper_entity_tokens(text: &str) -> Vec<String> {
                 }
             }
             if run.len() <= 4 {
-                let clean_parts: Vec<&str> = run.iter().map(|s| s.trim_start_matches('\u{2}')).collect();
+                let clean_parts: Vec<&str> =
+                    run.iter().map(|s| s.trim_start_matches('\u{2}')).collect();
                 out.push(format!("\u{1}ent:{}", clean_parts.join("_")));
             }
         } else if run.len() == 1 && !started_clause {
@@ -377,7 +648,8 @@ pub(in crate::retrieval) fn proper_entity_tokens(text: &str) -> Vec<String> {
                 in_mid_quote = true;
             }
             let ends_clause = ends_hard_punct || (ends_comma && !in_mid_quote);
-            let w = raw_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-');
+            let w = raw_word
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-');
             if w.is_empty() {
                 flush_run(&mut run, run_started_clause, &mut out);
                 in_mid_quote = false;
@@ -398,7 +670,11 @@ pub(in crate::retrieval) fn proper_entity_tokens(text: &str) -> Vec<String> {
                 run.push(norm);
             } else if !run.is_empty() && TITLE_CONNECTORS.contains(&norm.as_str()) {
                 // Allow up to 2 title connectors inside an active proper-noun chain (e.g. "Lord of the Rings").
-                let trailing_conns = run.iter().rev().take_while(|s| s.starts_with('\u{2}')).count();
+                let trailing_conns = run
+                    .iter()
+                    .rev()
+                    .take_while(|s| s.starts_with('\u{2}'))
+                    .count();
                 if trailing_conns < 2 {
                     run.push(format!("\u{2}{norm}"));
                 } else {

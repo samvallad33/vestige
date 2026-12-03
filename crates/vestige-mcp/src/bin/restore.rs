@@ -31,28 +31,33 @@ struct MemoryBackup {
     source: Option<String>,
 }
 
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "vestige-restore CLI reports restore progress to stdout and usage errors to stderr"
+)]
 fn main() -> anyhow::Result<()> {
     // Parse args
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
+    let Some(first_arg) = args.get(1) else {
         print_usage_stderr();
         std::process::exit(1);
-    }
-    if matches!(args[1].as_str(), "-h" | "--help") {
+    };
+    if matches!(first_arg.as_str(), "-h" | "--help") {
         print_usage_stdout();
         return Ok(());
     }
-    if matches!(args[1].as_str(), "-V" | "--version") {
+    if matches!(first_arg.as_str(), "-V" | "--version") {
         println!("vestige-restore {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if args.len() > 2 {
-        eprintln!("Unexpected extra argument: {}", args[2]);
+    if let Some(extra) = args.get(2) {
+        eprintln!("Unexpected extra argument: {extra}");
         print_usage_stderr();
         std::process::exit(1);
     }
 
-    let backup_path = PathBuf::from(&args[1]);
+    let backup_path = PathBuf::from(first_arg);
     println!("Loading backup from: {}", backup_path.display());
 
     // Read and parse backup
@@ -125,10 +130,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!(
-        "\nRestore complete: {}/{} memories restored",
-        success_count, total
-    );
+    println!("\nRestore complete: {success_count}/{total} memories restored");
 
     // Show stats
     let stats = storage.get_stats()?;
@@ -138,10 +140,18 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(
+    clippy::print_stdout,
+    reason = "vestige-restore --help writes usage to stdout"
+)]
 fn print_usage_stdout() {
     println!("{}", usage());
 }
 
+#[allow(
+    clippy::print_stderr,
+    reason = "vestige-restore invalid args writes usage to stderr"
+)]
 fn print_usage_stderr() {
     eprintln!("{}", usage());
 }
@@ -157,6 +167,6 @@ fn truncate(s: &str, max_chars: usize) -> String {
         s
     } else {
         let truncated: String = s.chars().take(max_chars).collect();
-        format!("{}...", truncated)
+        format!("{truncated}...")
     }
 }

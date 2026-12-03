@@ -58,7 +58,12 @@ pub fn write_snapshot(dir: &Path, snapshot: &StoreSnapshotV1) -> Result<usize, S
     };
     let bytes = borsh::to_vec(&envelope).map_err(|e| StoreError::Encode(e.to_string()))?;
     let tmp = dir.join(format!("{SNAPSHOT_FILE}.{}.tmp", std::process::id()));
-    fs::write(&tmp, &bytes)?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, dir.join(SNAPSHOT_FILE))?;
     Ok(bytes.len())
 }
@@ -98,10 +103,7 @@ mod tests {
 
     #[test]
     fn lz4_snapshot_roundtrips_and_rejects_stale_or_tampered_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "strata-lz4-snap-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("strata-lz4-snap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -129,7 +131,10 @@ mod tests {
         };
 
         let written = write_snapshot(&dir, &snap).expect("write lz4 snapshot");
-        assert!(written > 0 && written < 512, "expected high LZ4 compression, got {written}B");
+        assert!(
+            written > 0 && written < 512,
+            "expected high LZ4 compression, got {written}B"
+        );
 
         // 1. Exact head_seq + head_hash loads cleanly.
         let loaded = load_verified_snapshot(&dir, 42, [0xabu8; 32]).expect("verified snapshot");

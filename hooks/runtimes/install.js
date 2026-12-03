@@ -482,6 +482,7 @@ const RUNTIMES = [
     buildConfig: null,
   },
 ];
+const RT_BY_ID = new Map(RUNTIMES.map(r => [r.id, r]));
 
 function renderReadme(rt) {
   const eventsList = rt.events.map(e => `\`${e}\``).join(', ');
@@ -627,7 +628,7 @@ function installSharedRuntime(home, { guard = false, dryRun = false } = {}) {
 }
 
 function installRuntime(rtId, { home = os.homedir(), projectDir = '', guard = false, dryRun = false, nodeBin = process.execPath, bridgePathOverride = '' } = {}) {
-  const rt = RUNTIMES.find(r => r.id === rtId);
+  const rt = RT_BY_ID.get(rtId);
   if (!rt) throw new Error(`Unknown runtime "${rtId}". Known: ${RUNTIMES.map(r => r.id).join(', ')}`);
 
   const bridgePath = bridgePathOverride || installSharedRuntime(home, { guard, dryRun });

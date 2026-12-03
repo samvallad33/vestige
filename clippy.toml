@@ -1,0 +1,8 @@
+# Rust 1.100.1 Iron Wall: allow ergonomic panics/prints inside #[cfg(test)]
+# while keeping all production library code strictly panic-free and print-free.
+msrv = "1.100.1"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true

@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 // ---- moved verbatim from former `src/algos_c2.rs` (was `include!()`d into retrieval.rs) ----
 // Computer 2 algorithm lane (perf/c2-algos): one structural mechanism per commit.
 // Included from retrieval.rs right after steps7_10.rs. Ranking helpers never read
@@ -21,7 +20,11 @@ pub(in crate::retrieval) const C2_BULLAE_RATIO: f32 = 0.7;
 /// slot 1 and the former head follows it. Top-5 membership never changes. Runs after
 /// hearsay and before `rsb_seat_behind`, which then seats behind the new head.
 /// Skipped in named-speaker sessions.
-pub(in crate::retrieval) fn apply_c2_bullae_numeral_seat(ix: &Index, list: &mut Vec<usize>, t_scene: &[f32]) -> bool {
+pub(in crate::retrieval) fn apply_c2_bullae_numeral_seat(
+    ix: &Index,
+    list: &mut Vec<usize>,
+    t_scene: &[f32],
+) -> bool {
     if list.len() < 2 {
         return false;
     }
@@ -64,7 +67,11 @@ pub(in crate::retrieval) fn apply_c2_bullae_numeral_seat(ix: &Index, list: &mut 
 /// clear IC margin (>= 15% of total query IC more than slot 1) while holding every element
 /// slot 1 holds is the anticipating
 /// reference and takes slot 1. Top-5 membership never changes. Runs before RSB.
-pub(in crate::retrieval) fn apply_c2_coverage_margin_seat(ix: &Index, plan: &QueryPlan, list: &mut Vec<usize>) -> bool {
+pub(in crate::retrieval) fn apply_c2_coverage_margin_seat(
+    ix: &Index,
+    plan: &QueryPlan,
+    list: &mut Vec<usize>,
+) -> bool {
     if list.len() < 2 || plan.groups.len() < 2 {
         return false;
     }
@@ -109,7 +116,12 @@ pub(in crate::retrieval) fn apply_c2_coverage_margin_seat(ix: &Index, plan: &Que
 /// spatial turn (`has_spatial`). Inside a session that holds a form-matching turn, a
 /// non-matching turn may not stay above 90% of the best matching one. Cap only, never a
 /// boost. HOOK B, after Lex specialis. (The how-many arm belongs to Steps 11-20.)
-pub(in crate::retrieval) fn apply_c2_tap_form_precedence(ix: &Index, it: &QueryIntent, pref_on: bool, t_scene: &mut [f32]) {
+pub(in crate::retrieval) fn apply_c2_tap_form_precedence(
+    ix: &Index,
+    it: &QueryIntent,
+    pref_on: bool,
+    t_scene: &mut [f32],
+) {
     if pref_on || it.is_event_sequence || !(it.sniper_when || it.sniper_where) {
         return;
     }
@@ -149,12 +161,20 @@ pub(in crate::retrieval) const C2_KEY_TIE: f32 = 0.03;
 /// most decisive character. When slots 1 and 2 are within 3% on scene score, the query term
 /// with the highest turn-own IDF that exactly one of them attests decides: its holder takes
 /// slot 1. Deterministic (IDF desc, term id asc). Runs before RSB.
-pub(in crate::retrieval) fn apply_c2_dichotomous_key(ix: &Index, plan: &QueryPlan, list: &mut [usize], t_scene: &[f32]) -> bool {
+pub(in crate::retrieval) fn apply_c2_dichotomous_key(
+    ix: &Index,
+    plan: &QueryPlan,
+    list: &mut [usize],
+    t_scene: &[f32],
+) -> bool {
     if list.len() < 2 {
         return false;
     }
     let (a, b) = (list[0], list[1]);
-    let (sa, sb) = (t_scene.get(a).copied().unwrap_or(0.0), t_scene.get(b).copied().unwrap_or(0.0));
+    let (sa, sb) = (
+        t_scene.get(a).copied().unwrap_or(0.0),
+        t_scene.get(b).copied().unwrap_or(0.0),
+    );
     if sa <= 0.0 || (sa - sb).abs() >= C2_KEY_TIE * sa {
         return false;
     }
@@ -172,7 +192,13 @@ pub(in crate::retrieval) fn apply_c2_dichotomous_key(ix: &Index, plan: &QueryPla
         .filter(|q| q.group.is_some() && has(a, q.id) != has(b, q.id))
         .map(|q| {
             let df = ix.t_own_stats.df.get(&q.id).copied().unwrap_or(0) as f32;
-            (((ix.t_own_stats.n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0) * q.weight, q.id)
+            (
+                ((ix.t_own_stats.n - df + 0.5) / (df + 0.5) + 1.0)
+                    .ln()
+                    .max(0.0)
+                    * q.weight,
+                q.id,
+            )
         })
         .collect();
     terms.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
@@ -191,8 +217,16 @@ pub(in crate::retrieval) const C2_MIMAMSA_BAND: f32 = 0.10;
 /// states) then linga (focal query terms it carries as named entities).
 pub(in crate::retrieval) fn c2_mimamsa_key(ix: &Index, plan: &QueryPlan, ti: usize) -> (u16, u16) {
     let t = &ix.turns[ti];
-    let sruti = plan.focal_ids.iter().filter(|f| t.content.contains(f)).count() as u16;
-    let linga = plan.focal_ids.iter().filter(|f| t.entities.contains(f)).count() as u16;
+    let sruti = plan
+        .focal_ids
+        .iter()
+        .filter(|f| t.content.contains(f))
+        .count() as u16;
+    let linga = plan
+        .focal_ids
+        .iter()
+        .filter(|f| t.entities.contains(f))
+        .count() as u16;
     (sruti, linga)
 }
 
@@ -202,7 +236,12 @@ pub(in crate::retrieval) fn c2_mimamsa_key(ix: &Index, plan: &QueryPlan, ti: usi
 /// 10% of its scene score, a strictly stronger (sruti, linga) key takes slot 1; weaker means
 /// (connection, position) are left to the scored order. Top-5 membership never changes.
 /// Runs before RSB.
-pub(in crate::retrieval) fn apply_c2_mimamsa_seat(ix: &Index, plan: &QueryPlan, list: &mut Vec<usize>, t_scene: &[f32]) -> bool {
+pub(in crate::retrieval) fn apply_c2_mimamsa_seat(
+    ix: &Index,
+    plan: &QueryPlan,
+    list: &mut Vec<usize>,
+    t_scene: &[f32],
+) -> bool {
     if list.len() < 2 || plan.focal_ids.is_empty() {
         return false;
     }

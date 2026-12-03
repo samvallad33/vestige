@@ -188,7 +188,7 @@ fn token_set(content: &str) -> std::collections::HashSet<String> {
     content
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() > 2)
-        .map(|t| t.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
 }
 
@@ -196,8 +196,8 @@ fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<
     if a.is_empty() && b.is_empty() {
         return 0.0;
     }
-    let inter = a.intersection(b).count() as f32;
-    let union = a.union(b).count() as f32;
+    let inter = f32::from(u16::try_from(a.intersection(b).count()).unwrap_or(u16::MAX));
+    let union = f32::from(u16::try_from(a.union(b).count()).unwrap_or(u16::MAX));
     if union == 0.0 { 0.0 } else { inter / union }
 }
 
@@ -358,19 +358,19 @@ pub struct MergeOperation {
 /// nothing is silently dropped (anti-pattern: Mem0 #4896 double-store /
 /// contradiction loss).
 pub fn compose_merged_content(members: &[(String, String)]) -> String {
-    if members.is_empty() {
+    let Some(((_, first_raw), rest)) = members.split_first() else {
         return String::new();
-    }
+    };
     // Dedup on EXACT normalized content, not substring containment. The old
     // `out.contains(c)` test silently dropped a distinct member whose text merely
     // appeared as a substring of the accumulated output (e.g. "cat" inside
     // "cathedral"), losing its content and provenance.
     let norm = |s: &str| s.trim().to_lowercase();
-    let first = members[0].1.trim().to_string();
+    let first = first_raw.trim().to_string();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(norm(&first));
     let mut out = first;
-    for (id, content) in &members[1..] {
+    for (id, content) in rest {
         let c = content.trim();
         if c.is_empty() || !seen.insert(norm(c)) {
             continue; // empty or an exact (normalized) duplicate already present

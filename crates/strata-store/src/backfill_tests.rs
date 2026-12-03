@@ -107,22 +107,24 @@ fn backfill_pair_and_receipt_reads_never_append() {
         .unwrap();
     let seq = f.store.log().head().next_seq;
     for _ in 0..3 {
-        assert!(f
-            .store
-            .apply_backfill(request(&f, i64::MAX))
-            .unwrap()
-            .is_none());
+        assert!(
+            f.store
+                .apply_backfill(request(&f, i64::MAX))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(f.store.backfill_receipts().len(), 1);
     }
     assert_eq!(f.store.log().head().next_seq, seq);
     drop(f.store);
     f.store = StrataStore::open(&f.dir).unwrap();
     let seq = f.store.log().head().next_seq;
-    assert!(f
-        .store
-        .apply_backfill(request(&f, i64::MAX))
-        .unwrap()
-        .is_none());
+    assert!(
+        f.store
+            .apply_backfill(request(&f, i64::MAX))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(f.store.log().head().next_seq, seq);
 }
 
@@ -145,11 +147,12 @@ fn backfill_lowering_floor_and_exact_idempotent_undo() {
         f.store.undo_backfill(&receipt.receipt_id, 50).unwrap(),
         undo
     );
-    assert!(f
-        .store
-        .apply_backfill(request(&f, i64::MAX))
-        .unwrap()
-        .is_none());
+    assert!(
+        f.store
+            .apply_backfill(request(&f, i64::MAX))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(f.store.log().head().next_seq, seq);
     f.store.seal_checkpoint().unwrap();
     drop(f.store);
@@ -239,11 +242,12 @@ fn backfill_invalid_fields_and_noop_do_not_write() {
     }
     let score = f.store.card_state(&f.memory).unwrap().stability_q;
     let seq = f.store.log().head().next_seq;
-    assert!(f
-        .store
-        .apply_backfill(request(&f, score))
-        .unwrap()
-        .is_none());
+    assert!(
+        f.store
+            .apply_backfill(request(&f, score))
+            .unwrap()
+            .is_none()
+    );
     assert!(f.store.backfill_receipts().is_empty());
     assert_eq!(f.store.log().head().next_seq, seq);
 }

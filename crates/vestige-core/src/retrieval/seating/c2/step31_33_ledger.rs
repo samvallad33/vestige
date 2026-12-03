@@ -2,8 +2,6 @@
 
 use crate::retrieval::*;
 
-
-
 /// Exchequer split tally (Step 31). A tally stick proved a payment only when
 /// the stock and the foil carried the same notches. For a question that asks
 /// what the assistant said, an assistant turn is scored on two halves: its
@@ -76,7 +74,10 @@ pub(in crate::retrieval) fn apply_c2_step31_exchequer_split(
         if !foil_only || !stock_only {
             continue;
         }
-        let covers = head_hit.iter().enumerate().all(|(i, h)| !h || foil[i] || stock[i]);
+        let covers = head_hit
+            .iter()
+            .enumerate()
+            .all(|(i, h)| !h || foil[i] || stock[i]);
         if !covers {
             continue;
         }

@@ -37,10 +37,11 @@ fn storage_error(error: impl std::fmt::Display) -> String {
 }
 
 fn digest(value: &str) -> String {
-    Sha256::digest(value.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(value.as_bytes()) {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    }
+    out
 }
 
 fn validate_scope(scope: &str) -> Result<(), String> {

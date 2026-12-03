@@ -90,7 +90,10 @@ fn unified_ghostcurrent_circuit_returns_proofs_conflicts_and_back_emf() {
         },
     );
 
-    assert!(!resp.hits.is_empty(), "circuit must retrieve grounded auth hits");
+    assert!(
+        !resp.hits.is_empty(),
+        "circuit must retrieve grounded auth hits"
+    );
     assert!(resp.hits[0].proof.current_q16 > 0);
     assert!(!resp.hits[0].proof.path_witness.is_empty());
     assert!(
@@ -113,7 +116,12 @@ fn strata_intake_compiles_exclusive_slots_owner_holds_and_9h_synaptic_capture() 
     let storage = storage_arc.as_ref();
 
     // 1. Two working notes enter the 9-hour synaptic tag window.
-    let n1 = save_raw(storage, "Investigated port binding failure on staging", "note", &["deploy"]);
+    let n1 = save_raw(
+        storage,
+        "Investigated port binding failure on staging",
+        "note",
+        &["deploy"],
+    );
     let _ = compile_ingest_write(
         storage,
         &IntakeWriteRequest {
@@ -144,7 +152,12 @@ fn strata_intake_compiles_exclusive_slots_owner_holds_and_9h_synaptic_capture() 
 
     // 2. Owner-pinned decision updates the same exclusive slot -> auto-supersedes n2 AND
     //    triggers 9-hour Synaptic Tagging & Capture linking prior window notes!
-    let n3 = save_raw(storage, "deploy.port = 9090", "decision", &["pinned", "deploy"]);
+    let n3 = save_raw(
+        storage,
+        "deploy.port = 9090",
+        "decision",
+        &["pinned", "deploy"],
+    );
     let r3 = compile_ingest_write(
         storage,
         &IntakeWriteRequest {
@@ -235,7 +248,11 @@ fn anchor_watch_detects_code_drift_and_shunts_ghostcurrent() {
             labile_ids: &labile,
         },
     );
-    let hit = resp.hits.iter().find(|h| h.id == mem_id).expect("hit present");
+    let hit = resp
+        .hits
+        .iter()
+        .find(|h| h.id == mem_id)
+        .expect("hit present");
     assert!(hit.proof.labile_drifted);
     assert_eq!(hit.proof.polarity_phase, "labile_drifted_shunt");
 }
@@ -358,7 +375,11 @@ fn blast_radius_output_operator_prospective_push_and_sleep_law_inducer_work_end_
         storage,
         "Never use raw shell substitution in deploy.sh",
         "decision",
-        &["pinned", "file:scripts/deploy.sh", "forbid:rm -rf /tmp/prod"],
+        &[
+            "pinned",
+            "file:scripts/deploy.sh",
+            "forbid:rm -rf /tmp/prod",
+        ],
     );
 
     // 1. Prefrontal Blast-Radius Simulator computes Ochiai risk before editing deploy.sh!
@@ -414,7 +435,10 @@ fn blast_radius_output_operator_prospective_push_and_sleep_law_inducer_work_end_
     // 3. Prospective push bridges Autopilot due triggers -> Reflex live injection.
     push_due_intentions(
         storage,
-        &[("int-1".to_string(), "Verify production backup checksum".to_string())],
+        &[(
+            "int-1".to_string(),
+            "Verify production backup checksum".to_string(),
+        )],
     );
     let drained = drain_due_intention_lines(storage);
     assert_eq!(drained.len(), 1);
@@ -428,7 +452,15 @@ fn blast_radius_output_operator_prospective_push_and_sleep_law_inducer_work_end_
         "3 recurring failure episodes must cross titration threshold and induce a candidate law"
     );
     assert!(laws[0].promoted_by_titration);
-    assert!(laws[0].trigger_attributes.contains(&"rule:OP-001".to_string()));
-    assert!(laws[0].trigger_attributes.contains(&"file:scripts/deploy.sh".to_string()));
+    assert!(
+        laws[0]
+            .trigger_attributes
+            .contains(&"rule:OP-001".to_string())
+    );
+    assert!(
+        laws[0]
+            .trigger_attributes
+            .contains(&"file:scripts/deploy.sh".to_string())
+    );
     assert!(laws[0].saved_proposal_id.is_some());
 }

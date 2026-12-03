@@ -41,8 +41,12 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
-        out.push(HEX_DIGITS[(byte & 0xf) as usize] as char);
+        if let Some(&hi) = HEX_DIGITS.get(usize::from(byte >> 4)) {
+            out.push(hi as char);
+        }
+        if let Some(&lo) = HEX_DIGITS.get(usize::from(byte & 0xf)) {
+            out.push(lo as char);
+        }
     }
     out
 }
@@ -58,9 +62,7 @@ pub fn head_token(
     } else {
         hex(prev_segment)
     };
-    let ckpt = checkpoint
-        .map(|hash| hex(&hash))
-        .unwrap_or_else(|| "none".into());
+    let ckpt = checkpoint.map_or_else(|| "none".into(), |hash| hex(&hash));
     format!("vst:head:{seq:016x}:{}:{segment}:{ckpt}", hex(frame_hash))
 }
 
@@ -98,7 +100,7 @@ impl Request {
             .get("changed_files")
             .or_else(|| value.get("changedFiles"))
             .and_then(Value::as_array)
-            .map(|rows| {
+            .map_or_default(|rows| {
                 let mut files: Vec<String> = rows
                     .iter()
                     .filter_map(Value::as_str)
@@ -109,8 +111,7 @@ impl Request {
                 files.sort();
                 files.dedup();
                 files
-            })
-            .unwrap_or_default();
+            });
         let since = value.get("since").and_then(Value::as_u64);
         Self {
             source: text("source").unwrap_or_default(),
@@ -269,8 +270,7 @@ fn render(store: &strata_store::StrataStore, request: &Request) -> String {
             let receipt = store
                 .origin_seq(&intention.id)
                 .map(effect_receipt_id)
-                .map(|id| format!(" receipt `vst:{id}`"))
-                .unwrap_or_default();
+                .map_or_default(|id| format!(" receipt `vst:{id}`"));
             let opening: String = intention
                 .content
                 .chars()
@@ -352,8 +352,7 @@ fn decision_line(store: &strata_store::StrataStore, record: &strata_store::NodeR
     let receipt = store
         .origin_seq(&record.id)
         .map(effect_receipt_id)
-        .map(|id| format!(" receipt `vst:{id}`"))
-        .unwrap_or_default();
+        .map_or_default(|id| format!(" receipt `vst:{id}`"));
     let mut anchors: Vec<String> = store
         .anchors_for(&record.id)
         .into_iter()
@@ -388,8 +387,7 @@ fn anchor_line(
     let receipt = store
         .origin_seq(node_id)
         .map(effect_receipt_id)
-        .map(|id| format!(" receipt `vst:{id}`"))
-        .unwrap_or_default();
+        .map_or_default(|id| format!(" receipt `vst:{id}`"));
     let status = anchor.last_status.as_deref().unwrap_or("unchecked");
     format!(
         "- `{path}` `vst:{node_id}`{receipt} `vst:anchor:{}` {status}",
@@ -434,15 +432,17 @@ pub fn handles_in(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] != b'`' {
+        if bytes.get(i).copied() != Some(b'`') {
             i += 1;
             continue;
         }
         let start = i + 1;
-        let Some(end) = text[start..].find('`') else {
+        let Some(end) = text.get(start..).and_then(|s| s.find('`')) else {
             break;
         };
-        let token = &text[start..start + end];
+        let Some(token) = text.get(start..start + end) else {
+            break;
+        };
         if accept_handle(token) && !out.iter().any(|seen| seen == token) {
             out.push(token.to_string());
         }
@@ -844,17 +844,23 @@ pub fn append_fragment(settings: &mut Value, fragment: &Value) -> bool {
     else {
         return false;
     };
-    let root = settings.as_object_mut().expect("settings object");
-    let hooks = root
+    let Some(root) = settings.as_object_mut() else {
+        return false;
+    };
+    let Some(hooks) = root
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .expect("hooks object");
-    let event = hooks
+    else {
+        return false;
+    };
+    let Some(event) = hooks
         .entry("SessionStart")
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .expect("SessionStart array");
+    else {
+        return false;
+    };
     let mut added = false;
     for group in groups {
         if !event.iter().any(|existing| existing == group) {

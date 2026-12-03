@@ -128,7 +128,10 @@ impl DamnatioRegistry {
 }
 
 /// #669: Verbatim critical-term preservation (`LectioDifficilior`).
-pub fn lectio_difficilior_preserved(summary_text: &str, locked_verbatim_terms: &[&str]) -> Result<(), Vec<String>> {
+pub fn lectio_difficilior_preserved(
+    summary_text: &str,
+    locked_verbatim_terms: &[&str],
+) -> Result<(), Vec<String>> {
     let missing: Vec<String> = locked_verbatim_terms
         .iter()
         .filter(|term| !summary_text.contains(*term))

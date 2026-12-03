@@ -112,7 +112,7 @@ pub fn verify_bundle(
                 report = report.fail(format!(
                     "witness {} is not bound to tree {}",
                     w.memory, p.tree
-                ))
+                ));
             }
             Err(e) => report = report.fail(format!("witness {}: {e}", w.memory)),
         }
@@ -158,39 +158,41 @@ pub fn verify_bundle(
 
 /// The report as plain lines.
 pub fn render_text(r: &Report) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     let short = |s: &Option<String>| s.as_deref().map(|t| t.chars().take(12).collect::<String>());
-    out.push_str(&format!(
-        "vestige-verify-proof: {}  tree {}  commit {}  signer {}\n",
+    let _ = writeln!(
+        &mut out,
+        "vestige-verify-proof: {}  tree {}  commit {}  signer {}",
         if r.ok { "PASS" } else { "FAIL" },
         short(&r.tree).unwrap_or_else(|| "-".into()),
         short(&r.commit).unwrap_or_else(|| "-".into()),
         r.signer.as_deref().unwrap_or("-"),
-    ));
+    );
     for c in &r.claims {
-        out.push_str(&format!(
-            "  {:<12} {}{}{}\n",
-            c.status.as_str(),
-            c.command,
-            c.witness
-                .as_deref()
-                .map(|w| format!("  witness {w}"))
-                .unwrap_or_default(),
-            c.tests.map(|t| format!("  {t} tests")).unwrap_or_default(),
-        ));
+        let _ = write!(&mut out, "  {:<12} {}", c.status.as_str(), c.command);
+        if let Some(w) = c.witness.as_deref() {
+            let _ = write!(&mut out, "  witness {w}");
+        }
+        if let Some(t) = c.tests {
+            let _ = write!(&mut out, "  {t} tests");
+        }
+        out.push('\n');
     }
-    out.push_str(&format!(
-        "  {} witnesses, {} Failure Pairing closes edges, {} Operator stops, {} sessions\n",
+    let _ = writeln!(
+        &mut out,
+        "  {} witnesses, {} Failure Pairing closes edges, {} Operator stops, {} sessions",
         r.witnesses, r.pairings, r.stops, r.sessions
-    ));
+    );
     for f in &r.failures {
-        out.push_str(&format!("  why: {f}\n"));
+        let _ = writeln!(&mut out, "  why: {f}");
     }
     out
 }
 
 /// The report as a Markdown job summary.
 pub fn render_markdown(r: &Report) -> String {
+    use std::fmt::Write as _;
     let mut out = format!(
         "### Proof-carrying PR: {}\n\nTree `{}`, commit `{}`, signed by `{}`.\n\n| Status | Command | Witness | Tests |\n|---|---|---|---|\n",
         if r.ok { "verified" } else { "not verified" },
@@ -199,27 +201,29 @@ pub fn render_markdown(r: &Report) -> String {
         r.signer.as_deref().unwrap_or("-"),
     );
     for c in &r.claims {
-        out.push_str(&format!(
-            "| {} | `{}` | {} | {} |\n",
+        let _ = writeln!(
+            &mut out,
+            "| {} | `{}` | {} | {} |",
             c.status.as_str(),
             c.command.replace('|', "\\|"),
             c.witness.as_deref().unwrap_or("none"),
             c.tests
                 .map_or_else(|| "not reported".to_string(), |t| t.to_string()),
-        ));
+        );
     }
-    out.push_str(&format!(
-        "\n{} witnesses, {} Failure Pairing closes edges, {} Operator stops.\n",
+    let _ = writeln!(
+        &mut out,
+        "\n{} witnesses, {} Failure Pairing closes edges, {} Operator stops.",
         r.witnesses, r.pairings, r.stops
-    ));
+    );
     if !r.failures.is_empty() {
         out.push('\n');
         for f in &r.failures {
-            out.push_str(&format!("- {f}\n"));
+            let _ = writeln!(&mut out, "- {f}");
         }
     }
     if let Some(b) = &r.claim_boundary {
-        out.push_str(&format!("\n{b}\n"));
+        let _ = writeln!(&mut out, "\n{b}");
     }
     out
 }

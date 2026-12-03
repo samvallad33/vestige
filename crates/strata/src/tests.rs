@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
-use crate::format::{self, SegmentHeader, HEADER_WIRE_SIZE};
+use crate::format::{self, HEADER_WIRE_SIZE, SegmentHeader};
 use crate::sync::{
-    reset_failpoints, set_frame_write_budget, set_site_full, Site, FAIL_ON_SYNC_N, SYNC_COUNT,
+    FAIL_ON_SYNC_N, SYNC_COUNT, Site, reset_failpoints, set_frame_write_budget, set_site_full,
 };
 use crate::{SeqAck, StrataError, StrataLog};
 

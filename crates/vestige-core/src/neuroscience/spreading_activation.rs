@@ -270,6 +270,10 @@ impl ActivationNetwork {
     }
 
     /// Add an edge between two nodes
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature preserves owned String parameters across edge and map key insertions"
+    )]
     pub fn add_edge(&mut self, source: String, target: String, link_type: LinkType, strength: f64) {
         // Ensure both nodes exist
         self.add_node(source.clone());

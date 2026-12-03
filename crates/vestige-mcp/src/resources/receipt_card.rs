@@ -52,6 +52,10 @@ pub fn parse_uri(uri: &str) -> Option<&str> {
 ///
 /// Errors read like resource-lookup failures (matched by the caller into
 /// "not found") or internal failures; success is the document text.
+#[allow(
+    clippy::unused_async,
+    reason = "MCP resource handler awaited by server::read_resource"
+)]
 pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
     let id = parse_uri(uri).ok_or_else(|| format!("Unknown resource scheme: {uri}"))?;
     let receipt = storage
@@ -83,7 +87,12 @@ fn escape(value: &str) -> String {
 
 /// Render the receipt as the complete HTML document.
 fn render_html(receipt: &Receipt) -> String {
-    let trust_pct = (receipt.trust_floor.clamp(0.0, 1.0) * 100.0).round() as u64;
+    use std::fmt::Write as _;
+
+    let trust_pct = format!(
+        "{:.0}",
+        (receipt.trust_floor.clamp(0.0, 1.0) * 100.0).round()
+    );
     let trust_floor = format!("{:.2}", receipt.trust_floor);
     let (risk_label, risk_class) = match receipt.decay_risk {
         vestige_core::DecayRisk::Low => ("low", "ok"),
@@ -98,34 +107,37 @@ fn render_html(receipt: &Receipt) -> String {
         body.push_str("<p class=\"empty\">No memories informed this answer.</p>");
     } else {
         body.push_str("<h2>Retrieved");
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             " <span class=\"count\">{}</span>",
             receipt.retrieved.len()
-        ));
+        );
         body.push_str("</h2><ol class=\"ids\">");
         for id in &receipt.retrieved {
-            body.push_str(&format!("<li><code>{}</code></li>", escape(id)));
+            let _ = write!(body, "<li><code>{}</code></li>", escape(id));
         }
         body.push_str("</ol>");
     }
 
     // Suppressed — what the agent chose NOT to use, and why.
     body.push_str("<h2>Suppressed");
-    body.push_str(&format!(
+    let _ = write!(
+        body,
         " <span class=\"count\">{}</span>",
         receipt.suppressed.len()
-    ));
+    );
     body.push_str("</h2>");
     if receipt.suppressed.is_empty() {
         body.push_str("<p class=\"empty\">Nothing was withheld.</p>");
     } else {
         body.push_str("<ul class=\"suppressed\">");
         for entry in &receipt.suppressed {
-            body.push_str(&format!(
+            let _ = write!(
+                body,
                 "<li><code>{}</code><span class=\"reason\">{}</span></li>",
                 escape(&entry.id),
                 escape(entry.reason.as_str()),
-            ));
+            );
         }
         body.push_str("</ul>");
     }
@@ -137,7 +149,7 @@ fn render_html(receipt: &Receipt) -> String {
     } else {
         body.push_str("<ol class=\"path\">");
         for hop in &receipt.activation_path {
-            body.push_str(&format!("<li><code>{}</code></li>", escape(hop)));
+            let _ = write!(body, "<li><code>{}</code></li>", escape(hop));
         }
         body.push_str("</ol>");
     }
@@ -146,11 +158,12 @@ fn render_html(receipt: &Receipt) -> String {
     if !receipt.mutations.is_empty() {
         body.push_str("<h2>Mutations</h2><ul class=\"mutations\">");
         for mutation in &receipt.mutations {
-            body.push_str(&format!(
+            let _ = write!(
+                body,
                 "<li><code>{}</code> {}</li>",
                 escape(&mutation.id),
                 escape(&mutation.kind),
-            ));
+            );
         }
         body.push_str("</ul>");
     }

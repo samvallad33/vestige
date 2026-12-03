@@ -26,6 +26,10 @@ pub fn schema() -> serde_json::Value {
     })
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,

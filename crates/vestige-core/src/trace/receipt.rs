@@ -92,7 +92,11 @@ impl Receipt {
         Self::build_with_unique(
             now,
             discriminator,
-            &uuid::Uuid::new_v4().simple().to_string()[..6],
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..6)
+                .unwrap_or("000000"),
             retrieved,
             suppressed,
             activation_path,
@@ -104,7 +108,10 @@ impl Receipt {
     /// Like [`Receipt::build`] but with a caller-supplied uniqueness token,
     /// so the id is fully deterministic for tests. Production uses
     /// [`Receipt::build`] which mints a random token.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "deterministic receipt builder preserves public API parameters"
+    )]
     pub fn build_with_unique(
         now: chrono::DateTime<chrono::Utc>,
         discriminator: &str,
@@ -125,12 +132,12 @@ impl Receipt {
 
         let short: String = discriminator
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
+            .filter(char::is_ascii_alphanumeric)
             .take(8)
             .collect();
         let unique_clean: String = unique
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
+            .filter(char::is_ascii_alphanumeric)
             .take(6)
             .collect();
         let receipt_id = format!("r_{}_{}_{}", now.format("%Y_%m_%d"), short, unique_clean);
@@ -215,8 +222,7 @@ impl Receipt {
                     }
                 }
             }
-            None => {}
-            Some(ReceiptEvidence::CounterfactualReplay { .. }) => {}
+            None | Some(ReceiptEvidence::CounterfactualReplay { .. }) => {}
         }
     }
 
@@ -308,7 +314,10 @@ pub struct BackfillCandidateEvidence {
 /// Typed predicate carried by a persisted receipt.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "predicate", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)] // box the large variant when the no-embeddings profile is a first-class target
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline receipt predicate variants preserve tagged serde JSON representation"
+)]
 pub enum ReceiptEvidence {
     /// A synaptic-tag capture decision and its measured state transition.
     SynapticCapture(SynapticCaptureEvidence),

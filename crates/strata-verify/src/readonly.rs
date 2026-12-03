@@ -98,7 +98,7 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
 
     Ok(Scan {
         frames,
-        segments: segs.len() as u32,
+        segments: u32::try_from(segs.len()).unwrap_or(u32::MAX),
         segment_key: verifying.to_bytes(),
     })
 }
@@ -143,7 +143,7 @@ fn list_segments(dir: &Path) -> Result<Vec<(u32, PathBuf)>, String> {
     }
     out.sort_by_key(|(no, _)| *no);
     for (i, (no, _)) in out.iter().enumerate() {
-        if *no != i as u32 {
+        if u32::try_from(i) != Ok(*no) {
             return Err(format!(
                 "segment numbering not dense: expected {i:08}, found {no:08}"
             ));
@@ -153,10 +153,8 @@ fn list_segments(dir: &Path) -> Result<Vec<(u32, PathBuf)>, String> {
 }
 
 fn parse_header(bytes: &[u8]) -> Option<SegmentHeader> {
-    if bytes.len() < HEADER_WIRE_SIZE {
-        return None;
-    }
-    let header: SegmentHeader = borsh::from_slice(&bytes[..HEADER_WIRE_SIZE]).ok()?;
+    let slice = bytes.get(..HEADER_WIRE_SIZE)?;
+    let header: SegmentHeader = borsh::from_slice(slice).ok()?;
     if header.magic != SEGMENT_MAGIC || header.version != SEGMENT_VERSION {
         return None;
     }
@@ -195,10 +193,11 @@ fn scan_frames(
                 },
             ));
         }
+        let tail = bytes.get(off..).unwrap_or(&[]);
         if rem == TRAILER_WIRE_SIZE {
             // A 35-byte-payload frame is also 104 bytes; a frame that parses,
             // hashes and chains is a frame, as in strata's own recovery.
-            if let Ok((frame, used)) = parse_frame(&bytes[off..])
+            if let Ok((frame, used)) = parse_frame(tail)
                 && used == rem
                 && frame.payload_blake3 == payload_blake3(frame.kind, &frame.payload)
                 && frame.prev_frame_hash == last_frame_hash
@@ -213,7 +212,7 @@ fn scan_frames(
                 off += used;
                 continue;
             }
-            let trailer = borsh::from_slice::<SegmentTrailer>(&bytes[off..])
+            let trailer = borsh::from_slice::<SegmentTrailer>(tail)
                 .map_err(|_| format!("segment {segment_no}: trailer-sized tail failed to parse"))?;
             return Ok((
                 Tail::Trailer { trailer },
@@ -235,7 +234,7 @@ fn scan_frames(
                 },
             ));
         }
-        let (frame, used) = match parse_frame(&bytes[off..]) {
+        let (frame, used) = match parse_frame(tail) {
             Ok(parsed) => parsed,
             Err(e) => {
                 return Ok((

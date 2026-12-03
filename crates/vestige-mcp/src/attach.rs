@@ -139,6 +139,10 @@ pub fn try_serve_lock(data_dir: &Path) -> io::Result<Option<File>> {
 /// Drop group and other permission bits from a path this user owns. Never
 /// loosens, and leaves a path owned by someone else alone.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid(2) FFI verifies current process owner uid on Unix"
+)]
 fn owner_only(path: &Path, mode: u32) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let Ok(meta) = fs::metadata(path) else {
@@ -164,8 +168,7 @@ pub fn election_wait() -> Duration {
     std::env::var(ELECTION_WAIT_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_ELECTION_WAIT)
+        .map_or(DEFAULT_ELECTION_WAIT, Duration::from_secs)
 }
 
 /// Take the serve lock, or attach to the process that holds it.
@@ -326,6 +329,10 @@ impl Listener {
 
 /// This user's uid. The attach socket is not a capability for other accounts.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid(2) FFI reads current process uid for Unix socket peer verification"
+)]
 fn our_uid() -> u32 {
     // Safety: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
@@ -473,7 +480,11 @@ fn new_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|err| io::Error::other(format!("the OS random source failed: {err}")))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    }
+    Ok(out)
 }
 
 /// Write the endpoint file: 0600 from creation, then renamed into place so a
@@ -761,7 +772,7 @@ async fn accept_loop(
         tokio::spawn(async move {
             let admitted = tokio::select! {
                 admitted = admit(read, write, &token, &gate) => admitted,
-                _ = evict.notified() => None,
+                () = evict.notified() => None,
             };
             pending
                 .lock()
@@ -955,9 +966,7 @@ struct ClientSession {
 
 impl ClientSession {
     fn new() -> Self {
-        let nonce = new_token()
-            .map(|token| token[..16].to_string())
-            .unwrap_or_default();
+        let nonce = new_token().map_or_default(|token| token[..16].to_string());
         Self {
             initialize: None,
             initialize_answered: false,
@@ -1048,8 +1057,10 @@ impl ClientSession {
             return Vec::new();
         };
         let mut init = init.clone();
-        if self.initialize_answered {
-            init["id"] = self.replay_id.clone();
+        if self.initialize_answered
+            && let Some(obj) = init.as_object_mut()
+        {
+            obj.insert("id".to_string(), self.replay_id.clone());
         }
         let mut lines = vec![format!("{init}\n")];
         if self.initialized {
@@ -1274,32 +1285,26 @@ async fn relay(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            permit = owner_tx.reserve(), if blocked.is_some() => match permit {
-                Ok(permit) => {
-                    let line = blocked.take().unwrap_or_default();
+            permit = owner_tx.reserve(), if blocked.is_some() => if let Ok(permit) = permit {
+                let line = blocked.take().unwrap_or_default();
+                session.client_line(&line);
+                permit.send(line);
+            } else {
+                if let Some(line) = blocked.take() {
                     session.client_line(&line);
-                    permit.send(line);
                 }
-                Err(_) => {
-                    if let Some(line) = blocked.take() {
-                        session.client_line(&line);
-                    }
-                    break Relayed::OwnerLost;
-                }
+                break Relayed::OwnerLost;
             },
-            line = owner_lines.next_line() => match line {
-                Ok(Some(line)) => {
-                    if session.owner_line(&line) && stdout.send(format!("{line}\n")).await.is_err() {
-                        // Nobody reads our stdout any more.
-                        break Relayed::ClientClosed;
-                    }
+            line = owner_lines.next_line() => if let Ok(Some(line)) = line {
+                if session.owner_line(&line) && stdout.send(format!("{line}\n")).await.is_err() {
+                    // Nobody reads our stdout any more.
+                    break Relayed::ClientClosed;
                 }
-                Ok(None) | Err(_) => {
-                    if let Some(line) = blocked.take() {
-                        session.client_line(&line);
-                    }
-                    break Relayed::OwnerLost;
+            } else {
+                if let Some(line) = blocked.take() {
+                    session.client_line(&line);
                 }
+                break Relayed::OwnerLost;
             },
         }
     };
@@ -1558,11 +1563,11 @@ async fn call_over(attachment: Attachment, name: &str, arguments: Value) -> io::
         }
     };
     let _ = writer.shutdown().await;
-    tool_result(name, answer)
+    tool_result(name, &answer)
 }
 
 /// The structured result of a `tools/call` answer, or its error text.
-fn tool_result(name: &str, answer: Value) -> io::Result<Value> {
+fn tool_result(name: &str, answer: &Value) -> io::Result<Value> {
     if let Some(error) = answer.get("error") {
         return Err(io::Error::other(format!("{name} failed: {error}")));
     }
@@ -1722,20 +1727,20 @@ mod tests {
             "structuredContent": {"path": "b"},
             "isError": false
         }});
-        assert_eq!(tool_result("t", ok).unwrap()["path"], "b");
+        assert_eq!(tool_result("t", &ok).unwrap()["path"], "b");
         let text_only =
             json!({"result": {"content": [{"type": "text", "text": "{\"path\":\"a\"}"}]}});
-        assert_eq!(tool_result("t", text_only).unwrap()["path"], "a");
+        assert_eq!(tool_result("t", &text_only).unwrap()["path"], "a");
         let failed =
             json!({"result": {"content": [{"type": "text", "text": "nope"}], "isError": true}});
         assert!(
-            tool_result("t", failed)
+            tool_result("t", &failed)
                 .unwrap_err()
                 .to_string()
                 .contains("nope")
         );
         let rpc_error = json!({"error": {"code": -32601, "message": "missing"}});
-        assert!(tool_result("t", rpc_error).is_err());
+        assert!(tool_result("t", &rpc_error).is_err());
     }
 
     #[tokio::test]

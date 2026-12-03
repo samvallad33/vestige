@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 pub(in crate::retrieval) const WH_TIME: u8 = 1;
 pub(in crate::retrieval) const WH_QTY: u8 = 2;
 pub(in crate::retrieval) const WH_PERSON: u8 = 4;
@@ -19,9 +18,7 @@ pub(in crate::retrieval) fn wh_slots(query: &str) -> u8 {
         .collect();
     let mut slots = 0u8;
     let has = |w: &str| tokens.iter().any(|t| t == w);
-    let phrase = |a: &str, b: &str| {
-        tokens.windows(2).any(|p| p[0] == a && p[1] == b)
-    };
+    let phrase = |a: &str, b: &str| tokens.windows(2).any(|p| p[0] == a && p[1] == b);
     // "when" is interrogative only before a closed-class auxiliary ("when did"),
     // not before a lexical verb ("when building"). Auxiliaries are the same
     // function words already in STOPWORDS.
@@ -29,7 +26,8 @@ pub(in crate::retrieval) fn wh_slots(query: &str) -> u8 {
         p[0] == "when"
             && matches!(
                 p[1].as_str(),
-                "did" | "didnt"
+                "did"
+                    | "didnt"
                     | "does"
                     | "doesnt"
                     | "do"
@@ -133,7 +131,8 @@ pub(in crate::retrieval) fn has_handle_or_path(body: &str) -> bool {
             return true;
         }
     }
-    body.split_whitespace().any(|tok| tok.contains('/') && tok.len() > 1)
+    body.split_whitespace()
+        .any(|tok| tok.contains('/') && tok.len() > 1)
 }
 
 /// A capitalized word of at least two letters that is not the first word of a sentence.
@@ -169,7 +168,12 @@ pub(in crate::retrieval) fn has_mid_sentence_name(body: &str) -> bool {
     false
 }
 
-pub(in crate::retrieval) fn wh_satisfied(ix: &Index, ti: usize, slots: u8, has_cause_edge: bool) -> bool {
+pub(in crate::retrieval) fn wh_satisfied(
+    ix: &Index,
+    ti: usize,
+    slots: u8,
+    has_cause_edge: bool,
+) -> bool {
     if slots == 0 {
         return true;
     }

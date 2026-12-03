@@ -271,11 +271,7 @@ fn recall_resolves_exact_handles_and_refuses_free_text() {
 
     let free = vestige(dir, &["recall", "what failed near cli-tag"]);
     assert!(!free.ok, "{}", free.text());
-    assert!(
-        free.stderr.contains("handle_required"),
-        "{}",
-        free.text()
-    );
+    assert!(free.stderr.contains("handle_required"), "{}", free.text());
 }
 
 #[test]
@@ -487,11 +483,7 @@ fn portable_and_sync_refuse_and_write_nothing() {
         "{}",
         sync.text()
     );
-    assert!(
-        sync.stderr.contains("vestige mesh sync"),
-        "{}",
-        sync.text()
-    );
+    assert!(sync.stderr.contains("vestige mesh sync"), "{}", sync.text());
     assert!(!sync_file.exists(), "sync created the archive");
 
     let portable = out.path().join("portable.json");

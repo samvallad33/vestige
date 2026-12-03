@@ -125,16 +125,17 @@ impl SignedWriterFrame {
                 reason: "frame_digest",
             });
         }
-        let key = VerifyingKey::from_bytes(self.writer_id.as_bytes()).map_err(|_| {
-            FrameVerifyError {
+        let key =
+            VerifyingKey::from_bytes(self.writer_id.as_bytes()).map_err(|_| FrameVerifyError {
                 reason: "writer_id",
-            }
-        })?;
-        let sig_bytes: [u8; 64] = self.signature.as_slice().try_into().map_err(|_| {
-            FrameVerifyError {
-                reason: "signature_len",
-            }
-        })?;
+            })?;
+        let sig_bytes: [u8; 64] =
+            self.signature
+                .as_slice()
+                .try_into()
+                .map_err(|_| FrameVerifyError {
+                    reason: "signature_len",
+                })?;
         let signature = Signature::from_bytes(&sig_bytes);
         key.verify(&self.frame_digest, &signature)
             .map_err(|_| FrameVerifyError {

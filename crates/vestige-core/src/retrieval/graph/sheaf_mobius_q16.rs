@@ -392,21 +392,22 @@ pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
 
     let mut concept_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut concepts: Vec<String> = Vec::new();
-    let intern_c = |s: &str, map: &mut BTreeMap<String, usize>, vec: &mut Vec<String>| -> Option<usize> {
-        if s.len() < 3 || !is_content(s) || exclude_speakers.contains(s) {
-            return None;
-        }
-        if let Some(&id) = map.get(s) {
-            return Some(id);
-        }
-        if vec.len() >= 120 {
-            return None;
-        }
-        let id = vec.len();
-        map.insert(s.to_string(), id);
-        vec.push(s.to_string());
-        Some(id)
-    };
+    let intern_c =
+        |s: &str, map: &mut BTreeMap<String, usize>, vec: &mut Vec<String>| -> Option<usize> {
+            if s.len() < 3 || !is_content(s) || exclude_speakers.contains(s) {
+                return None;
+            }
+            if let Some(&id) = map.get(s) {
+                return Some(id);
+            }
+            if vec.len() >= 120 {
+                return None;
+            }
+            let id = vec.len();
+            map.insert(s.to_string(), id);
+            vec.push(s.to_string());
+            Some(id)
+        };
 
     let mut q_boundary: Vec<(usize, i64)> = Vec::new();
     let mut q_pos_seed: u128 = 0;
@@ -479,7 +480,10 @@ pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
                 raw_edges.push((u, v, 1));
             }
         }
-        for cont in crate::wikidata::upward_containers(&w, 2).into_iter().take(3) {
+        for cont in crate::wikidata::upward_containers(&w, 2)
+            .into_iter()
+            .take(3)
+        {
             if let Some(v) = intern_c(cont, &mut concept_id, &mut concepts)
                 && u != v
             {
@@ -487,7 +491,10 @@ pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
                 raw_edges.push((u, v, 1));
             }
         }
-        for ex in crate::wordnet::typed_excludes_targets(&w).into_iter().take(4) {
+        for ex in crate::wordnet::typed_excludes_targets(&w)
+            .into_iter()
+            .take(4)
+        {
             if let Some(v) = intern_c(ex, &mut concept_id, &mut concepts)
                 && u != v
             {
@@ -539,14 +546,10 @@ pub(in crate::retrieval) fn evaluate_sheaf_mobius_pool_q16(
     }
 
     for (ti, c_bnd, c_pos) in turn_seeds {
-        let (entail_q16, neg_compat_q16) = mobius_heyting_entailment_q16(
-            &parent_adj,
-            &raw_ic,
-            q_pos_seed,
-            q_neg_seed,
-            c_pos,
-        );
-        let sheaf_harmony_q16 = score_signed_sheaf_kron_q16(n_all, &sheaf_edges, &q_boundary, &c_bnd);
+        let (entail_q16, neg_compat_q16) =
+            mobius_heyting_entailment_q16(&parent_adj, &raw_ic, q_pos_seed, q_neg_seed, c_pos);
+        let sheaf_harmony_q16 =
+            score_signed_sheaf_kron_q16(n_all, &sheaf_edges, &q_boundary, &c_bnd);
         if entail_q16 != 0 || neg_compat_q16 != 0 || sheaf_harmony_q16 != 0 {
             out.insert(
                 ti,
@@ -569,13 +572,10 @@ mod tests {
     #[test]
     fn signed_sheaf_kron_separates_consonance_from_antonym_frustration() {
         // 0 (query: -1.0 negated root) --(+1)--> 1 (interior bridge) --(+1)--> 2 (leaf)
-        let edges = vec![
-            (0, 1, 57_344, 1),
-            (1, 2, 57_344, 1),
-        ];
+        let edges = vec![(0, 1, 57_344, 1), (1, 2, 57_344, 1)];
         let q_bnd = vec![(0, -Q16_ONE_I64)];
-        let c_violating = vec![(2, Q16_ONE_I64)];   // Positive assertion of negated leaf -> discord!
-        let c_consonant = vec![(2, -Q16_ONE_I64)];  // Avoided leaf -> harmonic global section!
+        let c_violating = vec![(2, Q16_ONE_I64)]; // Positive assertion of negated leaf -> discord!
+        let c_consonant = vec![(2, -Q16_ONE_I64)]; // Avoided leaf -> harmonic global section!
         let sc_bad = score_signed_sheaf_kron_q16(3, &edges, &q_bnd, &c_violating);
         let sc_good = score_signed_sheaf_kron_q16(3, &edges, &q_bnd, &c_consonant);
         assert!(sc_good > 0 && sc_bad < 0, "good={sc_good}, bad={sc_bad}");
@@ -588,7 +588,12 @@ mod tests {
         parent[0] = 1 << 1;
         parent[1] = 1 << 2;
         parent[3] = 1 << 2;
-        let ic = vec![Q16_ONE_I64 * 3, Q16_ONE_I64 * 2, Q16_ONE_I64, Q16_ONE_I64 * 3];
+        let ic = vec![
+            Q16_ONE_I64 * 3,
+            Q16_ONE_I64 * 2,
+            Q16_ONE_I64,
+            Q16_ONE_I64 * 3,
+        ];
 
         // Specialization `0` entails `1` at full 1.0 (`65_536`), whereas broad `2` does NOT fully entail `0`:
         let (spec_to_gen, _) = mobius_heyting_entailment_q16(&parent, &ic, 1 << 1, 0, 1 << 0);

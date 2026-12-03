@@ -86,36 +86,35 @@ mod tests;
 pub use backfill::{BackfillAdjustment, BackfillReceipt};
 
 pub use canonical::{
-    canonical_hash, canonical_hash_hex, canonicalize, intent_digest, CANONICAL_PIPELINE_VERSION,
-    DUPLICATE_SOURCE,
+    CANONICAL_PIPELINE_VERSION, DUPLICATE_SOURCE, canonical_hash, canonical_hash_hex, canonicalize,
+    intent_digest,
 };
 pub use error::StoreError;
 pub use gate_log::StrataEventLog;
 pub use ghostlink::{
-    apply_outcome_conductance_q16, composition_pair, hypothesis_record,
-    outcome_conductance_delta_q16, outcome_conductance_multiplier_q16, parse_weave_source,
-    series_resistance_from_conductance_q16, weave_source, BridgeCandidate, BridgeReport,
-    CompositionRecord, DivergentEval, DivergentPage, DivergentSummary, GhostSnapshot, Lane,
-    OutcomeConductanceEdge, PathStep, PathVia, PoolFilter, ADMITTING_KINDS, BEYOND_RADIUS,
-    BRIDGE_MAX_HOPS, COMPOSITION_NODE_TYPE, CONDUCTANCE_Q16_ONE, DEFAULT_PER_MEMORY_CAP,
-    DIVERGENT_RADIUS, GHOSTLINK_TAG, HYPOTHESIS_NODE_TYPE, HYPOTHESIS_SOURCE_PREFIX,
-    HYPOTHESIS_TAG, LEGACY_INFERRED, LENS_TAG_PREFIX, MEASURED_MEMBER_CAP,
-    OUTCOME_MULTIPLIER_MAX_Q16, OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_TAG_PREFIX,
-    WEAVE_SOURCE_PREFIX, WEAVE_TAG, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT,
-    W_TOUCHED_ASSOCIATION,
+    ADMITTING_KINDS, BEYOND_RADIUS, BRIDGE_MAX_HOPS, BridgeCandidate, BridgeReport,
+    COMPOSITION_NODE_TYPE, CONDUCTANCE_Q16_ONE, CompositionRecord, DEFAULT_PER_MEMORY_CAP,
+    DIVERGENT_RADIUS, DivergentEval, DivergentPage, DivergentSummary, GHOSTLINK_TAG, GhostSnapshot,
+    HYPOTHESIS_NODE_TYPE, HYPOTHESIS_SOURCE_PREFIX, HYPOTHESIS_TAG, LEGACY_INFERRED,
+    LENS_TAG_PREFIX, Lane, MEASURED_MEMBER_CAP, OUTCOME_MULTIPLIER_MAX_Q16,
+    OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_TAG_PREFIX, OutcomeConductanceEdge, PathStep, PathVia,
+    PoolFilter, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT, W_TOUCHED_ASSOCIATION,
+    WEAVE_SOURCE_PREFIX, WEAVE_TAG, apply_outcome_conductance_q16, composition_pair,
+    hypothesis_record, outcome_conductance_delta_q16, outcome_conductance_multiplier_q16,
+    parse_weave_source, series_resistance_from_conductance_q16, weave_source,
 };
-pub use op::{StoreOp, KIND_STORE_CHECKPOINT, KIND_STORE_WRITE};
+pub use op::{KIND_STORE_CHECKPOINT, KIND_STORE_WRITE, StoreOp};
 pub use store::mesh::{
-    canonical_handle, check_peer_range, fingerprint, mesh_grant_context, writer_did, ChainManifest,
-    ImportReport, MeshProjection, OpenConflict, PinnedWriter, Reinforcement,
+    ChainManifest, ImportReport, MeshProjection, OpenConflict, PinnedWriter, Reinforcement,
+    canonical_handle, check_peer_range, fingerprint, mesh_grant_context, writer_did,
 };
 pub use store::{
-    default_policy, effect_receipt_id, permissive_policy, retire_rule_id, AdmissionContext,
-    EffectAction, EffectProof, NodeWrite, RecordedOrigin, Refold, RetireReceipt, StrataStore,
-    SupersedeHop, MAX_LIVE_ECHOES_PER_ORIGINAL, RULE_EDIT, RULE_INTENTIONS, RULE_MESH_GRANT,
-    RULE_PURGE, RULE_SUPPRESS,
+    AdmissionContext, EffectAction, EffectProof, MAX_LIVE_ECHOES_PER_ORIGINAL, NodeWrite,
+    RULE_EDIT, RULE_INTENTIONS, RULE_MESH_GRANT, RULE_PURGE, RULE_SUPPRESS, RecordedOrigin, Refold,
+    RetireReceipt, StrataStore, SupersedeHop, default_policy, effect_receipt_id, permissive_policy,
+    retire_rule_id,
 };
 pub use types::{
-    looks_like_failure, AnchorRecord, ConnectionRecord, EdgeDirection, EdgeKind, IngestInput,
-    IntentionRecord, NodeRecord, SourceKey, TYPED_EDGE_VOCABULARY, VALID_FOREVER_MS,
+    AnchorRecord, ConnectionRecord, EdgeDirection, EdgeKind, IngestInput, IntentionRecord,
+    NodeRecord, SourceKey, TYPED_EDGE_VOCABULARY, VALID_FOREVER_MS, looks_like_failure,
 };

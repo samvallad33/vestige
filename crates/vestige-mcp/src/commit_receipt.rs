@@ -194,8 +194,11 @@ fn cached_rustc_version() -> Option<&'static str> {
         let text = String::from_utf8_lossy(&out.stdout);
         // `rustc 1.86.0 (hash date)` -> `1.86.0`
         let ver = text.split_whitespace().nth(1)?;
-        (!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
-            .then(|| ver.to_string())
+        (!ver.is_empty()
+            && ver
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+        .then(|| ver.to_string())
     })
     .as_deref()
 }
@@ -328,8 +331,10 @@ impl CommitFacts {
         let gates = gate_output
             .map(str::trim)
             .filter(|g| !g.is_empty())
-            .map(|g| g.chars().take(4000).collect::<String>())
-            .unwrap_or_else(|| "not captured by the git hook".to_string());
+            .map_or_else(
+                || "not captured by the git hook".to_string(),
+                |g| g.chars().take(4000).collect::<String>(),
+            );
         format!(
             "COMMIT RECEIPT, written by the Vestige post-commit hook.\n\
              SHA: {}\nParent(s): {}\nBranch: {}\nAuthor: {}\nSubject: {}\n\
@@ -364,7 +369,7 @@ pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
             current = rest.strip_prefix("b/").unwrap_or("").to_string();
             continue;
         }
-        if line.starts_with("+") && !current.is_empty() {
+        if line.starts_with('+') && !current.is_empty() {
             match out.last_mut() {
                 Some((p, body)) if *p == current => {
                     body.push_str(&line[1..]);
@@ -498,7 +503,9 @@ pub fn post_commit(
             .take(8)
             .map(|wid| serde_json::json!({ "kind": "derived_from", "to": wid }))
             .collect();
-        args["links"] = serde_json::Value::Array(links);
+        if let Some(obj) = args.as_object_mut() {
+            obj.insert("links".to_string(), serde_json::Value::Array(links));
+        }
     }
     let value = store.remember(args)?;
     let mut ids = Vec::new();
@@ -595,8 +602,14 @@ pub fn pre_commit(
         let (_, zombies) =
             crate::tools::causal_frontier::git_native_zombie_matches(repo, &staged_diff);
         for z in zombies {
-            let rev = z["reverted_commit"].as_str().unwrap_or("?");
-            let by = z["reverted_by_commit"].as_str().unwrap_or("?");
+            let rev = z
+                .get("reverted_commit")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let by = z
+                .get("reverted_by_commit")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
             let short_rev = &rev[..rev.len().min(8)];
             let short_by = &by[..by.len().min(8)];
             problems.push(format!(
@@ -818,7 +831,9 @@ mod tests {
             .unwrap()
             .expect("commit receipt node");
         assert!(
-            receipt_node.content.contains("signed Reflex test witness(es)"),
+            receipt_node
+                .content
+                .contains("signed Reflex test witness(es)"),
             "expected witness summary in commit receipt, got: {}",
             receipt_node.content
         );
@@ -828,9 +843,9 @@ mod tests {
         );
         let edges = storage.get_connections_for_memory(&receipt_id).unwrap();
         assert!(
-            edges
-                .iter()
-                .any(|e| e.source_id == receipt_id && e.target_id == witness_id && e.link_type == "derived_from"),
+            edges.iter().any(|e| e.source_id == receipt_id
+                && e.target_id == witness_id
+                && e.link_type == "derived_from"),
             "commit receipt must carry derived_from edge to tree witness: {edges:?}"
         );
     }
@@ -850,19 +865,34 @@ mod tests {
         git_run(&["init", "-q"]);
         git_run(&["config", "user.email", "test@example.com"]);
         git_run(&["config", "user.name", "Test User"]);
-        std::fs::write(dir.path().join("auth.rs"), "pub fn safe() -> bool { true }\n").unwrap();
+        std::fs::write(
+            dir.path().join("auth.rs"),
+            "pub fn safe() -> bool { true }\n",
+        )
+        .unwrap();
         git_run(&["add", "auth.rs"]);
         git_run(&["commit", "-q", "-m", "initial safe auth"]);
 
         // Introduce bad change, commit, then revert it.
-        std::fs::write(dir.path().join("auth.rs"), "pub fn safe() -> bool { false }\n").unwrap();
+        std::fs::write(
+            dir.path().join("auth.rs"),
+            "pub fn safe() -> bool { false }\n",
+        )
+        .unwrap();
         git_run(&["add", "auth.rs"]);
         git_run(&["commit", "-q", "-m", "bad weaken auth"]);
-        let bad_sha = git(dir.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let bad_sha = git(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
         git_run(&["revert", "--no-edit", &bad_sha]);
 
         // Now stage the exact same bad change again -> pre_commit MUST refuse it as a zombie regression!
-        std::fs::write(dir.path().join("auth.rs"), "pub fn safe() -> bool { false }\n").unwrap();
+        std::fs::write(
+            dir.path().join("auth.rs"),
+            "pub fn safe() -> bool { false }\n",
+        )
+        .unwrap();
         git_run(&["add", "auth.rs"]);
         let problems = pre_commit(None, data.path(), dir.path(), "24h");
         assert!(

@@ -140,7 +140,11 @@ pub fn encode_kernel_frame(seq: u64, event_hash: &[u8; 32], payload: &[u8]) -> V
     let mut out = Vec::with_capacity(KERNEL_HEADER_LEN + payload.len());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(event_hash);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     out.extend_from_slice(payload);
     out
 }
@@ -150,7 +154,11 @@ pub fn encode_gate_frame(seq: u64, kind: RecordKind, payload: &[u8]) -> Vec<u8> 
     let mut out = Vec::with_capacity(GATE_HEADER_LEN + payload.len());
     out.extend_from_slice(&seq.to_le_bytes());
     out.push(kind.to_u8());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     out.extend_from_slice(payload);
     out
 }
@@ -165,30 +173,34 @@ pub type FrameError = (Option<u64>, String);
 /// Split a framed stream into [`FrameSpan`]s after the magic, walking to
 /// EOF. `header_len` is per stream kind.
 fn split_frames(bytes: &[u8], header_len: usize) -> Result<Vec<FrameSpan>, FrameError> {
-    if bytes.len() < MAGIC_BYTES.len() || bytes[..MAGIC_BYTES.len()] != MAGIC_BYTES {
+    if !bytes.starts_with(&MAGIC_BYTES) {
         return Err((None, "missing framing magic".to_string()));
     }
     let mut out = Vec::new();
     let mut cursor = MAGIC_BYTES.len();
     while cursor < bytes.len() {
-        if cursor + header_len > bytes.len() {
+        let Some(header_slice) = bytes.get(cursor..cursor + header_len) else {
             return Err((None, "truncated frame header".to_string()));
-        }
-        let seq = u64::from_le_bytes(
-            bytes[cursor..cursor + 8]
-                .try_into()
-                .expect("8 bytes decode as u64"),
-        );
-        let len_at = cursor + header_len - FRAME_LEN_BYTES;
-        let len = u32::from_le_bytes(
-            bytes[len_at..len_at + FRAME_LEN_BYTES]
-                .try_into()
-                .expect("frame length prefix is 4 bytes"),
-        ) as usize;
+        };
+        let Some(seq_bytes) = header_slice.get(..8) else {
+            return Err((None, "truncated frame header".to_string()));
+        };
+        let Ok(seq_arr): Result<[u8; 8], _> = seq_bytes.try_into() else {
+            return Err((None, "truncated frame header".to_string()));
+        };
+        let seq = u64::from_le_bytes(seq_arr);
+        let len_at = header_len - FRAME_LEN_BYTES;
+        let Some(len_bytes) = header_slice.get(len_at..len_at + FRAME_LEN_BYTES) else {
+            return Err((Some(seq), "truncated frame length".to_string()));
+        };
+        let Ok(len_arr): Result<[u8; FRAME_LEN_BYTES], _> = len_bytes.try_into() else {
+            return Err((Some(seq), "truncated frame length".to_string()));
+        };
+        let len = u32::from_le_bytes(len_arr) as usize;
         let body_start = cursor + header_len;
         let body_end = body_start
             .checked_add(len)
-            .ok_or((Some(seq), "frame length overflow".to_string()))?;
+            .ok_or_else(|| (Some(seq), "frame length overflow".to_string()))?;
         if body_end > bytes.len() {
             return Err((Some(seq), "truncated frame body".to_string()));
         }
@@ -206,13 +218,20 @@ pub fn decode_kernel_records(bytes: &[u8]) -> Result<Vec<KernelRecord>, FrameErr
     for (start, end, seq) in frames {
         // Header layout: [cursor..cursor+8) seq, [cursor+8..cursor+40) hash,
         // [cursor+40..cursor+44) len; body starts at cursor+44 = start.
-        let hash: [u8; 32] = bytes[start - 36..start - 4]
+        let hash_slice = bytes
+            .get(start - 36..start - 4)
+            .ok_or_else(|| (Some(seq), "hash slice misaligned".to_string()))?;
+        let hash: [u8; 32] = hash_slice
             .try_into()
             .map_err(|_| (Some(seq), "hash slice misaligned".to_string()))?;
+        let payload = bytes
+            .get(start..end)
+            .ok_or_else(|| (Some(seq), "truncated frame body".to_string()))?
+            .to_vec();
         out.push(KernelRecord {
             seq,
             event_hash: hash,
-            payload: bytes[start..end].to_vec(),
+            payload,
         });
     }
     Ok(out)
@@ -223,15 +242,17 @@ pub fn decode_gate_frames(bytes: &[u8]) -> Result<Vec<GateFrame>, FrameError> {
     let frames = split_frames(bytes, GATE_HEADER_LEN)?;
     let mut out = Vec::with_capacity(frames.len());
     for (start, end, seq) in frames {
-        let kind_byte = bytes[start - FRAME_LEN_BYTES - 1];
+        let kind_byte = *bytes
+            .get(start - FRAME_LEN_BYTES - 1)
+            .ok_or_else(|| (Some(seq), "missing gate record kind".to_string()))?;
         let Some(kind) = RecordKind::from_u8(kind_byte) else {
             return Err((Some(seq), format!("unknown record kind byte {kind_byte}")));
         };
-        out.push(GateFrame {
-            seq,
-            kind,
-            payload: bytes[start..end].to_vec(),
-        });
+        let payload = bytes
+            .get(start..end)
+            .ok_or_else(|| (Some(seq), "truncated gate frame body".to_string()))?
+            .to_vec();
+        out.push(GateFrame { seq, kind, payload });
     }
     Ok(out)
 }
@@ -252,10 +273,8 @@ pub fn write_store(dir: &Path, files: &StoreFiles) -> std::io::Result<()> {
     }
     std::fs::write(&paths.kernel_log, &kernel)?;
 
-    std::fs::write(
-        &paths.kernel_checkpoints,
-        borsh::to_vec(&files.checkpoints).expect("borsh Vec<Checkpoint> is infallible"),
-    )?;
+    let checkpoints_bytes = borsh::to_vec(&files.checkpoints).map_err(std::io::Error::other)?;
+    std::fs::write(&paths.kernel_checkpoints, checkpoints_bytes)?;
     std::fs::write(&paths.kernel_head, files.kernel_head)?;
 
     let mut gate = Vec::new();
@@ -264,10 +283,8 @@ pub fn write_store(dir: &Path, files: &StoreFiles) -> std::io::Result<()> {
         gate.extend_from_slice(&encode_gate_frame(frame.seq, frame.kind, &frame.payload));
     }
     std::fs::write(&paths.gate_log, &gate)?;
-    std::fs::write(
-        &paths.gate_policy,
-        borsh::to_vec(&files.policy).expect("borsh Policy is infallible"),
-    )?;
+    let policy_bytes = borsh::to_vec(&files.policy).map_err(std::io::Error::other)?;
+    std::fs::write(&paths.gate_policy, policy_bytes)?;
     std::fs::write(&paths.gate_head, files.gate_head)?;
     Ok(())
 }

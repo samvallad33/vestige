@@ -2,10 +2,12 @@
 //! policy over the prefix, return the verdicts. The sibling kernel's
 //! `verify()` compares these bit-for-bit with the stored verdicts.
 
-use crate::inputs::compute_inputs;
+use std::collections::HashMap;
+
+use crate::inputs::{GateInputs, PrefixTracker, compute_inputs};
 use crate::log::EventLog;
 use crate::policy::{Policy, gate_verdict};
-use crate::record::{GateError, RecordKind, Verdict};
+use crate::record::{GateError, Propose, RecordKind, Verdict};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RederiveError {
@@ -51,29 +53,59 @@ pub fn rederive_verdicts(
     log: &dyn EventLog,
     pinned: &Policy,
 ) -> Result<Vec<(u64, Verdict)>, RederiveError> {
-    let all = log.events_before(u64::MAX);
     let mut out = Vec::new();
-    for ev in all.iter().filter(|e| e.kind == RecordKind::Gate) {
-        let gate = ev
-            .gate()
-            .ok_or(RederiveError::Malformed(GateError::MalformedRecord {
-                seq: ev.seq,
-            }))?;
-        let propose_ev = all
-            .iter()
-            .find(|e| e.seq == gate.propose_seq && e.kind == RecordKind::Propose)
-            .ok_or(RederiveError::UnknownProposal {
-                gate_seq: ev.seq,
-                propose_seq: gate.propose_seq,
-            })?;
-        let propose =
-            propose_ev
-                .propose()
-                .ok_or(RederiveError::Malformed(GateError::MalformedRecord {
-                    seq: propose_ev.seq,
-                }))?;
-        let inputs = compute_inputs(log, gate.propose_seq).map_err(RederiveError::Malformed)?;
-        out.push((ev.seq, gate_verdict(pinned, &propose, &inputs)));
+    let mut err: Option<RederiveError> = None;
+    let mut propose_data: HashMap<u64, (Propose, GateInputs)> = HashMap::new();
+    let mut tracker = PrefixTracker::new();
+
+    log.visit_events_before(u64::MAX, &mut |ev| {
+        if ev.kind == RecordKind::Propose {
+            if let Some(propose) = ev.propose() {
+                let inputs = tracker.snapshot_inputs(&propose.context);
+                propose_data.insert(ev.seq, (propose, inputs));
+            }
+        } else if ev.kind == RecordKind::Gate {
+            let Some(gate) = ev.gate() else {
+                err = Some(RederiveError::Malformed(GateError::MalformedRecord {
+                    seq: ev.seq,
+                }));
+                return false;
+            };
+            if let Some((propose, inputs)) = propose_data.get(&gate.propose_seq) {
+                out.push((ev.seq, gate_verdict(pinned, propose, inputs)));
+            } else {
+                // Pathological out-of-order log fallback
+                let Some(propose_ev) = log
+                    .event_at(gate.propose_seq)
+                    .filter(|e| e.kind == RecordKind::Propose)
+                else {
+                    err = Some(RederiveError::UnknownProposal {
+                        gate_seq: ev.seq,
+                        propose_seq: gate.propose_seq,
+                    });
+                    return false;
+                };
+                let Some(propose) = propose_ev.propose() else {
+                    err = Some(RederiveError::Malformed(GateError::MalformedRecord {
+                        seq: propose_ev.seq,
+                    }));
+                    return false;
+                };
+                match compute_inputs(log, gate.propose_seq) {
+                    Ok(inputs) => out.push((ev.seq, gate_verdict(pinned, &propose, &inputs))),
+                    Err(e) => {
+                        err = Some(RederiveError::Malformed(e));
+                        return false;
+                    }
+                }
+            }
+        }
+        tracker.observe(ev);
+        true
+    });
+
+    if let Some(e) = err {
+        return Err(e);
     }
     Ok(out)
 }

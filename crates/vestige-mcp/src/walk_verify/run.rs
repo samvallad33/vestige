@@ -30,7 +30,7 @@ use super::probe::{
 use super::stats::{BASELINE_P, MAX_FIXED_RUNS, REPEATED_P, Stats, fisher_p};
 use super::text::{
     Palette, Stop, abspath, expand_user, file_name, format_g, head, now_stamp, opt_display,
-    py_display, stop, strip, utf8,
+    py_display, stop, strip, utf8, write_stderr, write_stdout,
 };
 use super::{CHILD_COMMAND, ProveArgs};
 
@@ -90,9 +90,15 @@ fn commit_named(content: &str) -> Option<String> {
 /// order, numbered on; each that names a commit. The ranks are the ones
 /// `vestige causal-walk` prints.
 fn leads_of(walk: &Value) -> Vec<Lead> {
-    let causes = walk["causes"].as_array().cloned().unwrap_or_default();
-    let held = walk["not_followed"]["held"]
-        .as_array()
+    let causes = walk
+        .get("causes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let held = walk
+        .get("not_followed")
+        .and_then(|not_followed| not_followed.get("held"))
+        .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     causes
@@ -103,9 +109,9 @@ fn leads_of(walk: &Value) -> Vec<Lead> {
         .filter_map(|(index, (lead, id_key, held))| {
             Some(Lead {
                 rank: index + 1,
-                memory: lead[id_key].as_str()?.to_string(),
-                depth: lead["depth"].as_u64().unwrap_or(0),
-                short: commit_named(lead["content"].as_str()?)?,
+                memory: lead.get(id_key).and_then(Value::as_str)?.to_string(),
+                depth: lead.get("depth").and_then(Value::as_u64).unwrap_or(0),
+                short: commit_named(lead.get("content").and_then(Value::as_str)?)?,
                 commit: None,
                 held,
             })
@@ -129,7 +135,7 @@ fn walk_from(storage: &Arc<Storage>, failure: &str) -> anyhow::Result<Value> {
             })),
         ))
         .map_err(|err| stop(1, format!("The walk could not run from {failure}: {err}")))?;
-    if let Some(refusal) = walk["needs_report"].as_object() {
+    if let Some(refusal) = walk.get("needs_report").and_then(Value::as_object) {
         let detail = refusal
             .get("detail")
             .and_then(Value::as_str)
@@ -176,7 +182,7 @@ fn remember(storage: &Storage, text: &str, tags: &[&str]) -> Result<String, Stri
         &node.content,
         &node.tags,
     ) {
-        eprintln!("  (auto-connect skipped for {}: {err})", node.id);
+        write_stderr(&format!("  (auto-connect skipped for {}: {err})", node.id));
     }
     Ok(node.id)
 }
@@ -234,9 +240,9 @@ impl Prover<'_> {
             Ok(id) => Value::String(id),
             Err(err) => {
                 self.unsaved += 1;
-                println!(
+                write_stdout(&format!(
                     "  {y}warning: this run could not be saved as a memory ({err}); it is still in the report{o}"
-                );
+                ));
                 Value::Null
             }
         };
@@ -247,38 +253,38 @@ impl Prover<'_> {
     fn print_tested(&self, entry: &Entry) {
         let Palette { b, d, o, .. } = self.pal;
         let verdict = text_of(entry, "verdict");
-        println!(
+        write_stdout(&format!(
             "  {b}[tested]{o} {} {}{:<4}{o} {}  {d}-> {}{o}",
             head(text_of(entry, "commit"), 10),
             self.pal.verdict(verdict),
             verdict.to_uppercase(),
             text_of(entry, "oracle_said"),
             py_display(entry.get("memory")),
-        );
+        ));
     }
 
     fn print_reused(&self, entry: &Entry) {
         let Palette { d, o, .. } = self.pal;
         let verdict = text_of(entry, "verdict");
-        println!(
+        write_stdout(&format!(
             "  {d}[tested]{o} {} {}{:<4}{o} {d}reused probe {}{o}",
             head(text_of(entry, "commit"), 10),
             self.pal.verdict(verdict),
             verdict.to_uppercase(),
             py_display(entry.get("n")),
-        );
+        ));
     }
 
     fn show(&self, what: &str, entry: &Entry) {
         let Palette { b, d, o, .. } = self.pal;
         let verdict = text_of(entry, "verdict");
-        println!(
+        write_stdout(&format!(
             "  {b}[tested]{o} {what}: {}{:<4}{o} {}  {d}-> {}{o}",
             self.pal.verdict(verdict),
             verdict.to_uppercase(),
             text_of(entry, "oracle_said"),
             py_display(entry.get("memory")),
-        );
+        ));
     }
 
     /// One run decides, or under `--flaky` as many as the evidence needs.
@@ -368,11 +374,11 @@ impl Prover<'_> {
             let mut line_up: Vec<&Lead> =
                 ordered.iter().filter(|lead| lead.depth <= *depth).collect();
             if depths.len() > 1 {
-                println!(
+                write_stdout(&format!(
                     "  {d}leads within {depth} link{} of the report: {}{o}",
                     if *depth == 1 { "" } else { "s" },
                     line_up.len()
-                );
+                ));
             }
             // Leads at `low..high` are still open. Select the BISCEPTER Q16.16
             // weighted-median probability-mass pivot instead of blind 50/50 count
@@ -386,7 +392,9 @@ impl Prover<'_> {
                         super::biscepter::score_commit_prior_q16(
                             &super::biscepter::CommitRiskSignals {
                                 age_from_bad: (line_up.len() - 1).saturating_sub(idx),
-                                touches_failing_anchor: line_up[idx].depth <= 1,
+                                touches_failing_anchor: line_up
+                                    .get(idx)
+                                    .is_some_and(|lead| lead.depth <= 1),
                                 unwitnessed: false,
                                 oscillation_neighbor: false,
                                 bad_outcomes: 0,
@@ -399,7 +407,9 @@ impl Prover<'_> {
                     .unwrap_or((slice_len - 1) / 2)
                     .min(slice_len - 1);
                 let middle = low + rel;
-                let lead = line_up[middle];
+                let Some(lead) = line_up.get(middle).copied() else {
+                    break;
+                };
                 let commit = lead.commit.as_deref().unwrap_or_default();
                 let Some(entry) = self.probe_within(&mut cap, commit, "candidate")? else {
                     break 'tiers;
@@ -429,19 +439,22 @@ impl Prover<'_> {
                 break 'tiers;
             };
             if text_of(&on_parent, "verdict") == "good" {
-                println!("  {g}{} fails and its parent passes.{o}", lead.short);
+                write_stdout(&format!(
+                    "  {g}{} fails and its parent passes.{o}",
+                    lead.short
+                ));
                 boundary = Some(lead.clone());
                 break 'tiers;
             }
         }
         if cap.reached {
-            println!(
+            write_stdout(&format!(
                 "  {y}the cap of {most} test runs on leads is reached; the full git bisect takes over{o}"
-            );
+            ));
         } else if boundary.is_none() {
-            println!(
+            write_stdout(&format!(
                 "  {y}The first bad commit is not among the leads; the full git bisect takes over.{o}"
-            );
+            ));
         }
         Ok(boundary)
     }
@@ -455,7 +468,7 @@ impl Prover<'_> {
         phase: &str,
         fixed: Option<u64>,
     ) -> anyhow::Result<Entry> {
-        let mode = fixed.map_or(self.mode(), Mode::Fixed);
+        let mode = fixed.map_or_else(|| self.mode(), Mode::Fixed);
         let outcome = measure(&self.test, mode)?;
         let entry = new_entry(label, subject, &outcome, &self.oracle_sha256, phase);
         self.admit(entry, false)
@@ -517,13 +530,13 @@ impl Prover<'_> {
             let subject = subject_of(&self.repo, commit);
             let entry = new_entry(commit, &subject, &outcome, &self.oracle_sha256, "baseline");
             let entry = self.admit(entry, true)?;
-            println!(
+            write_stdout(&format!(
                 "  {b}[tested]{o} {} {}{:<4}{o} failed {fails} of {runs} runs  {d}-> {}{o}",
                 head(commit, 10),
                 self.pal.verdict(end),
                 end.to_uppercase(),
                 py_display(entry.get("memory")),
-            );
+            ));
         }
         self.stats = Some(Stats::measured(on_good, on_bad, alpha, max_runs));
         Ok(p_value)
@@ -675,9 +688,9 @@ impl Prover<'_> {
         let Palette { y, o, .. } = self.pal;
         let exe = std::env::current_exe().context("cannot find this executable")?;
         let unreported = |why: &str| -> anyhow::Result<Option<u64>> {
-            println!(
+            write_stdout(&format!(
                 "  {y}The replay of plain git bisect did not finish, so the number of runs it needs is not reported: {why}{o}"
-            );
+            ));
             Ok(None)
         };
         // A counter left by an earlier replay would be added to.
@@ -779,16 +792,16 @@ impl Prover<'_> {
         match parents.first() {
             None => {
                 why.root = true;
-                println!(
+                write_stdout(&format!(
                     "  {d}{short} is a root commit: it has no parent to apply its changes to, so the search inside it is skipped{o}"
-                );
+                ));
             }
             Some(parent) => {
                 if parents.len() > 1 {
-                    println!(
+                    write_stdout(&format!(
                         "  {d}{short} is a merge: its changes are read against its first parent {}{o}",
                         head(parent, 10)
-                    );
+                    ));
                 }
                 self.search_changes(parent, first_bad, max_line_runs, &mut why)?;
             }
@@ -810,8 +823,9 @@ impl Prover<'_> {
         args.extend([parent, first_bad]);
         let units = split_hunks(&git_bytes(&self.repo, &args)?);
         let total = units.len();
-        let pick =
-            |indexes: &[usize]| -> Vec<&Unit> { indexes.iter().map(|&i| &units[i]).collect() };
+        let pick = |indexes: &[usize]| -> Vec<&Unit> {
+            indexes.iter().filter_map(|&i| units.get(i)).collect()
+        };
 
         let budget = Cell::new(i64::from(max_line_runs));
         let mut cache: HashMap<Vec<usize>, bool> = HashMap::new();
@@ -864,7 +878,10 @@ impl Prover<'_> {
             return Err(err);
         }
         why.units = total;
-        why.minimal = minimal.iter().map(|&i| units[i].clone()).collect();
+        why.minimal = minimal
+            .iter()
+            .filter_map(|&i| units.get(i).cloned())
+            .collect();
         why.complete = budget.get() > 0;
 
         let rest: Vec<usize> = all
@@ -944,15 +961,15 @@ impl Prover<'_> {
             )?;
             why.revert = Some(text_of(&entry, "verdict").to_string());
             why.undo_how = Some("found lines only");
-            println!(
+            write_stdout(&format!(
                 "  {d}the whole commit no longer undoes cleanly on {bad_name} (later commits touched other parts of it), so only the lines found are undone{o}"
-            );
+            ));
             self.show(&format!("{bad_name} with only those lines undone"), &entry);
         } else {
             why.revert = Some("rewritten".to_string());
-            println!(
+            write_stdout(&format!(
                 "  {d}later commits rewrote these exact lines, so they cannot be undone mechanically on {bad_name}{o}"
-            );
+            ));
         }
         Ok(())
     }
@@ -975,13 +992,13 @@ impl Prover<'_> {
                 runs: count_of(&entry, "runs"),
                 probe: count_of(&entry, "n"),
             };
-            println!(
+            write_stdout(&format!(
                 "  {b}[tested]{o} {name} the commit ({}): failed {b}{} of {}{o} runs  {d}-> {}{o}",
                 head(commit, 10),
                 side.fails,
                 side.runs,
                 py_display(entry.get("memory")),
-            );
+            ));
             sides.push(side);
         }
         match sides.as_slice() {
@@ -1283,7 +1300,7 @@ pub fn prove(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> anyho
         Ok(code) => Ok(code),
         Err(err) => match err.downcast::<Stop>() {
             Ok(stop) => {
-                println!("{}", stop.message);
+                write_stdout(&stop.message);
                 Ok(stop.code)
             }
             Err(err) => Err(err),
@@ -1344,13 +1361,13 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     };
     child_config.write(&files.cfg)?;
 
-    println!(
+    write_stdout(&format!(
         "\n{b}Step 1. The walk proposes{o}  {d}$ vestige causal-walk --logged-write {failure}{o}"
-    );
+    ));
     let walk = walk_from(storage, failure)?;
     let mut leads = leads_of(&walk);
     let held_count = leads.iter().filter(|lead| lead.held).count();
-    println!(
+    write_stdout(&format!(
         "  {window} commits between {good_ref} and {bad_ref}. The walk reaches {} of them over recorded links{}.",
         leads.len() - held_count,
         if held_count == 0 {
@@ -1358,16 +1375,16 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         } else {
             format!(" and holds {held_count} more one touched edge beyond those, unfollowed")
         }
-    );
+    ));
     if leads.is_empty()
-        && let Some(reason) = walk["emptyBecause"].as_str()
+        && let Some(reason) = walk.get("emptyBecause").and_then(Value::as_str)
     {
-        println!("  {d}{reason}{o}");
+        write_stdout(&format!("  {d}{reason}{o}"));
     }
     if !plan.good_is_ancestor {
-        println!(
+        write_stdout(&format!(
             "  {d}{good_ref} is not an ancestor of {bad_ref}: git bisect tests their merge base first, and stops if the test already fails there{o}"
-        );
+        ));
     }
 
     let mut kept: Vec<Lead> = Vec::new();
@@ -1401,18 +1418,20 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         }
         kept.push(lead.clone());
     }
-    println!("\n{b}Step 2. Time gate{o}  a cause cannot come after its effect");
+    write_stdout(&format!(
+        "\n{b}Step 2. Time gate{o}  a cause cannot come after its effect"
+    ));
     for (lead, reason) in &dropped {
-        println!("  {d}dropped {}: {reason}{o}", lead.short);
+        write_stdout(&format!("  {d}dropped {}: {reason}{o}", lead.short));
     }
-    println!(
+    write_stdout(&format!(
         "  {} candidate(s) kept, {} dropped.",
         kept.len(),
         dropped.len()
-    );
+    ));
     for lead in kept.iter().take(args.show) {
         let commit = lead.commit.as_deref().unwrap_or(&lead.short);
-        println!(
+        write_stdout(&format!(
             "  {d}[{}]{o} #{} depth {}  {c}{} {}{o}",
             if lead.held {
                 "held link"
@@ -1423,10 +1442,10 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             lead.depth,
             lead.short,
             head(&subject_of(repo, commit), 86)
-        );
+        ));
     }
     if kept.len() > args.show {
-        println!("  {d}... and {} more{o}", kept.len() - args.show);
+        write_stdout(&format!("  {d}... and {} more{o}", kept.len() - args.show));
     }
 
     // Oldest to newest. Step 4 lines the leads up in this order, under git
@@ -1460,7 +1479,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             strip(&String::from_utf8_lossy(&added.stderr))
         ));
     }
-    scratch.worktree_added(&worktree);
+    ScratchGuard::worktree_added(&worktree);
 
     // Frozen before the first test: what is tested, with what, on which leads.
     let kept_commits: Vec<&str> = kept
@@ -1491,7 +1510,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         })),
         "frozen_at": now_stamp(),
     });
-    let protocol_sha256 = protocol.as_object().map(protocol_hash).unwrap_or_default();
+    let protocol_sha256 = protocol.as_object().map_or_default(protocol_hash);
     let protocol_text = format!(
         "Protocol ({}), frozen before any test run: failure {failure}, good {}, bad {}, repro script sha256 {}, rule: {PROTOCOL_RULE}. {} candidates in walk order: {}. Protocol sha256 {protocol_sha256}. Nothing in this protocol may change after the first test.",
         plan.slug,
@@ -1512,20 +1531,22 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     ) {
         Ok(id) => Some(id),
         Err(err) => {
-            println!(
+            write_stdout(&format!(
                 "\n  {y}warning: the protocol was not saved as a memory: {err}. Its sha256 is still written to the report.{o}"
-            );
+            ));
             None
         }
     };
-    println!(
+    write_stdout(&format!(
         "\n{b}Protocol frozen before any test{o}  the script, the two ends and the {} candidates are on record  {d}-> {}  sha256 {}{o}",
         kept.len(),
         opt_display(protocol_memory.as_deref()),
         head(&protocol_sha256, 16)
-    );
-    protocol["sha256"] = json!(protocol_sha256);
-    protocol["memory"] = json!(protocol_memory);
+    ));
+    if let Some(obj) = protocol.as_object_mut() {
+        obj.insert("sha256".to_string(), json!(protocol_sha256));
+        obj.insert("memory".to_string(), json!(protocol_memory));
+    }
 
     let mut prover = Prover {
         storage: storage.as_ref(),
@@ -1533,7 +1554,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         repo: repo.clone(),
         test: Test {
             oracle: oracle.clone(),
-            worktree: worktree.clone(),
+            worktree,
             timeout: plan.timeout,
         },
         oracle_sha256: oracle_sha256.clone(),
@@ -1546,10 +1567,10 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
     // Steps 3 to 7 need the worktree; it is removed before the result is
     // written, whatever they return.
     let mut steps = || -> anyhow::Result<Option<Tested>> {
-        println!(
+        write_stdout(&format!(
             "\n{b}Step 3. The repro script must tell the two ends apart{o}  {d}{}{o}",
             file_name(&oracle)
-        );
+        ));
         if let Some(flaky) = plan.flaky {
             let p_value = prover.flaky_baseline(
                 (good.as_str(), good_ref.as_str()),
@@ -1562,38 +1583,40 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             let beyond_chance = p_value < BASELINE_P;
             let separates = prover.stats.is_some_and(|stats| stats.separates());
             if beyond_chance && !separates {
-                println!(
+                write_stdout(&format!(
                     "{r}The test fails on {good_ref} itself more than two times in three, too often to judge single commits against it, so nothing can be decided with this test.{o}"
-                );
+                ));
                 return Ok(None);
             }
             if !beyond_chance {
-                println!(
+                write_stdout(&format!(
                     "{r}After {} runs on each end the failure rates are not clearly different (p = {}), so nothing can be decided with this test.{o}",
                     flaky.baseline_max,
                     format_g(p_value, 3)
-                );
+                ));
                 return Ok(None);
             }
             child_config.stats = prover.stats.map(Into::into);
             child_config.write(&files.cfg)?;
-            println!(
+            write_stdout(&format!(
                 "  {d}The two ends differ beyond chance (p = {}). Each commit is now tested repeatedly until the evidence is decisive at {}.{o}",
                 format_g(p_value, 2),
                 format_g(flaky.alpha, 6)
-            );
+            ));
         } else {
             let on_good = prover.probe(good, "baseline")?;
             let on_bad = prover.probe(bad, "baseline")?;
             if text_of(&on_good, "verdict") != "good" || text_of(&on_bad, "verdict") != "bad" {
-                println!(
+                write_stdout(&format!(
                     "{r}The script does not pass on {good_ref} and fail on {bad_ref}, so nothing can be decided with it.{o}"
-                );
+                ));
                 return Ok(None);
             }
         }
 
-        println!("\n{b}Step 4. Bisect the leads, closest links first, then test the parent{o}");
+        write_stdout(&format!(
+            "\n{b}Step 4. Bisect the leads, closest links first, then test the parent{o}"
+        ));
         let mut ordered: Vec<(usize, Lead)> = kept
             .iter()
             .filter_map(|lead| {
@@ -1606,9 +1629,9 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         let boundary = prover.bisect_leads(&ordered, args.max_candidates)?;
         let runs_before_bisect = prover.session.entries.len();
 
-        println!(
+        write_stdout(&format!(
             "\n{b}Step 5. Confirm with stock git bisect over all {window} commits{o}  {d}$ git bisect run{o}"
-        );
+        ));
         let Bisected { first_bad, aborted } = prover.bisect(&files, good, bad)?;
         let mut tested = Tested {
             boundary,
@@ -1631,9 +1654,9 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         child_config.write(&files.cfg)?;
         tested.plain_runs = prover.replay_plain_bisect(&files, good, bad, &first_bad)?;
         if !args.no_why {
-            println!(
+            write_stdout(&format!(
                 "\n{b}Step 6. Why: find the lines, test the commit without them, undo them on the broken version{o}"
-            );
+            ));
             tested.why = Some(prover.explain(
                 bad,
                 &first_bad,
@@ -1644,17 +1667,17 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         }
         if let Some(flaky) = plan.flaky {
             let runs = flaky.strength_runs;
-            println!(
+            write_stdout(&format!(
                 "\n{b}Step 7. How strong: {runs} runs with the commit, {runs} runs without{o}"
-            );
+            ));
             match tested.parents.first() {
                 Some(parent) => {
                     tested.strength = Some(prover.strength(&first_bad, parent, runs)?);
                 }
-                None => println!(
+                None => write_stdout(&format!(
                     "  {d}{} is a root commit: there is no version without it to compare against{o}",
                     head(&first_bad, 10)
-                ),
+                )),
             }
         }
         tested.first_bad = Some(first_bad);
@@ -1696,33 +1719,36 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         }
     }
 
-    println!("\n{b}Result{o}");
+    write_stdout(&format!("\n{b}Result{o}"));
     let mut subject = String::new();
     if let Some(first_bad) = &first_bad {
         subject = subject_of(repo, first_bad);
         let when = commit_field(repo, first_bad, "%cs").unwrap_or_default();
-        println!(
+        write_stdout(&format!(
             "  {b}[tested]{o} git bisect: {g}{}{o} is the first bad commit",
             head(first_bad, 10)
-        );
-        println!("           {b}{}{o}  {d}({when}){o}", head(&subject, 100));
+        ));
+        write_stdout(&format!(
+            "           {b}{}{o}  {d}({when}){o}",
+            head(&subject, 100)
+        ));
     } else {
-        println!(
+        write_stdout(&format!(
             "  {r}git bisect did not name a first bad commit.{o} Its output:\n{}",
             aborted.as_deref().unwrap_or_default()
-        );
+        ));
     }
     let contradictions = match &first_bad {
         Some(first_bad) => contradictions(repo, &entries, first_bad)?,
         None => Vec::new(),
     };
     for line in &contradictions {
-        println!("  {r}{line}{o}");
+        write_stdout(&format!("  {r}{line}{o}"));
     }
     if !contradictions.is_empty() {
-        println!(
+        write_stdout(&format!(
             "  {r}The recorded verdicts contradict each other, so this commit is NOT confirmed. With an intermittent bug, rerun with a smaller --alpha.{o}"
-        );
+        ));
     }
     let agree = boundary
         .as_ref()
@@ -1733,22 +1759,22 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             .find(|lead| lead.commit.as_ref() == Some(first_bad))
     });
     if let Some(lead) = boundary.as_ref().filter(|_| agree) {
-        println!(
+        write_stdout(&format!(
             "  The walk had this commit as lead #{} of {}. git bisect, run on its own, names the same commit.",
             lead.rank,
             leads.len()
-        );
+        ));
     } else if let Some(lead) = reached {
-        println!(
+        write_stdout(&format!(
             "  The walk reached this commit as lead #{} of {} (depth {}).",
             lead.rank,
             leads.len(),
             lead.depth
-        );
+        ));
     } else if first_bad.is_some() {
-        println!(
+        write_stdout(&format!(
             "  {y}The walk did not reach this commit. The tested result stands; the walk missed it.{o}"
-        );
+        ));
     }
     let found_in = runs_before_bisect.saturating_sub(2);
     if agree && let Some(plain) = plain_runs.filter(|plain| *plain > 0) {
@@ -1757,27 +1783,27 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         } else {
             format!("{found_in} test runs")
         };
-        println!(
+        write_stdout(&format!(
             "  Found in {b}{what}{o} on the walk's {} leads. Plain git bisect needs {plain} on the same {window} commits {d}(replayed against the tested answer){o}.",
             kept.len()
-        );
+        ));
     }
     if let Some(strength) = &strength {
-        println!(
+        write_stdout(&format!(
             "  {b}[tested]{o} With this commit the test fails {b}{} of {}{o} times. Without it, {b}{} of {}{o}.",
             strength.with.fails, strength.with.runs, strength.without.fails, strength.without.runs
-        );
+        ));
         if strength.fisher_p < REPEATED_P {
-            println!(
+            write_stdout(&format!(
                 "  {b}[tested]{o} Chance of that split if the commit made no difference: {b}{}{o}. Failure is at least {b}{:.1} times{o} more likely with it {d}(95% confidence, exact binomial bounds){o}.",
                 format_g(strength.fisher_p, 2),
                 strength.at_least_times.unwrap_or(0.0)
-            );
+            ));
         } else {
-            println!(
+            write_stdout(&format!(
                 "  {r}[tested] That split could easily be chance (p = {}). The named commit did NOT hold up under repeated runs; do not rely on it.{o}",
                 format_g(strength.fisher_p, 2)
-            );
+            ));
         }
     }
     if let Some(why) = &why {
@@ -1788,7 +1814,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             "those changes"
         };
         if count > 0 && why.units > 1 {
-            println!(
+            write_stdout(&format!(
                 "  {b}[tested]{o} Of its {} changes, {b}{count} {} enough to cause it{o}{}:",
                 why.units,
                 if count == 1 { "is" } else { "are" },
@@ -1797,33 +1823,39 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
                 } else {
                     " (run budget reached, may shrink further)"
                 }
-            );
+            ));
             for unit in &why.minimal {
-                println!("    {c}{} line {}{o}", unit.file, unit.start);
+                write_stdout(&format!("    {c}{} line {}{o}", unit.file, unit.start));
                 for line in unit.added.iter().take(8) {
-                    println!("      {g}+ {}{o}", head(line, 110));
+                    write_stdout(&format!("      {g}+ {}{o}", head(line, 110)));
                 }
             }
         }
         match why.without.as_deref() {
             Some("good") => {
-                println!("  {b}[tested]{o} The rest of the commit, without {that}, passes.")
+                write_stdout(&format!(
+                    "  {b}[tested]{o} The rest of the commit, without {that}, passes."
+                ));
             }
-            Some("bad") => println!(
+            Some("bad") => write_stdout(&format!(
                 "  {b}[tested]{o} The rest of the commit still fails without {that}, so more than one part of it carries the bug."
-            ),
+            )),
             _ => {}
         }
         match (why.revert.as_deref(), why.undo_how) {
             (Some("good"), Some("whole commit")) => {
-                println!("  {b}[tested]{o} Undo this one commit on {bad_ref} and the bug is gone.");
+                write_stdout(&format!(
+                    "  {b}[tested]{o} Undo this one commit on {bad_ref} and the bug is gone."
+                ));
             }
             (Some("good"), _) => {
-                println!("  {b}[tested]{o} Undo just {that} on {bad_ref} and the bug is gone.");
+                write_stdout(&format!(
+                    "  {b}[tested]{o} Undo just {that} on {bad_ref} and the bug is gone."
+                ));
             }
-            (Some("bad"), _) => println!(
+            (Some("bad"), _) => write_stdout(&format!(
                 "  {b}[tested]{o} Undoing it on {bad_ref} does not fix it; something later also carries the bug."
-            ),
+            )),
             _ => {}
         }
     }
@@ -1832,15 +1864,15 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         .map(|entry| entry.get("runs").and_then(Value::as_u64).unwrap_or(1))
         .sum();
     if plan.flaky.is_some() {
-        println!(
+        write_stdout(&format!(
             "  {d}{} results recorded from {total_runs} test runs, including the two ends, the git bisect confirmation and the line search.{o}",
             entries.len()
-        );
+        ));
     } else {
-        println!(
+        write_stdout(&format!(
             "  {d}{} runs recorded in total, including the two ends, the git bisect confirmation and the line search.{o}",
             entries.len()
-        );
+        ));
     }
 
     // The rungs, each with whether it holds and the runs that back it.
@@ -1859,28 +1891,28 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         });
         let newest_first = position.len() - position.get(first_bad.as_str()).copied().unwrap_or(0);
         let held = card.iter().filter(|rung| rung.holds).count();
-        println!(
+        write_stdout(&format!(
             "\n{b}Verdict{o}  commit {g}{}{o}  {b}{held} of {} rungs hold{o}",
             head(first_bad, 10),
             card.len()
-        );
+        ));
         for rung in &card {
-            println!(
+            write_stdout(&format!(
                 "  {}{:<9}{o} {}  {}  {d}{}{o}",
                 if rung.holds { g } else { y },
                 rung.name,
                 if rung.holds { "yes" } else { "no " },
                 rung.statement,
                 rung.proof
-            );
+            ));
         }
-        println!(
+        write_stdout(&format!(
             "  {d}In plain git log order this is commit {newest_first} of {window}. Protocol {} was frozen before the first test.{o}",
             opt_display(protocol_memory.as_deref())
-        );
-        println!(
+        ));
+        write_stdout(&format!(
             "  {d}Not claimed: why the authors made the change, whether other inputs fail too, or what the right fix is.{o}"
-        );
+        ));
     }
 
     let saved = entries.len() - unsaved.min(entries.len());
@@ -1934,7 +1966,9 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             Ok(id) => result_memory = Some(id),
             Err(err) => {
                 result_unsaved = true;
-                println!("  {y}warning: the result was not saved as a memory: {err}{o}");
+                write_stdout(&format!(
+                    "  {y}warning: the result was not saved as a memory: {err}{o}"
+                ));
             }
         }
     }
@@ -1957,11 +1991,16 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         if let Some(patch) = why.undo_patch.as_deref()
             && why.revert.as_deref() == Some("good")
         {
-            why_report["undo_patch"] = json!({
-                "file": file_name(&plan.patch_out),
-                "applies_to": bad_ref,
-                "sha256": sha256_hex(patch),
-            });
+            if let Some(obj) = why_report.as_object_mut() {
+                obj.insert(
+                    "undo_patch".to_string(),
+                    json!({
+                        "file": file_name(&plan.patch_out),
+                        "applies_to": bad_ref,
+                        "sha256": sha256_hex(patch),
+                    }),
+                );
+            }
             undo_patch = Some(patch);
         }
     }
@@ -2024,10 +2063,10 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
             let _ = fs::remove_file(&plan.out);
             return Err(err);
         }
-        println!(
+        write_stdout(&format!(
             "  The undo that was tested, as a patch on {bad_ref}: {b}{}{o}",
             plan.patch_out.display()
-        );
+        ));
     }
     let memories = if unsaved == 0 {
         "Every run is a memory in the store".to_string()
@@ -2042,16 +2081,16 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         (None, true) => ", the result was not".to_string(),
         (None, false) => String::new(),
     };
-    println!(
+    write_stdout(&format!(
         "\n  {memories}{result}. Report: {b}{}{o}",
         plan.out.display()
-    );
-    println!(
+    ));
+    write_stdout(&format!(
         "  {d}Anyone can re-check the report offline: vestige prove --check {}{o}\n",
         file_name(&plan.out)
-    );
+    ));
     drop(scratch);
-    Ok(if first_bad.is_some() { 0 } else { 1 })
+    Ok(i32::from(first_bad.is_none()))
 }
 
 /// Write a file that must not exist yet. The report is refused up front

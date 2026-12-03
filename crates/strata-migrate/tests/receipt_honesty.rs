@@ -7,7 +7,7 @@
 use strata::StrataLog;
 use strata_migrate::source::load_snapshot;
 use strata_migrate::source::{GuardFiles, SourceFiles};
-use strata_migrate::{migrate, read_snapshot, MigrationError};
+use strata_migrate::{MigrationError, migrate, read_snapshot};
 
 fn files(db: &std::path::Path) -> SourceFiles {
     SourceFiles {

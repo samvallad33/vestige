@@ -55,7 +55,11 @@ pub(in crate::retrieval) fn build_turn_postings(
     postings
 }
 
-pub(in crate::retrieval) fn collect_posting_candidates(postings: &[Vec<u32>], plan: &QueryPlan, total_docs: usize) -> Vec<usize> {
+pub(in crate::retrieval) fn collect_posting_candidates(
+    postings: &[Vec<u32>],
+    plan: &QueryPlan,
+    total_docs: usize,
+) -> Vec<usize> {
     if total_docs == 0 || plan.terms.is_empty() {
         return Vec::new();
     }
@@ -80,7 +84,10 @@ pub(in crate::retrieval) fn cue_tokens(text: &str) -> Vec<String> {
     raw_tokens(text).into_iter().map(|w| stem(&w)).collect()
 }
 
-pub(in crate::retrieval) fn intern_cues(text: &str, vocab: &mut DetHashMap<String, u32>) -> Vec<u32> {
+pub(in crate::retrieval) fn intern_cues(
+    text: &str,
+    vocab: &mut DetHashMap<String, u32>,
+) -> Vec<u32> {
     let mut ids: Vec<u32> = cue_tokens(text)
         .into_iter()
         .map(|w| {
@@ -153,7 +160,8 @@ pub(in crate::retrieval) fn build_bridge_postings_and_ppmi(
                     } else if !word.ends_with("ss")
                         && !word.ends_with("us")
                         && !word.ends_with("is")
-                        && let Some(sing) = word.strip_suffix("es").or_else(|| word.strip_suffix('s'))
+                        && let Some(sing) =
+                            word.strip_suffix("es").or_else(|| word.strip_suffix('s'))
                         && sing.len() >= 4
                     {
                         hyp_forms.push(sing.to_string());

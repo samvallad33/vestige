@@ -59,8 +59,18 @@ fn parse_weekday(tok: &str) -> Option<i64> {
 /// hardcode-scan: closed-class (twelve Gregorian calendar month names only).
 pub(in crate::retrieval) fn epoch_ts_to_ymd_tokens(ts: i64) -> (i32, &'static str, u32) {
     const MONTHS: [&str; 12] = [
-        "january", "february", "march", "april", "may", "june",
-        "july", "august", "september", "october", "november", "december",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     ];
     let z = ts.div_euclid(SECS_PER_DAY) + 719_468;
     let era = z.div_euclid(146_097);
@@ -156,7 +166,8 @@ pub(in crate::retrieval) fn compile_ingest_timex_anchors(
                 push_iv((s, s + SECS_PER_DAY));
                 continue;
             }
-            if i > 0 && i + 1 < low.len()
+            if i > 0
+                && i + 1 < low.len()
                 && let Some(n) = parse_small_numeral(&low[i - 1])
                 && matches!(low[i + 1].as_str(), "ago" | "before" | "earlier")
             {
@@ -224,7 +235,9 @@ pub(in crate::retrieval) fn resolve_relative_interval(
     tokens: &[&str],
     anchor_ts: i64,
 ) -> Option<(i64, i64)> {
-    compile_ingest_timex_anchors(tokens, anchor_ts).into_iter().next()
+    compile_ingest_timex_anchors(tokens, anchor_ts)
+        .into_iter()
+        .next()
 }
 
 /// Closed-class small English numeral parser (`1..12` + digits).
@@ -300,10 +313,24 @@ mod tests {
 
     #[test]
     fn dual_mode_bitemporal_flips_on_historical_override() {
-        assert!(bitemporal_validity_factor_q16(false, false) > bitemporal_validity_factor_q16(true, false));
-        assert!(bitemporal_validity_factor_q16(true, true) > bitemporal_validity_factor_q16(false, true));
-        assert!(query_has_historical_override(&["Where", "did", "she", "originally", "live"]));
-        assert!(!query_has_historical_override(&["Where", "does", "she", "live", "now"]));
+        assert!(
+            bitemporal_validity_factor_q16(false, false)
+                > bitemporal_validity_factor_q16(true, false)
+        );
+        assert!(
+            bitemporal_validity_factor_q16(true, true)
+                > bitemporal_validity_factor_q16(false, true)
+        );
+        assert!(query_has_historical_override(&[
+            "Where",
+            "did",
+            "she",
+            "originally",
+            "live"
+        ]));
+        assert!(!query_has_historical_override(&[
+            "Where", "does", "she", "live", "now"
+        ]));
     }
 
     #[test]

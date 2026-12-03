@@ -16,8 +16,7 @@ use std::sync::{Mutex, OnceLock};
 const ROGET_BODY_BYTES: &[u8] = include_bytes!("../data/roget/10681-body.txt");
 
 /// Pinned LF-normalized sha256 of [`ROGET_BODY_BYTES`]; checked by unit test and `scripts/hardcode_scan.sh`.
-pub const ROGET_SHA256: &str =
-    "6a01f0d889c77b278f72828597dc4bb8b1978b3a5c55f871f4ddff0160cede31";
+pub const ROGET_SHA256: &str = "6a01f0d889c77b278f72828597dc4bb8b1978b3a5c55f871f4ddff0160cede31";
 
 // hardcode-scan: closed-class (Roget 1911 editorial POS abbreviations and English inflectional suffixes)
 const ROGET_META_ABBREV: &[&str] = &[
@@ -101,7 +100,9 @@ fn parse_roget() -> RogetTable {
         if buf.is_empty() {
             return;
         }
-        let head_idx = heads.len() as u16;
+        let Ok(head_idx) = u16::try_from(heads.len()) else {
+            return;
+        };
         let mut head_words: Vec<String> = Vec::new();
         // Split body into sentences/paragraphs and then semicolon clusters.
         for semi_seg in buf.split([';', '.']) {
@@ -109,7 +110,9 @@ fn parse_roget() -> RogetTable {
             if toks.len() < 2 || toks.len() > 48 {
                 continue;
             }
-            let sg_idx = semi_groups.len() as u32;
+            let Ok(sg_idx) = u32::try_from(semi_groups.len()) else {
+                continue;
+            };
             for w in &toks {
                 if !head_words.contains(w) && head_words.len() < 160 {
                     head_words.push(w.clone());
@@ -320,15 +323,25 @@ mod tests {
     #[test]
     fn roget_parses_heads_and_finds_conceptual_neighbors() {
         let tbl = table();
-        assert!(tbl.heads.len() >= 800, "parsed Roget heads: {}", tbl.heads.len());
+        assert!(
+            tbl.heads.len() >= 800,
+            "parsed Roget heads: {}",
+            tbl.heads.len()
+        );
         let lonely = conceptual_neighbors("lonely", 64);
         assert!(
-            lonely.iter().any(|&(w, _)| matches!(w, "lone" | "lonesome" | "alone" | "solitary" | "seclusion" | "forlorn")),
+            lonely.iter().any(|&(w, _)| matches!(
+                w,
+                "lone" | "lonesome" | "alone" | "solitary" | "seclusion" | "forlorn"
+            )),
             "expected conceptual neighbors for lonely: {lonely:?}"
         );
         let career = conceptual_neighbors("vocation", 64);
         assert!(
-            career.iter().any(|&(w, _)| matches!(w, "profession" | "occupation" | "calling" | "business" | "career")),
+            career.iter().any(|&(w, _)| matches!(
+                w,
+                "profession" | "occupation" | "calling" | "business" | "career"
+            )),
             "expected conceptual neighbors for vocation: {career:?}"
         );
     }

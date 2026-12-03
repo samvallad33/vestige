@@ -1,13 +1,16 @@
 //! GAP sweep — structural violations over the log. Returns the GAP records;
 //! the integrator (or [`crate::GateRuntime::commit_gap`]) lands them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
-use crate::admit::admission_check;
+use crate::admit::{Rejected, admission_check};
+use crate::inputs::{GateInputs, PrefixTracker};
 use crate::log::EventLog;
-use crate::record::{ActionKindCode, DutyKind, GapDetail, GapRecord, Propose, RecordKind};
+use crate::record::{
+    ActionKindCode, DutyKind, GapDetail, GapRecord, GateRecord, Propose, RecordKind, Verdict,
+};
 
-/// Sweep the log for structural violations:
+/// Sweep the log for structural violations in a single streaming O(E) pass:
 ///
 /// - **OrphanEffect** — an EFFECT whose admission check over the window
 ///   before it fails (no covering proposal, no admitting gate, non-Allow
@@ -21,14 +24,19 @@ use crate::record::{ActionKindCode, DutyKind, GapDetail, GapRecord, Propose, Rec
 /// - **DutySeqGap** — a hole in the duty sequence counters. Source 0 is the
 ///   single append path; the expected counter is dense 0,1,2,...
 pub fn sweep(log: &dyn EventLog) -> Vec<GapRecord> {
-    let all = log.events_before(u64::MAX);
-    let mut gaps = Vec::new();
+    let mut seq_gaps = Vec::new();
+    let mut work_gaps = Vec::new();
 
-    // Missing duty sequence numbers (per-source u64 counters; source 0).
     let mut expected: u64 = 0;
-    for ev in &all {
+    let mut created: HashSet<u64> = HashSet::new();
+    let mut proposes: HashMap<u64, Propose> = HashMap::new();
+    let mut propose_inputs: HashMap<u64, GateInputs> = HashMap::new();
+    let mut latest_gates: HashMap<u64, (u64, GateRecord)> = HashMap::new();
+    let mut tracker = PrefixTracker::new();
+
+    log.visit_events_before(u64::MAX, &mut |ev| {
         if ev.seq != expected {
-            gaps.push(GapRecord {
+            seq_gaps.push(GapRecord {
                 duty: DutyKind::DutySeqGap,
                 detail: GapDetail::DutySeqGap {
                     source: 0,
@@ -38,18 +46,14 @@ pub fn sweep(log: &dyn EventLog) -> Vec<GapRecord> {
             });
         }
         expected = ev.seq.saturating_add(1);
-    }
 
-    // Reads without receipts + orphan effects, one ordered pass.
-    let mut created: BTreeSet<u64> = BTreeSet::new();
-    let mut proposes: BTreeMap<u64, Propose> = BTreeMap::new();
-    for ev in &all {
         match ev.kind {
             RecordKind::Propose => {
                 if let Some(p) = ev.propose() {
+                    let inputs = tracker.snapshot_inputs(&p.context);
                     for id in &p.context {
                         if !created.contains(id) {
-                            gaps.push(GapRecord {
+                            work_gaps.push(GapRecord {
                                 duty: DutyKind::ReadNoReceipt,
                                 detail: GapDetail::ReadNoReceipt {
                                     reader_seq: ev.seq,
@@ -58,13 +62,44 @@ pub fn sweep(log: &dyn EventLog) -> Vec<GapRecord> {
                             });
                         }
                     }
+                    propose_inputs.insert(ev.seq, inputs);
                     proposes.insert(ev.seq, p);
+                }
+            }
+            RecordKind::Gate => {
+                if let Some(gate) = ev.gate()
+                    && ev.seq > gate.propose_seq
+                {
+                    latest_gates.insert(gate.propose_seq, (ev.seq, gate));
                 }
             }
             RecordKind::Effect => {
                 if let Some(effect) = ev.effect() {
-                    if let Err(reason) = admission_check(log, &effect, ev.seq, None) {
-                        gaps.push(GapRecord {
+                    let check_res = if effect.propose_seq >= ev.seq {
+                        admission_check(log, &effect, ev.seq, None)
+                    } else {
+                        match proposes.get(&effect.propose_seq) {
+                            None => Err(Rejected::NoProposal),
+                            Some(p) if p.action_hash != effect.action_hash => {
+                                Err(Rejected::NoProposal)
+                            }
+                            Some(_) => match latest_gates.get(&effect.propose_seq) {
+                                None => Err(Rejected::NoGate),
+                                Some((gate_seq, _)) if *gate_seq != effect.gate_seq => {
+                                    Err(Rejected::NoGate)
+                                }
+                                Some((_, gate)) if gate.verdict != Verdict::Allow => {
+                                    Err(Rejected::GateDenied)
+                                }
+                                Some((_, gate)) => match propose_inputs.get(&effect.propose_seq) {
+                                    Some(recomputed) if *recomputed == gate.inputs => Ok(()),
+                                    _ => Err(Rejected::InputsDrift),
+                                },
+                            },
+                        }
+                    };
+                    if let Err(reason) = check_res {
+                        work_gaps.push(GapRecord {
                             duty: DutyKind::OrphanEffect,
                             detail: GapDetail::OrphanEffect {
                                 effect_seq: ev.seq,
@@ -83,7 +118,10 @@ pub fn sweep(log: &dyn EventLog) -> Vec<GapRecord> {
             }
             _ => {}
         }
-    }
+        tracker.observe(ev);
+        true
+    });
 
-    gaps
+    seq_gaps.extend(work_gaps);
+    seq_gaps
 }

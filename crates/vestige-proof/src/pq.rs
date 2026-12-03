@@ -95,7 +95,9 @@ pub fn open_hybrid(
         return err("ML-DSA-65 public key fingerprint does not match key bytes");
     }
     if !trusted_pq_fingerprints.iter().any(|t| t == &fp) {
-        return err(format!("ML-DSA-65 key {fp} is not in trusted PQ fingerprints"));
+        return err(format!(
+            "ML-DSA-65 key {fp} is not in trusted PQ fingerprints"
+        ));
     }
     let sig_vec = STANDARD
         .decode(&hybrid.pq.signature_b64)
@@ -115,8 +117,8 @@ pub fn open_hybrid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsse::tests::key;
     use crate::dsse::INTOTO_PAYLOAD_TYPE;
+    use crate::dsse::tests::key;
     use ed25519_dalek::Signer as _;
 
     #[test]

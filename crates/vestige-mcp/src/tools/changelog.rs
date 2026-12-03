@@ -59,9 +59,13 @@ struct ChangelogArgs {
 }
 
 /// Execute memory_changelog tool
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: ChangelogArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => ChangelogArgs {
             memory_id: None,
             start: None,
@@ -97,8 +101,7 @@ fn parse_iso_bound(raw: Option<&str>, field: &str) -> Result<Option<DateTime<Utc
             .map(|dt| Some(dt.with_timezone(&Utc)))
             .map_err(|e| {
                 format!(
-                    "Invalid {} timestamp {:?}: {}. Use ISO-8601 / RFC-3339 (e.g. 2026-04-19T12:00:00Z).",
-                    field, s, e
+                    "Invalid {field} timestamp {s:?}: {e}. Use ISO-8601 / RFC-3339 (e.g. 2026-04-19T12:00:00Z)."
                 )
             }),
         _ => Ok(None),
@@ -118,8 +121,7 @@ fn execute_per_memory(
     // SQLite ids are UUIDs. Strata ids are `mem-` + 16 hex chars.
     if Uuid::parse_str(memory_id).is_err() && !super::review::is_strata_memory_id(memory_id) {
         return Err(format!(
-            "Invalid memory_id '{}'. Must be a memory id (mem- followed by 16 hex characters) or a UUID.",
-            memory_id
+            "Invalid memory_id '{memory_id}'. Must be a memory id (mem- followed by 16 hex characters) or a UUID."
         ));
     }
 
@@ -127,7 +129,7 @@ fn execute_per_memory(
     let node = storage
         .get_node(memory_id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Memory '{}' not found.", memory_id))?;
+        .ok_or_else(|| format!("Memory '{memory_id}' not found."))?;
 
     // Get state transitions
     let transitions = storage
@@ -158,7 +160,7 @@ fn execute_per_memory(
             op.survivor_id.as_deref() == Some(memory_id)
                 || op.affected_ids.iter().any(|id| id == memory_id)
         })
-        .take(limit.max(0) as usize)
+        .take(usize::try_from(limit).unwrap_or(0))
         .map(|op| {
             serde_json::json!({
                 "operationId": op.id,
@@ -225,7 +227,7 @@ fn execute_system_wide(
     // Reversible memory reflog (upgrade/memory-status): merges, supersedes,
     // undos and tag mutations were previously invisible to this audit trail.
     let operations = storage
-        .list_merge_operations(fetch_limit.max(0) as usize)
+        .list_merge_operations(usize::try_from(fetch_limit).unwrap_or(0))
         .unwrap_or_default();
 
     // Build unified event list
@@ -318,7 +320,7 @@ fn execute_system_wide(
     events.sort_by_key(|b| std::cmp::Reverse(b.0));
 
     // Truncate to limit
-    events.truncate(limit as usize);
+    events.truncate(usize::try_from(limit).unwrap_or(0));
 
     let formatted_events: Vec<Value> = events.into_iter().map(|(_, v)| v).collect();
 

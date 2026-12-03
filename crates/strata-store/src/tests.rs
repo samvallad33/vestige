@@ -7,20 +7,21 @@ use std::path::PathBuf;
 use borsh::BorshDeserialize;
 use strata::payload_blake3;
 use strata_gate::policy::{ANY_KIND, WILDCARD_PREFIX};
-use strata_gate::record::{action_kind, EffectRecord, GateRecord, Propose, RecordKind, Verdict};
+use strata_gate::record::{EffectRecord, GateRecord, Propose, RecordKind, Verdict, action_kind};
 use strata_gate::{Policy, Rule};
-use strata_kernel::fsrs::{FsrsFold, ALGO_V2};
+use strata_kernel::fsrs::{ALGO_V2, FsrsFold};
 
-use crate::op::{StoreOp, KIND_STORE_CHECKPOINT, KIND_STORE_WRITE};
+use crate::op::{KIND_STORE_CHECKPOINT, KIND_STORE_WRITE, StoreOp};
 use crate::store::{
-    classify_checkpoint_payload, classify_write_payload, decode_exact, handle_of, migration_edge,
-    migration_node, store_intent_index, CheckpointPayload, IntentIndexEntry, WritePayload,
+    CheckpointPayload, IntentIndexEntry, WritePayload, classify_checkpoint_payload,
+    classify_write_payload, decode_exact, handle_of, migration_edge, migration_node,
+    store_intent_index,
 };
 use crate::types::{ConnectionRecord, EdgeDirection, EdgeKind, IngestInput};
 use crate::{
-    default_policy, effect_receipt_id, looks_like_failure, retire_rule_id, AdmissionContext,
-    EffectAction, RetireReceipt, StoreError, StrataStore, MAX_LIVE_ECHOES_PER_ORIGINAL, RULE_EDIT,
-    RULE_INTENTIONS, RULE_PURGE, RULE_SUPPRESS,
+    AdmissionContext, EffectAction, MAX_LIVE_ECHOES_PER_ORIGINAL, RULE_EDIT, RULE_INTENTIONS,
+    RULE_PURGE, RULE_SUPPRESS, RetireReceipt, StoreError, StrataStore, default_policy,
+    effect_receipt_id, looks_like_failure, retire_rule_id,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -564,14 +565,26 @@ fn reads_append_nothing() {
 #[test]
 fn failure_label_matches_vestige_semantics() {
     // Same canary cases vestige-core tests for: a recorded label, never a content word.
-    assert!(!looks_like_failure("connection pool saturated at 100%", &[]));
+    assert!(!looks_like_failure(
+        "connection pool saturated at 100%",
+        &[]
+    ));
     assert!(!looks_like_failure(
         "pinned rails to 5.2 for the tz workaround",
         &[]
     ));
-    assert!(looks_like_failure("deploy went fine", &["failure".to_string()]));
-    assert!(looks_like_failure("deploy went fine", &["failure:postmortem".to_string()]));
-    assert!(!looks_like_failure("deploy went fine", &["incident-postmortem".to_string()]));
+    assert!(looks_like_failure(
+        "deploy went fine",
+        &["failure".to_string()]
+    ));
+    assert!(looks_like_failure(
+        "deploy went fine",
+        &["failure:postmortem".to_string()]
+    ));
+    assert!(!looks_like_failure(
+        "deploy went fine",
+        &["incident-postmortem".to_string()]
+    ));
 
     let dir = temp_dir("failure");
     let mut store = StrataStore::open(&dir).expect("open");
@@ -780,14 +793,18 @@ fn replay_store_and_migration_frames_do_not_cross_classify() {
     assert_eq!(store.edges().len(), migration_edges);
     assert_eq!(store.checkpoints().len(), 0);
     assert_eq!(store.orphan_write_count(), 0);
-    assert!(store
-        .get_node("11111111-1111-4111-8111-111111111111")
-        .is_some());
+    assert!(
+        store
+            .get_node("11111111-1111-4111-8111-111111111111")
+            .is_some()
+    );
     assert!(store.edges().iter().any(|edge| edge.link_type == "touched"));
-    assert!(store
-        .edges()
-        .iter()
-        .any(|edge| edge.link_type == "legacy_inferred"));
+    assert!(
+        store
+            .edges()
+            .iter()
+            .any(|edge| edge.link_type == "legacy_inferred")
+    );
     std::fs::remove_dir_all(&imported).ok();
 }
 
@@ -1114,7 +1131,10 @@ fn retrievability_read_follows_the_log_head_not_the_wall() {
     let day = 86_400_000i64;
     let mut crossed = None;
     for days in [30i64, 90, 400, 2000] {
-        let later = store.retrievability_at(&id, head + days * day).unwrap().unwrap();
+        let later = store
+            .retrievability_at(&id, head + days * day)
+            .unwrap()
+            .unwrap();
         let bucket = (later * 10.0).floor() as i32;
         if bucket != 9 || later < 0.3 {
             crossed = Some((days, later, bucket));
@@ -1379,10 +1399,12 @@ fn recorded_origin_reads_the_creating_frame_and_supersede_chain() {
     assert_eq!(origin.supersede_chain[1].recorded_as, "supersedes");
     assert_eq!(origin.supersede_chain[1].id, old);
     assert_eq!(origin.supersede_chain[1].superseded_by, new);
-    assert!(store
-        .recorded_origin("mem-missing")
-        .expect("read")
-        .is_none());
+    assert!(
+        store
+            .recorded_origin("mem-missing")
+            .expect("read")
+            .is_none()
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1465,12 +1487,14 @@ fn edit_returns_successor_and_receipt_naming_edit() {
             blob.extend(std::fs::read(&path).expect("read"));
         }
     }
-    assert!(blob
-        .windows(b"original strata edit bytes".len())
-        .any(|w| w == b"original strata edit bytes"));
-    assert!(blob
-        .windows(b"replacement strata edit bytes".len())
-        .any(|w| w == b"replacement strata edit bytes"));
+    assert!(
+        blob.windows(b"original strata edit bytes".len())
+            .any(|w| w == b"original strata edit bytes")
+    );
+    assert!(
+        blob.windows(b"replacement strata edit bytes".len())
+            .any(|w| w == b"replacement strata edit bytes")
+    );
     let store = StrataStore::open(&dir).expect("reopen");
     let again = store
         .retire_receipt(receipt.effect_seq)
@@ -1933,10 +1957,12 @@ fn undo_appends_a_compensating_upsert_and_hides_the_create() {
     let reopened = StrataStore::open(&dir).expect("reopen");
     assert_eq!(reopened.state_digest(), frame_seq);
     assert_eq!(reopened.node_count(), 1);
-    assert!(reopened
-        .nodes()
-        .iter()
-        .any(|record| record.content == marker && !record.is_live()));
+    assert!(
+        reopened
+            .nodes()
+            .iter()
+            .any(|record| record.content == marker && !record.is_live())
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2720,10 +2746,12 @@ fn an_edge_batch_lands_whole_or_not_at_all() {
         .collect();
     assert!(matches!(payloads.last(), Some(StoreOp::SaveEdge { .. })));
     assert_eq!(store.effects_by_seq(single).expect("prove").len(), 1);
-    assert!(store
-        .effects_by_seq(single + 1_000)
-        .expect("prove")
-        .is_empty());
+    assert!(
+        store
+            .effects_by_seq(single + 1_000)
+            .expect("prove")
+            .is_empty()
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2783,9 +2811,11 @@ fn anchor_effects_prove_and_the_memory_receipt_keeps_proving() {
         .filter(|proof| proof.effect_seq == recorded)
         .collect();
     assert_eq!(batch.len(), 2, "one proof per anchor row");
-    assert!(batch
-        .iter()
-        .all(|proof| proof.action == EffectAction::Anchor && proof.rating.is_none()));
+    assert!(
+        batch
+            .iter()
+            .all(|proof| proof.action == EffectAction::Anchor && proof.rating.is_none())
+    );
     assert_eq!(
         batch.iter().map(|p| p.node_id.as_str()).collect::<Vec<_>>(),
         vec!["p1", "p2"]

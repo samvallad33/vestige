@@ -140,6 +140,10 @@ pub async fn execute(storage: &Arc<Storage>, req: Request) -> Result<Value, Stri
     .map_err(|e| format!("ingest_repo task failed: {e}"))?
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Request owns parsed ingest options"
+)]
 fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
     let root = std::fs::canonicalize(&req.repo_path).map_err(|_| {
         format!(
@@ -160,9 +164,7 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
             .ok_or("could not derive a codebase name from repoPath; pass codebase")?,
     };
     check_label("codebase", &codebase)?;
-    let scope = trimmed(req.scope.as_deref())
-        .map(str::to_string)
-        .unwrap_or_else(|| codebase.clone());
+    let scope = trimmed(req.scope.as_deref()).map_or_else(|| codebase.clone(), str::to_string);
     check_label("scope", &scope)?;
     let limit = req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     for (name, value) in [
@@ -320,7 +322,10 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
         fresh.len() - stats.created - stats.skipped_secret
     };
 
-    let oldest = (page_len > 0).then(|| commits[page_len - 1].sha.clone());
+    let oldest = page_len
+        .checked_sub(1)
+        .and_then(|idx| commits.get(idx))
+        .map(|c| c.sha.clone());
     let more = page_len >= limit && stopped_early.is_none();
     let sample: Vec<Value> = fresh
         .iter()
@@ -689,7 +694,7 @@ fn ingested_commits(
 fn bind(anchors: Vec<CodeAnchor>, node_id: &str) -> impl Iterator<Item = CodeAnchor> {
     let node_id = node_id.to_string();
     anchors.into_iter().map(move |mut anchor| {
-        anchor.node_id = node_id.clone();
+        anchor.node_id.clone_from(&node_id);
         anchor
     })
 }
@@ -1028,7 +1033,7 @@ fn record_git_edges(
             note_edge(
                 ctx.storage,
                 source,
-                target.map(String::as_str).unwrap_or(parent),
+                target.map_or(parent, String::as_str),
                 "derived_from",
                 ctx.dry_run,
                 &mut out.parents,
@@ -1045,7 +1050,7 @@ fn record_git_edges(
             note_edge(
                 ctx.storage,
                 source,
-                target.map(String::as_str).unwrap_or(reverted),
+                target.map_or(reverted, String::as_str),
                 "corrects",
                 ctx.dry_run,
                 &mut out.reverts,
@@ -1059,7 +1064,7 @@ fn record_git_edges(
                 note_edge(
                     ctx.storage,
                     source,
-                    target.map(String::as_str).unwrap_or(original),
+                    target.map_or(original, String::as_str),
                     "derived_from",
                     ctx.dry_run,
                     &mut out.cherry_picks,
@@ -1077,7 +1082,7 @@ fn record_git_edges(
             note_edge(
                 ctx.storage,
                 source,
-                target.map(String::as_str).unwrap_or(fixed),
+                target.map_or(fixed, String::as_str),
                 "corrects",
                 ctx.dry_run,
                 &mut out.fixes,
@@ -1156,7 +1161,9 @@ fn record_patch_identities(
         if commit.parents.len() != 1 || commit.files.is_empty() {
             continue;
         }
-        let parent = &commit.parents[0];
+        let Some(parent) = commit.parents.first() else {
+            continue;
+        };
         let Some(forward) = commit_patch_id(ctx.root, parent, &commit.sha) else {
             continue;
         };
@@ -1170,7 +1177,9 @@ fn record_patch_identities(
         });
     }
     for fact in &facts {
-        let commit = &commits[fact.index];
+        let Some(commit) = commits.get(fact.index) else {
+            continue;
+        };
         if commit.reverts.is_some() {
             continue;
         }
@@ -1185,7 +1194,9 @@ fn record_patch_identities(
             if !commit_is_newer(commits, fact.index, other.index) {
                 continue;
             }
-            let older = &commits[other.index];
+            let Some(older) = commits.get(other.index) else {
+                continue;
+            };
             if !known_sha(ctx, commits, &older.sha) {
                 continue;
             }
@@ -1196,7 +1207,7 @@ fn record_patch_identities(
             note_edge(
                 ctx.storage,
                 source,
-                target.map(String::as_str).unwrap_or(&older.sha),
+                target.map_or(older.sha.as_str(), String::as_str),
                 "corrects",
                 ctx.dry_run,
                 &mut out.patch_ids,
@@ -1214,20 +1225,20 @@ fn record_patch_identities(
         if group.len() < 2 {
             continue;
         }
-        let oldest = group
-            .iter()
-            .copied()
-            .min_by(|&left, &right| {
-                if commit_is_newer(commits, left, right) {
-                    std::cmp::Ordering::Greater
-                } else if commit_is_newer(commits, right, left) {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .expect("group is non-empty");
-        let older = &commits[oldest];
+        let Some(oldest) = group.iter().copied().min_by(|&left, &right| {
+            if commit_is_newer(commits, left, right) {
+                std::cmp::Ordering::Greater
+            } else if commit_is_newer(commits, right, left) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }) else {
+            continue;
+        };
+        let Some(older) = commits.get(oldest) else {
+            continue;
+        };
         if !known_sha(ctx, commits, &older.sha) {
             continue;
         }
@@ -1242,14 +1253,17 @@ fn record_patch_identities(
             if !commit_is_newer(commits, index, oldest) {
                 continue;
             }
-            let source = ctx.sha_to_id.get(&commits[index].sha);
+            let Some(commit) = commits.get(index) else {
+                continue;
+            };
+            let source = ctx.sha_to_id.get(&commit.sha);
             if source.is_none() && !ctx.dry_run {
                 continue;
             }
             note_edge(
                 ctx.storage,
                 source,
-                target.map(String::as_str).unwrap_or(&older.sha),
+                target.map_or(older.sha.as_str(), String::as_str),
                 "derived_from",
                 ctx.dry_run,
                 &mut out.patch_ids,
@@ -1263,8 +1277,9 @@ fn known_sha(ctx: &EdgeCtx<'_>, commits: &[GitCommit], sha: &str) -> bool {
 }
 
 fn commit_is_newer(commits: &[GitCommit], newer: usize, older: usize) -> bool {
-    let left = &commits[newer];
-    let right = &commits[older];
+    let (Some(left), Some(right)) = (commits.get(newer), commits.get(older)) else {
+        return false;
+    };
     if left.time != right.time {
         return left.time > right.time;
     }
@@ -1516,12 +1531,11 @@ fn note_edge(
 fn edge_recorded(storage: &Arc<Storage>, source: &str, target: &str, kind: &str) -> bool {
     storage
         .get_connections_for_memory(source)
-        .map(|edges| {
+        .is_ok_and(|edges| {
             edges.iter().any(|edge| {
                 edge.source_id == source && edge.target_id == target && edge.link_type == kind
             })
         })
-        .unwrap_or(false)
 }
 
 /// Commits in `git rev-list --first-parent GOOD..BAD` (GOOD exclusive, BAD

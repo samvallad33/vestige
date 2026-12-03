@@ -1,7 +1,8 @@
 [package]
 name = "strata-mesh"
 version = "7.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "Strata Mesh: peer-to-peer sync of per-writer chains over iroh"
 publish = false
@@ -25,3 +26,6 @@ rand = "0.10"
 [dev-dependencies]
 strata-store = { path = "../strata-store" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

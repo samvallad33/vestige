@@ -94,10 +94,12 @@ pub fn appears_contradictory(a: &str, b: &str, identity: SubjectIdentity) -> boo
     let b_tokens = divergence_tokens(&b_lower);
     let shared = a_tokens.intersection(&b_tokens).count();
     let union = a_tokens.union(&b_tokens).count();
+    let shared_u16 = u16::try_from(shared).unwrap_or(u16::MAX);
+    let union_u16 = u16::try_from(union).unwrap_or(u16::MAX);
     let overlap = if union == 0 {
         0.0
     } else {
-        shared as f32 / union as f32
+        f32::from(shared_u16) / f32::from(union_u16)
     };
     {
         let a_only = a_tokens.difference(&b_tokens).count();

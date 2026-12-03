@@ -1,8 +1,8 @@
 [package]
 name = "strata-verify"
 version = "7.1.0"
-edition = "2024"
-rust-version = "1.85"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "Store-level verification harness composing kernel replay, checkpoint chain, and gate rederivation+sweep; gates the SQLite->STRATA default flip"
 publish = false
@@ -40,3 +40,6 @@ strata-migrate = { path = "../strata-migrate", features = ["sqlite-reader"] }
 [[bin]]
 name = "strata-verify"
 path = "src/bin/strata_verify.rs"
+
+[lints]
+workspace = true

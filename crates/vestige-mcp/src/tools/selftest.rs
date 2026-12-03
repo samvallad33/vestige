@@ -64,7 +64,7 @@ struct EdgeFingerprint {
     source_id: String,
     target_id: String,
     link_type: String,
-    strength_milli: i64,
+    strength_bits: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +110,11 @@ fn fingerprint(storage: &Storage) -> Result<StoreFingerprint, String> {
             source_id: edge.source_id,
             target_id: edge.target_id,
             link_type: edge.link_type,
-            strength_milli: (edge.strength * 1000.0).round() as i64,
+            strength_bits: if edge.strength == 0.0 {
+                0
+            } else {
+                edge.strength.to_bits()
+            },
         });
     }
     edges.sort();
@@ -314,6 +318,10 @@ fn reached_lacks(reached: &[Hop], role: &str) -> bool {
     reached.iter().all(|hop| hop.role != role)
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, _args: Option<Value>) -> Result<Value, String> {
     let before = fingerprint(storage.as_ref())?;
 

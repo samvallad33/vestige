@@ -15,7 +15,10 @@ pub(in crate::retrieval) fn pigeonhole_corpus_split_mh(
 ) -> bool {
     let mut non_sp_gmask = 0u64;
     for (gi, g) in plan.groups.iter().take(64).enumerate() {
-        if !excluded_speakers.iter().any(|sp| sp.eq_ignore_ascii_case(g)) {
+        if !excluded_speakers
+            .iter()
+            .any(|sp| sp.eq_ignore_ascii_case(g))
+        {
             non_sp_gmask |= 1u64 << gi;
         }
     }

@@ -148,11 +148,17 @@ fn is_rel_pivot(low: &str) -> bool {
 
 #[inline]
 fn is_first_person_pronoun(low: &str) -> bool {
-    matches!(low, "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "me" | "we" | "we're" | "us")
+    matches!(
+        low,
+        "i" | "i'm" | "i've" | "i'd" | "i'll" | "my" | "me" | "we" | "we're" | "us"
+    )
 }
 
 /// Attempt to parse a single-sentence functional assertion into a `TorrensRecord`.
-pub(in crate::retrieval) fn parse_torrens_sentence(raw_prose: &str, turn: usize) -> Option<TorrensRecord> {
+pub(in crate::retrieval) fn parse_torrens_sentence(
+    raw_prose: &str,
+    turn: usize,
+) -> Option<TorrensRecord> {
     let clean_raw = strip_leading_ordinal(raw_prose).trim();
     if clean_raw.is_empty() || clean_raw.ends_with('?') || clean_raw.contains('\n') {
         return None;
@@ -204,7 +210,8 @@ pub(in crate::retrieval) fn parse_torrens_sentence(raw_prose: &str, turn: usize)
 
     // Require at least one proper/entity token in prefix (beyond bare sentence-initial "The"/"A")
     let has_entity_in_prefix = prefix_cased.iter().enumerate().any(|(i, tok)| {
-        starts_upper(tok) && !(i == 0 && matches!(prefix_low[0].as_str(), "the" | "a" | "an" | "in" | "on"))
+        starts_upper(tok)
+            && !(i == 0 && matches!(prefix_low[0].as_str(), "the" | "a" | "an" | "in" | "on"))
     }) || (p >= 3 && prefix_low[0] != "the" && prefix_low[1] != "the");
     if !has_entity_in_prefix {
         return None;
@@ -248,8 +255,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(raw_prose: &str, turn: usize)
     {
         let of_pos = 1 + prefix_low[1..p].iter().position(|w| w == "of")?;
         let cap_first = ((of_pos + 1)..p).find(|&idx| {
-            starts_upper(prefix_cased[idx])
-                && !(idx == of_pos + 1 && prefix_low[idx] == "the")
+            starts_upper(prefix_cased[idx]) && !(idx == of_pos + 1 && prefix_low[idx] == "the")
         });
         let cap_last = ((of_pos + 1)..p)
             .rev()
@@ -262,9 +268,7 @@ pub(in crate::retrieval) fn parse_torrens_sentence(raw_prose: &str, turn: usize)
         } else {
             false
         };
-        if has_nested_frame
-            && let (Some(cs), Some(ce)) = (cap_first, cap_last)
-        {
+        if has_nested_frame && let (Some(cs), Some(ce)) = (cap_first, cap_last) {
             let subj_vec = prefix_low[cs..=ce].to_vec();
             let mut pred_vec: Vec<String> = prefix_low[1..cs]
                 .iter()
@@ -297,88 +301,88 @@ pub(in crate::retrieval) fn parse_torrens_sentence(raw_prose: &str, turn: usize)
             (subj_slice.to_vec(), pred_slice.to_vec())
         }
     } else if prefix_low.first().map(String::as_str) == Some("the")
-            && matches!(prefix_low[p].as_str(), "is" | "was" | "are" | "were")
-            && prefix_low[1..p]
-                .iter()
-                .any(|w| matches!(w.as_str(), "where" | "which" | "that" | "whom"))
-        {
-            let rel_pos = 1 + prefix_low[1..p]
-                .iter()
-                .position(|w| matches!(w.as_str(), "where" | "which" | "that" | "whom"))?;
-            let inner_aux = ((rel_pos + 1)..p)
-                .find(|&idx| {
-                    matches!(
-                        prefix_low[idx].as_str(),
-                        "is" | "was" | "are" | "were" | "has" | "had" | "did"
-                    )
-                })
-                .unwrap_or(p);
-            let mut subj_slice = &prefix_low[rel_pos + 1..inner_aux];
+        && matches!(prefix_low[p].as_str(), "is" | "was" | "are" | "were")
+        && prefix_low[1..p]
+            .iter()
+            .any(|w| matches!(w.as_str(), "where" | "which" | "that" | "whom"))
+    {
+        let rel_pos = 1 + prefix_low[1..p]
+            .iter()
+            .position(|w| matches!(w.as_str(), "where" | "which" | "that" | "whom"))?;
+        let inner_aux = ((rel_pos + 1)..p)
+            .find(|&idx| {
+                matches!(
+                    prefix_low[idx].as_str(),
+                    "is" | "was" | "are" | "were" | "has" | "had" | "did"
+                )
+            })
+            .unwrap_or(p);
+        let mut subj_slice = &prefix_low[rel_pos + 1..inner_aux];
+        if subj_slice.first().map(String::as_str) == Some("the") && subj_slice.len() > 1 {
+            subj_slice = &subj_slice[1..];
+        }
+        let mut pred_vec = prefix_low[1..rel_pos].to_vec();
+        if inner_aux < p {
+            pred_vec.extend_from_slice(&prefix_low[inner_aux + 1..p]);
+        }
+        if subj_slice.is_empty() || pred_vec.is_empty() {
+            return None;
+        }
+        (subj_slice.to_vec(), pred_vec)
+    } else {
+        // Find the first copula/auxiliary in Form B (`is`, `was`, `are`, `were`, `has`, `had`) first,
+        // falling back to capitalized-to-lowercase verb boundary (`"Olga of Kiev died in the city of"`).
+        let mut verb_pos: Option<usize> = (1..p).find(|&idx| {
+            matches!(
+                prefix_low[idx].as_str(),
+                "is" | "was" | "are" | "were" | "has" | "had"
+            )
+        });
+        if verb_pos.is_none() {
+            for idx in 1..p {
+                let lw = prefix_low[idx].as_str();
+                if !starts_upper(prefix_cased[idx]) && lw != "of" && lw != "the" && lw != "and" {
+                    if prefix_cased[idx..p].iter().all(|t| !starts_upper(t)) {
+                        verb_pos = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+        let vp = verb_pos?;
+        // Handle `"The <pred...> of <ProperSubj> is located in the city of <Val>"` in Form B:
+        let nested_of = if prefix_low.first().map(String::as_str) == Some("the") && vp >= 4 {
+            (2..vp.saturating_sub(1)).find(|&idx| {
+                prefix_low[idx] == "of"
+                    && prefix_cased[1..idx].iter().all(|t| !starts_upper(t))
+                    && ((idx + 1)..vp).any(|k| starts_upper(prefix_cased[k]))
+            })
+        } else {
+            None
+        };
+        if let Some(of_b) = nested_of {
+            let mut subj_slice = &prefix_low[of_b + 1..vp];
             if subj_slice.first().map(String::as_str) == Some("the") && subj_slice.len() > 1 {
                 subj_slice = &subj_slice[1..];
             }
-            let mut pred_vec = prefix_low[1..rel_pos].to_vec();
-            if inner_aux < p {
-                pred_vec.extend_from_slice(&prefix_low[inner_aux + 1..p]);
-            }
+            let mut pred_vec = prefix_low[1..of_b].to_vec();
+            pred_vec.extend_from_slice(&prefix_low[vp..p]);
             if subj_slice.is_empty() || pred_vec.is_empty() {
                 return None;
             }
             (subj_slice.to_vec(), pred_vec)
         } else {
-            // Find the first copula/auxiliary in Form B (`is`, `was`, `are`, `were`, `has`, `had`) first,
-            // falling back to capitalized-to-lowercase verb boundary (`"Olga of Kiev died in the city of"`).
-            let mut verb_pos: Option<usize> = (1..p).find(|&idx| {
-                matches!(
-                    prefix_low[idx].as_str(),
-                    "is" | "was" | "are" | "were" | "has" | "had"
-                )
-            });
-            if verb_pos.is_none() {
-                for idx in 1..p {
-                    let lw = prefix_low[idx].as_str();
-                    if !starts_upper(prefix_cased[idx]) && lw != "of" && lw != "the" && lw != "and" {
-                        if prefix_cased[idx..p].iter().all(|t| !starts_upper(t)) {
-                            verb_pos = Some(idx);
-                            break;
-                        }
-                    }
-                }
+            let mut subj_slice = &prefix_low[..vp];
+            if subj_slice.first().map(String::as_str) == Some("the") && subj_slice.len() > 1 {
+                subj_slice = &subj_slice[1..];
             }
-            let vp = verb_pos?;
-            // Handle `"The <pred...> of <ProperSubj> is located in the city of <Val>"` in Form B:
-            let nested_of = if prefix_low.first().map(String::as_str) == Some("the") && vp >= 4 {
-                (2..vp.saturating_sub(1)).find(|&idx| {
-                    prefix_low[idx] == "of"
-                        && prefix_cased[1..idx].iter().all(|t| !starts_upper(t))
-                        && ((idx + 1)..vp).any(|k| starts_upper(prefix_cased[k]))
-                })
-            } else {
-                None
-            };
-            if let Some(of_b) = nested_of {
-                let mut subj_slice = &prefix_low[of_b + 1..vp];
-                if subj_slice.first().map(String::as_str) == Some("the") && subj_slice.len() > 1 {
-                    subj_slice = &subj_slice[1..];
-                }
-                let mut pred_vec = prefix_low[1..of_b].to_vec();
-                pred_vec.extend_from_slice(&prefix_low[vp..p]);
-                if subj_slice.is_empty() || pred_vec.is_empty() {
-                    return None;
-                }
-                (subj_slice.to_vec(), pred_vec)
-            } else {
-                let mut subj_slice = &prefix_low[..vp];
-                if subj_slice.first().map(String::as_str) == Some("the") && subj_slice.len() > 1 {
-                    subj_slice = &subj_slice[1..];
-                }
-                let pred_slice = &prefix_low[vp..p];
-                if subj_slice.is_empty() || pred_slice.is_empty() {
-                    return None;
-                }
-                (subj_slice.to_vec(), pred_slice.to_vec())
+            let pred_slice = &prefix_low[vp..p];
+            if subj_slice.is_empty() || pred_slice.is_empty() {
+                return None;
             }
-        };
+            (subj_slice.to_vec(), pred_slice.to_vec())
+        }
+    };
 
     let mut val_slice = val_low_slice;
     if val_slice.first().map(String::as_str) == Some("the") && val_slice.len() > 1 {
@@ -394,7 +398,16 @@ pub(in crate::retrieval) fn parse_torrens_sentence(raw_prose: &str, turn: usize)
         if w.len() >= 3
             && !matches!(
                 w.as_str(),
-                "the" | "was" | "were" | "are" | "with" | "for" | "from" | "into" | "name" | "current"
+                "the"
+                    | "was"
+                    | "were"
+                    | "are"
+                    | "with"
+                    | "for"
+                    | "from"
+                    | "into"
+                    | "name"
+                    | "current"
             )
         {
             if !pred_raw.contains(w) {
@@ -495,7 +508,29 @@ fn extract_spatial_events(raw_prose: &str, turn: usize, out: &mut Vec<SpatialEve
         }
         if matches!(
             low0.as_str(),
-            "the" | "this" | "that" | "these" | "those" | "there" | "here" | "when" | "where" | "what" | "who" | "why" | "how" | "she" | "they" | "his" | "her" | "our" | "but" | "and" | "then" | "after" | "before"
+            "the"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "there"
+                | "here"
+                | "when"
+                | "where"
+                | "what"
+                | "who"
+                | "why"
+                | "how"
+                | "she"
+                | "they"
+                | "his"
+                | "her"
+                | "our"
+                | "but"
+                | "and"
+                | "then"
+                | "after"
+                | "before"
         ) {
             continue;
         }
@@ -561,7 +596,10 @@ fn extract_spatial_events(raw_prose: &str, turn: usize, out: &mut Vec<SpatialEve
             let prep = lowers[the_pos + 2].as_str();
             if matches!(prep, "in" | "at" | "on" | "from")
                 && lowers[the_pos + 3] == "the"
-                && !matches!(lowers[the_pos - 1].as_str(), "to" | "in" | "at" | "on" | "of")
+                && !matches!(
+                    lowers[the_pos - 1].as_str(),
+                    "to" | "in" | "at" | "on" | "of"
+                )
             {
                 let place_pos = the_pos + 4;
                 let next_place = if place_pos + 1 == n {
@@ -613,7 +651,13 @@ fn extract_spatial_events(raw_prose: &str, turn: usize, out: &mut Vec<SpatialEve
         } else {
             continue;
         };
-        if !(2..=3).contains(&the_pos) || lowers[the_pos - 1] == "to" || lowers[the_pos - 1] == "in" || lowers[the_pos - 1] == "at" || lowers[the_pos - 1] == "on" || lowers[the_pos - 1] == "of" {
+        if !(2..=3).contains(&the_pos)
+            || lowers[the_pos - 1] == "to"
+            || lowers[the_pos - 1] == "in"
+            || lowers[the_pos - 1] == "at"
+            || lowers[the_pos - 1] == "on"
+            || lowers[the_pos - 1] == "of"
+        {
             continue;
         }
         let explicit_release = lowers[1..the_pos].iter().any(|w| w == "down");
@@ -662,7 +706,10 @@ pub(in crate::retrieval) fn build_torrens_and_spatial_index(
                 rec.key_hash = fnv1a_u64(&sp_key);
             }
             if let Some((prev_ti, prev_val)) = title_holder.get(&rec.key_hash) {
-                if *prev_ti < ti && turns[*prev_ti].session <= t.session && *prev_val != rec.val_phrase {
+                if *prev_ti < ti
+                    && turns[*prev_ti].session <= t.session
+                    && *prev_val != rec.val_phrase
+                {
                     torrens_superseded[*prev_ti] = true;
                 }
             }
@@ -803,7 +850,10 @@ fn score_predicate_match_masked_q16(
 /// Deduce a multi-hop functional chain (`k = 2..=5` live Torrens hops) for relational WH-queries
 /// via bounded beam lookahead (`<= 24` states per hop), returning `([ti_terminus, ..., ti_anchor], matched_cues)`
 /// so the final answer turn seats at Slot 0 even across unlexicalized intermediate bridges.
-pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) -> (Vec<usize>, u32) {
+pub(in crate::retrieval) fn resolve_torrens_chain_q16(
+    ix: &Index,
+    q_text: &str,
+) -> (Vec<usize>, u32) {
     if ix.torrens_records.len() < 3 {
         return (Vec::new(), 0);
     }
@@ -818,10 +868,18 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
     let mut by_subj: BTreeMap<&str, Vec<&TorrensRecord>> = BTreeMap::new();
     let mut by_val: BTreeMap<&str, Vec<&TorrensRecord>> = BTreeMap::new();
     for rec in &ix.torrens_records {
-        if ix.torrens_superseded.get(rec.turn).copied().unwrap_or(false) {
+        if ix
+            .torrens_superseded
+            .get(rec.turn)
+            .copied()
+            .unwrap_or(false)
+        {
             continue;
         }
-        by_subj.entry(rec.subj_phrase.as_str()).or_default().push(rec);
+        by_subj
+            .entry(rec.subj_phrase.as_str())
+            .or_default()
+            .push(rec);
         by_val.entry(rec.val_phrase.as_str()).or_default().push(rec);
     }
     if by_subj.is_empty() {
@@ -835,7 +893,22 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
         let is_q_lead = idx == 0
             && matches!(
                 lowers[0].as_str(),
-                "what" | "which" | "who" | "where" | "when" | "how" | "whose" | "whom" | "in" | "on" | "to" | "by" | "for" | "from" | "of" | "the"
+                "what"
+                    | "which"
+                    | "who"
+                    | "where"
+                    | "when"
+                    | "how"
+                    | "whose"
+                    | "whom"
+                    | "in"
+                    | "on"
+                    | "to"
+                    | "by"
+                    | "for"
+                    | "from"
+                    | "of"
+                    | "the"
             );
         if !is_q_lead && starts_upper(tok) {
             let mut clean_lw = lowers[idx].clone();
@@ -887,7 +960,9 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
                 if cand.len() < 3 {
                     continue;
                 }
-                if let Some((&k, _)) = by_subj.get_key_value(cand).or_else(|| by_val.get_key_value(cand))
+                if let Some((&k, _)) = by_subj
+                    .get_key_value(cand)
+                    .or_else(|| by_val.get_key_value(cand))
                     && !seed_subjs.contains(&k)
                 {
                     seed_subjs.push(k);
@@ -912,7 +987,11 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
     seed_subjs.sort_by(|a, b| {
         is_proper_seed(b)
             .cmp(&is_proper_seed(a))
-            .then_with(|| b.split_whitespace().count().cmp(&a.split_whitespace().count()))
+            .then_with(|| {
+                b.split_whitespace()
+                    .count()
+                    .cmp(&a.split_whitespace().count())
+            })
             .then_with(|| b.len().cmp(&a.len()))
             .then_with(|| a.cmp(b))
     });
@@ -932,7 +1011,30 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
         }
         if matches!(
             w,
-            "what" | "which" | "who" | "where" | "when" | "the" | "was" | "were" | "are" | "did" | "does" | "for" | "with" | "from" | "that" | "associated" | "serves" | "name" | "known" | "current" | "hold" | "holds" | "pertain" | "belongs"
+            "what"
+                | "which"
+                | "who"
+                | "where"
+                | "when"
+                | "the"
+                | "was"
+                | "were"
+                | "are"
+                | "did"
+                | "does"
+                | "for"
+                | "with"
+                | "from"
+                | "that"
+                | "associated"
+                | "serves"
+                | "name"
+                | "known"
+                | "current"
+                | "hold"
+                | "holds"
+                | "pertain"
+                | "belongs"
         ) {
             continue;
         }
@@ -1062,7 +1164,9 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
             }
             let inv_edges = by_val.get(st.cur_subj.as_str());
             let allow_inv = (hop == 0 && fwd_degree == 0)
-                || (!st.turns.is_empty() && fwd_degree == 0 && inv_edges.is_some_and(|v| v.len() <= 2));
+                || (!st.turns.is_empty()
+                    && fwd_degree == 0
+                    && inv_edges.is_some_and(|v| v.len() <= 2));
             if allow_inv && let Some(inv_list) = inv_edges {
                 for &rec in inv_list {
                     candidates.push((rec, rec.subj_phrase.as_str(), true));
@@ -1072,8 +1176,13 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
                 if st.turns.contains(&rec.turn) || st.visited.iter().any(|v| v == next_ent) {
                     continue;
                 }
-                let (raw_hop_sc, next_mask) =
-                    score_predicate_match_masked_q16(rec, &q_stems, st.used_mask, &q_phrase_links, &q_expanded);
+                let (raw_hop_sc, next_mask) = score_predicate_match_masked_q16(
+                    rec,
+                    &q_stems,
+                    st.used_mask,
+                    &q_phrase_links,
+                    &q_expanded,
+                );
                 let hop_sc = if is_inv {
                     if raw_hop_sc == 0 {
                         0
@@ -1119,11 +1228,14 @@ pub(in crate::retrieval) fn resolve_torrens_chain_q16(ix: &Index, q_text: &str) 
                 // its final hop matched an explicit query/ontology target (`hop_sc >= (Q16 >> 1)`)
                 // and consumed a new query cue (`cues > prev_cues`, preventing overshoot past an already-solved target)
                 // or is the unique 2-hop idiomatic target (`hop == 1 && fwd_degree == 1`).
-                let solved_new_cue = cues > prev_cues || (hop == 1 && next_first_matched && fwd_degree == 1);
+                let solved_new_cue =
+                    cues > prev_cues || (hop == 1 && next_first_matched && fwd_degree == 1);
                 if next_turns.len() >= 2
                     && hop_sc >= (Q16 >> 1)
                     && solved_new_cue
-                    && (cues >= 2 || hop_sc >= Q16 || (hop == 1 && next_first_matched && fwd_degree == 1))
+                    && (cues >= 2
+                        || hop_sc >= Q16
+                        || (hop == 1 && next_first_matched && fwd_degree == 1))
                 {
                     let term_total = next_score.saturating_add((cues as u64) * Q16);
                     if best_chain
@@ -1204,7 +1316,12 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
             let dir = lowers[2].as_str();
             let y = lowers[5].as_str();
             for ev in ix.spatial_events.iter().rev() {
-                if let SpatialEvent::Compass { turn, lhs, dir: ed, rhs } = ev
+                if let SpatialEvent::Compass {
+                    turn,
+                    lhs,
+                    dir: ed,
+                    rhs,
+                } = ev
                     && ((ed == dir && rhs == y) || (lhs == y && ed == opp))
                 {
                     return vec![*turn];
@@ -1217,7 +1334,12 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
             let x = lowers[3].as_str();
             let dir = lowers[4].as_str();
             for ev in ix.spatial_events.iter().rev() {
-                if let SpatialEvent::Compass { turn, lhs, dir: ed, rhs } = ev
+                if let SpatialEvent::Compass {
+                    turn,
+                    lhs,
+                    dir: ed,
+                    rhs,
+                } = ev
                     && ((lhs == x && ed == dir) || (ed == opp && rhs == x))
                 {
                     return vec![*turn];
@@ -1239,7 +1361,9 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
             let a = lowers[2].as_str();
             let o = lowers[5].as_str();
             for ev in ix.spatial_events.iter().rev() {
-                if let SpatialEvent::Transfer { turn, giver, obj, .. } = ev
+                if let SpatialEvent::Transfer {
+                    turn, giver, obj, ..
+                } = ev
                     && giver == a
                     && obj == o
                 {
@@ -1258,7 +1382,12 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
             let a = lowers[2].as_str();
             let b = lowers[5].as_str();
             for ev in ix.spatial_events.iter().rev() {
-                if let SpatialEvent::Transfer { turn, giver, recipient, .. } = ev
+                if let SpatialEvent::Transfer {
+                    turn,
+                    giver,
+                    recipient,
+                    ..
+                } = ev
                     && giver == a
                     && recipient == b
                 {
@@ -1276,7 +1405,12 @@ pub(in crate::retrieval) fn resolve_spatial_possession(
             let o = lowers[3].as_str();
             let b = lowers[5].as_str();
             for ev in ix.spatial_events.iter().rev() {
-                if let SpatialEvent::Transfer { turn, obj, recipient, .. } = ev
+                if let SpatialEvent::Transfer {
+                    turn,
+                    obj,
+                    recipient,
+                    ..
+                } = ev
                     && obj == o
                     && recipient == b
                 {
@@ -1485,17 +1619,15 @@ mod tests {
             0,
         )
         .unwrap();
-        let r2 = parse_torrens_sentence(
-            "146. The author of Our Mutual Friend is Charles Darwin.",
-            1,
-        )
-        .unwrap();
+        let r2 =
+            parse_torrens_sentence("146. The author of Our Mutual Friend is Charles Darwin.", 1)
+                .unwrap();
         assert_eq!(r1.key_hash, r2.key_hash);
         assert_eq!(r1.subj_phrase, "our mutual friend");
         assert_eq!(r2.val_phrase, "charles darwin");
 
-        let r3 = parse_torrens_sentence("175. Igor of Kiev is married to Olga of Kiev.", 2)
-            .unwrap();
+        let r3 =
+            parse_torrens_sentence("175. Igor of Kiev is married to Olga of Kiev.", 2).unwrap();
         assert_eq!(r3.subj_phrase, "igor of kiev");
         assert_eq!(r3.val_phrase, "olga of kiev");
 
@@ -1518,7 +1650,7 @@ mod tests {
 
     #[test]
     fn multihop_beam_chain_and_premise_coverage_certificate() {
-        use crate::retrieval::{rank, Params, Query, RankRequest, Session, Turn};
+        use crate::retrieval::{Params, Query, RankRequest, Session, Turn, rank};
         let facts = [
             "107. The author of Our Mutual Friend is Charles Dickens.",
             "146. The author of Our Mutual Friend is Charles Darwin.",
@@ -1568,7 +1700,7 @@ mod tests {
 
     #[test]
     fn mab_mh_chains_resolve_colin_irwin_laura_bush_and_free_as_a_bird() {
-        use crate::retrieval::{rank, Params, Query, RankRequest, Session, Turn};
+        use crate::retrieval::{Params, Query, RankRequest, Session, Turn, rank};
         let facts = [
             "1. The chairperson of Fatah is Mahmoud Abbas.",
             "48. Israel was founded by David Ben-Gurion.",
@@ -1638,10 +1770,19 @@ mod tests {
         });
         assert_eq!(resp.results[0].turns[0].id, "f450", "Olga Rodez");
         assert_eq!(resp.results[1].turns[0].id, "f127", "Israel North America");
-        assert_eq!(resp.results[2].turns[0].id, "f94", "Princess Alice Anglicanism");
-        assert_eq!(resp.results[3].turns[0].id, "f319", "Bernard Arnault France");
+        assert_eq!(
+            resp.results[2].turns[0].id, "f94",
+            "Princess Alice Anglicanism"
+        );
+        assert_eq!(
+            resp.results[3].turns[0].id, "f319",
+            "Bernard Arnault France"
+        );
         assert_eq!(resp.results[4].turns[0].id, "f209", "Italy Duluth");
         assert_eq!(resp.results[5].turns[0].id, "f368", "Fatah Moshe soldier");
-        assert_eq!(resp.results[6].turns[0].id, "f179", "Surrey Soviet Russellville");
+        assert_eq!(
+            resp.results[6].turns[0].id, "f179",
+            "Surrey Soviet Russellville"
+        );
     }
 }

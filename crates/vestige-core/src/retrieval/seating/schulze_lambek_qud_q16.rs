@@ -52,23 +52,35 @@ pub(in crate::retrieval) fn reduce_lambek_qud_type(tr: &TurnIx) -> LambekQudType
 fn horn_scalar_grade(text: &str) -> i8 {
     let toks = raw_tokens(text);
     for w in &toks {
-        if matches!(w.as_str(), "never" | "none" | "neither" | "nobody" | "nothing") {
+        if matches!(
+            w.as_str(),
+            "never" | "none" | "neither" | "nobody" | "nothing"
+        ) {
             return -1;
         }
     }
     for w in &toks {
-        if matches!(w.as_str(), "always" | "every" | "all" | "constantly" | "entirely") {
+        if matches!(
+            w.as_str(),
+            "always" | "every" | "all" | "constantly" | "entirely"
+        ) {
             return 3;
         }
     }
     for w in &toks {
-        if matches!(w.as_str(), "usually" | "mostly" | "often" | "frequently" | "most") {
+        if matches!(
+            w.as_str(),
+            "usually" | "mostly" | "often" | "frequently" | "most"
+        ) {
             return 2;
         }
     }
     for w in &toks {
         // hardcode-scan: closed-class (Horn existential frequency quantifiers)
-        if matches!(w.as_str(), "sometimes" | "occasionally" | "rarely" | "seldom" | "once") {
+        if matches!(
+            w.as_str(),
+            "sometimes" | "occasionally" | "rarely" | "seldom" | "once"
+        ) {
             return 1;
         }
     }
@@ -144,35 +156,63 @@ pub(in crate::retrieval) fn schulze_beatpath_order_topm(
             let mut vb = 0i32;
 
             if (sa - sb).abs() >= 10_240 {
-                if sa > sb { va += 3; } else { vb += 3; }
+                if sa > sb {
+                    va += 3;
+                } else {
+                    vb += 3;
+                }
             }
             let k_a = fa[41] * 3 + fa[16].signum() - fa[45] * 2;
             let k_b = fb[41] * 3 + fb[16].signum() - fb[45] * 2;
             if k_a != k_b {
-                if k_a > k_b { va += 1; } else { vb += 1; }
+                if k_a > k_b {
+                    va += 1;
+                } else {
+                    vb += 1;
+                }
             }
             if (fa[9] - fb[9]).abs() >= 8_192 {
-                if fa[9] > fb[9] { va += 1; } else { vb += 1; }
+                if fa[9] > fb[9] {
+                    va += 1;
+                } else {
+                    vb += 1;
+                }
             }
             let wh_a = fa[20] * 2 + fa[40] * 2 + fa[22];
             let wh_b = fb[20] * 2 + fb[40] * 2 + fb[22];
             if wh_a != wh_b {
-                if wh_a > wh_b { va += 1; } else { vb += 1; }
+                if wh_a > wh_b {
+                    va += 1;
+                } else {
+                    vb += 1;
+                }
             }
             let l_a = -fa[24] * 2 + fa[46] - fa[32] * 4;
             let l_b = -fb[24] * 2 + fb[46] - fb[32] * 4;
             if l_a != l_b {
-                if l_a > l_b { va += 1; } else { vb += 1; }
+                if l_a > l_b {
+                    va += 1;
+                } else {
+                    vb += 1;
+                }
             }
             let dy_a = (fa[38] / 8_192) + (fa[37] / 16_384) + (fa[42] / 16_384);
             let dy_b = (fb[38] / 8_192) + (fb[37] / 16_384) + (fb[42] / 16_384);
             if dy_a != dy_b {
-                if dy_a > dy_b { va += 1; } else { vb += 1; }
+                if dy_a > dy_b {
+                    va += 1;
+                } else {
+                    vb += 1;
+                }
             }
             let sc_a = fa[2] + fa[5];
             let sc_b = fb[2] + fb[5];
             if (sc_a - sc_b).abs() >= 8_192 {
-                if sc_a > sc_b { va += 1; } else { vb += 1; }
+                if sc_a > sc_b {
+                    va += 1;
+                } else {
+                    vb += 1;
+                }
             }
 
             if va > vb {
@@ -257,19 +297,37 @@ mod tests {
 
     #[test]
     fn schulze_beatpath_is_immune_to_distractor_clone_splitting() {
-        let sessions = vec![
-            Session {
-                id: "s0".into(),
-                date: String::new(),
-                timestamp: 1000,
-                turns: vec![
-                    Turn { id: "gold".into(), role: "Alice".into(), content: "I moved to Zurich in March 2024.".into(), ..Default::default() },
-                    Turn { id: "c1".into(), role: "Bob".into(), content: "Did you move in 2024?".into(), ..Default::default() },
-                    Turn { id: "c2".into(), role: "Bob".into(), content: "Did you move in 2024?".into(), ..Default::default() },
-                    Turn { id: "c3".into(), role: "Bob".into(), content: "Did you move in 2024?".into(), ..Default::default() },
-                ],
-            },
-        ];
+        let sessions = vec![Session {
+            id: "s0".into(),
+            date: String::new(),
+            timestamp: 1000,
+            turns: vec![
+                Turn {
+                    id: "gold".into(),
+                    role: "Alice".into(),
+                    content: "I moved to Zurich in March 2024.".into(),
+                    ..Default::default()
+                },
+                Turn {
+                    id: "c1".into(),
+                    role: "Bob".into(),
+                    content: "Did you move in 2024?".into(),
+                    ..Default::default()
+                },
+                Turn {
+                    id: "c2".into(),
+                    role: "Bob".into(),
+                    content: "Did you move in 2024?".into(),
+                    ..Default::default()
+                },
+                Turn {
+                    id: "c3".into(),
+                    role: "Bob".into(),
+                    content: "Did you move in 2024?".into(),
+                    ..Default::default()
+                },
+            ],
+        }];
         let ix = build_index(&sessions, &Params::default());
         let pool = vec![0, 1, 2, 3];
         let mut f_gold = [0i32; N_AT1_FEATS];
@@ -283,7 +341,17 @@ mod tests {
         let feats = vec![f_gold, f_clone, f_clone, f_clone];
         let base_sc = vec![140_000, 90_000, 90_000, 90_000];
         let pre = vec![1, 2, 3, 0];
-        let ordered = schulze_beatpath_order_topm(&ix, "Where did Alice move in 2024?", &pool, &feats, &base_sc, &pre);
-        assert_eq!(ordered[0], 0, "Schulze beatpath must elect gold turn 0 despite 3 clones");
+        let ordered = schulze_beatpath_order_topm(
+            &ix,
+            "Where did Alice move in 2024?",
+            &pool,
+            &feats,
+            &base_sc,
+            &pre,
+        );
+        assert_eq!(
+            ordered[0], 0,
+            "Schulze beatpath must elect gold turn 0 despite 3 clones"
+        );
     }
 }

@@ -15,7 +15,12 @@ pub fn hysteresis_salience_step(current_milli: i64, delta_milli: i64, remanence_
 }
 
 /// #622: Schmitt-trigger dead-band transition (`low_thresh < high_thresh`).
-pub fn schmitt_deadband_state(currently_active: bool, signal_milli: i64, low: i64, high: i64) -> bool {
+pub fn schmitt_deadband_state(
+    currently_active: bool,
+    signal_milli: i64,
+    low: i64,
+    high: i64,
+) -> bool {
     if currently_active {
         signal_milli >= low
     } else {
@@ -31,10 +36,19 @@ pub enum PacketAdmission {
 }
 
 pub fn destructive_interference_admit(slot_claims: &[(String, bool)]) -> Option<PacketAdmission> {
-    let pos = slot_claims.iter().find(|(_, p)| *p).map(|(id, _)| id.clone());
-    let neg = slot_claims.iter().find(|(_, p)| !*p).map(|(id, _)| id.clone());
+    let pos = slot_claims
+        .iter()
+        .find(|(_, p)| *p)
+        .map(|(id, _)| id.clone());
+    let neg = slot_claims
+        .iter()
+        .find(|(_, p)| !*p)
+        .map(|(id, _)| id.clone());
     match (pos, neg) {
-        (Some(p), Some(n)) => Some(PacketAdmission::HoldConflict { pos_id: p, neg_id: n }),
+        (Some(p), Some(n)) => Some(PacketAdmission::HoldConflict {
+            pos_id: p,
+            neg_id: n,
+        }),
         (Some(p), None) => Some(PacketAdmission::AdmitSingle(p)),
         (None, Some(n)) => Some(PacketAdmission::AdmitSingle(n)),
         (None, None) => None,
@@ -49,7 +63,10 @@ pub struct ResonanceEvidence {
     pub resonance_score_milli: u64,
 }
 
-pub fn constructive_resonance_recurrence(memory_id: &str, receipts: &[String]) -> ResonanceEvidence {
+pub fn constructive_resonance_recurrence(
+    memory_id: &str,
+    receipts: &[String],
+) -> ResonanceEvidence {
     let set: BTreeSet<String> = receipts.iter().cloned().collect();
     let score = (set.len() as u64 * 250).min(1000);
     ResonanceEvidence {
@@ -68,9 +85,10 @@ pub struct ExclusiveSlotRegister {
 
 impl ExclusiveSlotRegister {
     pub fn assign(&mut self, entity: &str, attr: &str, new_mem_id: &str) -> Option<String> {
-        let prev = self
-            .live
-            .insert((entity.to_string(), attr.to_string()), new_mem_id.to_string());
+        let prev = self.live.insert(
+            (entity.to_string(), attr.to_string()),
+            new_mem_id.to_string(),
+        );
         if let Some(old) = &prev {
             self.retired.push((old.clone(), new_mem_id.to_string()));
         }
@@ -85,15 +103,22 @@ impl ExclusiveSlotRegister {
 }
 
 /// #626: Cherenkov anomalous mutation-burst detector.
-pub fn cherenkov_mutation_burst(timestamps_ms: &[u64], window_ms: u64, max_normal_rate: usize) -> bool {
+pub fn cherenkov_mutation_burst(
+    timestamps_ms: &[u64],
+    window_ms: u64,
+    max_normal_rate: usize,
+) -> bool {
     if timestamps_ms.len() <= max_normal_rate {
         return false;
     }
     let mut sorted = timestamps_ms.to_vec();
     sorted.sort_unstable();
     let mut left = 0usize;
-    for right in 0..sorted.len() {
-        while sorted[right].saturating_sub(sorted[left]) > window_ms {
+    for (right, &right_ts) in sorted.iter().enumerate() {
+        while sorted
+            .get(left)
+            .is_some_and(|&left_ts| right_ts.saturating_sub(left_ts) > window_ms)
+        {
             left += 1;
         }
         if right - left + 1 > max_normal_rate {
@@ -111,7 +136,10 @@ pub struct DecayChainLink {
     pub chain_blake3: String,
 }
 
-pub fn episodic_decay_chain(parent_ids: Vec<String>, distilled_id: impl Into<String>) -> DecayChainLink {
+pub fn episodic_decay_chain(
+    parent_ids: Vec<String>,
+    distilled_id: impl Into<String>,
+) -> DecayChainLink {
     let distilled_id = distilled_id.into();
     let mut h = blake3::Hasher::new();
     for p in &parent_ids {
@@ -150,11 +178,20 @@ pub fn nucleate_episode_clusters(
 /// #629: Temporary (elastic) vs durable (plastic) context changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextDeformation {
-    ElasticTemporary { baseline: String, active_until_ms: u64 },
-    PlasticDurable { new_baseline: String },
+    ElasticTemporary {
+        baseline: String,
+        active_until_ms: u64,
+    },
+    PlasticDurable {
+        new_baseline: String,
+    },
 }
 
-pub fn resolve_elastic_or_plastic(state: &ContextDeformation, now_ms: u64, temp_val: &str) -> String {
+pub fn resolve_elastic_or_plastic(
+    state: &ContextDeformation,
+    now_ms: u64,
+    temp_val: &str,
+) -> String {
     match state {
         ContextDeformation::ElasticTemporary {
             baseline,

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use chrono::Utc;
 use strata::StrataLog;
 use strata_kernel::event::ReviewEvent;
-use strata_kernel::fsrs::{CardPhase, ALGO_V1};
+use strata_kernel::fsrs::{ALGO_V1, CardPhase};
 use strata_kernel::kernel::Kernel;
 
 use strata_migrate::{migrate, read_snapshot};

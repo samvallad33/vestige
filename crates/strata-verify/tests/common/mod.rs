@@ -159,7 +159,7 @@ pub fn materialize(built: &BuiltStore) -> std::path::PathBuf {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("store");
     write_store(&path, &built.files).expect("write_store");
-    std::mem::forget(dir);
+    let _ = dir.keep();
     path
 }
 

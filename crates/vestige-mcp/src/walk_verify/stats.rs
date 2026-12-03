@@ -60,6 +60,22 @@ impl Sum {
     }
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "binomial coefficients up to 2^128 exceed 53-bit f64 mantissa and require single-rounding IEEE-754 integer-to-float conversion"
+)]
+fn u128_to_f64(value: u128) -> f64 {
+    value as f64
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "unbounded u64 run counts and binomial factors require IEEE-754 float conversion for probability math"
+)]
+fn u64_to_f64(value: u64) -> f64 {
+    value as f64
+}
+
 /// The binomial coefficient C(n, k) as a float: exact (the integer, rounded
 /// once) while it fits 128 bits, a running product of floats beyond that.
 pub(super) fn choose(n: u64, k: u64) -> f64 {
@@ -84,13 +100,13 @@ pub(super) fn choose(n: u64, k: u64) -> f64 {
                         exact = next;
                         None
                     }
-                    None => Some(exact as f64 * factor as f64 / j as f64),
+                    None => Some(u128_to_f64(exact) * u64_to_f64(factor) / u64_to_f64(j)),
                 }
             }
-            Some(value) => Some(value * factor as f64 / j as f64),
+            Some(value) => Some(value * u64_to_f64(factor) / u64_to_f64(j)),
         };
     }
-    float.unwrap_or(exact as f64)
+    float.unwrap_or_else(|| u128_to_f64(exact))
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -105,7 +121,7 @@ pub(super) fn binom_cdf(k: u64, n: u64, p: f64) -> f64 {
     let mut sum = Sum::default();
     // Terms past n are zero.
     for i in 0..=k.min(n) {
-        sum.add(choose(n, i) * p.powf(i as f64) * (1.0 - p).powf((n - i) as f64));
+        sum.add(choose(n, i) * p.powf(u64_to_f64(i)) * (1.0 - p).powf(u64_to_f64(n - i)));
     }
     sum.value()
 }
@@ -114,14 +130,14 @@ pub(super) fn binom_cdf(k: u64, n: u64, p: f64) -> f64 {
 fn solve(f: impl Fn(f64) -> f64, target: f64) -> f64 {
     let (mut low, mut high) = (0.0f64, 1.0f64);
     for _ in 0..60 {
-        let middle = (low + high) / 2.0;
+        let middle = f64::midpoint(low, high);
         if f(middle) > target {
             low = middle;
         } else {
             high = middle;
         }
     }
-    (low + high) / 2.0
+    f64::midpoint(low, high)
 }
 
 /// Exact (Clopper-Pearson) 97.5% lower bound on a failure rate after `k`
@@ -200,7 +216,8 @@ impl Stats {
     /// bound is kept at least half as large again as the good end's rate,
     /// so the two hypotheses never coincide.
     pub fn measured(good: (u64, u64), bad: (u64, u64), alpha: f64, max_runs: u64) -> Self {
-        let smoothed = |(fails, runs): (u64, u64)| (fails as f64 + 0.5) / (runs as f64 + 1.0);
+        let smoothed =
+            |(fails, runs): (u64, u64)| (u64_to_f64(fails) + 0.5) / (u64_to_f64(runs) + 1.0);
         let p0 = smoothed(good);
         Self {
             p0,

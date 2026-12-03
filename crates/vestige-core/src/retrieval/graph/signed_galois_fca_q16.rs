@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::retrieval::fusion::aspect_coverage_q16::{aspect_ic_q16, Q16_ONE};
+use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, aspect_ic_q16};
 use crate::retrieval::graph::supersession::turn_is_superseded;
 use crate::retrieval::graph::taxa::fold_ascii_tokens;
 use crate::retrieval::index::Index;
@@ -224,7 +224,11 @@ pub(in crate::retrieval) fn build_turn_exclusion_cone_q16(
                 {
                     continue;
                 }
-                let base_w = if neg_bit_set { Q16_ONE } else { (Q16_ONE * 3) >> 2 };
+                let base_w = if neg_bit_set {
+                    Q16_ONE
+                } else {
+                    (Q16_ONE * 3) >> 2
+                };
                 push_ex(target, base_w);
                 if let Some(sing) = target.strip_suffix('s')
                     && sing.len() >= 3
@@ -295,9 +299,8 @@ pub(in crate::retrieval) fn score_signed_galois_candidates_q16(
                     .unwrap_or(1);
                 if df <= max_df {
                     let ic = aspect_ic_q16(df, nt_u32).max(Q16_ONE >> 1);
-                    galois_meet = galois_meet.saturating_add(
-                        ((mw as u128).saturating_mul(ic as u128) >> 16) as u64,
-                    );
+                    galois_meet = galois_meet
+                        .saturating_add(((mw as u128).saturating_mul(ic as u128) >> 16) as u64);
                 }
             }
         }

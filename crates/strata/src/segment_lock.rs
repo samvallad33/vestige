@@ -36,13 +36,13 @@ pub struct SealReceipt {
 fn hash_file_blake3(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(buf.get(..n).unwrap_or(&[]));
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -92,7 +92,10 @@ pub fn unseal_segment_owner(path: &Path) -> io::Result<()> {
     }
 
     let mut perms = fs::metadata(path)?.permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "owner-ceremony unlock intentionally clears OS read-only bit"
+    )]
     perms.set_readonly(false);
     fs::set_permissions(path, perms)
 }
@@ -104,8 +107,7 @@ fn try_set_linux_immutable(path: &Path, enable: bool) -> bool {
         .arg(flag)
         .arg(path)
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]

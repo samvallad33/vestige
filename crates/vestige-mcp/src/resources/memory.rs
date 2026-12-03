@@ -7,6 +7,10 @@ use std::sync::Arc;
 use vestige_core::Storage;
 
 /// Read a memory:// resource
+#[allow(
+    clippy::unused_async,
+    reason = "async resource handler signature expected by server dispatch"
+)]
 pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
     let path = uri.strip_prefix("memory://").unwrap_or("");
 
@@ -17,19 +21,19 @@ pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
     };
 
     match path {
-        "stats" => read_stats(storage).await,
+        "stats" => read_stats(storage),
         "recent" => {
             let n = parse_query_param(query, "n", 10);
-            read_recent(storage, n).await
+            read_recent(storage, n)
         }
-        "decaying" => read_decaying(storage).await,
-        "due" => read_due(storage).await,
-        "intentions" => read_intentions(storage).await,
-        "intentions/due" => read_triggered_intentions(storage).await,
+        "decaying" => read_decaying(storage),
+        "due" => read_due(storage),
+        "intentions" => read_intentions(storage),
+        "intentions/due" => read_triggered_intentions(storage),
         "proof-header" => crate::resources::proof_header::read(storage.as_ref()),
-        "insights" => read_insights(storage).await,
-        "consolidation-log" => read_consolidation_log(storage).await,
-        _ => Err(format!("Unknown memory resource: {}", path)),
+        "insights" => read_insights(storage),
+        "consolidation-log" => read_consolidation_log(storage),
+        _ => Err(format!("Unknown memory resource: {path}")),
     }
 }
 
@@ -45,14 +49,22 @@ fn parse_query_param(query: Option<&str>, key: &str, default: i32) -> i32 {
         .clamp(1, 100)
 }
 
-async fn read_stats(storage: &Arc<Storage>) -> Result<String, String> {
-    let stats = storage.get_stats().map_err(|e| e.to_string())?;
-
-    let embedding_coverage = if stats.total_nodes > 0 {
-        (stats.nodes_with_embeddings as f64 / stats.total_nodes as f64) * 100.0
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "node counts for percentage telemetry fit comfortably within f64 52-bit mantissa"
+)]
+fn count_pct(part: i64, total: i64) -> f64 {
+    if total > 0 {
+        (part as f64 / total as f64) * 100.0
     } else {
         0.0
-    };
+    }
+}
+
+fn read_stats(storage: &Arc<Storage>) -> Result<String, String> {
+    let stats = storage.get_stats().map_err(|e| e.to_string())?;
+
+    let embedding_coverage = count_pct(stats.nodes_with_embeddings, stats.total_nodes);
 
     let status = if stats.total_nodes == 0 {
         "empty"
@@ -83,7 +95,7 @@ async fn read_stats(storage: &Arc<Storage>) -> Result<String, String> {
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_recent(storage: &Arc<Storage>, limit: i32) -> Result<String, String> {
+fn read_recent(storage: &Arc<Storage>, limit: i32) -> Result<String, String> {
     let nodes = storage.get_all_nodes(limit, 0).map_err(|e| e.to_string())?;
 
     let items: Vec<serde_json::Value> = nodes
@@ -112,7 +124,7 @@ async fn read_recent(storage: &Arc<Storage>, limit: i32) -> Result<String, Strin
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_decaying(storage: &Arc<Storage>) -> Result<String, String> {
+fn read_decaying(storage: &Arc<Storage>) -> Result<String, String> {
     // Get nodes with low retention (below 0.5)
     let all_nodes = storage.get_all_nodes(100, 0).map_err(|e| e.to_string())?;
 
@@ -168,7 +180,7 @@ async fn read_decaying(storage: &Arc<Storage>) -> Result<String, String> {
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_due(storage: &Arc<Storage>) -> Result<String, String> {
+fn read_due(storage: &Arc<Storage>) -> Result<String, String> {
     let nodes = storage.get_review_queue(20).map_err(|e| e.to_string())?;
 
     let items: Vec<serde_json::Value> = nodes
@@ -199,14 +211,14 @@ async fn read_due(storage: &Arc<Storage>) -> Result<String, String> {
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_intentions(storage: &Arc<Storage>) -> Result<String, String> {
+fn read_intentions(storage: &Arc<Storage>) -> Result<String, String> {
     let intentions = storage.get_active_intentions().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now();
 
     let items: Vec<serde_json::Value> = intentions
         .iter()
         .map(|i| {
-            let is_overdue = i.deadline.map(|d| d < now).unwrap_or(false);
+            let is_overdue = i.deadline.is_some_and(|d| d < now);
             serde_json::json!({
                 "id": i.id,
                 "description": i.content,
@@ -240,7 +252,7 @@ async fn read_intentions(storage: &Arc<Storage>) -> Result<String, String> {
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_triggered_intentions(storage: &Arc<Storage>) -> Result<String, String> {
+fn read_triggered_intentions(storage: &Arc<Storage>) -> Result<String, String> {
     let overdue = storage
         .get_overdue_intentions()
         .map_err(|e| e.to_string())?;
@@ -287,14 +299,14 @@ async fn read_triggered_intentions(storage: &Arc<Storage>) -> Result<String, Str
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_insights(storage: &Arc<Storage>) -> Result<String, String> {
+fn read_insights(storage: &Arc<Storage>) -> Result<String, String> {
     let insights = storage.get_insights(50).map_err(|e| e.to_string())?;
 
-    let pending: Vec<_> = insights.iter().filter(|i| i.feedback.is_none()).collect();
-    let accepted: Vec<_> = insights
+    let pending_review = insights.iter().filter(|i| i.feedback.is_none()).count();
+    let accepted = insights
         .iter()
         .filter(|i| i.feedback.as_deref() == Some("accepted"))
-        .collect();
+        .count();
 
     let items: Vec<serde_json::Value> = insights
         .iter()
@@ -314,8 +326,8 @@ async fn read_insights(storage: &Arc<Storage>) -> Result<String, String> {
 
     let result = serde_json::json!({
         "total": insights.len(),
-        "pendingReview": pending.len(),
-        "accepted": accepted.len(),
+        "pendingReview": pending_review,
+        "accepted": accepted,
         "items": items,
         "tip": "These insights were discovered during memory consolidation",
     });
@@ -323,7 +335,7 @@ async fn read_insights(storage: &Arc<Storage>) -> Result<String, String> {
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
-async fn read_consolidation_log(storage: &Arc<Storage>) -> Result<String, String> {
+fn read_consolidation_log(storage: &Arc<Storage>) -> Result<String, String> {
     let history = storage
         .get_consolidation_history(20)
         .map_err(|e| e.to_string())?;

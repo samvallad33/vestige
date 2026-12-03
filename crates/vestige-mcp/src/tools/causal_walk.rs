@@ -57,6 +57,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -374,20 +375,24 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         .get_all_nodes_in_scope(scope, scan_limit, 0)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|n| (n.id.clone(), n.content.clone()))
+        .map(|n| (n.id.clone(), n.content))
         .collect();
     let preview_of = |id: &str| -> String {
         contents
             .get(id)
-            .map(|c| c.chars().take(140).collect::<String>())
-            .unwrap_or_default()
+            .map_or_default(|c| c.chars().take(140).collect::<String>())
     };
 
     let mut causes: Vec<Value> = Vec::with_capacity(result.causes.len());
     for c in &result.causes {
         let mut v = serde_json::to_value(c).map_err(|e| e.to_string())?;
-        v["score"] = json!((c.score * 100.0).round() / 100.0);
-        v["content_preview"] = json!(preview_of(&c.id));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "score".to_string(),
+                json!((c.score * 100.0).round() / 100.0),
+            );
+            obj.insert("content_preview".to_string(), json!(preview_of(&c.id)));
+        }
         causes.push(v);
     }
 
@@ -405,15 +410,15 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         .map(|nr| serde_json::to_value(nr).map_err(|e| e.to_string()))
         .transpose()?;
 
-    let headline = if !result.causes.is_empty() {
+    let headline = if result.causes.is_empty() {
+        "The walk refused: no anchored records from the given start points. See needs_report."
+            .to_string()
+    } else {
         format!(
             "Found {} suspect change record{} by exact mechanism edges from the start points; hypotheses, not proven causes.",
             result.causes.len(),
             if result.causes.len() == 1 { "" } else { "s" }
         )
-    } else {
-        "The walk refused: no anchored records from the given start points. See needs_report."
-            .to_string()
     };
 
     Ok(json!({
@@ -501,17 +506,19 @@ pub(crate) fn recorded_backward_walk(
     if scope.is_empty() {
         return Err("scope must not be empty".into());
     }
-    let node_cap = args
-        .scan_limit
-        .unwrap_or(DEFAULT_SCAN_LIMIT)
-        .clamp(10, 5000) as usize;
+    let node_cap = usize::try_from(
+        args.scan_limit
+            .unwrap_or(DEFAULT_SCAN_LIMIT)
+            .clamp(10, 5000),
+    )
+    .unwrap_or(10);
 
     let mut rows = start_rows(&args);
     let mut starts = classify_starts(storage, scope, &mut rows)?;
     let git = resolve_git_frames(storage, scope, &starts, &mut rows)?;
     // If `stack_frame` or `failing_test` named a repo-relative path that has no `ingest_repo`
     // file-anchor edge yet, fall back to exact `file:<norm>` memory tags recorded by `remember(files=[...])`.
-    for row in rows.iter_mut() {
+    for row in &mut rows {
         if row.status != "unresolved" {
             continue;
         }
@@ -563,7 +570,7 @@ pub(crate) fn recorded_backward_walk(
         return Ok(walk_payload(
             storage,
             scope,
-            WalkOut {
+            &WalkOut {
                 promote_requested: args.promote.unwrap_or(false),
                 starts: walked_starts,
                 rows,
@@ -592,7 +599,7 @@ pub(crate) fn recorded_backward_walk(
         held.extend(walked.held);
         walks.push((start.clone(), walked.reached));
     }
-    let (mut nodes, mut causes) = merge_walks(walks);
+    let (mut nodes, mut causes) = merge_walks(&walks);
     // An edge one start did not follow hides nothing if another start's walk
     // reached the memory behind it.
     let reached: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
@@ -646,7 +653,7 @@ pub(crate) fn recorded_backward_walk(
     Ok(walk_payload(
         storage,
         scope,
-        WalkOut {
+        &WalkOut {
             promote_requested: args.promote.unwrap_or(false),
             starts: walked_starts,
             rows,
@@ -817,7 +824,7 @@ pub(crate) fn salience_candidate_ids(
 /// depth > 0 from some start, so a start that is itself a recorded cause of
 /// another start still shows the edge that says so. Both list, for each node,
 /// the starts whose walk reached it.
-fn merge_walks(walks: Vec<(String, Vec<Reached>)>) -> (Vec<Reached>, Vec<Reached>) {
+fn merge_walks(walks: &[(String, Vec<Reached>)]) -> (Vec<Reached>, Vec<Reached>) {
     fn absorb(into: &mut BTreeMap<String, Reached>, start: &str, node: &Reached) {
         match into.get_mut(&node.id) {
             Some(existing) => {
@@ -826,8 +833,8 @@ fn merge_walks(walks: Vec<(String, Vec<Reached>)>) -> (Vec<Reached>, Vec<Reached
                 }
                 if node.depth < existing.depth {
                     existing.depth = node.depth;
-                    existing.path = node.path.clone();
-                    existing.start = node.start.clone();
+                    existing.path.clone_from(&node.path);
+                    existing.start.clone_from(&node.start);
                 }
             }
             None => {
@@ -846,7 +853,7 @@ fn merge_walks(walks: Vec<(String, Vec<Reached>)>) -> (Vec<Reached>, Vec<Reached
     }
     let mut nodes = BTreeMap::new();
     let mut causes = BTreeMap::new();
-    for (start, reached) in &walks {
+    for (start, reached) in walks {
         for node in reached {
             absorb(&mut nodes, start, node);
             if node.depth > 0 {
@@ -915,12 +922,11 @@ fn identities_of(storage: &Arc<Storage>, id: &str) -> Result<BTreeSet<Identity>,
     Ok(storage
         .get_node(id)
         .map_err(|err| err.to_string())?
-        .map(|node| {
+        .map_or_default(|node| {
             auto_connect::extract_identities(&node.content, &node.tags)
                 .into_iter()
                 .collect()
-        })
-        .unwrap_or_default())
+        }))
 }
 
 /// Order the candidates and return what each shares with its start.
@@ -1244,7 +1250,7 @@ fn start_rows(args: &Args) -> Vec<StartRow> {
         &args.logged_write,
         &args.from_handle,
     ] {
-        if let Some(id) = nonempty(handle) {
+        if let Some(id) = nonempty(handle.as_deref()) {
             rows.push(StartRow {
                 index: None,
                 kind: "logged_write",
@@ -1302,18 +1308,16 @@ fn classify_starts(
                 .into_iter()
                 .filter(|sc| *sc != scope && in_scope(storage.as_ref(), &id, sc).unwrap_or(false))
                 .collect();
-            let hint = if actual_scopes.is_empty() {
-                String::new()
-            } else {
+            let hint = if let Some(first_scope) = actual_scopes.first() {
                 format!(
                     "; node is recorded in scope {} — pass scope='{}' to walk it",
                     actual_scopes.join("/"),
-                    actual_scopes[0]
+                    first_scope
                 )
+            } else {
+                String::new()
             };
-            row.reason = Some(format!(
-                "node is not recorded in scope '{scope}'{hint}"
-            ));
+            row.reason = Some(format!("node is not recorded in scope '{scope}'{hint}"));
         } else {
             row.status = "walked";
             walkable.push(id);
@@ -1366,9 +1370,8 @@ fn refusal(scope: &str, rows: &[StartRow]) -> Value {
     })
 }
 
-fn nonempty(value: &Option<String>) -> Option<String> {
+fn nonempty(value: Option<&str>) -> Option<String> {
     value
-        .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
@@ -1474,10 +1477,8 @@ pub(crate) fn upstream_end<'a>(
         return None;
     }
     match edge.link_type.as_str() {
-        "derived_from" if edge.source_id == node_id => Some(edge.target_id.as_str()),
-        // Git revert: source is the revert, target is the older commit.
-        // Lesson: source is the earlier record, target is the failure.
-        "corrects" if edge.source_id == node_id => Some(edge.target_id.as_str()),
+        // `derived_from`: source came from target; git revert `corrects`: source is revert, target is older commit.
+        "derived_from" | "corrects" if edge.source_id == node_id => Some(edge.target_id.as_str()),
         "corrects" if edge.target_id == node_id => Some(edge.source_id.as_str()),
         "closed_by" | "evidence_of" | "touched" if edge.target_id == node_id => {
             Some(edge.source_id.as_str())
@@ -1511,7 +1512,7 @@ fn upstream_causal(
     Ok(out)
 }
 
-fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: WalkOut) -> Value {
+fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
     let node_json = |node: &Reached| {
         let mut row = json!({
             "id": node.id,
@@ -1524,8 +1525,10 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: WalkOut) -> Value {
             })).collect::<Vec<_>>(),
             "from": node.from,
         });
-        if let Some(structure) = walk.structure.get(&node.id) {
-            row["structure"] = structure.clone();
+        if let Some(structure) = walk.structure.get(&node.id)
+            && let Some(obj) = row.as_object_mut()
+        {
+            obj.insert("structure".to_string(), structure.clone());
         }
         row
     };
@@ -1540,12 +1543,20 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: WalkOut) -> Value {
     };
     let cause_json = |(index, node): (usize, &Reached)| {
         let mut value = node_json(node);
-        value["rank"] = json!(index + 1);
-        if let Some(evidence) = walk.ranking.evidence.get(&node.id) {
-            value["start"] = json!(node.start);
-            value["shared_count"] = json!(evidence.count);
-            value["joined_on"] = json!(with_carriers(&evidence.shared));
-            value["not_counted_hub_tags"] = json!(with_carriers(&evidence.hub_tags));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("rank".to_string(), json!(index + 1));
+            if let Some(evidence) = walk.ranking.evidence.get(&node.id) {
+                obj.insert("start".to_string(), json!(node.start));
+                obj.insert("shared_count".to_string(), json!(evidence.count));
+                obj.insert(
+                    "joined_on".to_string(),
+                    json!(with_carriers(&evidence.shared)),
+                );
+                obj.insert(
+                    "not_counted_hub_tags".to_string(),
+                    json!(with_carriers(&evidence.hub_tags)),
+                );
+            }
         }
         value
     };
@@ -1601,7 +1612,7 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: WalkOut) -> Value {
         }
         text
     });
-    let ingest_hints = build_ingest_hints(&walk, scope);
+    let ingest_hints = build_ingest_hints(walk, scope);
     json!({
         "tool": "causal_walk",
         "status": "completed",
@@ -1705,24 +1716,27 @@ fn why_empty(storage: &Arc<Storage>, scope: &str, starts: &[String]) -> (String,
         if starts.len() == 1 { "" } else { "s" }
     );
     if other_scope > 0 {
-        why.push_str(&format!(
+        let _ = write!(
+            why,
             "; {other_scope} causal edge(s) lead upstream into another scope, which this walk does not cross"
-        ));
+        );
     }
     if downstream > 0 {
-        why.push_str(&format!(
+        let _ = write!(
+            why,
             "; {downstream} causal edge(s) lead downstream from here (to memories that came after), which a backward walk does not follow"
-        ));
+        );
     }
     if !non_causal.is_empty() {
         let kinds: Vec<String> = non_causal
             .iter()
             .map(|(kind, count)| format!("{count} {kind}"))
             .collect();
-        why.push_str(&format!(
+        let _ = write!(
+            why,
             "; incoming edges that are not causal: {}",
             kinds.join(", ")
-        ));
+        );
     }
     why.push_str(". A cause becomes walkable once the symptom records a link to it: save the symptom with links [{kind: 'derived_from', to: <cause id>}], or save the evidence with links [{kind: 'evidence_of', to: <symptom id>}].");
     (
@@ -1864,6 +1878,22 @@ fn package_anchors_in_scope(
     storage: &Arc<Storage>,
     scope: &str,
 ) -> Result<HashSet<String>, String> {
+    if let Some(out) = crate::strata_memory::read_store(storage.as_ref(), |store| {
+        let mut out = HashSet::new();
+        for edge in store.edge_list() {
+            if (edge.link_type == "touched" || edge.link_type == "supersedes")
+                && edge.target_id.starts_with("pkg:")
+                && store.node_record(&edge.source_id).is_some_and(|rec| {
+                    rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
+                })
+            {
+                out.insert(edge.target_id.clone());
+            }
+        }
+        out
+    }) {
+        return Ok(out);
+    }
     let edges = storage
         .get_all_connections()
         .map_err(|err| err.to_string())?;
@@ -1890,6 +1920,32 @@ fn packages_on_parent_chain(
     start: &str,
     max_depth: u32,
 ) -> Result<Vec<String>, String> {
+    if let Some(out) = crate::strata_memory::read_store(storage.as_ref(), |store| {
+        let mut out = Vec::new();
+        let mut seen_nodes = HashSet::new();
+        let mut seen_pkg = HashSet::new();
+        let mut queue = VecDeque::from([(start.to_string(), 0u32)]);
+        while let Some((id, depth)) = queue.pop_front() {
+            if !seen_nodes.insert(id.clone()) || depth > max_depth {
+                continue;
+            }
+            for edge in store.get_connections_for_memory(&id) {
+                if edge.link_type == "touched"
+                    && edge.source_id == id
+                    && edge.target_id.starts_with("pkg:")
+                    && seen_pkg.insert(edge.target_id.clone())
+                {
+                    out.push(edge.target_id.clone());
+                }
+                if edge.link_type == "derived_from" && edge.source_id == id && depth < max_depth {
+                    queue.push_back((edge.target_id, depth + 1));
+                }
+            }
+        }
+        out
+    }) {
+        return Ok(out);
+    }
     let mut out = Vec::new();
     let mut seen_nodes = HashSet::new();
     let mut seen_pkg = HashSet::new();
@@ -1910,7 +1966,7 @@ fn packages_on_parent_chain(
                 out.push(edge.target_id.clone());
             }
             if edge.link_type == "derived_from" && edge.source_id == id && depth < max_depth {
-                queue.push_back((edge.target_id.clone(), depth + 1));
+                queue.push_back((edge.target_id, depth + 1));
             }
         }
     }
@@ -1931,6 +1987,32 @@ fn file_anchors_in_scope(
     storage: &Arc<Storage>,
     scope: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    if let Some(out) = crate::strata_memory::read_store(storage.as_ref(), |store| {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for edge in store.edge_list() {
+            if edge.link_type != "touched" {
+                continue;
+            }
+            let Some(path) = edge.target_id.strip_prefix("file:") else {
+                continue;
+            };
+            if path.is_empty() {
+                continue;
+            }
+            if !store.node_record(&edge.source_id).is_some_and(|rec| {
+                rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
+            }) {
+                continue;
+            }
+            if seen.insert(edge.target_id.clone()) {
+                out.push((edge.target_id.clone(), path.to_string()));
+            }
+        }
+        out
+    }) {
+        return Ok(out);
+    }
     let edges = storage
         .get_all_connections()
         .map_err(|err| err.to_string())?;
@@ -2129,6 +2211,40 @@ fn git_root_from_touchers(
     scope: &str,
     files: &[String],
 ) -> Result<Option<PathBuf>, String> {
+    if let Some(candidate_sources) = crate::strata_memory::read_store(storage.as_ref(), |store| {
+        let file_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let mut sources = Vec::new();
+        for edge in store.edge_list() {
+            if edge.link_type != "touched" {
+                continue;
+            }
+            let Some(path) = edge.target_id.strip_prefix("file:") else {
+                continue;
+            };
+            if !file_set.contains(path) {
+                continue;
+            }
+            if store.node_record(&edge.source_id).is_some_and(|rec| {
+                rec.is_live() && rec.superseded_by.is_none() && rec.scope == scope
+            }) && seen.insert(edge.source_id.clone())
+            {
+                sources.push(edge.source_id.clone());
+            }
+        }
+        sources
+    }) {
+        for source_id in candidate_sources {
+            if let Some(node) = storage
+                .get_node(&source_id)
+                .map_err(|err| err.to_string())?
+                && let Some(root) = git_root_of(&node)
+            {
+                return Ok(Some(root));
+            }
+        }
+        return Ok(None);
+    }
     let edges = storage
         .get_all_connections()
         .map_err(|err| err.to_string())?;
@@ -2371,8 +2487,7 @@ fn upstream_note_for(
     let lockfile_cause = causes.iter().any(|cause| {
         storage
             .get_connections_for_memory(&cause.id)
-            .ok()
-            .is_some_and(|edges| {
+            .is_ok_and(|edges| {
                 edges.iter().any(|edge| {
                     edge.source_id == cause.id
                         && edge.link_type == "touched"
@@ -2448,13 +2563,11 @@ fn extend_revert_ancestry(
     let from = nodes
         .iter()
         .find(|node| node.id == failure_id)
-        .map(|node| node.from.clone())
-        .unwrap_or_default();
+        .map_or_default(|node| node.from.clone());
     let depth = nodes
         .iter()
         .find(|node| node.id == failure_id)
-        .map(|node| node.depth.saturating_add(1))
-        .unwrap_or(1);
+        .map_or(1, |node| node.depth.saturating_add(1));
     for (cause_id, revert_id) in added {
         if nodes.iter().any(|node| node.id == cause_id) {
             continue;
@@ -2468,7 +2581,7 @@ fn extend_revert_ancestry(
             depth,
             path: vec![Hop {
                 source_id: revert_id,
-                target_id: cause_id.clone(),
+                target_id: cause_id,
                 link_type: "corrects".into(),
             }],
             start: start.clone(),
@@ -2616,8 +2729,7 @@ fn content_of(storage: &Arc<Storage>, id: &str) -> String {
         .get_node(id)
         .ok()
         .flatten()
-        .map(|node| node.content.chars().take(160).collect())
-        .unwrap_or_default()
+        .map_or_default(|node| node.content.chars().take(160).collect())
 }
 
 /// Fixture for the stdio test: an effect, its recorded cause, and a same-text decoy.
@@ -4497,10 +4609,8 @@ mod strata_walk {
             .as_array()
             .unwrap_or_else(|| panic!("expected touched_edge_cap hint: {capped}"));
         assert!(
-            capped_hints
-                .iter()
-                .any(|h| h["code"] == "touched_edge_cap"
-                    && h["blocked_edges"].as_u64().unwrap_or(0) >= 1),
+            capped_hints.iter().any(|h| h["code"] == "touched_edge_cap"
+                && h["blocked_edges"].as_u64().unwrap_or(0) >= 1),
             "expected touched_edge_cap hint: {capped}"
         );
 

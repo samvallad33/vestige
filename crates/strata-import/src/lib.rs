@@ -102,7 +102,8 @@ mod tests {
             .join("\n");
         std::fs::write(&path, body).expect("write jsonl");
 
-        let mut conn = JsonlSnapshotConnector::new("qdrant", ConnectorFamily::NativeVectorDb, &path);
+        let mut conn =
+            JsonlSnapshotConnector::new("qdrant", ConnectorFamily::NativeVectorDb, &path);
         conn.page_size = 2;
 
         let full_run = run_import(
@@ -168,8 +169,7 @@ mod tests {
             },
         );
         assert_eq!(
-            full_run.receipt.canonical_head,
-            resumed.receipt.canonical_head,
+            full_run.receipt.canonical_head, resumed.receipt.canonical_head,
             "resumed import must match full import canonical_head byte-for-byte"
         );
         assert_eq!(full_run.frames, resumed.frames);

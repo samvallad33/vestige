@@ -21,9 +21,7 @@
 
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
-use crate::retrieval::{
-    Index, QueryIntent, QueryPlan, eff_summary_request, turn_is_superseded,
-};
+use crate::retrieval::{Index, QueryIntent, QueryPlan, eff_summary_request, turn_is_superseded};
 
 /// Fixed-point unit `1.0` in `Q16.16`.
 pub(in crate::retrieval) const Q16_ONE: i64 = 65_536;
@@ -220,13 +218,10 @@ fn compute_asymmetric_prefix_idf_q16(ix: &Index) -> Vec<u64> {
     let mut seen_df: BTreeMap<u32, u64> = BTreeMap::new();
     for (step, &si) in order_idx.iter().enumerate() {
         let t_num = (step as u64) + 2;
-        let open_ti = ix.session_turns[si]
-            .iter()
-            .copied()
-            .find(|&ti| {
-                let tr = &ix.turns[ti];
-                tr.field == 0 && !tr.is_backchannel && !tr.is_standing_policy
-            });
+        let open_ti = ix.session_turns[si].iter().copied().find(|&ti| {
+            let tr = &ix.turns[ti];
+            tr.field == 0 && !tr.is_backchannel && !tr.is_standing_policy
+        });
         if let Some(ti) = open_ti {
             let tr = &ix.turns[ti];
             let mut sum_idf: u64 = 0;
@@ -339,8 +334,10 @@ pub(in crate::retrieval) fn compute_chronological_genesis_spine_q16(
                     .copied()
                     .filter(|si| !spine.contains(si))
                     .max_by(|&a, &b| {
-                        let rel_a = ((s_score.get(a).copied().unwrap_or(0.0) / max_sc) * 65_536.0) as u64;
-                        let rel_b = ((s_score.get(b).copied().unwrap_or(0.0) / max_sc) * 65_536.0) as u64;
+                        let rel_a =
+                            ((s_score.get(a).copied().unwrap_or(0.0) / max_sc) * 65_536.0) as u64;
+                        let rel_b =
+                            ((s_score.get(b).copied().unwrap_or(0.0) / max_sc) * 65_536.0) as u64;
                         let nov_a = (((prefix_nov.get(a).copied().unwrap_or(0) as u128) << 16)
                             / (max_nov as u128)) as u64;
                         let nov_b = (((prefix_nov.get(b).copied().unwrap_or(0) as u128) << 16)
@@ -416,7 +413,11 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
     let t0_prof = analyze_turn_mutation_polarity_q16(ix, t0);
     let t0_has_star = kctx.star_bit != 0
         && (kctx.t_exact_mask.get(t0).copied().unwrap_or(0) & kctx.star_bit) != 0;
-    let t0_ts = ix.session_ts.get(ix.turns[t0].session).copied().unwrap_or(0);
+    let t0_ts = ix
+        .session_ts
+        .get(ix.turns[t0].session)
+        .copied()
+        .unwrap_or(0);
     let t0_scene = kctx.t_scene.get(t0).copied().unwrap_or(0.0);
     let n_groups = kctx.plan.groups.len().min(64);
     let full_mask = if n_groups == 64 {
@@ -466,11 +467,14 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
                 if turn_is_superseded(ix, ti) {
                     continue;
                 }
-                let strictly_later = (ts > 0 && t0_ts > 0 && ts > t0_ts) || (ts == t0_ts && ti > t0);
+                let strictly_later =
+                    (ts > 0 && t0_ts > 0 && ts > t0_ts) || (ts == t0_ts && ti > t0);
                 if !strictly_later {
                     continue;
                 }
-                let mut gain = prof.net_polarity_q16.saturating_sub(t0_prof.net_polarity_q16);
+                let mut gain = prof
+                    .net_polarity_q16
+                    .saturating_sub(t0_prof.net_polarity_q16);
                 if explicitly_supersedes_t0 {
                     gain = gain.saturating_add(Q16_ONE);
                 }
@@ -489,13 +493,15 @@ pub(in crate::retrieval) fn select_ku_mutation_winner_q16(
                 if !strictly_earlier {
                     continue;
                 }
-                let inv_gain = t0_prof.net_polarity_q16.saturating_sub(prof.net_polarity_q16);
+                let inv_gain = t0_prof
+                    .net_polarity_q16
+                    .saturating_sub(prof.net_polarity_q16);
                 let justified = t0_prof.has_explicit_revision || prof.stale_q16 > 0;
                 if justified && inv_gain >= (Q16_ONE >> 1) {
                     let earlier_key = (inv_gain, -ts, usize::MAX - ti);
-                    if best.is_none_or(|(_, bg, bts, bti)| {
-                        earlier_key > (bg, -bts, usize::MAX - bti)
-                    }) {
+                    if best
+                        .is_none_or(|(_, bg, bts, bti)| earlier_key > (bg, -bts, usize::MAX - bti))
+                    {
                         best = Some((ti, inv_gain, ts, ti));
                     }
                 }
@@ -654,19 +660,49 @@ mod tests {
         let p = Params::default();
         let sessions = vec![
             make_session("s0", 100, &[("user", "Unrelated weather chat.")]),
-            make_session("s1", 200, &[("user", "Started building the Flask billing service today.")]),
-            make_session("s2", 300, &[("user", "Added Stripe webhook retries to the Flask billing service.")]),
-            make_session("s3", 400, &[("user", "Deployed Flask billing service to staging.")]),
-            make_session("s4", 500, &[("user", "Recapping the entire Flask billing service rollout from start to finish.")]),
+            make_session(
+                "s1",
+                200,
+                &[("user", "Started building the Flask billing service today.")],
+            ),
+            make_session(
+                "s2",
+                300,
+                &[(
+                    "user",
+                    "Added Stripe webhook retries to the Flask billing service.",
+                )],
+            ),
+            make_session(
+                "s3",
+                400,
+                &[("user", "Deployed Flask billing service to staging.")],
+            ),
+            make_session(
+                "s4",
+                500,
+                &[(
+                    "user",
+                    "Recapping the entire Flask billing service rollout from start to finish.",
+                )],
+            ),
         ];
         let ix = build_index(&sessions, &p);
         let cands = vec![4usize, 3, 2, 1, 0];
         let s_score = vec![1.0f32, 7.0, 8.0, 9.0, 10.0];
         let s_exact = vec![0u64, 0b11, 0b11, 0b11, 0b11];
 
-        let spine = compute_chronological_genesis_spine_q16(&ix, &cands, &s_score, &s_exact, 5, true);
-        assert_eq!(spine[0], 1, "Genesis session s1 must take Slot 0 ahead of late recap s4");
-        assert_eq!(&spine[..4], &[1, 2, 3, 4], "Spine must order qualified milestones chronologically");
+        let spine =
+            compute_chronological_genesis_spine_q16(&ix, &cands, &s_score, &s_exact, 5, true);
+        assert_eq!(
+            spine[0], 1,
+            "Genesis session s1 must take Slot 0 ahead of late recap s4"
+        );
+        assert_eq!(
+            &spine[..4],
+            &[1, 2, 3, 4],
+            "Spine must order qualified milestones chronologically"
+        );
     }
 
     #[test]
@@ -676,12 +712,18 @@ mod tests {
             make_session(
                 "s1",
                 100,
-                &[("user", "Initially our API daily quota was 500 calls per day.")],
+                &[(
+                    "user",
+                    "Initially our API daily quota was 500 calls per day.",
+                )],
             ),
             make_session(
                 "s2",
                 200,
-                &[("user", "Actually, we upgraded to 2500 calls per day for the API daily quota.")],
+                &[(
+                    "user",
+                    "Actually, we upgraded to 2500 calls per day for the API daily quota.",
+                )],
             ),
         ];
         let ix = build_index(&sessions, &p);
@@ -704,7 +746,11 @@ mod tests {
         };
 
         let win = select_ku_mutation_winner_q16(&kctx, &[0, 1]);
-        assert_eq!(win, Some(1), "upgraded revision turn must beat stale initial baseline");
+        assert_eq!(
+            win,
+            Some(1),
+            "upgraded revision turn must beat stale initial baseline"
+        );
     }
 
     #[test]
@@ -714,12 +760,18 @@ mod tests {
             make_session(
                 "s1",
                 100,
-                &[("user", "Originally we used PostgreSQL 14 for the billing ledger.")],
+                &[(
+                    "user",
+                    "Originally we used PostgreSQL 14 for the billing ledger.",
+                )],
             ),
             make_session(
                 "s2",
                 200,
-                &[("user", "We migrated to SQLite WAL instead of PostgreSQL 14 for the billing ledger.")],
+                &[(
+                    "user",
+                    "We migrated to SQLite WAL instead of PostgreSQL 14 for the billing ledger.",
+                )],
             ),
         ];
         let ix = build_index(&sessions, &p);
@@ -742,7 +794,11 @@ mod tests {
         };
 
         let win = select_ku_mutation_winner_q16(&kctx, &[1, 0]);
-        assert_eq!(win, Some(0), "GenesisFirst query must invert polarity and pick original turn");
+        assert_eq!(
+            win,
+            Some(0),
+            "GenesisFirst query must invert polarity and pick original turn"
+        );
     }
 
     #[test]
@@ -757,7 +813,10 @@ mod tests {
             make_session(
                 "s2",
                 200,
-                &[("user", "Actually, we switched to 128 MB for the generic cache budget.")],
+                &[(
+                    "user",
+                    "Actually, we switched to 128 MB for the generic cache budget.",
+                )],
             ),
         ];
         let ix = build_index(&sessions, &p);
@@ -790,8 +849,19 @@ mod tests {
     fn genesis_pipeline_entrypoint_runs_cleanly_on_rank_ctx() {
         let p = Params::default();
         let sessions = vec![
-            make_session("s1", 100, &[("user", "Initially our API daily quota was 500 calls.")]),
-            make_session("s2", 200, &[("user", "Actually, we upgraded to 2500 calls for our API daily quota.")]),
+            make_session(
+                "s1",
+                100,
+                &[("user", "Initially our API daily quota was 500 calls.")],
+            ),
+            make_session(
+                "s2",
+                200,
+                &[(
+                    "user",
+                    "Actually, we upgraded to 2500 calls for our API daily quota.",
+                )],
+            ),
         ];
         let ix = build_index(&sessions, &p);
         let q = Query {

@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Exact Kemeny-Young inside one Condorcet component. 8! = 40320 is the
 /// largest search this branch-and-bound solves exactly. Larger components
 /// use Copeland plus adjacent swaps. Fixed from the size of the search,
@@ -75,7 +74,11 @@ pub(in crate::retrieval) fn kemeny_bound(prefix: &[usize], used: &[bool], net: &
 
 /// Exact Kemeny order of a component. Equal scores keep the RSB order,
 /// which is the initial incumbent, so a tie never falls through to turn id.
-pub(in crate::retrieval) fn kemeny_branch_and_bound(members: &[usize], net: &[Vec<i64>], rsb: &[usize]) -> Vec<usize> {
+pub(in crate::retrieval) fn kemeny_branch_and_bound(
+    members: &[usize],
+    net: &[Vec<i64>],
+    rsb: &[usize],
+) -> Vec<usize> {
     let m = members.len();
     let mut local = vec![vec![0i64; m]; m];
     for i in 0..m {
@@ -85,9 +88,8 @@ pub(in crate::retrieval) fn kemeny_branch_and_bound(members: &[usize], net: &[Ve
     }
     let mut start: Vec<usize> = (0..m).collect();
     start.sort_by(|&a, &b| rsb[members[a]].cmp(&rsb[members[b]]));
-    let key_of = |order: &[usize]| -> Vec<usize> {
-        order.iter().map(|&i| rsb[members[i]]).collect()
-    };
+    let key_of =
+        |order: &[usize]| -> Vec<usize> { order.iter().map(|&i| rsb[members[i]]).collect() };
     let mut best_score = kemeny_pair_score(&start, &local);
     let mut best = start;
     let mut best_key = key_of(&best);
@@ -123,20 +125,41 @@ pub(in crate::retrieval) fn kemeny_branch_and_bound(members: &[usize], net: &[Ve
             }
             used[c] = true;
             prefix.push(c);
-            rec(local, members, rsb, used, prefix, best_score, best, best_key);
+            rec(
+                local, members, rsb, used, prefix, best_score, best, best_key,
+            );
             prefix.pop();
             used[c] = false;
         }
     }
-    rec(&local, members, rsb, &mut used, &mut prefix, &mut best_score, &mut best, &mut best_key);
+    rec(
+        &local,
+        members,
+        rsb,
+        &mut used,
+        &mut prefix,
+        &mut best_score,
+        &mut best,
+        &mut best_key,
+    );
     best.into_iter().map(|i| members[i]).collect()
 }
 
-pub(in crate::retrieval) fn kemeny_copeland(members: &[usize], net: &[Vec<i64>], rsb: &[usize]) -> Vec<usize> {
+pub(in crate::retrieval) fn kemeny_copeland(
+    members: &[usize],
+    net: &[Vec<i64>],
+    rsb: &[usize],
+) -> Vec<usize> {
     let mut order = members.to_vec();
     order.sort_by(|&a, &b| {
-        let sa: i64 = members.iter().map(|&c| (net[a][c] > 0) as i64 - (net[a][c] < 0) as i64).sum();
-        let sb: i64 = members.iter().map(|&c| (net[b][c] > 0) as i64 - (net[b][c] < 0) as i64).sum();
+        let sa: i64 = members
+            .iter()
+            .map(|&c| (net[a][c] > 0) as i64 - (net[a][c] < 0) as i64)
+            .sum();
+        let sb: i64 = members
+            .iter()
+            .map(|&c| (net[b][c] > 0) as i64 - (net[b][c] < 0) as i64)
+            .sum();
         sb.cmp(&sa).then(rsb[a].cmp(&rsb[b]))
     });
     let mut improved = true;
@@ -154,7 +177,10 @@ pub(in crate::retrieval) fn kemeny_copeland(members: &[usize], net: &[Vec<i64>],
     order
 }
 
-pub(in crate::retrieval) fn tarjan_sccs_best_first(net: &[Vec<i64>], rsb: &[usize]) -> Vec<Vec<usize>> {
+pub(in crate::retrieval) fn tarjan_sccs_best_first(
+    net: &[Vec<i64>],
+    rsb: &[usize],
+) -> Vec<Vec<usize>> {
     let n = net.len();
     let mut index = 0usize;
     let mut indices = vec![None; n];
@@ -201,7 +227,16 @@ pub(in crate::retrieval) fn tarjan_sccs_best_first(net: &[Vec<i64>], rsb: &[usiz
     }
     for v in 0..n {
         if indices[v].is_none() {
-            strong(v, net, &mut index, &mut indices, &mut low, &mut stack, &mut on, &mut sccs);
+            strong(
+                v,
+                net,
+                &mut index,
+                &mut indices,
+                &mut low,
+                &mut stack,
+                &mut on,
+                &mut sccs,
+            );
         }
     }
     let mut id_of = vec![0usize; n];
@@ -224,7 +259,12 @@ pub(in crate::retrieval) fn tarjan_sccs_best_first(net: &[Vec<i64>], rsb: &[usiz
             }
         }
     }
-    let anchor = |comp: &[usize]| comp.iter().map(|&v| rsb.get(v).copied().unwrap_or(usize::MAX)).min().unwrap_or(usize::MAX);
+    let anchor = |comp: &[usize]| {
+        comp.iter()
+            .map(|&v| rsb.get(v).copied().unwrap_or(usize::MAX))
+            .min()
+            .unwrap_or(usize::MAX)
+    };
     let mut ready: Vec<usize> = (0..ns).filter(|&s| indeg[s] == 0).collect();
     let sort_ready = |ready: &mut Vec<usize>, sccs: &[Vec<usize>]| {
         ready.sort_by(|&a, &b| anchor(&sccs[b]).cmp(&anchor(&sccs[a])).then(b.cmp(&a)));

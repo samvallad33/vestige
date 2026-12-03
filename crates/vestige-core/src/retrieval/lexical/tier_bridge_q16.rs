@@ -9,7 +9,9 @@
 
 use crate::retrieval::fusion::aspect_coverage_q16::aspect_ic_q16;
 use crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo;
-use crate::retrieval::{is_content, raw_tokens, stem, stem_term, DetHashSet, Index, Query, QueryPlan};
+use crate::retrieval::{
+    DetHashSet, Index, Query, QueryPlan, is_content, raw_tokens, stem, stem_term,
+};
 
 const W_GEONAMES_Q16: u64 = 49_152;
 const W_WORDNET_Q16: u64 = 47_186;
@@ -40,7 +42,10 @@ pub(in crate::retrieval) fn detect_single_subject_speaker(
     let mut all_speakers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for t in ix.turns.iter().take(128) {
         let sp = t.speaker.trim();
-        if !sp.is_empty() && !sp.eq_ignore_ascii_case("user") && !sp.eq_ignore_ascii_case("assistant") {
+        if !sp.is_empty()
+            && !sp.eq_ignore_ascii_case("user")
+            && !sp.eq_ignore_ascii_case("assistant")
+        {
             all_speakers.insert(sp.to_ascii_lowercase());
         }
     }
@@ -96,7 +101,8 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
                 if is_discourse_closure_or_meta_echo(ix, ti, &q.text) {
                     echo_user += 1;
                 }
-            } else if !tr.is_backchannel && tr.content.iter().any(|id| plan.focal_ids.contains(id)) {
+            } else if !tr.is_backchannel && tr.content.iter().any(|id| plan.focal_ids.contains(id))
+            {
                 substantive_asst = true;
             }
         }
@@ -189,9 +195,28 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
             for nxt in raw_q.iter().skip(idx + 1).take(3) {
                 if matches!(
                     nxt.as_str(),
-                    "did" | "does" | "do" | "is" | "are" | "was" | "were" | "would" | "could"
-                        | "might" | "may" | "should" | "has" | "have" | "had" | "kind" | "type"
-                        | "sort" | "of" | "a" | "an" | "the"
+                    "did"
+                        | "does"
+                        | "do"
+                        | "is"
+                        | "are"
+                        | "was"
+                        | "were"
+                        | "would"
+                        | "could"
+                        | "might"
+                        | "may"
+                        | "should"
+                        | "has"
+                        | "have"
+                        | "had"
+                        | "kind"
+                        | "type"
+                        | "sort"
+                        | "of"
+                        | "a"
+                        | "an"
+                        | "the"
                 ) {
                     continue;
                 }
@@ -223,7 +248,11 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
         if sp_ref.is_some_and(|sp| w.eq_ignore_ascii_case(sp)) {
             continue;
         }
-        if ix.vocab.get(w).is_some_and(|id| plan.excluded_ids.contains(&id)) {
+        if ix
+            .vocab
+            .get(w)
+            .is_some_and(|id| plan.excluded_ids.contains(&id))
+        {
             continue;
         }
         if !seed_words.contains(w) {
@@ -252,7 +281,8 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
                 })
                 .count() as u32
         } else {
-            q_id.and_then(|id| ix.s_stats.df.get(&id).copied()).unwrap_or(0)
+            q_id.and_then(|id| ix.s_stats.df.get(&id).copied())
+                .unwrap_or(0)
         };
 
         let is_wh_noun = wh_head_words.iter().any(|w| w == qw);
@@ -354,7 +384,11 @@ pub(in crate::retrieval) fn apply_stage01_tier_bridge_q16(
 
     let cur_smax = s_score.iter().copied().fold(0.0f32, f32::max).max(0.01);
     let denom = peak_sess_bridge.max(max_single_bridge);
-    let boost_scale = if non_speaker_cov == 0 { 0.62f32 } else { 0.24f32 };
+    let boost_scale = if non_speaker_cov == 0 {
+        0.62f32
+    } else {
+        0.24f32
+    };
     for (si, &sb) in sess_bridge_q16.iter().enumerate() {
         if sb == 0 {
             continue;

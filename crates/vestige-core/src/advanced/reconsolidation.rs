@@ -313,28 +313,24 @@ impl Modification {
             Self::StrengthenConnection {
                 target_memory_id,
                 boost,
-            } => format!(
-                "Strengthen connection to {} by {:.2}",
-                target_memory_id, boost
-            ),
-            Self::AddTag { tag } => format!("Add tag: {}", tag),
-            Self::RemoveTag { tag } => format!("Remove tag: {}", tag),
+            } => format!("Strengthen connection to {target_memory_id} by {boost:.2}"),
+            Self::AddTag { tag } => format!("Add tag: {tag}"),
+            Self::RemoveTag { tag } => format!("Remove tag: {tag}"),
             Self::UpdateEmotion {
                 sentiment_score,
                 sentiment_magnitude,
             } => format!(
-                "Update emotion: score={:?}, magnitude={:?}",
-                sentiment_score, sentiment_magnitude
+                "Update emotion: score={sentiment_score:?}, magnitude={sentiment_magnitude:?}"
             ),
             Self::LinkMemory {
                 related_memory_id,
                 relationship,
-            } => format!("Link to {} ({:?})", related_memory_id, relationship),
+            } => format!("Link to {related_memory_id} ({relationship:?})"),
             Self::UpdateContent { is_correction, .. } => {
-                format!("Update content (correction={})", is_correction)
+                format!("Update content (correction={is_correction})")
             }
             Self::AddSource { source } => format!("Add source: {}", truncate(source, 50)),
-            Self::BoostRetrieval { boost } => format!("Boost retrieval by {:.2}", boost),
+            Self::BoostRetrieval { boost } => format!("Boost retrieval by {boost:.2}"),
         }
     }
 }
@@ -557,8 +553,7 @@ impl ReconsolidationManager {
     pub fn is_labile(&self, memory_id: &str) -> bool {
         self.labile_memories
             .get(memory_id)
-            .map(|state| state.is_within_window(self.labile_window))
-            .unwrap_or(false)
+            .is_some_and(|state| state.is_within_window(self.labile_window))
     }
 
     /// Get the labile state for a memory
@@ -653,7 +648,7 @@ impl ReconsolidationManager {
                 Modification::AddTag { .. } => change_summary.tags_added += 1,
                 Modification::RemoveTag { .. } => change_summary.tags_removed += 1,
                 Modification::StrengthenConnection { .. } => {
-                    change_summary.connections_strengthened += 1
+                    change_summary.connections_strengthened += 1;
                 }
                 Modification::LinkMemory { .. } => change_summary.links_created += 1,
                 Modification::UpdateContent { .. } => change_summary.content_updated = true,
@@ -701,10 +696,13 @@ impl ReconsolidationManager {
             .map(|(id, _)| id.clone())
             .collect();
 
-        expired_ids
-            .into_iter()
-            .filter_map(|id| self.reconsolidate(&id))
-            .collect()
+        let mut out = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            if let Some(mem) = self.reconsolidate(&id) {
+                out.push(mem);
+            }
+        }
+        out
     }
 
     /// Get all currently labile memory IDs
@@ -762,36 +760,36 @@ impl ReconsolidationManager {
 
     /// Get retrieval count for a memory
     pub fn get_retrieval_count(&self, memory_id: &str) -> u32 {
-        self.retrieval_history
-            .read()
-            .map(|history| history.iter().filter(|r| r.memory_id == memory_id).count() as u32)
-            .unwrap_or(0)
+        self.retrieval_history.read().map_or(0, |history| {
+            u32::try_from(history.iter().filter(|r| r.memory_id == memory_id).count())
+                .unwrap_or(u32::MAX)
+        })
     }
 
     /// Get retrieval history for a memory
     pub fn get_retrieval_history(&self, memory_id: &str) -> Vec<RetrievalRecord> {
-        self.retrieval_history
-            .read()
-            .map(|history| {
+        self.retrieval_history.read().map_or_else(
+            |_| Vec::new(),
+            |history| {
                 history
                     .iter()
                     .filter(|r| r.memory_id == memory_id)
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     /// Get most recently retrieved memories
     pub fn get_recent_retrievals(&self, limit: usize) -> Vec<RetrievalRecord> {
-        self.retrieval_history
-            .read()
-            .map(|history| {
+        self.retrieval_history.read().map_or_else(
+            |_| Vec::new(),
+            |history| {
                 let mut recent: Vec<_> = history.iter().cloned().collect();
                 recent.sort_by_key(|b| std::cmp::Reverse(b.retrieved_at));
                 recent.into_iter().take(limit).collect()
-            })
-            .unwrap_or_default()
+            },
+        )
     }
 
     /// Get memories frequently retrieved together
@@ -857,7 +855,8 @@ impl ReconsolidationStats {
     /// Get modification rate (modifications per labile memory)
     pub fn modification_rate(&self) -> f64 {
         if self.total_marked_labile > 0 {
-            self.total_modifications as f64 / self.total_marked_labile as f64
+            f64::from(u32::try_from(self.total_modifications).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(self.total_marked_labile).unwrap_or(u32::MAX))
         } else {
             0.0
         }
@@ -866,7 +865,8 @@ impl ReconsolidationStats {
     /// Get modified rate (% of labile memories that were modified)
     pub fn modified_rate(&self) -> f64 {
         if self.total_reconsolidated > 0 {
-            self.total_modified as f64 / self.total_reconsolidated as f64
+            f64::from(u32::try_from(self.total_modified).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(self.total_reconsolidated).unwrap_or(u32::MAX))
         } else {
             0.0
         }

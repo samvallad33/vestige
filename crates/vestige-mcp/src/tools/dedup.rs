@@ -45,9 +45,34 @@ struct DedupArgs {
     tags: Option<Vec<String>>,
 }
 
+fn uf_find(parent: &mut [usize], x: usize) -> usize {
+    let mut root = x;
+    while let Some(&p) = parent.get(root) {
+        if p == root {
+            break;
+        }
+        root = p;
+    }
+    let mut cur = x;
+    while let Some(&next) = parent.get(cur) {
+        if next == root {
+            break;
+        }
+        if let Some(slot) = parent.get_mut(cur) {
+            *slot = root;
+        }
+        cur = next;
+    }
+    root
+}
+
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: DedupArgs = match args {
-        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {}", e))?,
+        Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
         None => DedupArgs {
             limit: None,
             tags: None,
@@ -62,7 +87,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     loop {
         let batch = storage
             .get_all_nodes(500, offset)
-            .map_err(|e| format!("Failed to load nodes: {}", e))?;
+            .map_err(|e| format!("Failed to load nodes: {e}"))?;
         let batch_len = batch.len();
         all_nodes.extend(batch);
         if batch_len < 500 {
@@ -81,24 +106,13 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
 
     // Union-find over the two exact-equality keys.
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], x: usize) -> usize {
-        let mut root = x;
-        while parent[root] != root {
-            root = parent[root];
-        }
-        let mut cur = x;
-        while parent[cur] != root {
-            let next = parent[cur];
-            parent[cur] = root;
-            cur = next;
-        }
-        root
-    }
     let union = |parent: &mut Vec<usize>, a: usize, b: usize| {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[ra] = rb;
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb
+            && let Some(slot) = parent.get_mut(ra)
+        {
+            *slot = rb;
         }
     };
 
@@ -127,14 +141,16 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     }
     for group in by_content.values().chain(by_source.values()) {
         for pair in group.windows(2) {
-            union(&mut parent, pair[0], pair[1]);
+            if let [a, b] = *pair {
+                union(&mut parent, a, b);
+            }
         }
     }
 
     // Group into clusters
     let mut cluster_map: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..n {
-        let root = find(&mut parent, i);
+        let root = uf_find(&mut parent, i);
         cluster_map.entry(root).or_default().push(i);
     }
 
@@ -147,12 +163,13 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     let cluster_results: Vec<Value> = clusters
         .iter()
         .enumerate()
-        .map(|(ci, members)| {
-            let anchor = members[0];
-            let anchor_env = filtered[anchor].source_envelope.as_ref();
+        .filter_map(|(ci, members)| {
+            let &anchor = members.first()?;
+            let anchor_node = filtered.get(anchor)?;
+            let anchor_env = anchor_node.source_envelope.as_ref();
             let anchor_content_key = anchor_env
                 .and_then(|e| e.content_hash.clone())
-                .unwrap_or_else(|| filtered[anchor].content.clone());
+                .unwrap_or_else(|| anchor_node.content.clone());
             let anchor_source_key = anchor_env.and_then(|e| {
                 Some(format!(
                     "{}:{}:{}",
@@ -163,8 +180,8 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             });
             let member_results: Vec<Value> = members
                 .iter()
-                .map(|&idx| {
-                    let node = filtered[idx];
+                .filter_map(|&idx| {
+                    let node = filtered.get(idx)?;
                     let content_preview = {
                         let c = node.content.replace('\n', " ");
                         if c.len() > 120 {
@@ -199,23 +216,23 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                         "transitive"
                     };
 
-                    serde_json::json!({
+                    Some(serde_json::json!({
                         "id": node.id,
                         "contentPreview": content_preview,
                         "retention": node.retention_strength,
                         "createdAt": node.created_at.to_rfc3339(),
                         "tags": &node.tags,
                         "matchRelation": relation
-                    })
+                    }))
                 })
                 .collect();
 
-            serde_json::json!({
+            Some(serde_json::json!({
                 "clusterId": ci,
                 "size": members.len(),
                 "members": member_results,
                 "suggestedAction": if members.len() > 3 { "review" } else { "merge" }
-            })
+            }))
         })
         .collect();
 
@@ -344,8 +361,8 @@ pub async fn execute_unified(
         "apply" => super::merge::execute(storage, "apply_plan", args).await,
         "undo" => super::merge::execute(storage, "merge_undo", args).await,
         "verdict" => execute_verdict(storage, cognitive, args),
-        "tag_rename" => execute_tag_mutation(storage, args, false),
-        "tag_merge" => execute_tag_mutation(storage, args, true),
+        "tag_rename" => execute_tag_mutation(storage, args.as_ref(), false),
+        "tag_merge" => execute_tag_mutation(storage, args.as_ref(), true),
         "protect" => super::merge::execute(storage, "protect", args).await,
         "policy" => super::merge::execute(storage, "merge_policy", args).await,
         other => Err(format!(
@@ -371,11 +388,10 @@ fn execute_verdict(
 
 fn execute_tag_mutation(
     storage: &Arc<Storage>,
-    args: Option<Value>,
+    args: Option<&Value>,
     merge: bool,
 ) -> Result<Value, String> {
     let args = args
-        .as_ref()
         .and_then(Value::as_object)
         .ok_or("tag action arguments must be an object")?;
     let target_tag = args

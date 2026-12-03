@@ -11,13 +11,16 @@
 //! NEVER point this at real user data, and never migrate a real store INTO
 //! the fixture path.
 
+use std::io::Write as _;
 use std::path::PathBuf;
+
+use base64::Engine as _;
+use vestige_core::storage::receipt_attestation::{entry_digest, payload_digest};
 
 fn main() -> anyhow::Result<()> {
     let out = std::env::args()
         .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("v3.1.1-sample.sqlite"));
+        .map_or_else(|| PathBuf::from("v3.1.1-sample.sqlite"), PathBuf::from);
     if out.exists() {
         anyhow::bail!("refusing to overwrite {}", out.display());
     }
@@ -25,7 +28,11 @@ fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     build_fixture(&out)?;
-    println!("fixture written: {}", out.display());
+    writeln!(
+        std::io::stdout().lock(),
+        "fixture written: {}",
+        out.display()
+    )?;
     Ok(())
 }
 
@@ -34,7 +41,7 @@ fn build_fixture(path: &std::path::Path) -> anyhow::Result<()> {
     let conn = rusqlite::Connection::open(path)?;
 
     conn.execute_batch(
-        r#"
+        r"
         CREATE TABLE schema_version (
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL
@@ -127,7 +134,7 @@ fn build_fixture(path: &std::path::Path) -> anyhow::Result<()> {
             engine_version TEXT NOT NULL,
             created_at     TEXT NOT NULL
         );
-        "#,
+        ",
     )?;
 
     // ---- synthetic nodes -------------------------------------------------
@@ -247,8 +254,6 @@ fn build_fixture(path: &std::path::Path) -> anyhow::Result<()> {
     // ---- valid two-envelope receipt chain ----------------------------------
     // Digests are computed with the production DSSE digest functions so the
     // migrator's chain verification passes on the committed fixture.
-    use base64::Engine as _;
-    use vestige_core::storage::receipt_attestation::{entry_digest, payload_digest};
 
     let envelopes: [(&str, i64, Option<String>, &[u8]); 2] = [
         (

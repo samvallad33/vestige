@@ -71,32 +71,59 @@ pub fn schema() -> Value {
     let mut properties = serde_json::Map::new();
     let mut branches = Vec::new();
     for action in ACTIONS {
-        let mut branch = action_schema(action).expect("known maintenance action");
-        if let Some(fields) = branch["properties"].as_object() {
+        let Some(mut branch) = action_schema(action) else {
+            continue;
+        };
+        if let Some(fields) = branch.get("properties").and_then(Value::as_object) {
             for (name, field) in fields {
                 let mut field = field.clone();
-                if let Some(description) = field["description"].as_str() {
+                if let Some(description) = field
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
                     // consolidate and restore are withheld on Strata.
                     let label = if matches!(action, "consolidate" | "restore") {
                         format!("{action}; legacy engine only")
                     } else {
                         action.to_string()
                     };
-                    field["description"] = format!("[{label}] {description}").into();
+                    if let Some(field_obj) = field.as_object_mut() {
+                        field_obj.insert(
+                            "description".to_string(),
+                            format!("[{label}] {description}").into(),
+                        );
+                    }
                 }
                 properties.insert(name.clone(), field);
             }
         }
-        branch["properties"]["action"] = serde_json::json!({"const":action});
-        let mut required = branch["required"].as_array().cloned().unwrap_or_default();
-        required.push("action".into());
-        branch["required"] = required.into();
+        if let Some(branch_obj) = branch.as_object_mut() {
+            if let Some(branch_props) = branch_obj
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                branch_props.insert("action".to_string(), serde_json::json!({"const": action}));
+            }
+            let mut required = branch_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            required.push("action".into());
+            branch_obj.insert("required".to_string(), required.into());
+        }
         branches.push(branch);
     }
     properties.insert("action".into(), serde_json::json!({"type":"string", "enum":ACTIONS,
         "description":"Store-wide maintenance: dream, dream_compile (replays recorded edges; the legacy engine also files reviewable PRs), gc (preview by default), importance_score, backup, export, mesh_status, mesh_sync; legacy engine only: consolidate, restore. mesh_sync reaches already-paired peers and does not pair. Inspect the selected action's schema. Export uses since; start/end are unsupported."}));
     // path has different meanings in export and restore; do not hide either.
-    properties.get_mut("path").unwrap()["description"] = "[export] Confined filename inside exports/. [restore; legacy engine only] JSON archive path, confined unless allowAnyPath=true for a trusted file.".into();
+    if let Some(path_prop) = properties.get_mut("path").and_then(Value::as_object_mut) {
+        path_prop.insert(
+            "description".to_string(),
+            "[export] Confined filename inside exports/. [restore; legacy engine only] JSON archive path, confined unless allowAnyPath=true for a trusted file.".into(),
+        );
+    }
     serde_json::json!({"type":"object", "properties":properties, "required":["action"], "oneOf":branches})
 }
 
@@ -129,7 +156,10 @@ pub async fn execute(
             };
             if canonical != "action"
                 && canonical != "runId"
-                && schema["properties"].get(canonical).is_none()
+                && schema
+                    .get("properties")
+                    .and_then(|p| p.get(canonical))
+                    .is_none()
             {
                 return Err(format!(
                     "maintain action '{action}' does not support '{key}'; inspect memory_status(view='tools', tool='maintain')"
@@ -152,12 +182,12 @@ pub async fn execute(
             let listen = args
                 .as_ref()
                 .and_then(|value| value.get("listen"))
-                .and_then(|value| value.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let once = args
                 .as_ref()
                 .and_then(|value| value.get("once"))
-                .and_then(|value| value.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(listen);
             let handle = args
                 .as_ref()

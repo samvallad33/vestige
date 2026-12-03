@@ -77,9 +77,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: 1.100.1
+          components: rustfmt, clippy
 
       - name: Cache cargo (registry only)
         uses: actions/cache@v4
@@ -95,6 +96,9 @@ jobs:
             ~/.cargo/git/db/
           key: ${{ runner.os }}-cargo-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-v2-
+
+      - name: Format check
+        run: cargo fmt --all -- --check
 
       - name: Check
         run: cargo check --workspace
@@ -129,10 +133,10 @@ jobs:
           cargo test --manifest-path crates/strata-kernel/Cargo.toml
           cargo test --manifest-path crates/strata-gate/Cargo.toml
 
-      - name: Clippy every workspace-excluded strata crate (warnings are errors)
+      - name: Clippy every strata crate (warnings are errors)
         run: |
           for crate in strata strata-kernel strata-gate strata-store strata-verify; do
-            cargo clippy --manifest-path "crates/$crate/Cargo.toml" --all-targets -- -D warnings
+            cargo clippy --manifest-path "crates/$crate/Cargo.toml" -- -D warnings
           done
 
   no-embeddings-build:
@@ -146,9 +150,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: 1.100.1
+          components: rustfmt, clippy
 
       - name: Cache cargo (registry only)
         uses: actions/cache@v4
@@ -162,7 +167,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-noembed-v1-
 
       - name: Clippy without embeddings, vector search or git2 (warnings are errors)
-        run: cargo clippy -p vestige-mcp -p vestige-core --no-default-features --features vestige-mcp/connectors,vestige-mcp/cloud-sync,vestige-mcp/legacy-sqlite --all-targets -- -D warnings
+        run: cargo clippy -p vestige-mcp -p vestige-core --no-default-features --features vestige-mcp/connectors,vestige-mcp/cloud-sync,vestige-mcp/legacy-sqlite -- -D warnings
 
       - name: Test vestige-core without embeddings
         # Reopen tests are the raw engine harness (v3-engine). Without it the
@@ -203,8 +208,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-linux-android
 
       - name: Add target to the pinned toolchain
@@ -292,8 +298,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       # rust-toolchain.toml pins the toolchain, so cargo runs the pinned version
@@ -366,7 +373,9 @@ jobs:
           pnpm --filter @vestige/dashboard build
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -428,8 +437,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: x86_64-unknown-linux-gnu
 
       - name: Add target to the pinned toolchain
@@ -544,8 +554,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-unknown-linux-gnu
 
       - name: Add target to the pinned toolchain

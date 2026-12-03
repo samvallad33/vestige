@@ -303,12 +303,16 @@ fn exact_prefixed_runs<'a>(
             // `then`, not `then_some`: the slice must not be built before the
             // bounds check, or a prefix near the end of the text panics.
             (end <= bytes.len()
-                && (start == 0 || !allowed(bytes[start - 1]))
-                && bytes[start + prefix.len()..end]
-                    .iter()
-                    .all(|byte| allowed(*byte))
-                && (end == bytes.len() || !allowed(bytes[end])))
-            .then(|| &content[start..end])
+                && start
+                    .checked_sub(1)
+                    .and_then(|idx| bytes.get(idx))
+                    .is_none_or(|&b| !allowed(b))
+                && bytes
+                    .get(start + prefix.len()..end)
+                    .is_some_and(|slice| slice.iter().all(|&byte| allowed(byte)))
+                && bytes.get(end).is_none_or(|&b| !allowed(b)))
+            .then(|| content.get(start..end))
+            .flatten()
         })
         .collect()
 }
@@ -327,16 +331,24 @@ fn min_prefixed_runs<'a>(
     content
         .match_indices(prefix)
         .filter_map(|(start, _)| {
-            if start > 0 && is_urlsafe_key_char(bytes[start - 1]) {
+            if start
+                .checked_sub(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(|&b| is_urlsafe_key_char(b))
+            {
                 return None;
             }
             let body = start + prefix.len();
             let mut end = body;
-            while end < bytes.len() && allowed(bytes[end]) {
+            while bytes.get(end).is_some_and(|&b| allowed(b)) {
                 end += 1;
             }
-            let run = &content[body..end];
-            (run.len() >= min_len && has_mixed_classes(run)).then_some(&content[start..end])
+            let run = content.get(body..end)?;
+            if run.len() >= min_len && has_mixed_classes(run) {
+                content.get(start..end)
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -364,28 +376,43 @@ fn is_slack_token_char(byte: u8) -> bool {
 fn slack_token_runs(content: &str) -> Vec<&str> {
     let bytes = content.as_bytes();
     let mut values = Vec::new();
-    for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
-        for (start, _) in content.match_indices(prefix) {
-            if start > 0 && is_slack_token_char(bytes[start - 1]) {
-                continue;
-            }
-            let mut end = start + prefix.len();
-            while end < bytes.len() && is_slack_token_char(bytes[end]) {
-                end += 1;
-            }
-            let value = &content[start..end];
-            let segments: Vec<&str> = value.split('-').collect();
-            let structured = segments.len() >= 4
-                && segments[1].len() >= 6
-                && segments[1].bytes().all(|byte| byte.is_ascii_digit())
-                && segments[2].len() >= 6
-                && segments[2].bytes().all(|byte| byte.is_ascii_digit())
-                && segments[3..]
-                    .iter()
-                    .any(|segment| segment.len() >= 16 && segment.bytes().all(is_alphanumeric));
-            if structured && (end == bytes.len() || !is_slack_token_char(bytes[end])) {
-                values.push(value);
-            }
+    for (start, _) in content.match_indices("xox") {
+        let Some(rest) = bytes.get(start..) else {
+            continue;
+        };
+        if rest.len() < 5
+            || !rest
+                .get(3)
+                .is_some_and(|b| matches!(b, b'b' | b'p' | b'a' | b'r' | b's'))
+            || rest.get(4) != Some(&b'-')
+        {
+            continue;
+        }
+        if start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_some_and(|&b| is_slack_token_char(b))
+        {
+            continue;
+        }
+        let mut end = start + 5;
+        while bytes.get(end).is_some_and(|&b| is_slack_token_char(b)) {
+            end += 1;
+        }
+        let Some(value) = content.get(start..end) else {
+            continue;
+        };
+        let mut segs = value.split('-');
+        let _prefix = segs.next();
+        let s1 = segs.next().unwrap_or("");
+        let s2 = segs.next().unwrap_or("");
+        let structured = s1.len() >= 6
+            && s1.bytes().all(|byte| byte.is_ascii_digit())
+            && s2.len() >= 6
+            && s2.bytes().all(|byte| byte.is_ascii_digit())
+            && segs.any(|segment| segment.len() >= 16 && segment.bytes().all(is_alphanumeric));
+        if structured && bytes.get(end).is_none_or(|&b| !is_slack_token_char(b)) {
+            values.push(value);
         }
     }
     values
@@ -413,12 +440,15 @@ fn pem_private_key_runs(content: &str) -> Vec<&str> {
         ),
     ] {
         for (start, _) in content.match_indices(header) {
-            let tail = &content[start + header.len()..];
-            let end = tail
-                .find(footer)
-                .map(|offset| start + header.len() + offset + footer.len())
-                .unwrap_or(start + header.len());
-            values.push(&content[start..end]);
+            let Some(tail) = content.get(start + header.len()..) else {
+                continue;
+            };
+            let end = tail.find(footer).map_or(start + header.len(), |offset| {
+                start + header.len() + offset + footer.len()
+            });
+            if let Some(pem) = content.get(start..end) {
+                values.push(pem);
+            }
         }
     }
     values
@@ -438,24 +468,31 @@ fn azure_client_secret_runs(content: &str) -> Vec<&str> {
             continue;
         };
         if !content.is_char_boundary(start)
-            || !bytes[start..marker_start]
-                .iter()
-                .take(3)
-                .all(|byte| is_secret_value_char(*byte))
-            || !bytes[marker_start - 1].is_ascii_digit()
+            || !bytes
+                .get(start..marker_start)
+                .is_some_and(|s| s.iter().take(3).all(|byte| is_secret_value_char(*byte)))
+            || !marker_start
+                .checked_sub(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_some_and(u8::is_ascii_digit)
         {
             continue;
         }
 
         let mut end = marker_start + 2;
-        while end < bytes.len() && is_secret_value_char(bytes[end]) {
+        while bytes.get(end).is_some_and(|&b| is_secret_value_char(b)) {
             end += 1;
         }
 
-        let value = &content[start..end];
+        let Some(value) = content.get(start..end) else {
+            continue;
+        };
         if (37..=40).contains(&value.len())
-            && (start == 0 || !is_secret_value_char(bytes[start - 1]))
-            && (end == bytes.len() || !is_secret_value_char(bytes[end]))
+            && start
+                .checked_sub(1)
+                .and_then(|idx| bytes.get(idx))
+                .is_none_or(|&b| !is_secret_value_char(b))
+            && bytes.get(end).is_none_or(|&b| !is_secret_value_char(b))
         {
             values.push(value);
         }
@@ -465,48 +502,63 @@ fn azure_client_secret_runs(content: &str) -> Vec<&str> {
 }
 
 fn scan_labelled_secret_values(content: &str, findings: &mut Vec<SecretFinding>) {
-    let lowercase = content.to_ascii_lowercase();
-    for label in [
-        "client_secret",
-        "clientsecret",
-        "client secret",
-        "api_key",
-        "apikey",
-        "api key",
-        "access_token",
-        "accesstoken",
-        "access token",
-        "password",
-    ] {
+    const LABELS: &[&[u8]] = &[
+        b"client_secret",
+        b"clientsecret",
+        b"client secret",
+        b"api_key",
+        b"apikey",
+        b"api key",
+        b"access_token",
+        b"accesstoken",
+        b"access token",
+        b"password",
+    ];
+    let bytes = content.as_bytes();
+    if bytes.len() < 38 {
+        return;
+    }
+    for label in LABELS {
+        let n = label.len();
+        let Some(&first_lo) = label.first() else {
+            continue;
+        };
+        if bytes.len() < n {
+            continue;
+        }
+        let first_hi = first_lo.to_ascii_uppercase();
         let mut offset = 0;
-        while let Some(found) = lowercase[offset..].find(label) {
-            let label_end = offset + found + label.len();
-            let bytes = content.as_bytes();
-            let mut start = label_end;
-            while start < bytes.len() && !is_secret_value_char(bytes[start]) {
-                start += 1;
-            }
-            let mut end = start;
-            while end < bytes.len() && is_secret_value_char(bytes[end]) {
-                end += 1;
-            }
-
-            // A high-entropy value beside a credential label needs a human
-            // audit, but does not block storage by itself.
-            if let Some(value) = content.get(start..end)
-                && value.len() >= 32
-                && has_mixed_classes(value)
-                && shannon_entropy(value) >= 3.5
+        while let Some(window) = bytes.get(offset..offset + n) {
+            if window
+                .first()
+                .is_some_and(|&b| b == first_lo || b == first_hi)
+                && window.eq_ignore_ascii_case(label)
             {
-                push_finding(
-                    findings,
-                    SecretKind::HighEntropyCandidate,
-                    SecretConfidence::Review,
-                    value,
-                );
+                let label_end = offset + n;
+                let mut start = label_end;
+                while bytes.get(start).is_some_and(|&b| !is_secret_value_char(b)) {
+                    start += 1;
+                }
+                let mut end = start;
+                while bytes.get(end).is_some_and(|&b| is_secret_value_char(b)) {
+                    end += 1;
+                }
+                if let Some(value) = content.get(start..end)
+                    && value.len() >= 32
+                    && has_mixed_classes(value)
+                    && shannon_entropy(value) >= 3.5
+                {
+                    push_finding(
+                        findings,
+                        SecretKind::HighEntropyCandidate,
+                        SecretConfidence::Review,
+                        value,
+                    );
+                }
+                offset = label_end;
+            } else {
+                offset += 1;
             }
-
-            offset = label_end;
         }
     }
 }
@@ -526,14 +578,16 @@ fn has_mixed_classes(value: &str) -> bool {
 fn shannon_entropy(value: &str) -> f64 {
     let mut counts = [0usize; 256];
     for byte in value.bytes() {
-        counts[byte as usize] += 1;
+        if let Some(slot) = counts.get_mut(usize::from(byte)) {
+            *slot += 1;
+        }
     }
-    let len = value.len() as f64;
+    let len = f64::from(u32::try_from(value.len()).unwrap_or(u32::MAX));
     counts
         .into_iter()
         .filter(|count| *count > 0)
         .map(|count| {
-            let probability = count as f64 / len;
+            let probability = f64::from(u32::try_from(count).unwrap_or(u32::MAX)) / len;
             -probability * probability.log2()
         })
         .sum()

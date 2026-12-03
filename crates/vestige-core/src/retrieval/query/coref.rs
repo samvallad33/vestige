@@ -5,8 +5,8 @@
 //! and bound Hobbs antecedent mentions into equivalence classes over dense `TokenId`s
 //! (`0..vocab.names.len()`), then computes class-equivalence query coverage affinity.
 
-use crate::retrieval::index::Index;
 use crate::retrieval::QueryPlan;
+use crate::retrieval::index::Index;
 
 pub(in crate::retrieval) const Q16: u64 = 1 << 16;
 
@@ -87,7 +87,9 @@ pub(in crate::retrieval) fn coref_class_affinity_q16(ix: &Index, plan: &QueryPla
         }
     }
 
-    for (role_id, ent_id) in crate::retrieval::graph::fellegi_sunter::discover_fellegi_sunter_aliases(ix) {
+    for (role_id, ent_id) in
+        crate::retrieval::graph::fellegi_sunter::discover_fellegi_sunter_aliases(ix)
+    {
         uf.union(role_id, ent_id);
         any_union = true;
     }
@@ -122,7 +124,10 @@ pub(in crate::retrieval) fn coref_class_affinity_q16(ix: &Index, plan: &QueryPla
         let mut hits = 0u64;
         for &cid in &t.content {
             let r = uf.find(cid);
-            if q_roots.iter().any(|&(qr, orig_id)| qr == r && orig_id != cid && !t.content.contains(&orig_id)) {
+            if q_roots
+                .iter()
+                .any(|&(qr, orig_id)| qr == r && orig_id != cid && !t.content.contains(&orig_id))
+            {
                 hits += 1;
             }
         }

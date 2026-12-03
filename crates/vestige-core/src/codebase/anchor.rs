@@ -324,7 +324,7 @@ fn normalize(source: &str) -> Vec<(u32, &str)> {
     source
         .lines()
         .enumerate()
-        .map(|(i, line)| ((i + 1) as u32, line))
+        .map(|(i, line)| (u32::try_from(i + 1).unwrap_or(u32::MAX), line))
         .collect()
 }
 
@@ -336,27 +336,23 @@ fn hash_normalized(lines: &[&str]) -> String {
         hasher.update(line.as_bytes());
         hasher.update(b"\n");
     }
-    format!(
-        "{ANCHOR_HASH_PREFIX}{}",
-        &hasher.finalize().to_hex()[..ANCHOR_HASH_LEN]
-    )
+    let hex = hasher.finalize().to_hex();
+    let short = hex.as_str().get(..ANCHOR_HASH_LEN).unwrap_or(hex.as_str());
+    format!("{ANCHOR_HASH_PREFIX}{short}")
 }
 
 /// Hash the normalized form of an arbitrary source span. Public so a caller can
 /// hash a snippet it already holds without going through the filesystem.
 pub fn hash_span(source: &str) -> Option<(String, u32, u32, u32)> {
     let normalized = normalize(source);
-    if normalized.is_empty() {
-        return None;
-    }
+    let first = normalized.first()?.0;
+    let last = normalized.last()?.0;
     let texts: Vec<&str> = normalized.iter().map(|(_, t)| *t).collect();
-    let first = normalized.first().expect("non-empty").0;
-    let last = normalized.last().expect("non-empty").0;
     Some((
         hash_normalized(&texts),
         first,
         last,
-        normalized.len() as u32,
+        u32::try_from(normalized.len()).unwrap_or(u32::MAX),
     ))
 }
 
@@ -459,7 +455,7 @@ pub fn find_symbol_definition(source: &str, symbol: &str) -> Option<u32> {
         .lines()
         .enumerate()
         .find(|(_, line)| line_defines_symbol(line, symbol))
-        .map(|(idx, _)| (idx + 1) as u32)
+        .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(u32::MAX))
 }
 
 /// First line (1-based) mentioning `symbol` at all. Used only to distinguish
@@ -470,7 +466,7 @@ pub fn find_symbol_anywhere(source: &str, symbol: &str) -> Option<u32> {
         .lines()
         .enumerate()
         .find(|(_, line)| contains_symbol(line, symbol))
-        .map(|(idx, _)| (idx + 1) as u32)
+        .map(|(idx, _)| u32::try_from(idx + 1).unwrap_or(u32::MAX))
 }
 
 fn indent_width(line: &str) -> usize {
@@ -490,15 +486,17 @@ fn block_end(lines: &[&str], def_line: u32) -> u32 {
     // Brace matching. Start counting from the first line at/after the
     // definition that contains an opening brace, to tolerate a wrapped
     // signature spilling the `{` onto a later line.
-    let brace_start =
-        (def_idx..(def_idx + BRACE_LOOKAHEAD).min(lines.len())).find(|i| lines[*i].contains('{'));
-    if let Some(start) = brace_start {
+    let brace_start = (def_idx..(def_idx + BRACE_LOOKAHEAD).min(lines.len()))
+        .find(|&i| lines.get(i).is_some_and(|line| line.contains('{')));
+    if let Some(start) = brace_start
+        && let Some(span) = lines.get(start..hard_cap)
+    {
         let mut depth: i32 = 0;
-        for (offset, line) in lines[start..hard_cap].iter().enumerate() {
-            depth += line.matches('{').count() as i32;
-            depth -= line.matches('}').count() as i32;
+        for (offset, line) in span.iter().enumerate() {
+            depth += i32::try_from(line.matches('{').count()).unwrap_or(i32::MAX);
+            depth -= i32::try_from(line.matches('}').count()).unwrap_or(i32::MAX);
             if depth <= 0 && line.contains('}') {
-                return (start + offset + 1) as u32;
+                return u32::try_from(start + offset + 1).unwrap_or(u32::MAX);
             }
         }
         // Unbalanced within the cap: fall through to the indentation rule
@@ -506,19 +504,21 @@ fn block_end(lines: &[&str], def_line: u32) -> u32 {
     }
 
     // Indentation rule.
-    let base = indent_width(lines[def_idx]);
+    let base = lines.get(def_idx).map_or(0, |line| indent_width(line));
     let mut end = def_idx;
-    for (offset, line) in lines[def_idx + 1..hard_cap].iter().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if indent_width(line) > base {
-            end = def_idx + 1 + offset;
-        } else {
-            break;
+    if let Some(after) = lines.get(def_idx + 1..hard_cap) {
+        for (offset, line) in after.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if indent_width(line) > base {
+                end = def_idx + 1 + offset;
+            } else {
+                break;
+            }
         }
     }
-    (end + 1) as u32
+    u32::try_from(end + 1).unwrap_or(u32::MAX)
 }
 
 /// Resolve a draft to a concrete 1-based inclusive line span in `source`.
@@ -529,17 +529,18 @@ fn resolve_span(source: &str, draft: &AnchorDraft) -> Option<(u32, u32)> {
     if lines.is_empty() {
         return None;
     }
-    let total = lines.len() as u32;
+    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
 
     if let Some(start) = draft.start_line {
         if start < 1 || start > total {
             return None;
         }
+        let max_span = u32::try_from(MAX_SPAN_LINES).unwrap_or(u32::MAX);
         let end = draft
             .end_line
             .unwrap_or(start)
             .clamp(start, total)
-            .min(start + MAX_SPAN_LINES as u32 - 1);
+            .min(start.saturating_add(max_span.saturating_sub(1)));
         return Some((start, end));
     }
 
@@ -612,7 +613,10 @@ pub fn capture_anchor(node_id: &str, repo_root: &Path, draft: &AnchorDraft) -> C
     };
 
     let lines: Vec<&str> = source.lines().collect();
-    let slice = lines[(start as usize - 1)..(end as usize).min(lines.len())].join("\n");
+    let slice = lines
+        .get((start as usize - 1)..(end as usize).min(lines.len()))
+        .unwrap_or(&[])
+        .join("\n");
     if let Some((hash, first_rel, last_rel, count)) = hash_span(&slice) {
         // `hash_span` numbers lines within the slice; translate back to the
         // file's own coordinates so the recorded position is meaningful.
@@ -680,16 +684,13 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
     }
     let path = resolve_path(repo_root, &anchor.file_path);
 
-    let exists = match path.try_exists() {
-        Ok(exists) => exists,
-        Err(_) => {
-            return verdict(
-                anchor,
-                AnchorStatus::Unverifiable,
-                "Cannot determine whether the anchored path exists; source evidence is unavailable.",
-                None,
-            );
-        }
+    let Ok(exists) = path.try_exists() else {
+        return verdict(
+            anchor,
+            AnchorStatus::Unverifiable,
+            "Cannot determine whether the anchored path exists; source evidence is unavailable.",
+            None,
+        );
     };
     if !exists {
         return verdict(
@@ -736,8 +737,16 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
         );
     }
 
-    let expected = anchor.content_hash.as_deref().expect("is_verifiable");
-    let span_len = anchor.span_lines.expect("is_verifiable") as usize;
+    let (Some(expected), Some(span_len_u32)) = (anchor.content_hash.as_deref(), anchor.span_lines)
+    else {
+        return verdict(
+            anchor,
+            AnchorStatus::Unverifiable,
+            "Anchor is missing verification digest or span length.",
+            None,
+        );
+    };
+    let span_len = span_len_u32 as usize;
     let normalized = normalize(&source);
 
     if normalized.len() >= span_len {
@@ -747,8 +756,8 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
         // are the overwhelming majority on any single retrieval, cost one hash.
         if let Some(recorded) = anchor.start_line
             && let Some(idx) = normalized.iter().position(|(line, _)| *line == recorded)
-            && idx + span_len <= texts.len()
-            && hash_normalized(&texts[idx..idx + span_len]) == expected
+            && let Some(window) = texts.get(idx..idx + span_len)
+            && hash_normalized(window) == expected
         {
             return verdict(
                 anchor,
@@ -759,8 +768,7 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
                     anchor
                         .symbol
                         .as_deref()
-                        .map(|s| format!(" ({s})"))
-                        .unwrap_or_default()
+                        .map_or_else(String::new, |s| format!(" ({s})"))
                 ),
                 Some(recorded),
             );
@@ -770,8 +778,11 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
         let windows = texts.len() - span_len + 1;
         if windows <= MAX_RELOCATION_WINDOWS {
             for start in 0..windows {
-                if hash_normalized(&texts[start..start + span_len]) == expected {
-                    let now_at = normalized[start].0;
+                if texts
+                    .get(start..start + span_len)
+                    .is_some_and(|window| hash_normalized(window) == expected)
+                {
+                    let now_at = normalized.get(start).map_or(0, |(ln, _)| *ln);
                     return verdict(
                         anchor,
                         AnchorStatus::Moved,
@@ -779,8 +790,7 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
                             "Anchored content is unchanged but moved from line {} to line {now_at} in `{}`. Only the recorded source span matches; this does not prove the memory claim.",
                             anchor
                                 .start_line
-                                .map(|l| l.to_string())
-                                .unwrap_or_else(|| "?".into()),
+                                .map_or_else(|| "?".to_string(), |l| l.to_string()),
                             anchor.file_path
                         ),
                         Some(now_at),
@@ -825,8 +835,7 @@ pub fn verify_anchor(anchor: &CodeAnchor, repo_root: &Path) -> AnchorVerificatio
             anchor
                 .symbol
                 .as_deref()
-                .map(|s| format!(", and `{s}` is gone too"))
-                .unwrap_or_default()
+                .map_or_else(String::new, |s| format!(", and `{s}` is gone too"))
         ),
         None,
     )

@@ -53,7 +53,7 @@ impl std::str::FromStr for MemoryScope {
             "session" => Ok(MemoryScope::Session),
             "user" => Ok(MemoryScope::User),
             "agent" => Ok(MemoryScope::Agent),
-            _ => Err(format!("Unknown scope: {}", s)),
+            _ => Err(format!("Unknown scope: {s}")),
         }
     }
 }
@@ -99,7 +99,7 @@ impl std::str::FromStr for MemorySystem {
             "episodic" => Ok(MemorySystem::Episodic),
             "semantic" => Ok(MemorySystem::Semantic),
             "procedural" => Ok(MemorySystem::Procedural),
-            _ => Err(format!("Unknown memory system: {}", s)),
+            _ => Err(format!("Unknown memory system: {s}")),
         }
     }
 }
@@ -158,7 +158,7 @@ impl std::str::FromStr for EdgeType {
             "refinement" => Ok(EdgeType::Refinement),
             "part_of" | "partof" => Ok(EdgeType::PartOf),
             "custom" => Ok(EdgeType::Custom),
-            _ => Err(format!("Unknown edge type: {}", s)),
+            _ => Err(format!("Unknown edge type: {s}")),
         }
     }
 }

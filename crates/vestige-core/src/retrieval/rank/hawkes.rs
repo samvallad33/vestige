@@ -46,11 +46,11 @@ pub(in crate::retrieval) fn qdiv(a: i64, b: i64) -> i64 {
 pub(in crate::retrieval) fn exp_neg_delta(dt: usize) -> i64 {
     // Precomputed round(65536 * exp(-0.08 * k)) for k = 0..64.
     const LUT: [i64; 64] = [
-        65536, 60497, 55846, 51552, 47589, 43930, 40552, 37434, 34556, 31899, 29447, 27183,
-        25093, 23163, 21382, 19738, 18221, 16820, 15527, 14333, 13231, 12214, 11275, 10408,
-        9608, 8869, 8187, 7557, 6976, 6440, 5945, 5488, 5066, 4676, 4317, 3985, 3679, 3396,
-        3135, 2894, 2671, 2466, 2276, 2101, 1940, 1791, 1653, 1526, 1409, 1300, 1200, 1108,
-        1023, 944, 872, 805, 743, 686, 633, 584, 539, 498, 460, 424,
+        65536, 60497, 55846, 51552, 47589, 43930, 40552, 37434, 34556, 31899, 29447, 27183, 25093,
+        23163, 21382, 19738, 18221, 16820, 15527, 14333, 13231, 12214, 11275, 10408, 9608, 8869,
+        8187, 7557, 6976, 6440, 5945, 5488, 5066, 4676, 4317, 3985, 3679, 3396, 3135, 2894, 2671,
+        2466, 2276, 2101, 1940, 1791, 1653, 1526, 1409, 1300, 1200, 1108, 1023, 944, 872, 805, 743,
+        686, 633, 584, 539, 498, 460, 424,
     ];
     if dt < LUT.len() {
         LUT[dt]
@@ -231,9 +231,7 @@ pub(in crate::retrieval) fn detect_kleinberg_burst_onsets(positions: &[usize]) -
         }
     }
 
-    let mut cur_state = (0..STATES)
-        .min_by_key(|&j| dp[m - 1][j])
-        .unwrap_or(0);
+    let mut cur_state = (0..STATES).min_by_key(|&j| dp[m - 1][j]).unwrap_or(0);
     let mut states = vec![0usize; m];
     for t in (0..m).rev() {
         states[t] = cur_state;
@@ -361,11 +359,7 @@ fn turn_jaccard(ix: &Index, a: usize, b: usize) -> i64 {
     }
     let inter = ca.iter().filter(|id| cb.contains(id)).count() as i64;
     let union = (ca.len() + cb.len()) as i64 - inter;
-    if union <= 0 {
-        0
-    } else {
-        (inter << 16) / union
-    }
+    if union <= 0 { 0 } else { (inter << 16) / union }
 }
 
 /// Score all eligible turns across the conversation using Hawkes Exogenous Root +
@@ -403,11 +397,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
             continue;
         }
         let ic = aspect_ic_q16(df, ns as u32) as i64;
-        let scaled = if qt.exact_hit {
-            ic
-        } else {
-            (ic * 3) >> 2
-        };
+        let scaled = if qt.exact_hit { ic } else { (ic * 3) >> 2 };
         if scaled <= 0 {
             continue;
         }
@@ -478,7 +468,8 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         }
         // Require topic grounding before claiming left-directed novelty so stray single-word
         // matches in off-topic early sessions cannot steal `QueryNovelty = 1.0`.
-        let sess_grounded = max_s_sc <= 0.0 || s_sc >= 0.28 * max_s_sc || exact_hits >= min_topic_hits;
+        let sess_grounded =
+            max_s_sc <= 0.0 || s_sc >= 0.28 * max_s_sc || exact_hits >= min_topic_hits;
         if !sess_grounded {
             continue;
         }
@@ -498,7 +489,8 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
         } else {
             ONE >> 1
         };
-        let scene_bonus = ((t_scene.get(ti).copied().unwrap_or(0.0).clamp(0.0, 20.0)) * 3276.0) as i64;
+        let scene_bonus =
+            ((t_scene.get(ti).copied().unwrap_or(0.0).clamp(0.0, 20.0)) * 3276.0) as i64;
         let opener_bonus = if ix.session_turns[tr.session].first() == Some(&ti) {
             ONE >> 2
         } else {
@@ -517,10 +509,7 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
 
         // PM-Mean AND-gate persistence: fraction of turn's rare content terms (`df <= ns/3`)
         // that recur in a strictly later session (`last_turn > end_of_session`).
-        let sess_end = ix.session_turns[tr.session]
-            .last()
-            .copied()
-            .unwrap_or(ti);
+        let sess_end = ix.session_turns[tr.session].last().copied().unwrap_or(ti);
         let rare_cap = ((ns as u32) / 3).max(4);
         let mut rare_tot = 0i64;
         let mut rare_persist = 0i64;
@@ -572,7 +561,12 @@ pub(in crate::retrieval) fn select_hawkes_genesis_spine(
     let norm_div = max_rel.max(ONE);
     let events: Vec<(usize, i64)> = active
         .iter()
-        .map(|c| (c.turn_idx, qdiv(c.relevance, norm_div).clamp(16_384, ONE * 2)))
+        .map(|c| {
+            (
+                c.turn_idx,
+                qdiv(c.relevance, norm_div).clamp(16_384, ONE * 2),
+            )
+        })
         .collect();
     let hawkes_res = compute_hawkes_root_cascade(&events);
 
@@ -740,8 +734,18 @@ pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) ->
             return false;
         }
     }
-    let mut top5_sessions: Vec<usize> = ctx.final_session_indices.iter().take(protect_n).copied().collect();
-    let mut top5_turns: Vec<usize> = ctx.final_turn_indices.iter().take(protect_n).copied().collect();
+    let mut top5_sessions: Vec<usize> = ctx
+        .final_session_indices
+        .iter()
+        .take(protect_n)
+        .copied()
+        .collect();
+    let mut top5_turns: Vec<usize> = ctx
+        .final_turn_indices
+        .iter()
+        .take(protect_n)
+        .copied()
+        .collect();
     let max_top3_sess = top5_sessions.iter().copied().max().unwrap_or(0);
 
     let mut added = 0usize;
@@ -754,9 +758,7 @@ pub(in crate::retrieval) fn apply_hawkes_genesis_spine(ctx: &mut RankCtx<'_>) ->
         }
         // Require either a genuinely earlier session than the protected Top-3 ceiling OR strong
         // left-directed QueryNovelty / Kleinberg onset so late noise never evicts calibrated Slots 3..4.
-        if cand.session_idx >= max_top3_sess
-            && !cand.burst_onset
-            && cand.query_novelty < (ONE >> 1)
+        if cand.session_idx >= max_top3_sess && !cand.burst_onset && cand.query_novelty < (ONE >> 1)
         {
             continue;
         }
@@ -862,7 +864,10 @@ mod tests {
             (20, ONE),
         ];
         let res = compute_hawkes_root_cascade(&events);
-        assert_eq!(res[0].0, ONE, "first exogenous arrival must have P_root = 1.0");
+        assert_eq!(
+            res[0].0, ONE,
+            "first exogenous arrival must have P_root = 1.0"
+        );
         assert!(
             res[0].1 > res[5].1,
             "genesis turn must have strictly greater downstream CascadeImpact ({}) than terminal recap ({})",
@@ -886,7 +891,10 @@ mod tests {
             onsets.iter().any(|&b| b),
             "Kleinberg automaton must emit at least one burst onset"
         );
-        assert!(!onsets[7], "terminal late recap must never be a burst onset");
+        assert!(
+            !onsets[7],
+            "terminal late recap must never be a burst onset"
+        );
     }
 
     #[test]
@@ -896,7 +904,10 @@ mod tests {
             "s0",
             100,
             &[
-                ("user", "Always format code blocks cleanly when I ask about Python projects."),
+                (
+                    "user",
+                    "Always format code blocks cleanly when I ask about Python projects.",
+                ),
                 ("assistant", "Understood, I will keep that in mind."),
             ],
         ));
@@ -910,14 +921,21 @@ mod tests {
         ));
         for i in 2..18 {
             let text = if i % 4 == 0 {
-                format!("Continuing work on the weather app OpenWeather caching layer iteration {i}.")
+                format!(
+                    "Continuing work on the weather app OpenWeather caching layer iteration {i}."
+                )
             } else {
-                format!("Unrelated chat topic number {i} about weekend hiking trails and groceries.")
+                format!(
+                    "Unrelated chat topic number {i} about weekend hiking trails and groceries."
+                )
             };
             sessions.push(mk_sess(
                 &format!("s{i}"),
                 (i as i64 + 1) * 100,
-                &[("user", &text), ("assistant", "Certainly! That sounds like a great plan.")],
+                &[
+                    ("user", &text),
+                    ("assistant", "Certainly! That sounds like a great plan."),
+                ],
             ));
         }
         sessions.push(mk_sess(
@@ -944,7 +962,9 @@ mod tests {
             "Genesis session s1 must take Slot 0 ahead of late recap s18 and standing policy s0"
         );
         assert!(
-            spine.iter().all(|c| !ix.turns[c.turn_idx].is_standing_policy),
+            spine
+                .iter()
+                .all(|c| !ix.turns[c.turn_idx].is_standing_policy),
             "Standing policies must never appear in genesis spine"
         );
     }
@@ -952,8 +972,19 @@ mod tests {
     #[test]
     fn hawkes_handles_multibyte_utf8_safely() {
         let sessions = vec![
-            mk_sess("s0", 10, &[("user", "Starting café résumé weather project — naïve approach.")]),
-            mk_sess("s1", 20, &[("user", "Refining café résumé weather dashboard — phase 2.")]),
+            mk_sess(
+                "s0",
+                10,
+                &[(
+                    "user",
+                    "Starting café résumé weather project — naïve approach.",
+                )],
+            ),
+            mk_sess(
+                "s1",
+                20,
+                &[("user", "Refining café résumé weather dashboard — phase 2.")],
+            ),
         ];
         let p = Params::default();
         let ix = build_index(&sessions, &p);

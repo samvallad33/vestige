@@ -1,7 +1,7 @@
 //! Stage 13: Optional replay dump, premise-coverage computation, and final `RankResult` construction.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: RankCtx<'_>) -> RankResult {
     let ix = ctx.ix;
@@ -78,7 +78,8 @@ pub(in crate::retrieval) fn run(ctx: RankCtx<'_>) -> RankResult {
             .map_or(true, |&h0| t_bridge[h0] <= 0.0)
         && union_groups < q_group_cnt;
     let cov_status = if q_group_cnt > 0
-        && ((union_groups == 0 && (!any_pos_support || (q_group_cnt >= 2 && standing_rules.is_empty())))
+        && ((union_groups == 0
+            && (!any_pos_support || (q_group_cnt >= 2 && standing_rules.is_empty())))
             || zero_exact_unbridged)
     {
         "ABSTAIN"
@@ -159,7 +160,11 @@ pub(in crate::retrieval) fn run(ctx: RankCtx<'_>) -> RankResult {
         .map(|i| RankedItem {
             id: ix.turns[i].id.clone(),
             session_id: ix.session_ids[ix.turns[i].session].clone(),
-            score: if t_scene[i] > 0.0 { t_scene[i] } else { t_bridge[i] },
+            score: if t_scene[i] > 0.0 {
+                t_scene[i]
+            } else {
+                t_bridge[i]
+            },
             matched: matched_words(&plan, t_mask[i]),
         })
         .collect();
@@ -234,8 +239,20 @@ mod tests {
         };
         let res = rank(&req);
         let turn_ids: Vec<&str> = res.results[0].turns.iter().map(|t| t.id.as_str()).collect();
-        let sess_ids: Vec<&str> = res.results[0].sessions.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(turn_ids.len(), 2, "must not duplicate turns when top_k > nt: {turn_ids:?}");
-        assert_eq!(sess_ids.len(), 1, "must not duplicate sessions when top_k > ns: {sess_ids:?}");
+        let sess_ids: Vec<&str> = res.results[0]
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(
+            turn_ids.len(),
+            2,
+            "must not duplicate turns when top_k > nt: {turn_ids:?}"
+        );
+        assert_eq!(
+            sess_ids.len(),
+            1,
+            "must not duplicate sessions when top_k > ns: {sess_ids:?}"
+        );
     }
 }

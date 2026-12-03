@@ -4,9 +4,9 @@
 //! for `1 <= dist <= 12`) with integer BM25 saturation prior to the Stage 05 top-10 cut.
 //! Zero floats, zero open-class wordlists.
 
+use crate::retrieval::QueryPlan;
 use crate::retrieval::fusion::kemeny_mrf::log2_u64_q16;
 use crate::retrieval::index::Index;
-use crate::retrieval::QueryPlan;
 use std::collections::BTreeMap;
 
 const Q16_ONE: u64 = 65_536;
@@ -82,7 +82,10 @@ pub(in crate::retrieval) fn compute_session_bm25tp_lifts_q16(
             }
             hits.clear();
             for (pos, &(ex_id, st_id)) in t.seq.iter().enumerate() {
-                if let Some(&g) = tid_to_group.get(&ex_id).or_else(|| tid_to_group.get(&st_id)) {
+                if let Some(&g) = tid_to_group
+                    .get(&ex_id)
+                    .or_else(|| tid_to_group.get(&st_id))
+                {
                     hits.push((pos, g));
                 }
             }

@@ -9,8 +9,8 @@
 //!   info2 = 0.5 * max(0, log2(2 * pi * tf * (1 - f)))
 //!   w     = norm * (info1 + info2)
 
-use crate::retrieval::index::{Bag, Stats};
 use crate::retrieval::QueryPlan;
+use crate::retrieval::index::{Bag, Stats};
 
 pub(in crate::retrieval) const Q16: i64 = 1 << 16; // 65536
 const TWO_PI_Q16: u64 = 411_775; // round(2 * pi * 65536)
@@ -116,7 +116,10 @@ mod tests {
     fn dph_prefers_concise_turn_over_rambling_turn_for_same_tf() {
         let concise = dph_term_q16(2 * 256, 10 * 256, 20 * 256, 1000, 10);
         let bloated = dph_term_q16(2 * 256, 120 * 256, 20 * 256, 1000, 10);
-        assert!(concise > bloated, "concise={concise} must exceed bloated={bloated}");
+        assert!(
+            concise > bloated,
+            "concise={concise} must exceed bloated={bloated}"
+        );
     }
 
     #[test]

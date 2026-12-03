@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Slot-1 Assertion & Exact-Superset Promotion (`0..5` membership 100% invariant):
 /// When `list[0]` in a user/assistant dialogue (`!c2_named_session`) was hoisted by
 /// opener/elaboration heuristics despite having strictly weaker exact query-group coverage
@@ -69,7 +68,9 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
                     let bits = cand_exact.count_ones();
                     let better = match best_asst {
                         None => true,
-                        Some((_, b_bits, b_sc)) => bits > b_bits || (bits == b_bits && cand_sc > b_sc),
+                        Some((_, b_bits, b_sc)) => {
+                            bits > b_bits || (bits == b_bits && cand_sc > b_sc)
+                        }
                     };
                     if better {
                         best_asst = Some((slot, bits, cand_sc));
@@ -137,7 +138,8 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
             && cand_exact == head_exact
             && cand_exact != 0
             && cand_sc >= 0.88 * head_sc
-            && ((cand_t.slot_entities_clean > head_t.slot_entities_clean && cand_own >= 0.92 * head_own)
+            && ((cand_t.slot_entities_clean > head_t.slot_entities_clean
+                && cand_own >= 0.92 * head_own)
                 || (ix.session_turns.len() <= 4
                     && head_t.slot_entities_clean == 0
                     && turn_pos(ix, head) == Some(0)
@@ -161,7 +163,8 @@ pub(in crate::retrieval) fn apply_assertion_and_superset_slot1_promotion(
                     && cand_t.slot_entities_clean >= 1
                     && cand_own >= 0.70 * head_own));
 
-        if asst_yields || strict_superset || question_yields || eq_mask_better || self_payload_wins {
+        if asst_yields || strict_superset || question_yields || eq_mask_better || self_payload_wins
+        {
             let bits = cand_exact.count_ones();
             let better = match best_slot {
                 None => true,
@@ -208,7 +211,9 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
     let q_nick_bind = ix.nicks.bindings_in(query);
     let mentions_sp_or_nick = |sp: &str| -> bool {
         c2_query_mentions_speaker(query, sp)
-            || q_nick_bind.values().any(|full| full.eq_ignore_ascii_case(sp))
+            || q_nick_bind
+                .values()
+                .any(|full| full.eq_ignore_ascii_case(sp))
     };
     // Partner Question -> Queried-Speaker Answer Handoff across Top-4 (including Temporal queries!):
     // Whenever a question turn `q_ti` in `list[0..4]` is spoken by Partner A and `q_ti + 1` in the
@@ -255,14 +260,18 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
     // same-speaker declarative strictly covers more non-speaker query groups within 5:4 scene margin, promote it!
     let mut non_sp_mask_early = 0u64;
     for (g_idx, g_name) in plan.groups.iter().take(64).enumerate() {
-        if !ix.turns.iter().any(|t| t.speaker.eq_ignore_ascii_case(g_name))
+        if !ix
+            .turns
+            .iter()
+            .any(|t| t.speaker.eq_ignore_ascii_case(g_name))
             && !q_nick_bind.contains_key(g_name.as_str())
         {
             non_sp_mask_early |= 1u64 << g_idx;
         }
     }
     if mentions_sp_or_nick(head_sp) {
-        let h0_bits = (t_exact_mask.get(head0).copied().unwrap_or(0) & non_sp_mask_early).count_ones();
+        let h0_bits =
+            (t_exact_mask.get(head0).copied().unwrap_or(0) & non_sp_mask_early).count_ones();
         let h0_sc = t_scene.get(head0).copied().unwrap_or(0.0);
         if h0_sc > 0.0 {
             let mut best_mh: Option<(usize, u32, f32)> = None;
@@ -276,13 +285,15 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
                 {
                     continue;
                 }
-                let c_bits = (t_exact_mask.get(cand).copied().unwrap_or(0) & non_sp_mask_early).count_ones();
+                let c_bits =
+                    (t_exact_mask.get(cand).copied().unwrap_or(0) & non_sp_mask_early).count_ones();
                 let c_sc = t_scene.get(cand).copied().unwrap_or(0.0);
                 let h0_is_q = ix.turns[head0].is_question;
                 if (c_bits > h0_bits && c_sc * 5.0 >= h0_sc * 4.0)
                     || (h0_is_q && c_bits >= h0_bits && c_sc * 4.0 >= h0_sc * 3.0)
                 {
-                    if best_mh.is_none_or(|(_, bb, bs)| c_bits > bb || (c_bits == bb && c_sc > bs)) {
+                    if best_mh.is_none_or(|(_, bb, bs)| c_bits > bb || (c_bits == bb && c_sc > bs))
+                    {
                         best_mh = Some((slot, c_bits, c_sc));
                     }
                 }
@@ -306,7 +317,11 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
         if g_idx >= 64 {
             break;
         }
-        if !ix.turns.iter().any(|t| t.speaker.eq_ignore_ascii_case(g_name)) {
+        if !ix
+            .turns
+            .iter()
+            .any(|t| t.speaker.eq_ignore_ascii_case(g_name))
+        {
             non_sp_mask |= 1u64 << g_idx;
         }
     }
@@ -335,8 +350,7 @@ pub(in crate::retrieval) fn apply_speaker_subject_slot0_promotion(
     let mut union_queried_rare_mask = 0u64;
     let mut max_queried_own = 0.0f32;
     for (ti, t) in ix.turns.iter().enumerate() {
-        if c2_query_mentions_speaker(query, &t.speaker)
-            && !c2_speaker_conjoined(query, &t.speaker)
+        if c2_query_mentions_speaker(query, &t.speaker) && !c2_speaker_conjoined(query, &t.speaker)
         {
             union_queried_rare_mask |=
                 t_exact_mask.get(ti).copied().unwrap_or(0) & rare_non_sp_mask;

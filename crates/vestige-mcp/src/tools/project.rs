@@ -186,7 +186,7 @@ fn failed_runs(storage: &Storage) -> Vec<(String, String)> {
         if batch.is_empty() {
             break;
         }
-        let len = batch.len() as i32;
+        let len = i32::try_from(batch.len()).unwrap_or(i32::MAX);
         for node in batch {
             if node
                 .tags
@@ -277,6 +277,10 @@ fn items_json(items: &[projection::ProjectedItem]) -> Vec<Value> {
         .collect()
 }
 
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: ProjectArgs = match args {
         Some(value) => {
@@ -394,14 +398,19 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 "region": projection.region,
                 "nextStep": "Call again with action='write', the same path, and confirm=true to apply. Only the fenced region changes.",
             });
-            if let Some(path) = &target {
-                response["target"] = json!({
-                    "path": path.display().to_string(),
-                    "exists": existing.is_some(),
-                    "added": added,
-                    "removed": removed,
-                    "diff": projection::unified(&diff, DIFF_LINES),
-                });
+            if let Some(path) = &target
+                && let Some(obj) = response.as_object_mut()
+            {
+                obj.insert(
+                    "target".to_string(),
+                    json!({
+                        "path": path.display().to_string(),
+                        "exists": existing.is_some(),
+                        "added": added,
+                        "removed": removed,
+                        "diff": projection::unified(&diff, DIFF_LINES),
+                    }),
+                );
             }
             Ok(response)
         }
@@ -454,8 +463,10 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                     "removed": 0,
                     "note": "The file already holds this projection; nothing to change.",
                 });
-                if let Some(receipt) = receipt {
-                    response["receipt"] = receipt;
+                if let Some(receipt) = receipt
+                    && let Some(obj) = response.as_object_mut()
+                {
+                    obj.insert("receipt".to_string(), receipt);
                 }
                 return Ok(response);
             }
@@ -471,8 +482,10 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
                 "removed": removed,
                 "note": "Only the fenced region changed. Re-run preview any time; an unchanged store projects to an unchanged file.",
             });
-            if let Some(receipt) = receipt {
-                response["receipt"] = receipt;
+            if let Some(receipt) = receipt
+                && let Some(obj) = response.as_object_mut()
+            {
+                obj.insert("receipt".to_string(), receipt);
             }
             Ok(response)
         }
@@ -1058,6 +1071,10 @@ mod strata_preview {
 
     #[cfg(unix)]
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "Unix FIFO non-blocking test creates a named pipe via libc::mkfifo"
+    )]
     fn fifo_target_is_refused_without_blocking() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1065,6 +1082,7 @@ mod strata_preview {
         let root = tempfile::tempdir().unwrap();
         let fifo = root.path().join("CLAUDE.md");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path created immediately above.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         let root_path = root.path().to_path_buf();

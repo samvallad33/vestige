@@ -90,15 +90,15 @@ impl Fips204HybridKeypair {
     }
 
     /// Sign `payload` under domain `context` with BOTH Ed25519 and ML-DSA-65.
-    pub fn sign(&self, context: &str, payload: &[u8]) -> Result<Fips204HybridSignature, HybridPqError> {
+    pub fn sign(
+        &self,
+        context: &str,
+        payload: &[u8],
+    ) -> Result<Fips204HybridSignature, HybridPqError> {
         let digest = domain_digest(context, payload);
         let ed_sig = self.ed_sk.sign(&digest);
         let ctx_bytes = context.as_bytes();
-        let pq_ctx = if ctx_bytes.len() <= 255 {
-            ctx_bytes
-        } else {
-            &ctx_bytes[..255]
-        };
+        let pq_ctx = ctx_bytes.get(..255).unwrap_or(ctx_bytes);
         let pq_sig = self
             .pq_sk
             .try_sign(&digest, pq_ctx)
@@ -156,11 +156,7 @@ pub fn verify_hybrid_signature(
         .try_into()
         .map_err(|_| HybridPqError::MalformedMlDsaSignature)?;
     let ctx_bytes = expected_context.as_bytes();
-    let pq_ctx = if ctx_bytes.len() <= 255 {
-        ctx_bytes
-    } else {
-        &ctx_bytes[..255]
-    };
+    let pq_ctx = ctx_bytes.get(..255).unwrap_or(ctx_bytes);
     if !pq_vk.verify(&digest, &pq_sig_bytes, pq_ctx) {
         return Err(HybridPqError::MlDsaVerificationFailed);
     }

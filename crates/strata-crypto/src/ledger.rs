@@ -27,7 +27,10 @@ pub fn merge_writer_chains(batches: &[Vec<WriterFrame>]) -> (Vec<WriterFrame>, [
     let mut dedup: BTreeMap<(u64, String, u64), WriterFrame> = BTreeMap::new();
     for batch in batches {
         for f in batch {
-            dedup.insert((f.causal_lamport, f.writer_id.clone(), f.writer_seq), f.clone());
+            dedup.insert(
+                (f.causal_lamport, f.writer_id.clone(), f.writer_seq),
+                f.clone(),
+            );
         }
     }
     let ordered: Vec<WriterFrame> = dedup.into_values().collect();
@@ -88,7 +91,10 @@ impl ExactHandleIndex {
             ExactNamespaceHandle::Run(r) => ("run".to_string(), r),
             ExactNamespaceHandle::Commit(c) => ("commit".to_string(), c),
         };
-        self.entries.entry((ns, key)).or_default().insert(memory_id.into());
+        self.entries
+            .entry((ns, key))
+            .or_default()
+            .insert(memory_id.into());
         Ok(())
     }
 
@@ -106,8 +112,7 @@ impl ExactHandleIndex {
                 }
                 Ok(matching_commits
                     .first()
-                    .map(|(_, ids)| ids.iter().cloned().collect())
-                    .unwrap_or_default())
+                    .map_or_else(Vec::new, |(_, ids)| ids.iter().cloned().collect()))
             }
             other => {
                 let (ns, key) = match other {
@@ -120,8 +125,7 @@ impl ExactHandleIndex {
                 Ok(self
                     .entries
                     .get(&(ns, key))
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default())
+                    .map_or_else(Vec::new, |s| s.iter().cloned().collect()))
             }
         }
     }
@@ -175,16 +179,19 @@ pub enum TimeTravelCutoff {
     CommitSha(String),
 }
 
-pub fn recall_as_of<'a>(frames: &'a [WriterFrame], cutoff: &TimeTravelCutoff) -> Vec<&'a WriterFrame> {
+pub fn recall_as_of<'a>(
+    frames: &'a [WriterFrame],
+    cutoff: &TimeTravelCutoff,
+) -> Vec<&'a WriterFrame> {
     let slice: &[WriterFrame] = match cutoff {
-        TimeTravelCutoff::LogSeq(seq) => &frames[..(*seq).min(frames.len())],
+        TimeTravelCutoff::LogSeq(seq) => frames.get(..(*seq).min(frames.len())).unwrap_or(&[]),
         TimeTravelCutoff::ValidTimeMs(_) => frames,
         TimeTravelCutoff::CommitSha(sha) => {
             if let Some(pos) = frames
                 .iter()
                 .rposition(|f| f.commit_sha.as_deref() == Some(sha.as_str()))
             {
-                &frames[..=pos]
+                frames.get(..=pos).unwrap_or(&[])
             } else {
                 &[]
             }
@@ -214,10 +221,22 @@ pub fn recall_as_of<'a>(frames: &'a [WriterFrame], cutoff: &TimeTravelCutoff) ->
 /// Never truncates the append-only log!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TxLogEntry {
-    Begin { tx_name: String },
-    Write { step: u32, key: String, value: String },
-    Compensate { target_step: u32, key: String, restored_value: Option<String> },
-    Commit { tx_name: String },
+    Begin {
+        tx_name: String,
+    },
+    Write {
+        step: u32,
+        key: String,
+        value: String,
+    },
+    Compensate {
+        target_step: u32,
+        key: String,
+        restored_value: Option<String>,
+    },
+    Commit {
+        tx_name: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -229,7 +248,9 @@ pub struct CompensatingTxLog {
 
 impl CompensatingTxLog {
     pub fn begin(&mut self, tx_name: impl Into<String>) {
-        self.entries.push(TxLogEntry::Begin { tx_name: tx_name.into() });
+        self.entries.push(TxLogEntry::Begin {
+            tx_name: tx_name.into(),
+        });
         self.snapshots.clear();
     }
 
@@ -238,17 +259,20 @@ impl CompensatingTxLog {
         let v = value.into();
         let prev = self.state.insert(k.clone(), v.clone());
         self.snapshots.push((step, k.clone(), prev));
-        self.entries.push(TxLogEntry::Write { step, key: k, value: v });
+        self.entries.push(TxLogEntry::Write {
+            step,
+            key: k,
+            value: v,
+        });
     }
 
     /// Roll back to `step` by appending compensating records in reverse order (#411).
     pub fn rollback_to(&mut self, step: u32) -> usize {
         let mut compensated = 0usize;
-        while let Some((s, _, _)) = self.snapshots.last() {
-            if *s <= step {
+        while self.snapshots.last().is_some_and(|(s, _, _)| *s > step) {
+            let Some((s, k, prev)) = self.snapshots.pop() else {
                 break;
-            }
-            let (s, k, prev) = self.snapshots.pop().unwrap();
+            };
             match &prev {
                 Some(old) => {
                     self.state.insert(k.clone(), old.clone());
@@ -269,7 +293,9 @@ impl CompensatingTxLog {
 
     pub fn commit(&mut self, tx_name: impl Into<String>) {
         self.snapshots.clear();
-        self.entries.push(TxLogEntry::Commit { tx_name: tx_name.into() });
+        self.entries.push(TxLogEntry::Commit {
+            tx_name: tx_name.into(),
+        });
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -310,9 +336,14 @@ pub fn trigger_matches(trigger: &IntentionTrigger, signal: &SystemSignal) -> boo
             .any(|tp| tp.replace('\\', "/").starts_with(pref)),
         (
             IntentionTrigger::CiStatusFailed { workflow },
-            SystemSignal::CiCompleted { workflow: wf, passed },
+            SystemSignal::CiCompleted {
+                workflow: wf,
+                passed,
+            },
         ) => workflow == wf && !*passed,
-        (IntentionTrigger::AtOrAfterMs(deadline), SystemSignal::ClockTickMs(now)) => now >= deadline,
+        (IntentionTrigger::AtOrAfterMs(deadline), SystemSignal::ClockTickMs(now)) => {
+            now >= deadline
+        }
         _ => false,
     }
 }
@@ -397,8 +428,11 @@ pub fn evaluate_ghostlink_exposures(
     let mut minted = Vec::new();
     for (edge, (trials, surf_wins, decoy_wins)) in stats {
         if trials >= min_trials {
-            let surf_rate = (surf_wins as i64 * 1000) / (trials as i64);
-            let decoy_rate = (decoy_wins as i64 * 1000) / (trials as i64);
+            let trials_i = i64::try_from(trials).unwrap_or(i64::MAX);
+            let surf_i = i64::try_from(surf_wins).unwrap_or(i64::MAX);
+            let decoy_i = i64::try_from(decoy_wins).unwrap_or(i64::MAX);
+            let surf_rate = (surf_i.saturating_mul(1000)) / trials_i;
+            let decoy_rate = (decoy_i.saturating_mul(1000)) / trials_i;
             if surf_rate - decoy_rate >= min_lift_milli {
                 minted.push(edge);
             }
@@ -418,6 +452,10 @@ pub struct CausalPackBundle {
 }
 
 impl CausalPackBundle {
+    #[allow(
+        clippy::expect_used,
+        reason = "WriterFrame derives Serialize over primitive strings/Vec; JSON serialization is infallible"
+    )]
     pub fn pack(
         signing_key: &[u8; 32],
         pack_name: impl Into<String>,
@@ -442,9 +480,8 @@ impl CausalPackBundle {
     }
 
     pub fn verify(&self, signing_key: &[u8; 32]) -> bool {
-        let serialized = match serde_json::to_vec(&self.frames) {
-            Ok(b) => b,
-            Err(_) => return false,
+        let Ok(serialized) = serde_json::to_vec(&self.frames) else {
+            return false;
         };
         if blake3::hash(&serialized).to_hex().as_str() != self.bundle_blake3 {
             return false;

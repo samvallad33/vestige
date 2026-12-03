@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use strata_migrate::{migrate_with_options, Carryover, IntentionRow, MigrateOptions};
+use strata_migrate::{Carryover, IntentionRow, MigrateOptions, migrate_with_options};
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v3.1.1-sample.sqlite")

@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 
 use strata_kernel::canonical::to_q32_32;
 use strata_kernel::event::ReviewEvent;
-use strata_kernel::fsrs::{CardPhase, CardState, ALGO_V2, D_MIN, S_MAX};
+use strata_kernel::fsrs::{ALGO_V2, CardPhase, CardState, D_MIN, S_MAX};
 use strata_kernel::kernel::Kernel;
 use strata_kernel::state::State;
 use strata_migrate::records::{KIND_FSRS_REVIEW, KIND_FSRS_STATE};
 use strata_migrate::{FsrsStateRecord, NodeRecord, RECORD_VERSION};
 
+use crate::StrataStore;
 use crate::card::CardEvent;
 use crate::op::KIND_STORE_WRITE;
 use crate::store::handle_of;
-use crate::StrataStore;
 
 const DAY_MS: i64 = 86_400_000;
 /// The source clock planted rows are dated against (2026-09-29T05:52:21Z).
@@ -174,9 +174,11 @@ fn imported_reviews_map_kernel_id_to_the_node_handle() {
     assert_eq!(store.reviewed_at_ms(b), Some(clock));
     let events = store.card_events();
     assert_eq!(events.len(), 3);
-    assert!(events
-        .iter()
-        .all(|event| matches!(event, CardEvent::Review(r) if r.card_id == handle_of(b))));
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event, CardEvent::Review(r) if r.card_id == handle_of(b)))
+    );
 
     let kernel = Kernel::<ReviewEvent>::for_version(ALGO_V2).unwrap();
     let mut fold = State::default();
@@ -230,9 +232,11 @@ fn imported_state_is_first_word_only_and_clamped() {
         "the state did not overwrite the review"
     );
     assert!(store.reviewed_at_ms(reviewed).is_none());
-    assert!(store
-        .card_state("eeeeeeee-0000-4000-8000-00000000000e")
-        .is_none());
+    assert!(
+        store
+            .card_state("eeeeeeee-0000-4000-8000-00000000000e")
+            .is_none()
+    );
     let clamped = store.card_state(wild).expect("wild card");
     assert_eq!(
         clamped.last_seq, extreme_seq,

@@ -1,13 +1,9 @@
-# Pin the toolchain so CI, release builds, and contributors all compile and lint
-# against the same Rust. Without this, CI floats to whatever stable is newest and
-# a Rust release can turn main red with no code change: 1.97.0 landed on 2026-07-09
-# with a stricter `clippy::for_kv_map` and broke CI on a line that had been in the
-# tree since v1.0.0.
+# Pin the toolchain explicitly so CI, release builds, and coding agents all compile
+# and lint against the exact same Rust 1.100.1 (Rust 2024 edition) baseline.
+# Without this, CI floats to whatever stable is newest and a compiler update can
+# turn main red with no code change.
 #
-# Bump this deliberately, and run `cargo clippy --workspace --all-targets -- -D warnings`
-# when you do. 1.98.1 (Sep 2026) is also the Rust that Termux ships for
-# aarch64-linux-android, so Android users building from source (#145) compile
-# with the same toolchain CI does.
+# Bump this deliberately after running the workspace Clippy Iron Wall + tests.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

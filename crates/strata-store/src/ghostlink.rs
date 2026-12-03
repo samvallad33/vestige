@@ -136,14 +136,15 @@ pub fn outcome_conductance_delta_q16(outcome: &str) -> i64 {
 /// strictly from exact recorded outcome types, clamped to
 /// `[OUTCOME_MULTIPLIER_MIN_Q16, OUTCOME_MULTIPLIER_MAX_Q16]`.
 pub fn outcome_conductance_multiplier_q16<S: AsRef<str>>(outcomes: &[S]) -> u64 {
-    let mut acc: i64 = CONDUCTANCE_Q16_ONE as i64;
+    let mut acc: i64 = CONDUCTANCE_Q16_ONE.cast_signed();
     for outcome in outcomes {
         acc = acc.saturating_add(outcome_conductance_delta_q16(outcome.as_ref()));
     }
     acc.clamp(
-        OUTCOME_MULTIPLIER_MIN_Q16 as i64,
-        OUTCOME_MULTIPLIER_MAX_Q16 as i64,
-    ) as u64
+        OUTCOME_MULTIPLIER_MIN_Q16.cast_signed(),
+        OUTCOME_MULTIPLIER_MAX_Q16.cast_signed(),
+    )
+    .cast_unsigned()
 }
 
 /// Apply `M_outcome` in `Q16.16` to a base conductance:
@@ -153,8 +154,10 @@ pub fn apply_outcome_conductance_q16(base_conductance_q16: u64, multiplier_q16: 
     if base_conductance_q16 == 0 {
         return 0;
     }
-    let scaled = ((u128::from(base_conductance_q16).saturating_mul(u128::from(multiplier_q16)))
-        >> 16) as u64;
+    let scaled = u64::try_from(
+        (u128::from(base_conductance_q16).saturating_mul(u128::from(multiplier_q16))) >> 16,
+    )
+    .unwrap_or(u64::MAX);
     scaled.max(1)
 }
 
@@ -166,7 +169,7 @@ pub fn apply_outcome_conductance_q16(base_conductance_q16: u64, multiplier_q16: 
 pub fn series_resistance_from_conductance_q16(effective_conductance_q16: u64) -> u64 {
     let denom = u128::from(effective_conductance_q16.max(1));
     let raw = (1u128 << 32) / denom;
-    raw.min(u128::from(u64::MAX)) as u64
+    u64::try_from(raw).unwrap_or(u64::MAX)
 }
 
 /// One unordered memory pair with its deterministic `Q16.16` outcome-plasticized
@@ -502,18 +505,28 @@ impl Scratch {
     }
 
     fn seen(&self, node: u32) -> bool {
-        self.stamp[node as usize] == self.current
+        self.stamp
+            .get(node as usize)
+            .is_some_and(|&stamp| stamp == self.current)
     }
 
     fn visit(&mut self, node: u32, dist: u32, parent: (u32, u16, bool)) {
         let at = node as usize;
-        self.stamp[at] = self.current;
-        self.dist[at] = dist;
-        self.parent[at] = parent;
+        if let Some(slot) = self.stamp.get_mut(at) {
+            *slot = self.current;
+        }
+        if let Some(slot) = self.dist.get_mut(at) {
+            *slot = dist;
+        }
+        if let Some(slot) = self.parent.get_mut(at) {
+            *slot = parent;
+        }
     }
 
     fn distance(&self, node: u32) -> Option<u32> {
-        self.seen(node).then(|| self.dist[node as usize])
+        self.seen(node)
+            .then(|| self.dist.get(node as usize).copied())
+            .flatten()
     }
 }
 
@@ -804,9 +817,14 @@ pub struct GhostSnapshot<'s> {
 }
 
 fn find(parent: &mut [u32], mut node: u32) -> u32 {
-    while parent[node as usize] != node {
-        let up = parent[parent[node as usize] as usize];
-        parent[node as usize] = up;
+    while let Some(&p) = parent.get(node as usize) {
+        if p == node {
+            break;
+        }
+        let up = parent.get(p as usize).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(node as usize) {
+            *slot = up;
+        }
         node = up;
     }
     node
@@ -816,14 +834,16 @@ fn union(parent: &mut [u32], a: u32, b: u32) {
     let (ra, rb) = (find(parent, a), find(parent, b));
     if ra != rb {
         let (low, high) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        parent[high as usize] = low;
+        if let Some(slot) = parent.get_mut(high as usize) {
+            *slot = low;
+        }
     }
 }
 
 fn intersect_count(a: &[u32], b: &[u32]) -> usize {
     let (mut i, mut j, mut count) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
+    while let (Some(av), Some(bv)) = (a.get(i), b.get(j)) {
+        match av.cmp(bv) {
             Ordering::Less => i += 1,
             Ordering::Greater => j += 1,
             Ordering::Equal => {
@@ -851,7 +871,7 @@ fn year_month(ms: i64) -> (i64, u32) {
     let mp = (5 * doy + 2) / 153;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month as u32)
+    (year, u32::try_from(month).unwrap_or(1))
 }
 
 impl<'s> GhostSnapshot<'s> {
@@ -883,13 +903,13 @@ impl<'s> GhostSnapshot<'s> {
         let index: HashMap<&'s str, u32> = ids
             .iter()
             .enumerate()
-            .map(|(at, id)| (*id, at as u32))
+            .filter_map(|(at, id)| u32::try_from(at).ok().map(|idx| (*id, idx)))
             .collect();
         let kinds: Vec<&'s str> = kind_names.into_iter().collect();
         let kind_index: HashMap<&'s str, u16> = kinds
             .iter()
             .enumerate()
-            .map(|(at, kind)| (*kind, at as u16))
+            .filter_map(|(at, kind)| u16::try_from(at).ok().map(|idx| (*kind, idx)))
             .collect();
         let kind_admitting = kinds
             .iter()
@@ -919,19 +939,27 @@ impl<'s> GhostSnapshot<'s> {
             {
                 continue;
             }
-            let source = index[edge.source_id.as_str()];
-            let target = index[edge.target_id.as_str()];
-            let kind = kind_index[edge.link_type.as_str()];
-            adj[source as usize].push(Adj {
-                to: target,
-                kind,
-                forward: true,
-            });
-            adj[target as usize].push(Adj {
-                to: source,
-                kind,
-                forward: false,
-            });
+            let (Some(&source), Some(&target), Some(&kind)) = (
+                index.get(edge.source_id.as_str()),
+                index.get(edge.target_id.as_str()),
+                kind_index.get(edge.link_type.as_str()),
+            ) else {
+                continue;
+            };
+            if let Some(list) = adj.get_mut(source as usize) {
+                list.push(Adj {
+                    to: target,
+                    kind,
+                    forward: true,
+                });
+            }
+            if let Some(list) = adj.get_mut(target as usize) {
+                list.push(Adj {
+                    to: source,
+                    kind,
+                    forward: false,
+                });
+            }
         }
         for list in &mut adj {
             list.sort_unstable_by_key(|edge| (edge.to, edge.kind, !edge.forward));
@@ -970,10 +998,26 @@ impl<'s> GhostSnapshot<'s> {
             components: RefCell::new(None),
         };
         for at in 0..snapshot.ids.len() {
-            snapshot.typed_profile[at] = snapshot.adj[at]
-                .iter()
-                .any(|edge| snapshot.kind_admitting[edge.kind as usize]);
-            snapshot.admit_degree[at] = snapshot.typed_set(at as u32).len() as u32;
+            let has_admit = snapshot.adj.get(at).is_some_and(|edges| {
+                edges.iter().any(|edge| {
+                    snapshot
+                        .kind_admitting
+                        .get(edge.kind as usize)
+                        .copied()
+                        .unwrap_or(false)
+                })
+            });
+            if let Some(slot) = snapshot.typed_profile.get_mut(at) {
+                *slot = has_admit;
+            }
+            let admit_len = u32::try_from(at)
+                .ok()
+                .map(|at_u32| snapshot.typed_set(at_u32).len());
+            if let Some(slot) = snapshot.admit_degree.get_mut(at)
+                && let Some(len) = admit_len
+            {
+                *slot = u32::try_from(len).unwrap_or(u32::MAX);
+            }
         }
         snapshot.load_records(nodes);
         snapshot.select_pool(nodes);
@@ -987,13 +1031,20 @@ impl<'s> GhostSnapshot<'s> {
             .pool
             .iter()
             .copied()
-            .filter(|&at| self.typed_profile[at as usize])
+            .filter(|&at| {
+                self.typed_profile
+                    .get(at as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
             .collect();
         let cap = self.measured_cap.max(1);
         if !self.rotating || typed.len() <= cap {
             let window: Vec<u32> = typed.into_iter().take(cap).collect();
             for &at in &window {
-                self.measured_window[at as usize] = true;
+                if let Some(slot) = self.measured_window.get_mut(at as usize) {
+                    *slot = true;
+                }
             }
             self.blocks = vec![window];
             self.windows = vec![(0, 0)];
@@ -1004,7 +1055,9 @@ impl<'s> GhostSnapshot<'s> {
         // membership is seeded by the log head, so the first page differs
         // as the log grows and stays fixed for one head seq.
         for &at in &typed {
-            self.measured_window[at as usize] = true;
+            if let Some(slot) = self.measured_window.get_mut(at as usize) {
+                *slot = true;
+            }
         }
         let seed = self.head_seq.to_le_bytes();
         let mut keyed: Vec<([u8; 32], u32)> = typed
@@ -1012,7 +1065,9 @@ impl<'s> GhostSnapshot<'s> {
             .map(|&at| {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(&seed);
-                hasher.update(self.ids[at as usize].as_bytes());
+                if let Some(id) = self.ids.get(at as usize) {
+                    hasher.update(id.as_bytes());
+                }
                 (*hasher.finalize().as_bytes(), at)
             })
             .collect();
@@ -1063,15 +1118,19 @@ impl<'s> GhostSnapshot<'s> {
             let Some((first, second)) = composition_pair(record) else {
                 continue;
             };
-            let at = self.index[id.as_str()];
+            let Some(&at) = self.index.get(id.as_str()) else {
+                continue;
+            };
             self.record_nodes.insert(at);
             let member_edge = |member: &str| -> bool {
                 let (Some(kind), Some(&target)) = (derived, self.index.get(member)) else {
                     return false;
                 };
-                self.adj[at as usize]
-                    .iter()
-                    .any(|edge| edge.to == target && edge.forward && edge.kind as usize == kind)
+                self.adj.get(at as usize).is_some_and(|edges| {
+                    edges
+                        .iter()
+                        .any(|edge| edge.to == target && edge.forward && edge.kind as usize == kind)
+                })
             };
             let member_edges = usize::from(member_edge(&first)) + usize::from(member_edge(&second));
             let live = |member: &str| nodes.get(member).is_some_and(NodeRecord::is_live);
@@ -1084,8 +1143,12 @@ impl<'s> GhostSnapshot<'s> {
                     .map(str::to_string)
             };
             let outcome_type = tag_value(OUTCOME_TAG_PREFIX);
-            if complete {
-                let (a, b) = (self.index[first.as_str()], self.index[second.as_str()]);
+            if complete
+                && let (Some(&a), Some(&b)) = (
+                    self.index.get(first.as_str()),
+                    self.index.get(second.as_str()),
+                )
+            {
                 self.woven.insert((a.min(b), a.max(b)));
                 for member in [a, b] {
                     *self.weave_degree.entry(member).or_insert(0) += 1;
@@ -1114,9 +1177,7 @@ impl<'s> GhostSnapshot<'s> {
 
     fn select_pool(&mut self, nodes: &BTreeMap<String, NodeRecord>) {
         for (id, record) in nodes {
-            if !record.is_live()
-                || composition_pair(record).is_some()
-                || hypothesis_record(record)
+            if !record.is_live() || composition_pair(record).is_some() || hypothesis_record(record)
             {
                 continue;
             }
@@ -1142,9 +1203,12 @@ impl<'s> GhostSnapshot<'s> {
             {
                 continue;
             }
-            let at = self.index[id.as_str()];
-            self.in_pool[at as usize] = true;
-            self.pool.push(at);
+            if let Some(&at) = self.index.get(id.as_str()) {
+                if let Some(slot) = self.in_pool.get_mut(at as usize) {
+                    *slot = true;
+                }
+                self.pool.push(at);
+            }
         }
     }
 
@@ -1159,14 +1223,19 @@ impl<'s> GhostSnapshot<'s> {
 
     /// The pool the filter selected, in id order.
     pub fn pool_ids(&self) -> Vec<&'s str> {
-        self.pool.iter().map(|&at| self.ids[at as usize]).collect()
+        self.pool
+            .iter()
+            .filter_map(|&at| self.ids.get(at as usize).copied())
+            .collect()
     }
 
     /// Is `id` a pool member?
     pub fn in_pool(&self, id: &str) -> bool {
         self.index
             .get(id)
-            .is_some_and(|&at| self.in_pool[at as usize])
+            .and_then(|&at| self.in_pool.get(at as usize))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Live composition records, in record-id order.
@@ -1222,7 +1291,11 @@ impl<'s> GhostSnapshot<'s> {
     ///
     /// Attaches the exact live complete Strata composition record ids that contributed
     /// outcomes to either endpoint (or directly wove the pair), in canonical id order.
-    pub fn outcome_conductance_for_pair(&self, first: &str, second: &str) -> OutcomeConductanceEdge {
+    pub fn outcome_conductance_for_pair(
+        &self,
+        first: &str,
+        second: &str,
+    ) -> OutcomeConductanceEdge {
         let (a, b) = if first <= second {
             (first, second)
         } else {
@@ -1236,10 +1309,8 @@ impl<'s> GhostSnapshot<'s> {
             if !rec.complete || rec.outcome_type.is_none() {
                 continue;
             }
-            let touches_pair = rec.first_id == a
-                || rec.second_id == a
-                || rec.first_id == b
-                || rec.second_id == b;
+            let touches_pair =
+                rec.first_id == a || rec.second_id == a || rec.first_id == b || rec.second_id == b;
             if touches_pair {
                 receipts.insert(rec.id.clone());
             }
@@ -1266,19 +1337,27 @@ impl<'s> GhostSnapshot<'s> {
             }
         }
         for (a_idx, edges) in self.adj.iter().enumerate() {
-            let a_u32 = a_idx as u32;
+            let Ok(a_u32) = u32::try_from(a_idx) else {
+                continue;
+            };
             let a_has = self.outcomes.contains_key(&a_u32);
             for edge in edges {
-                if self.kind_legacy[edge.kind as usize] {
+                if self
+                    .kind_legacy
+                    .get(edge.kind as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 let b_u32 = edge.to;
                 if a_u32 >= b_u32 {
                     continue;
                 }
-                if a_has || self.outcomes.contains_key(&b_u32) {
-                    let a_id = self.ids[a_idx];
-                    let b_id = self.ids[b_u32 as usize];
+                if (a_has || self.outcomes.contains_key(&b_u32))
+                    && let (Some(&a_id), Some(&b_id)) =
+                        (self.ids.get(a_idx), self.ids.get(b_u32 as usize))
+                {
                     if a_id <= b_id {
                         pairs.insert((a_id, b_id));
                     } else {
@@ -1303,9 +1382,9 @@ impl<'s> GhostSnapshot<'s> {
     }
 
     fn linked_idx(&self, a: u32, b: u32) -> bool {
-        self.adj[a as usize]
-            .binary_search_by_key(&b, |edge| edge.to)
-            .is_ok()
+        self.adj
+            .get(a as usize)
+            .is_some_and(|edges| edges.binary_search_by_key(&b, |edge| edge.to).is_ok())
     }
 
     fn woven_idx(&self, a: u32, b: u32) -> bool {
@@ -1313,9 +1392,17 @@ impl<'s> GhostSnapshot<'s> {
     }
 
     fn typed_set(&self, at: u32) -> Vec<u32> {
-        let mut out: Vec<u32> = self.adj[at as usize]
+        let mut out: Vec<u32> = self
+            .adj
+            .get(at as usize)
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .filter(|edge| self.kind_admitting[edge.kind as usize])
+            .filter(|edge| {
+                self.kind_admitting
+                    .get(edge.kind as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
             .map(|edge| edge.to)
             .collect();
         out.dedup();
@@ -1333,15 +1420,24 @@ impl<'s> GhostSnapshot<'s> {
         let Some(&at) = self.index.get(id) else {
             return Vec::new();
         };
-        self.adj[at as usize]
+        self.adj
+            .get(at as usize)
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .filter(|edge| include_legacy || !self.kind_legacy[edge.kind as usize])
-            .map(|edge| {
-                (
-                    self.ids[edge.to as usize].to_string(),
-                    self.kinds[edge.kind as usize].to_string(),
+            .filter(|edge| {
+                include_legacy
+                    || !self
+                        .kind_legacy
+                        .get(edge.kind as usize)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .filter_map(|edge| {
+                Some((
+                    (*self.ids.get(edge.to as usize)?).to_string(),
+                    (*self.kinds.get(edge.kind as usize)?).to_string(),
                     edge.forward,
-                )
+                ))
             })
             .collect()
     }
@@ -1389,7 +1485,7 @@ impl<'s> GhostSnapshot<'s> {
         for depth in 1..=radius {
             let mut next = Vec::new();
             for &node in &frontier {
-                for edge in &self.adj[node as usize] {
+                for edge in self.adj.get(node as usize).map_or(&[][..], Vec::as_slice) {
                     if !edge_ok(edge.kind) || scratch.seen(edge.to) {
                         continue;
                     }
@@ -1413,14 +1509,31 @@ impl<'s> GhostSnapshot<'s> {
         let mut steps = Vec::new();
         let mut node = to;
         while node != from {
-            let (parent, kind, forward) = scratch.parent[node as usize];
+            let Some(&(parent, kind, forward)) = scratch.parent.get(node as usize) else {
+                break;
+            };
             if parent == NO_PARENT {
                 break;
             }
             steps.push(PathStep {
-                from: self.ids[parent as usize].to_string(),
-                kind: self.kinds[kind as usize].to_string(),
-                to: self.ids[node as usize].to_string(),
+                from: self
+                    .ids
+                    .get(parent as usize)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
+                kind: self
+                    .kinds
+                    .get(kind as usize)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
+                to: self
+                    .ids
+                    .get(node as usize)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
                 reversed: !forward,
             });
             node = parent;
@@ -1431,24 +1544,36 @@ impl<'s> GhostSnapshot<'s> {
 
     fn components(&self) -> std::cell::Ref<'_, Option<(Vec<u32>, Vec<u32>)>> {
         if self.components.borrow().is_none() {
-            let n = self.ids.len();
-            let mut all: Vec<u32> = (0..n as u32).collect();
-            let mut typed: Vec<u32> = (0..n as u32).collect();
+            let n = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
+            let mut all: Vec<u32> = (0..n).collect();
+            let mut typed: Vec<u32> = (0..n).collect();
             for (at, list) in self.adj.iter().enumerate() {
+                let Ok(at_u32) = u32::try_from(at) else {
+                    continue;
+                };
                 for edge in list {
                     if edge.to as usize > at {
-                        union(&mut all, at as u32, edge.to);
-                        if self.kind_typed[edge.kind as usize] {
-                            union(&mut typed, at as u32, edge.to);
+                        union(&mut all, at_u32, edge.to);
+                        if self
+                            .kind_typed
+                            .get(edge.kind as usize)
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            union(&mut typed, at_u32, edge.to);
                         }
                     }
                 }
             }
-            for node in 0..n as u32 {
+            for node in 0..n {
                 let root = find(&mut all, node);
-                all[node as usize] = root;
+                if let Some(slot) = all.get_mut(node as usize) {
+                    *slot = root;
+                }
                 let root = find(&mut typed, node);
-                typed[node as usize] = root;
+                if let Some(slot) = typed.get_mut(node as usize) {
+                    *slot = root;
+                }
             }
             *self.components.borrow_mut() = Some((all, typed));
         }
@@ -1466,15 +1591,16 @@ impl<'s> GhostSnapshot<'s> {
     ) -> Option<(u32, Vec<PathStep>)> {
         {
             let comps = self.components();
-            let (all, typed) = comps.as_ref().expect("components computed");
+            let (all, typed) = comps.as_ref()?;
             let comp = if typed_only { typed } else { all };
-            if comp[a as usize] != comp[b as usize] {
+            if comp.get(a as usize) != comp.get(b as usize) {
                 return None;
             }
         }
         let mut scratch = self.scratch.borrow_mut();
         let kind_typed = &self.kind_typed;
-        let edge_ok = |kind: u16| !typed_only || kind_typed[kind as usize];
+        let edge_ok =
+            |kind: u16| !typed_only || kind_typed.get(kind as usize).copied().unwrap_or(false);
         let depth = self.bfs(&mut scratch, a, radius, &edge_ok, Some(b))?;
         let path = self.path_from(&scratch, a, b);
         Some((depth, path))
@@ -1489,7 +1615,7 @@ impl<'s> GhostSnapshot<'s> {
             return None;
         }
         let admitting = &self.kind_admitting;
-        let edge_ok = |kind: u16| admitting[kind as usize];
+        let edge_ok = |kind: u16| admitting.get(kind as usize).copied().unwrap_or(false);
         let mut scratch = self.scratch.borrow_mut();
         self.bfs(&mut scratch, a, BRIDGE_MAX_HOPS, &edge_ok, Some(b))?;
         Some(self.path_from(&scratch, a, b))
@@ -1515,13 +1641,14 @@ impl<'s> GhostSnapshot<'s> {
             return Vec::new();
         }
         let kind_typed = &self.kind_typed;
-        let edge_ok = |kind: u16| kind_typed[kind as usize];
+        let edge_ok = |kind: u16| kind_typed.get(kind as usize).copied().unwrap_or(false);
         let mut scratch = self.scratch.borrow_mut();
         self.bfs(&mut scratch, a, max_hops, &edge_ok, None);
         let Some(total) = scratch.distance(b) else {
             return Vec::new();
         };
-        let from_a: HashMap<u32, u32> = (0..self.ids.len() as u32)
+        let n_u32 = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
+        let from_a: HashMap<u32, u32> = (0..n_u32)
             .filter_map(|node| scratch.distance(node).map(|dist| (node, dist)))
             .collect();
         self.bfs(&mut scratch, b, max_hops, &edge_ok, None);
@@ -1530,7 +1657,13 @@ impl<'s> GhostSnapshot<'s> {
             .filter(|(node, _)| **node != a && **node != b)
             .filter_map(|(&node, &da)| {
                 let db = scratch.distance(node)?;
-                (da + db == total).then(|| (self.ids[node as usize].to_string(), da))
+                (da + db == total)
+                    .then(|| {
+                        self.ids
+                            .get(node as usize)
+                            .map(|id| ((*id).to_string(), da))
+                    })
+                    .flatten()
             })
             .collect();
         out.sort_by(|x, y| x.1.cmp(&y.1).then_with(|| x.0.cmp(&y.0)));
@@ -1563,7 +1696,7 @@ impl<'s> GhostSnapshot<'s> {
         mut score: impl FnMut(&str, &str, u32) -> f64,
     ) -> (BridgeReport, usize) {
         let admitting = &self.kind_admitting;
-        let edge_ok = |kind: u16| admitting[kind as usize];
+        let edge_ok = |kind: u16| admitting.get(kind as usize).copied().unwrap_or(false);
         let mut kept: BinaryHeap<Kept> = BinaryHeap::new();
         let mut admitted = 0usize;
         let mut woven_pairs_excluded = 0;
@@ -1572,12 +1705,12 @@ impl<'s> GhostSnapshot<'s> {
         {
             let mut scratch = self.scratch.borrow_mut();
             for &a in &self.pool {
-                if !self.typed_profile[a as usize] {
+                if !self.typed_profile.get(a as usize).copied().unwrap_or(false) {
                     continue;
                 }
                 with_edges += 1;
-                for edge in &self.adj[a as usize] {
-                    if admitting[edge.kind as usize] {
+                for edge in self.adj.get(a as usize).map_or(&[][..], Vec::as_slice) {
+                    if admitting.get(edge.kind as usize).copied().unwrap_or(false) {
                         let key = if edge.forward {
                             (a, edge.to, edge.kind, true)
                         } else {
@@ -1592,7 +1725,7 @@ impl<'s> GhostSnapshot<'s> {
                 for depth in 1..=BRIDGE_MAX_HOPS {
                     let mut next = Vec::new();
                     for &node in &frontier {
-                        for edge in &self.adj[node as usize] {
+                        for edge in self.adj.get(node as usize).map_or(&[][..], Vec::as_slice) {
                             if !edge_ok(edge.kind) || scratch.seen(edge.to) {
                                 continue;
                             }
@@ -1605,7 +1738,7 @@ impl<'s> GhostSnapshot<'s> {
                     }
                     next.sort_unstable();
                     for &b in &next {
-                        if b <= a || !self.in_pool[b as usize] {
+                        if b <= a || !self.in_pool.get(b as usize).copied().unwrap_or(false) {
                             continue;
                         }
                         if self.woven_idx(a, b) {
@@ -1616,14 +1749,18 @@ impl<'s> GhostSnapshot<'s> {
                         if k == 0 {
                             continue;
                         }
-                        kept.push(Kept {
-                            score: score(self.ids[a as usize], self.ids[b as usize], depth),
-                            a,
-                            b,
-                            hops: depth,
-                        });
-                        if kept.len() > k {
-                            kept.pop();
+                        if let (Some(&a_id), Some(&b_id)) =
+                            (self.ids.get(a as usize), self.ids.get(b as usize))
+                        {
+                            kept.push(Kept {
+                                score: score(a_id, b_id, depth),
+                                a,
+                                b,
+                                hops: depth,
+                            });
+                            if kept.len() > k {
+                                kept.pop();
+                            }
                         }
                     }
                     frontier = next;
@@ -1634,7 +1771,7 @@ impl<'s> GhostSnapshot<'s> {
         // Proof paths for the kept pairs only: one BFS per distinct source,
         // the same walk (level-synchronous, first discoverer, id order) that
         // admitted them.
-        let mut targets: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut targets: HashMap<u32, Vec<u32>> = HashMap::new();
         for pair in &kept {
             targets.entry(pair.a).or_default().push(pair.b);
         }
@@ -1650,11 +1787,13 @@ impl<'s> GhostSnapshot<'s> {
         }
         let candidates = kept
             .into_iter()
-            .map(|pair| BridgeCandidate {
-                first_id: self.ids[pair.a as usize].to_string(),
-                second_id: self.ids[pair.b as usize].to_string(),
-                hops: pair.hops,
-                path: paths.remove(&(pair.a, pair.b)).unwrap_or_default(),
+            .filter_map(|pair| {
+                Some(BridgeCandidate {
+                    first_id: (*self.ids.get(pair.a as usize)?).to_string(),
+                    second_id: (*self.ids.get(pair.b as usize)?).to_string(),
+                    hops: pair.hops,
+                    path: paths.remove(&(pair.a, pair.b)).unwrap_or_default(),
+                })
             })
             .collect();
         (
@@ -1676,10 +1815,12 @@ impl<'s> GhostSnapshot<'s> {
 
     /// Weight of one admitting step between `from` and `to`.
     fn step_weight(&self, from: u32, to: u32, kind: u16) -> f64 {
-        match self.kind_class[kind as usize] {
+        match self.kind_class.get(kind as usize).copied().unwrap_or(0) {
             1 => W_CLOSED_BY,
             2 => W_DERIVED_FROM,
-            3 if self.is_memory[from as usize] && self.is_memory[to as usize] => {
+            3 if self.is_memory.get(from as usize).copied().unwrap_or(false)
+                && self.is_memory.get(to as usize).copied().unwrap_or(false) =>
+            {
                 W_TOUCHED_ASSOCIATION
             }
             3 => W_TOUCHED_ARTIFACT,
@@ -1691,7 +1832,12 @@ impl<'s> GhostSnapshot<'s> {
     /// edges the path itself uses at `node`: a node the path merely passes
     /// through costs nothing, a hub costs its fan-out.
     fn hub_damp(&self, node: u32, own: u32) -> f64 {
-        let extra = self.admit_degree[node as usize].saturating_sub(own);
+        let extra = self
+            .admit_degree
+            .get(node as usize)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(own);
         1.0 / (2.0 + f64::from(extra)).log2()
     }
 
@@ -1720,15 +1866,19 @@ impl<'s> GhostSnapshot<'s> {
             let Some(kind) = self.kinds.iter().position(|kind| *kind == step.kind) else {
                 return 0.0;
             };
-            if !self.kind_admitting[kind] {
+            if !self.kind_admitting.get(kind).copied().unwrap_or(false) {
                 return 0.0;
             }
             if step_at > 0 {
                 strength *= self.hub_damp(from, 2);
             }
-            strength *= self.step_weight(from, to, kind as u16);
+            let Ok(kind_u16) = u16::try_from(kind) else {
+                return 0.0;
+            };
+            strength *= self.step_weight(from, to, kind_u16);
         }
-        strength * self.end_damp(a, b) / path.len() as f64
+        let path_len = f64::from(u32::try_from(path.len()).unwrap_or(u32::MAX));
+        strength * self.end_damp(a, b) / path_len
     }
 
     /// Level-synchronous walk from `from` over admitting edges up to
@@ -1738,7 +1888,9 @@ impl<'s> GhostSnapshot<'s> {
     fn evidence_walk(&self, scratch: &mut Scratch, from: u32) -> Vec<(u32, u32)> {
         scratch.reset();
         scratch.visit(from, 0, (NO_PARENT, 0, true));
-        scratch.best[from as usize] = 1.0;
+        if let Some(slot) = scratch.best.get_mut(from as usize) {
+            *slot = 1.0;
+        }
         let mut reached = Vec::new();
         let mut frontier = vec![from];
         for depth in 1..=BRIDGE_MAX_HOPS {
@@ -1747,21 +1899,34 @@ impl<'s> GhostSnapshot<'s> {
                 let carry = if node == from {
                     1.0
                 } else {
-                    scratch.best[node as usize] * self.hub_damp(node, 2)
+                    scratch.best.get(node as usize).copied().unwrap_or(0.0) * self.hub_damp(node, 2)
                 };
-                for edge in &self.adj[node as usize] {
-                    if !self.kind_admitting[edge.kind as usize] {
+                for edge in self.adj.get(node as usize).map_or(&[][..], Vec::as_slice) {
+                    if !self
+                        .kind_admitting
+                        .get(edge.kind as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let gain = carry * self.step_weight(node, edge.to, edge.kind);
                     let to = edge.to as usize;
                     if !scratch.seen(edge.to) {
                         scratch.visit(edge.to, depth, (node, edge.kind, edge.forward));
-                        scratch.best[to] = gain;
+                        if let Some(slot) = scratch.best.get_mut(to) {
+                            *slot = gain;
+                        }
                         next.push(edge.to);
-                    } else if scratch.dist[to] == depth && gain > scratch.best[to] {
-                        scratch.best[to] = gain;
-                        scratch.parent[to] = (node, edge.kind, edge.forward);
+                    } else if scratch.dist.get(to).copied() == Some(depth)
+                        && scratch.best.get(to).is_some_and(|&best| gain > best)
+                    {
+                        if let Some(slot) = scratch.best.get_mut(to) {
+                            *slot = gain;
+                        }
+                        if let Some(slot) = scratch.parent.get_mut(to) {
+                            *slot = (node, edge.kind, edge.forward);
+                        }
                     }
                 }
             }
@@ -1798,12 +1963,12 @@ impl<'s> GhostSnapshot<'s> {
         {
             let mut scratch = self.scratch.borrow_mut();
             for &a in &self.pool {
-                if !self.typed_profile[a as usize] {
+                if !self.typed_profile.get(a as usize).copied().unwrap_or(false) {
                     continue;
                 }
                 with_edges += 1;
-                for edge in &self.adj[a as usize] {
-                    if admitting[edge.kind as usize] {
+                for edge in self.adj.get(a as usize).map_or(&[][..], Vec::as_slice) {
+                    if admitting.get(edge.kind as usize).copied().unwrap_or(false) {
                         touching.insert(if edge.forward {
                             (a, edge.to, edge.kind, true)
                         } else {
@@ -1812,7 +1977,7 @@ impl<'s> GhostSnapshot<'s> {
                     }
                 }
                 for (b, hops) in self.evidence_walk(&mut scratch, a) {
-                    if b <= a || !self.in_pool[b as usize] {
+                    if b <= a || !self.in_pool.get(b as usize).copied().unwrap_or(false) {
                         continue;
                     }
                     if self.woven_idx(a, b) {
@@ -1823,13 +1988,19 @@ impl<'s> GhostSnapshot<'s> {
                     if k == 0 {
                         continue;
                     }
-                    let strength = scratch.best[b as usize] * self.end_damp(a, b) / f64::from(hops);
-                    top.offer(Kept {
-                        score: score(self.ids[a as usize], self.ids[b as usize], hops, strength),
-                        a,
-                        b,
-                        hops,
-                    });
+                    let strength = scratch.best.get(b as usize).copied().unwrap_or(0.0)
+                        * self.end_damp(a, b)
+                        / f64::from(hops);
+                    if let (Some(&a_id), Some(&b_id)) =
+                        (self.ids.get(a as usize), self.ids.get(b as usize))
+                    {
+                        top.offer(Kept {
+                            score: score(a_id, b_id, hops, strength),
+                            a,
+                            b,
+                            hops,
+                        });
+                    }
                 }
             }
         }
@@ -1838,7 +2009,7 @@ impl<'s> GhostSnapshot<'s> {
         } else {
             select_with_fill(top.candidates(), k, per_member)
         };
-        let mut targets: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut targets: HashMap<u32, Vec<u32>> = HashMap::new();
         for pair in &kept {
             targets.entry(pair.a).or_default().push(pair.b);
         }
@@ -1854,11 +2025,13 @@ impl<'s> GhostSnapshot<'s> {
         }
         let candidates = kept
             .into_iter()
-            .map(|pair| BridgeCandidate {
-                first_id: self.ids[pair.a as usize].to_string(),
-                second_id: self.ids[pair.b as usize].to_string(),
-                hops: pair.hops,
-                path: paths.remove(&(pair.a, pair.b)).unwrap_or_default(),
+            .filter_map(|pair| {
+                Some(BridgeCandidate {
+                    first_id: (*self.ids.get(pair.a as usize)?).to_string(),
+                    second_id: (*self.ids.get(pair.b as usize)?).to_string(),
+                    hops: pair.hops,
+                    path: paths.remove(&(pair.a, pair.b)).unwrap_or_default(),
+                })
             })
             .collect();
         (
@@ -1888,8 +2061,8 @@ impl<'s> GhostSnapshot<'s> {
 
     fn eligible_idx(&self, a: u32, b: u32) -> bool {
         a != b
-            && self.in_pool[a as usize]
-            && self.in_pool[b as usize]
+            && self.in_pool.get(a as usize).copied().unwrap_or(false)
+            && self.in_pool.get(b as usize).copied().unwrap_or(false)
             && !self.linked_idx(a, b)
             && !self.woven_idx(a, b)
     }
@@ -1902,6 +2075,10 @@ impl<'s> GhostSnapshot<'s> {
         let (ta, tb) = (self.typed_set(a), self.typed_set(b));
         let shared = intersect_count(&ta, &tb);
         let measured = !ta.is_empty() && !tb.is_empty();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Jaccard/cosine neighborhood cardinality fits well inside 52-bit f64 mantissa"
+        )]
         let divergence =
             measured.then(|| 1.0 - shared as f64 / ((ta.len() * tb.len()) as f64).sqrt());
         let (path_min, path, path_via) = match self.distance(a, b, DIVERGENT_RADIUS, false) {
@@ -1916,8 +2093,8 @@ impl<'s> GhostSnapshot<'s> {
         let score = divergence
             .map(|value| f64::from(path_min.unwrap_or(BEYOND_RADIUS).min(BEYOND_RADIUS)) * value);
         Some(DivergentEval {
-            first_id: self.ids[a as usize].to_string(),
-            second_id: self.ids[b as usize].to_string(),
+            first_id: (*self.ids.get(a as usize)?).to_string(),
+            second_id: (*self.ids.get(b as usize)?).to_string(),
             lane: if measured {
                 Lane::Measured
             } else {
@@ -1984,7 +2161,7 @@ impl<'s> GhostSnapshot<'s> {
                 "cursor was issued for a different ranking (per-memory cap or rotating window); omit it to restart".into(),
             ));
         }
-        if parts.len() != len || parts[0] != prefix {
+        if parts.len() != len || parts.first().copied() != Some(prefix) {
             return Err(bad());
         }
         let window = if ranked {
@@ -1996,19 +2173,25 @@ impl<'s> GhostSnapshot<'s> {
         } else {
             0
         };
-        let head: u64 = parts[1].parse().map_err(|_| bad())?;
+        let head: u64 = parts.get(1).ok_or_else(bad)?.parse().map_err(|_| bad())?;
         if head != self.head_seq {
             return Err(StoreError::InvalidInput(format!(
                 "stale cursor: it was issued at log seq {head} and the log is now at {}; omit the cursor to restart from the first page",
                 self.head_seq
             )));
         }
-        if parts[2] != self.filter_fingerprint() {
+        if parts.get(2).copied() != Some(self.filter_fingerprint().as_str()) {
             return Err(StoreError::InvalidInput(
                 "cursor was issued for a different scope or tag filter; omit it to restart".into(),
             ));
         }
-        let number = |at: usize| parts[at].parse::<usize>().map_err(|_| bad());
+        let number = |at: usize| {
+            parts
+                .get(at)
+                .ok_or_else(bad)?
+                .parse::<usize>()
+                .map_err(|_| bad())
+        };
         let measured_offset = number(3)?;
         let (s, p, i) = (number(4)?, number(5)?, number(6)?);
         // Every cursor this snapshot issues stays inside its own pool: the
@@ -2038,8 +2221,11 @@ impl<'s> GhostSnapshot<'s> {
     /// Retention the sampler orders by: FSRS retrievability at the log's
     /// own head clock, so a page is a function of the log head alone.
     fn retention(&self, at: u32) -> f64 {
+        let Some(&id) = self.ids.get(at as usize) else {
+            return 0.0;
+        };
         self.store
-            .retrievability_at(self.ids[at as usize], self.head_clock_ms)
+            .retrievability_at(id, self.head_clock_ms)
             .ok()
             .flatten()
             .unwrap_or(0.0)
@@ -2070,7 +2256,12 @@ impl<'s> GhostSnapshot<'s> {
         let mut bucket_of: HashMap<(&str, &str, (i64, u32)), usize> = HashMap::new();
         let mut buckets: Vec<Vec<u32>> = Vec::new();
         for (_, _, at) in members {
-            let record = &nodes[self.ids[at as usize]];
+            let Some(&id) = self.ids.get(at as usize) else {
+                continue;
+            };
+            let Some(record) = nodes.get(id) else {
+                continue;
+            };
             let key = (
                 record.scope.as_str(),
                 record.node_type.as_str(),
@@ -2080,7 +2271,9 @@ impl<'s> GhostSnapshot<'s> {
                 buckets.push(Vec::new());
                 buckets.len() - 1
             });
-            buckets[slot].push(at);
+            if let Some(bucket) = buckets.get_mut(slot) {
+                bucket.push(at);
+            }
         }
         let mut order = Vec::with_capacity(self.pool.len());
         let mut round = 0;
@@ -2111,18 +2304,23 @@ impl<'s> GhostSnapshot<'s> {
         let mut distinct: HashSet<(u32, u32, u16)> = HashSet::new();
         let mut typed_member = 0u64;
         for &a in &self.pool {
-            if self.adj[a as usize].is_empty() {
+            if self.adj.get(a as usize).is_none_or(Vec::is_empty) {
                 summary.isolated_nodes += 1;
             }
-            if self.typed_profile[a as usize] {
+            if self.typed_profile.get(a as usize).copied().unwrap_or(false) {
                 typed_member += 1;
             }
-            for edge in &self.adj[a as usize] {
-                if edge.to <= a || !self.in_pool[edge.to as usize] {
+            for edge in self.adj.get(a as usize).map_or(&[][..], Vec::as_slice) {
+                if edge.to <= a || !self.in_pool.get(edge.to as usize).copied().unwrap_or(false) {
                     continue;
                 }
                 let entry = links.entry((a, edge.to)).or_insert((false, false));
-                if self.kind_legacy[edge.kind as usize] {
+                if self
+                    .kind_legacy
+                    .get(edge.kind as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     entry.0 = true;
                 } else {
                     entry.1 = true;
@@ -2130,32 +2328,50 @@ impl<'s> GhostSnapshot<'s> {
                 if !distinct.insert((a, edge.to, edge.kind)) {
                     continue;
                 }
-                if self.kind_legacy[edge.kind as usize] {
+                if self
+                    .kind_legacy
+                    .get(edge.kind as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     summary.legacy_edges_in_pool += 1;
                 }
-                if self.kind_typed[edge.kind as usize] {
+                if self
+                    .kind_typed
+                    .get(edge.kind as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
                     summary.typed_edges_in_pool += 1;
                 }
             }
         }
-        summary.nodes_with_typed_profile = typed_member as usize;
+        summary.nodes_with_typed_profile = usize::try_from(typed_member).unwrap_or(usize::MAX);
         summary.legacy_only_pairs_in_pool = links
             .values()
             .filter(|(legacy, other)| *legacy && !*other)
             .count();
         let mut excluded: HashSet<(u32, u32)> = links.keys().copied().collect();
         for &(a, b) in &self.woven {
-            if self.in_pool[a as usize] && self.in_pool[b as usize] {
+            if self.in_pool.get(a as usize).copied().unwrap_or(false)
+                && self.in_pool.get(b as usize).copied().unwrap_or(false)
+            {
                 excluded.insert((a, b));
             }
         }
-        let in_window = |at: u32| self.measured_window[at as usize];
+        let in_window = |at: u32| {
+            self.measured_window
+                .get(at as usize)
+                .copied()
+                .unwrap_or(false)
+        };
         let window = self.pool.iter().filter(|&&at| in_window(at)).count() as u64;
         let excluded_measured = excluded
             .iter()
             .filter(|(a, b)| in_window(*a) && in_window(*b))
             .count() as u64;
-        summary.measured_members_beyond_cap = (typed_member - window) as usize;
+        summary.measured_members_beyond_cap =
+            usize::try_from(typed_member.saturating_sub(window)).unwrap_or(usize::MAX);
         summary.eligible_pairs = pairs(self.pool.len() as u64) - excluded.len() as u64;
         summary.measured_eligible_pairs = pairs(window) - excluded_measured;
         summary.juxtaposition_eligible_pairs =
@@ -2171,8 +2387,9 @@ impl<'s> GhostSnapshot<'s> {
         let Some(&(i, j)) = self.windows.get(window) else {
             return (0, 0);
         };
-        let left = &self.blocks[i];
-        let right = &self.blocks[j];
+        let (Some(left), Some(right)) = (self.blocks.get(i), self.blocks.get(j)) else {
+            return (0, 0);
+        };
         let sets: HashMap<u32, Vec<u32>> = left
             .iter()
             .chain(if i == j { [].iter() } else { right.iter() })
@@ -2182,16 +2399,26 @@ impl<'s> GhostSnapshot<'s> {
         let mut scratch = self.scratch.borrow_mut();
         let edge_ok = |_: u16| true;
         for (at, &a) in left.iter().enumerate() {
-            let partners = if i == j { &left[at + 1..] } else { &right[..] };
+            let partners = if i == j {
+                left.get(at + 1..).unwrap_or(&[])
+            } else {
+                right.as_slice()
+            };
             if partners.is_empty() {
                 continue;
             }
             self.bfs(&mut scratch, a, DIVERGENT_RADIUS, &edge_ok, None);
             // |Nt(a) & Nt(b)| for every b two typed hops away.
             let mut shared: HashMap<u32, usize> = HashMap::new();
-            for &x in &sets[&a] {
-                for edge in &self.adj[x as usize] {
-                    if self.kind_admitting[edge.kind as usize] && edge.to != a {
+            for &x in sets.get(&a).map_or(&[][..], Vec::as_slice) {
+                for edge in self.adj.get(x as usize).map_or(&[][..], Vec::as_slice) {
+                    if self
+                        .kind_admitting
+                        .get(edge.kind as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && edge.to != a
+                    {
                         *shared.entry(edge.to).or_insert(0) += 1;
                     }
                 }
@@ -2203,12 +2430,18 @@ impl<'s> GhostSnapshot<'s> {
                     continue;
                 }
                 eligible += 1;
-                let (sa, sb) = (&sets[&a], &sets[&b]);
+                let (Some(sa), Some(sb)) = (sets.get(&a), sets.get(&b)) else {
+                    continue;
+                };
                 let common = if shared.contains_key(&b) {
                     intersect_count(sa, sb)
                 } else {
                     0
                 };
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "Jaccard/cosine neighborhood cardinality fits well inside 52-bit f64 mantissa"
+                )]
                 let overlap = common as f64 / ((sa.len() * sb.len()) as f64).sqrt();
                 let hops = scratch
                     .distance(b)
@@ -2216,7 +2449,7 @@ impl<'s> GhostSnapshot<'s> {
                     .min(BEYOND_RADIUS);
                 sink(Ranked {
                     score: f64::from(hops) * (1.0 - overlap),
-                    support: sa.len().min(sb.len()) as u32,
+                    support: u32::try_from(sa.len().min(sb.len())).unwrap_or(u32::MAX),
                     a: a.min(b),
                     b: a.max(b),
                 });
@@ -2258,8 +2491,7 @@ impl<'s> GhostSnapshot<'s> {
                 .min(need);
             sequence
                 .get(offset..stop.max(offset))
-                .map(<[Ranked]>::to_vec)
-                .unwrap_or_default()
+                .map_or_else(Vec::new, <[Ranked]>::to_vec)
         };
         LaneSlice {
             pairs,
@@ -2290,14 +2522,27 @@ impl<'s> GhostSnapshot<'s> {
             if far.len() >= need || scanned >= scan_budget || evaluated >= eval_budget {
                 break;
             }
-            let (x, y) = (order[at.i], order[at.i + at.s]);
+            let (Some(&left_at), Some(&right_at)) = (order.get(at.i), order.get(at.i + at.s))
+            else {
+                break;
+            };
             slot = at.next(n);
             scanned += 1;
-            if used.contains(&x) || used.contains(&y) {
+            if used.contains(&left_at) || used.contains(&right_at) {
                 continue;
             }
-            let (a, b) = (x.min(y), x.max(y));
-            if self.measured_window[a as usize] && self.measured_window[b as usize] {
+            let (a, b) = (left_at.min(right_at), left_at.max(right_at));
+            if self
+                .measured_window
+                .get(a as usize)
+                .copied()
+                .unwrap_or(false)
+                && self
+                    .measured_window
+                    .get(b as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
                 // Both inside the measured window: the measured lane owns it.
                 continue;
             }
@@ -2427,9 +2672,11 @@ impl<'s> GhostSnapshot<'s> {
                     .iter()
                     .flat_map(|eval| {
                         [
-                            self.index[eval.first_id.as_str()],
-                            self.index[eval.second_id.as_str()],
+                            self.index.get(eval.first_id.as_str()).copied(),
+                            self.index.get(eval.second_id.as_str()).copied(),
                         ]
+                        .into_iter()
+                        .flatten()
                     })
                     .collect()
             };

@@ -121,7 +121,11 @@ pub(in crate::retrieval) fn satisfies_ia_rag_cone(
             ix.turns[cand_ti].session == ix.turns[anchor_ti].session
                 || matches!(
                     rel,
-                    AllenRel::Equals | AllenRel::During | AllenRel::Contains | AllenRel::Overlaps | AllenRel::OverlappedBy
+                    AllenRel::Equals
+                        | AllenRel::During
+                        | AllenRel::Contains
+                        | AllenRel::Overlaps
+                        | AllenRel::OverlappedBy
                 )
         }
     }

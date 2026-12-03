@@ -295,7 +295,7 @@ pub(super) fn verdict_card(facts: &CardFacts<'_>) -> Vec<Rung> {
     });
 
     let on_first_bad = first_on(facts.first_bad);
-    let on_parent = facts.parent.map(first_on).unwrap_or_default();
+    let on_parent = facts.parent.map_or_default(first_on);
     let boundary_holds = recorded(&on_first_bad, "bad") && recorded(&on_parent, "good");
     let both: Vec<&Entry> = on_first_bad.iter().chain(&on_parent).copied().collect();
     let boundary_runs = runs(&both);

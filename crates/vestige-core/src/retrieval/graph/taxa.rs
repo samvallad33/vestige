@@ -11,11 +11,11 @@
 //! - #822: Agichtein typographical definition/theorem zone detector (punctuation + structure only)
 //! - PrefRegister: Durable 64-bit Experiencer Preference Register over constraint/directive turns
 
-use crate::retrieval::graph::ghostlink_dgs::Q16;
-use crate::retrieval::index::Index;
-use crate::retrieval::QueryPlan;
-use crate::retrieval::graph::supersession::turn_is_superseded;
 use crate::retrieval::DetHashMap;
+use crate::retrieval::QueryPlan;
+use crate::retrieval::graph::ghostlink_dgs::Q16;
+use crate::retrieval::graph::supersession::turn_is_superseded;
+use crate::retrieval::index::Index;
 
 #[inline]
 pub(in crate::retrieval) fn splitmix64(mut x: u64) -> u64 {
@@ -87,7 +87,13 @@ pub(in crate::retrieval) fn turn_wilkins_code_u64(ix: &Index, ti: usize) -> u64 
         .map(String::as_str)
         .unwrap_or("")
         .strip_prefix("\u{1}ent:")
-        .unwrap_or_else(|| ix.vocab.names.get(id as usize).map(String::as_str).unwrap_or(""));
+        .unwrap_or_else(|| {
+            ix.vocab
+                .names
+                .get(id as usize)
+                .map(String::as_str)
+                .unwrap_or("")
+        });
     wilkins_term_code_u64(word)
 }
 
@@ -280,7 +286,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 ungrounded
                     && g.split('-').any(|part| {
                         part.len() >= 3
-                            && !speaker_lowers.iter().any(|sp| sp.eq_ignore_ascii_case(part))
+                            && !speaker_lowers
+                                .iter()
+                                .any(|sp| sp.eq_ignore_ascii_case(part))
                             && term_df(part) <= 4
                     })
             }));
@@ -341,17 +349,33 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
             let ql = q_text.to_ascii_lowercase();
             // hardcode-scan: closed-class (retrospective episodic recall WH-interrogatives)
             let is_past_episodic = [
-                "did i ", "did we ", "did you ", "when did ", "where did ",
-                "how many ", "how much ", "how long ", "was my ", "were my ",
-                "what was ", "who was ", "which session",
+                "did i ",
+                "did we ",
+                "did you ",
+                "when did ",
+                "where did ",
+                "how many ",
+                "how much ",
+                "how long ",
+                "was my ",
+                "were my ",
+                "what was ",
+                "who was ",
+                "which session",
             ]
             .iter()
             .any(|p| ql.contains(p));
             // hardcode-scan: closed-class (first-person durable state inventory cues)
             let is_self_inventory = (deficit_a || deficit_b)
                 && [
-                    "do i have", "have i ", "did i tell", "did i mention",
-                    "my partner", "my child", "my health", "my condition",
+                    "do i have",
+                    "have i ",
+                    "did i tell",
+                    "did i mention",
+                    "my partner",
+                    "my child",
+                    "my health",
+                    "my condition",
                 ]
                 .iter()
                 .any(|p| ql.contains(p));
@@ -363,11 +387,15 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                         if part.len() < 3 {
                             continue;
                         }
-                        if let Some(id) = ix.vocab.get(part) && !commit_vocab_hits.contains(&id) {
+                        if let Some(id) = ix.vocab.get(part)
+                            && !commit_vocab_hits.contains(&id)
+                        {
                             commit_vocab_hits.push(id);
                         }
                         for (cn, _) in crate::conceptnet::two_hop_neighbors(part, 20) {
-                            if let Some(id) = ix.vocab.get(cn) && !commit_vocab_hits.contains(&id) {
+                            if let Some(id) = ix.vocab.get(cn)
+                                && !commit_vocab_hits.contains(&id)
+                            {
                                 commit_vocab_hits.push(id);
                             }
                         }
@@ -376,7 +404,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                             .chain(crate::wordnet::holonyms_and_upward(part, 3))
                             .chain(crate::wordnet::gloss_and_compound_concepts(part))
                         {
-                            if let Some(id) = ix.vocab.get(hyp) && !commit_vocab_hits.contains(&id) {
+                            if let Some(id) = ix.vocab.get(hyp)
+                                && !commit_vocab_hits.contains(&id)
+                            {
                                 commit_vocab_hits.push(id);
                             }
                         }
@@ -390,12 +420,23 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     // hardcode-scan: closed-class (1st-person pronouns)
                     let has_first_person = u.is_personal_constraint
                         || u.body_for_headers
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}')
+                            .split(|c: char| {
+                                !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}'
+                            })
                             .any(|w| {
                                 matches!(
                                     w.to_ascii_lowercase().as_str(),
-                                    "i" | "my" | "me" | "mine" | "we" | "our" | "i'm" | "i've"
-                                        | "i'd" | "i\u{2019}m" | "i\u{2019}ve" | "i\u{2019}d"
+                                    "i" | "my"
+                                        | "me"
+                                        | "mine"
+                                        | "we"
+                                        | "our"
+                                        | "i'm"
+                                        | "i've"
+                                        | "i'd"
+                                        | "i\u{2019}m"
+                                        | "i\u{2019}ve"
+                                        | "i\u{2019}d"
                                 )
                             });
                     if !has_first_person {
@@ -411,7 +452,11 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     if dense_commits && exact_u == 0 && bridge_cnt < 2 {
                         continue;
                     }
-                    if exact_u == 0 && bridge_cnt == 0 && !is_self_inventory && (large_haystack || dense_commits) {
+                    if exact_u == 0
+                        && bridge_cnt == 0
+                        && !is_self_inventory
+                        && (large_haystack || dense_commits)
+                    {
                         continue;
                     }
                     let d_zato = zatocode_u128(
@@ -454,8 +499,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     let dialogue_hypothetical_od = !speaker_lowers.is_empty()
         && !q_low_all.starts_with("when ")
         && !q_low_all.starts_with("how many ")
-        && (crate::retrieval::lexical::speaker_translation_q16::is_open_domain_inferential_shape(&q_refs_od_gate)
-            || q_low_all.contains(" or "));
+        && (crate::retrieval::lexical::speaker_translation_q16::is_open_domain_inferential_shape(
+            &q_refs_od_gate,
+        ) || q_low_all.contains(" or "));
 
     if k < 5
         || (!deficit_a
@@ -800,8 +846,16 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                     || (st > 0
                                         && matches!(
                                             d_toks[st - 1].as_str(),
-                                            "in" | "to" | "from" | "at" | "near" | "into" | "around"
-                                                | "inside" | "outside" | "the" | "of"
+                                            "in" | "to"
+                                                | "from"
+                                                | "at"
+                                                | "near"
+                                                | "into"
+                                                | "around"
+                                                | "inside"
+                                                | "outside"
+                                                | "the"
+                                                | "of"
                                         ));
                                 if !has_neg_modal
                                     && (!tok_is_ent[st]
@@ -864,7 +918,12 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     }
 
                     if let Some((hops, neg_len, mdf)) = best_turn_path {
-                        reached.push((hops, (mdf.saturating_mul(8)).saturating_add((6i8.saturating_add(neg_len)).max(0) as u32), ti));
+                        reached.push((
+                            hops,
+                            (mdf.saturating_mul(8))
+                                .saturating_add((6i8.saturating_add(neg_len)).max(0) as u32),
+                            ti,
+                        ));
                     }
                 }
 
@@ -927,7 +986,11 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     for (gi, g) in plan.groups.iter().take(64).enumerate() {
         let ungrounded_in_top3 = (top3_union_exact & (1u64 << gi)) == 0;
         for part in g.split('-') {
-            if part.len() < 3 || speaker_lowers.iter().any(|sp| sp.eq_ignore_ascii_case(part)) {
+            if part.len() < 3
+                || speaker_lowers
+                    .iter()
+                    .any(|sp| sp.eq_ignore_ascii_case(part))
+            {
                 continue;
             }
             let is_rare_or_oov = ungrounded_in_top3 && term_df(part) <= oov_df_cap;
@@ -975,9 +1038,12 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 let any_ungrounded_part = q_folded_toks[start..start + len].iter().any(|tok| {
                     tok.len() >= 3
                         && term_df(tok) <= 6
-                        && !plan.groups.iter().take(64).enumerate().any(|(gi, g)| {
-                            g == tok && (top3_union_exact & (1u64 << gi)) != 0
-                        })
+                        && !plan
+                            .groups
+                            .iter()
+                            .take(64)
+                            .enumerate()
+                            .any(|(gi, g)| g == tok && (top3_union_exact & (1u64 << gi)) != 0)
                 });
                 if !q_concepts.contains(&phrase) {
                     q_concepts.push(phrase.clone());
@@ -1023,11 +1089,14 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     .unwrap_or(q_word.as_str());
                 for part in clean_q.split('-') {
                     if part.len() >= 3
-                        && !speaker_lowers.iter().any(|sp| sp.eq_ignore_ascii_case(part))
+                        && !speaker_lowers
+                            .iter()
+                            .any(|sp| sp.eq_ignore_ascii_case(part))
                         && !raw_q_words.iter().any(|(w, _)| w == part)
                     {
-                        let is_rare = (is_monologue_stream || dialogue_hypothetical_od || deficit_a)
-                            && term_df(part) <= oov_df_cap;
+                        let is_rare =
+                            (is_monologue_stream || dialogue_hypothetical_od || deficit_a)
+                                && term_df(part) <= oov_df_cap;
                         raw_q_words.push((part.to_string(), is_rare));
                     }
                 }
@@ -1141,8 +1210,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     let mut doc_syn_cache: std::collections::BTreeMap<u32, Vec<(String, u64)>> =
         std::collections::BTreeMap::new();
     let mut best_cands: Vec<(usize, u64, bool, u64)> = Vec::new();
-    let dialogue_taxa_active =
-        !is_monologue_stream && !speaker_lowers.is_empty() && (deficit_a || dialogue_hypothetical_od);
+    let dialogue_taxa_active = !is_monologue_stream
+        && !speaker_lowers.is_empty()
+        && (deficit_a || dialogue_hypothetical_od);
 
     // Resnik Information-Content Meet-in-the-Middle WordNet 3.1 Synset LCA table (`query_syn -> weight`):
     // Connects sibling/co-hyponym concepts purely from WordNet 3.1 DAG math.
@@ -1155,7 +1225,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
             let is_oov_q = oov_q_exact.iter().any(|x| x == qc) || term_df(qc) <= 2;
             let boost: u64 = if is_oov_q { 2 } else { 1 };
             for (syn, dc) in crate::wordnet::specific_ancestor_synsets(qc, 3, 220) {
-                let w = (240u64 / (u64::from(dc) + 10)).clamp(3, 18).saturating_mul(boost);
+                let w = (240u64 / (u64::from(dc) + 10))
+                    .clamp(3, 18)
+                    .saturating_mul(boost);
                 let e = q_syn_ic.entry(syn).or_insert(0);
                 if w > *e {
                     *e = w;
@@ -1266,7 +1338,8 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         let mut hits: Vec<(String, u64)> = Vec::new();
         if (deficit_a || dialogue_hypothetical_od) && !mono_oov_active {
             for &lid in &cn_wn_ids {
-                let in_turn = t.content.contains(&lid) || t.blip_feats.iter().any(|bf| bf.id == lid);
+                let in_turn =
+                    t.content.contains(&lid) || t.blip_feats.iter().any(|bf| bf.id == lid);
                 if in_turn {
                     let df = ix.t_own_stats.df.get(&lid).copied().unwrap_or(0);
                     if df > 0 && df <= max_rare_df {
@@ -1277,26 +1350,37 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     }
                 }
             }
-            let doc_hyp_mask =
-                doc_upward_hypernyms_match_query(ix, ti, &q_concepts, max_rare_df, &mut doc_hyp_cache);
+            let doc_hyp_mask = doc_upward_hypernyms_match_query(
+                ix,
+                ti,
+                &q_concepts,
+                max_rare_df,
+                &mut doc_hyp_cache,
+            );
             let dh = doc_hyp_mask.count_ones() as u64;
             isa_hits += dh;
             rare_oov_hits += dh;
             if dialogue_taxa_active && !q_syn_ic.is_empty() {
-                for cid in t.content.iter().copied().chain(t.blip_feats.iter().map(|bf| bf.id)) {
+                for cid in t
+                    .content
+                    .iter()
+                    .copied()
+                    .chain(t.blip_feats.iter().map(|bf| bf.id))
+                {
                     let df = ix.t_own_stats.df.get(&cid).copied().unwrap_or(0);
                     if df == 0 || df > max_rare_df {
                         continue;
                     }
-                    if !doc_syn_cache.contains_key(&cid) {
-                        let matched: Vec<(String, u64)> = ix
-                            .vocab
+                    let ms = doc_syn_cache.entry(cid).or_insert_with(|| {
+                        ix.vocab
                             .names
                             .get(cid as usize)
                             .filter(|raw| !raw.starts_with('\u{1}') && raw.len() >= 3)
                             .map(|raw| {
                                 let mut out: Vec<(String, u64)> = Vec::new();
-                                for (syn, dc) in crate::wordnet::specific_ancestor_synsets(raw.as_str(), 3, 220) {
+                                for (syn, dc) in
+                                    crate::wordnet::specific_ancestor_synsets(raw.as_str(), 3, 220)
+                                {
                                     if let Some(&qw) = q_syn_ic.get(&syn) {
                                         let dw = (240u64 / (u64::from(dc) + 10)).clamp(3, 18);
                                         let w = qw.min(dw.saturating_mul(2)).clamp(4, 24);
@@ -1308,18 +1392,20 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                 }
                                 out
                             })
-                            .unwrap_or_default();
-                        doc_syn_cache.insert(cid, matched);
-                    }
-                    if let Some(ms) = doc_syn_cache.get(&cid) {
-                        for (k_syn, w) in ms {
-                            hits.push((k_syn.clone(), *w));
-                        }
+                            .unwrap_or_default()
+                    });
+                    for (k_syn, w) in ms {
+                        hits.push((k_syn.clone(), *w));
                     }
                 }
             }
             if !oov_q_concepts.is_empty() {
-                for cid in t.content.iter().copied().chain(t.blip_feats.iter().map(|bf| bf.id)) {
+                for cid in t
+                    .content
+                    .iter()
+                    .copied()
+                    .chain(t.blip_feats.iter().map(|bf| bf.id))
+                {
                     let df = ix.t_own_stats.df.get(&cid).copied().unwrap_or(0);
                     if df == 0 || df > 4 {
                         continue;
@@ -1356,9 +1442,8 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 if df == 0 || df > 2 {
                     continue;
                 }
-                if !mono_gloss_cache.contains_key(&cid) {
-                    let matched: Vec<(String, u64)> = ix
-                        .vocab
+                let ms = mono_gloss_cache.entry(cid).or_insert_with(|| {
+                    ix.vocab
                         .names
                         .get(cid as usize)
                         .filter(|raw| {
@@ -1387,13 +1472,10 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                             }
                             out
                         })
-                        .unwrap_or_default();
-                    mono_gloss_cache.insert(cid, matched);
-                }
-                if let Some(ms) = mono_gloss_cache.get(&cid) {
-                    for (c, w) in ms {
-                        hits.push((c.clone(), *w));
-                    }
+                        .unwrap_or_default()
+                });
+                for (c, w) in ms {
+                    hits.push((c.clone(), *w));
                 }
             }
         }
@@ -1421,7 +1503,10 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                             continue;
                         }
                         let span = if len == 1 {
-                            d_toks[st].strip_suffix("'s").unwrap_or(d_toks[st].as_str()).to_string()
+                            d_toks[st]
+                                .strip_suffix("'s")
+                                .unwrap_or(d_toks[st].as_str())
+                                .to_string()
                         } else {
                             d_toks[st..st + len].join(" ")
                         };
@@ -1449,7 +1534,13 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                                     .chain(crate::wordnet::direct_mono_gloss_concepts(cont))
                                     .any(|up| oov_q_concepts.iter().any(|qc| qc == up));
                             if concept_hit || food_hyp_hit {
-                                let w = if exact_tier1 { 16 } else if concept_hit { 10 } else { 6 };
+                                let w = if exact_tier1 {
+                                    16
+                                } else if concept_hit {
+                                    10
+                                } else {
+                                    6
+                                };
                                 hits.push((cont.to_string(), w));
                             }
                         }
@@ -1460,7 +1551,13 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         if pref_res == 0 && isa_hits == 0 && hits.is_empty() && rare_oov_hits == 0 {
             continue;
         }
-        cands.push(RescueCand { ti, isa_hits, rare_oov_hits, pref_res, hits });
+        cands.push(RescueCand {
+            ti,
+            isa_hits,
+            rare_oov_hits,
+            pref_res,
+            hits,
+        });
     }
 
     // Pass 2: concept document frequency across the candidate turns.
@@ -1562,7 +1659,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
         let dup = if dedup_by_turn {
             dedup_cands.iter().any(|&(ti, _, _, _)| ti == cand.0)
         } else {
-            dedup_cands.iter().any(|&(ti, _, _, _)| ix.turns[ti].session == cs)
+            dedup_cands
+                .iter()
+                .any(|&(ti, _, _, _)| ix.turns[ti].session == cs)
         };
         if !dup {
             dedup_cands.push(cand);
@@ -1621,9 +1720,14 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
             }
         }
         if h0_non_sp == 0 || (dialogue_hypothetical_od && h0_non_sp <= 1 && cand_score >= Q16 * 6) {
-            let start_slot = if h0_non_sp == 0 || cand_score >= Q16 * 10 { 0usize } else { 1usize };
+            let start_slot = if h0_non_sp == 0 || cand_score >= Q16 * 10 {
+                0usize
+            } else {
+                1usize
+            };
             let max_ins = if h0_non_sp == 0 { 3usize } else { 2usize };
-            for (offset, &(r_ti, r_sc, r_sp, r_tag)) in dedup_cands.iter().take(max_ins).enumerate() {
+            for (offset, &(r_ti, r_sc, r_sp, r_tag)) in dedup_cands.iter().take(max_ins).enumerate()
+            {
                 if offset > 0 && (!r_sp || r_tag == 0 || r_sc * 2 < cand_score) {
                     break;
                 }
@@ -1703,13 +1807,18 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     }
 
     let cand_sess = ix.turns[cand_ti].session;
-    if final_turn_indices[..5].iter().any(|&t| ix.turns[t].session == cand_sess) {
+    if final_turn_indices[..5]
+        .iter()
+        .any(|&t| ix.turns[t].session == cand_sess)
+    {
         return false;
     }
     if let Some(slot) = (5..final_turn_indices.len()).rev().find(|&idx| {
         let vti = final_turn_indices[idx];
         let vs = ix.turns[vti].session;
-        let dup = final_turn_indices[..idx].iter().any(|&e| ix.turns[e].session == vs);
+        let dup = final_turn_indices[..idx]
+            .iter()
+            .any(|&e| ix.turns[e].session == vs);
         let mut earlier_mask = 0u64;
         for &e in &final_turn_indices[..idx] {
             earlier_mask |= t_exact_mask[e];

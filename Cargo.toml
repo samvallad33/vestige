@@ -26,6 +26,7 @@ members = [
 [workspace.package]
 version = "7.1.0"
 edition = "2024"
+rust-version = "1.100.1"
 license = "AGPL-3.0-only"
 repository = "https://github.com/samvallad33/vestige"
 authors = ["Sam Valladares"]
@@ -52,12 +53,18 @@ codegen-units = 1
 panic = "abort"
 strip = true
 opt-level = 3
+overflow-checks = true
 
 # Fat LTO shipping profile for CI release artifacts when binary size is prioritized.
 [profile.dist]
 inherits = "release"
 lto = "fat"
 opt-level = "z"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
 
 [profile.dev]
 opt-level = 1
@@ -78,3 +85,47 @@ codegen-units = 16
 opt-level = 3
 incremental = true
 strip = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Justified pedantic style allowances (noise without safety value):
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+doc_markdown = "allow"
+return_self_not_must_use = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+# Selective high-signal nursery lints:
+redundant_clone = "warn"
+needless_collect = "warn"
+collection_is_never_read = "warn"
+# Strict Iron Wall restriction lints (Section 2):
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_precision_loss = "warn"
+cast_lossless = "warn"
+float_cmp = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+allow_attributes_without_reason = "deny"
+or_fun_call = "deny"

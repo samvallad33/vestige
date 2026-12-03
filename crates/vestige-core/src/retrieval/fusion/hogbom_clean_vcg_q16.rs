@@ -180,7 +180,10 @@ pub(in crate::retrieval) fn provenance_semiring_skyline_q16(
                 let mut path = m_u.path;
                 path[m_u.path_len as usize] = v as u32;
                 let cand = WitnessMonomial {
-                    cost_q16: m_u.cost_q16.saturating_add(edge_cost).saturating_add(base_cost_q16[v]),
+                    cost_q16: m_u
+                        .cost_q16
+                        .saturating_add(edge_cost)
+                        .saturating_add(base_cost_q16[v]),
                     clause_mask: m_u.clause_mask | base_clauses[v],
                     visit_mask: m_u.visit_mask | v_bit,
                     path_len: m_u.path_len + 1,
@@ -196,7 +199,8 @@ pub(in crate::retrieval) fn provenance_semiring_skyline_q16(
                             && cand.cost_q16 <= m_b.cost_q16)
                     });
                     next_poly[v].push(cand);
-                    next_poly[v].sort_by_key(|m| (-(m.clause_mask.count_ones() as i32), m.cost_q16));
+                    next_poly[v]
+                        .sort_by_key(|m| (-(m.clause_mask.count_ones() as i32), m.cost_q16));
                     next_poly[v].truncate(skyline_cap);
                 }
             }
@@ -315,11 +319,7 @@ pub(in crate::retrieval) fn jonker_volgenant_vcg_slate_q16(
             }
         }
         for &col in &row_match {
-            if col < n_cols
-                && col != c0
-                && !slate.contains(&col)
-                && slate.len() < target_k
-            {
+            if col < n_cols && col != c0 && !slate.contains(&col) && slate.len() < target_k {
                 slate.push(col);
             }
         }
@@ -404,7 +404,11 @@ mod tests {
             vec![0, 0, Q16_ONE],
         ];
         let picked = hogbom_omp_peel_q16(&w_mk, &q_ic, 3, 2, 62_259, 3_277, Some(0));
-        assert_eq!(picked, vec![0, 2], "CLEAN-OMP must peel Cand 1 clone and pick Hop-2 Cand 2");
+        assert_eq!(
+            picked,
+            vec![0, 2],
+            "CLEAN-OMP must peel Cand 1 clone and pick Hop-2 Cand 2"
+        );
     }
 
     #[test]

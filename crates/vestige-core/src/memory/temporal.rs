@@ -62,8 +62,8 @@ impl TemporalRange {
 
     /// Check if a timestamp falls within this range
     pub fn contains(&self, time: DateTime<Utc>) -> bool {
-        let after_start = self.start.map(|s| time >= s).unwrap_or(true);
-        let before_end = self.end.map(|e| time <= e).unwrap_or(true);
+        let after_start = self.start.is_none_or(|s| time >= s);
+        let before_end = self.end.is_none_or(|e| time <= e);
         after_start && before_end
     }
 

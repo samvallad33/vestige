@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Share of slot 1's scene score a primacy-testimony challenger must keep.
 pub(in crate::retrieval) const C2_TESTIMONY_RATIO: f32 = 0.5;
 
@@ -12,7 +11,12 @@ pub(in crate::retrieval) const C2_TESTIMONY_RATIO: f32 = 0.5;
 /// session position x2 < slot 1's position), states in declarative position at least the query
 /// IC slot 1 states, and keeps >= 50% of slot 1's scene score, takes slot 1 (first in list
 /// order wins). Top-5 membership never changes. Runs before RSB. Skipped in named sessions.
-pub(in crate::retrieval) fn apply_c2_testimony_seat(ix: &Index, plan: &QueryPlan, list: &mut Vec<usize>, t_scene: &[f32]) -> bool {
+pub(in crate::retrieval) fn apply_c2_testimony_seat(
+    ix: &Index,
+    plan: &QueryPlan,
+    list: &mut Vec<usize>,
+    t_scene: &[f32],
+) -> bool {
     if list.len() < 2 || plan.groups.is_empty() {
         return false;
     }
@@ -65,7 +69,12 @@ pub(in crate::retrieval) const C2_XWITNESS_RATIO: f32 = 0.7;
 /// strictly earlier in its own session than slot 1 sits in slot 1's, keeps slot 1's digit form,
 /// attests at least one query group, and holds >= 70% of slot 1's scene score takes slot 1.
 /// Top-5 membership never changes. Runs before RSB, after the primacy testimony seat.
-pub(in crate::retrieval) fn apply_c2_cross_witness_seat(ix: &Index, plan: &QueryPlan, list: &mut Vec<usize>, t_scene: &[f32]) -> bool {
+pub(in crate::retrieval) fn apply_c2_cross_witness_seat(
+    ix: &Index,
+    plan: &QueryPlan,
+    list: &mut Vec<usize>,
+    t_scene: &[f32],
+) -> bool {
     if list.len() < 2 || plan.groups.is_empty() {
         return false;
     }
@@ -100,7 +109,6 @@ pub(in crate::retrieval) fn apply_c2_cross_witness_seat(ix: &Index, plan: &Query
     }
     false
 }
-
 
 /// Challenger must hold at least this share of the evicted assistant's scene score.
 pub(in crate::retrieval) const C2_REALLOC_RATIO: f32 = 0.5;
@@ -167,7 +175,9 @@ pub(in crate::retrieval) fn apply_c2_source_superset_realloc(
             let cov = c2_coverage(&g_ic, &hit);
             let take = match best_c {
                 None => true,
-                Some((bc, bsc, bi)) => cov > bc || (cov == bc && (sc > bsc || (sc == bsc && ti < bi))),
+                Some((bc, bsc, bi)) => {
+                    cov > bc || (cov == bc && (sc > bsc || (sc == bsc && ti < bi)))
+                }
             };
             if take {
                 best_c = Some((cov, sc, ti));
@@ -230,7 +240,6 @@ pub(in crate::retrieval) fn apply_c2_source_superset_realloc(
     }
     true
 }
-
 
 /// Same-session unique-group realloc. A user turn already in the retrieved
 /// window that attests a query group none of the already-seated same-session

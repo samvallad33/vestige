@@ -1,8 +1,8 @@
 [package]
 name = "strata-store"
 version = "7.1.0"
-edition = "2024"
-rust-version = "1.91"
+edition.workspace = true
+rust-version.workspace = true
 license = "AGPL-3.0-only"
 description = "STRATA-native store: StrataLog as the append-only source of truth, gate-admitted writes, kernel-folded FSRS"
 publish = false
@@ -35,3 +35,6 @@ unicode-normalization = "0.1"
 strata = { path = "../strata", features = ["failpoints"] }
 # The replay tests import a v3 fixture through the real importer.
 strata-migrate = { path = "../strata-migrate", features = ["sqlite-reader"] }
+
+[lints]
+workspace = true
