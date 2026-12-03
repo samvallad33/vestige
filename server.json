@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.samvallad33/vestige",
   "title": "Vestige",
-  "description": "Causal Proof Engine & safety kernel for AI agents: signed Strata log, zero vectors, local-first.",
+  "description": "Stop AI coding agents from running destructive commands or forgetting context. Local Rust MCP.",
   "websiteUrl": "https://github.com/samvallad33/vestige",
   "repository": {
     "url": "https://github.com/samvallad33/vestige",
