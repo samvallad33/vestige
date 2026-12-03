@@ -216,5 +216,17 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
     }
 
+    if has_named_speakers_eff {
+        crate::retrieval::seating::adjacency_reply::apply_adjacency_pair_elaboration_handoff(
+            ix,
+            &plan,
+            &eff_it,
+            &q.text,
+            &mut final_turn_indices,
+            &t_scene,
+            &t_exact_mask,
+        );
+    }
+
     ctx.final_turn_indices = final_turn_indices;
 }

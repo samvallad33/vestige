@@ -1867,6 +1867,124 @@ pub fn dual_gloss_hypernym_bridge(q_word: &str, max_out: usize) -> Vec<(&'static
     out
 }
 
+/// Lazily parsed All-POS (`verb` + `adj` + `adv`) WordNet 3.1 gloss & reverse-dictionary bridge.
+/// Complements the noun-only `Tables` so verbs (`throttle`, `overwhelm`), adjectives (`congruent`,
+/// `lightweight`), and adverbs resolve symmetrically via their WordNet 3.1 definitions.
+#[derive(Default)]
+struct AllPosGlossTable {
+    /// Lowercase lemma -> up to 6 rare content words from its verb/adj/adv definition glosses.
+    lemma_to_gloss: HashMap<String, Vec<String>>,
+    /// Rare content word in a verb/adj/adv definition -> up to 6 lemmas defined by it.
+    gloss_to_lemmas: HashMap<String, Vec<String>>,
+}
+
+fn all_pos_gloss_table() -> &'static AllPosGlossTable {
+    static T: OnceLock<AllPosGlossTable> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut out = AllPosGlossTable::default();
+        let (verb, adj, adv) = (DATA_VERB, DATA_ADJ, DATA_ADV);
+        let mut raw_pairs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut gloss_df: HashMap<String, u32> = HashMap::new();
+        for data in [verb, adj, adv] {
+            for line in data.lines() {
+                if !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    continue;
+                }
+                let mut sp = line.splitn(2, " | ");
+                let head = sp.next().unwrap_or(line);
+                let gloss_full = sp.next().unwrap_or("");
+                let def_only = gloss_full.split(';').next().unwrap_or(gloss_full);
+                let f: Vec<&str> = head.split_ascii_whitespace().collect();
+                let Some(w_cnt) = f.get(3).and_then(|s| usize::from_str_radix(s, 16).ok()) else {
+                    continue;
+                };
+                let mut lems: Vec<String> = Vec::new();
+                for i in 0..w_cnt {
+                    let Some(raw) = f.get(4 + 2 * i) else { break };
+                    let clean = raw.split('(').next().unwrap_or(raw).to_ascii_lowercase();
+                    if clean.len() >= 4
+                        && !clean.contains('_')
+                        && clean.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        lems.push(clean);
+                    }
+                }
+                if lems.is_empty() {
+                    continue;
+                }
+                let mut gtoks: Vec<String> = Vec::new();
+                for tok in def_only.split(|c: char| !c.is_ascii_alphabetic()) {
+                    let w = tok.to_ascii_lowercase();
+                    if w.len() >= 4 && !gtoks.contains(&w) {
+                        *gloss_df.entry(w.clone()).or_insert(0) += 1;
+                        gtoks.push(w);
+                    }
+                }
+                if !gtoks.is_empty() {
+                    raw_pairs.push((lems, gtoks));
+                }
+            }
+        }
+        for (lems, gtoks) in raw_pairs {
+            let rare_g: Vec<String> = gtoks
+                .into_iter()
+                .filter(|g| matches!(gloss_df.get(g).copied().unwrap_or(0), 2..=90))
+                .take(6)
+                .collect();
+            if rare_g.is_empty() {
+                continue;
+            }
+            for lem in &lems {
+                let entry = out.lemma_to_gloss.entry(lem.clone()).or_default();
+                for g in &rare_g {
+                    if g != lem && entry.len() < 8 && !entry.contains(g) {
+                        entry.push(g.clone());
+                    }
+                }
+            }
+            for g in &rare_g {
+                let rev = out.gloss_to_lemmas.entry(g.clone()).or_default();
+                for lem in &lems {
+                    if lem != g && rev.len() < 8 && !rev.contains(lem) {
+                        rev.push(lem.clone());
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Forward + reverse WordNet 3.1 `verb` / `adj` / `adv` gloss concept neighbors (`C-EGOR`).
+pub fn all_pos_gloss_concepts(word: &str, max_out: usize) -> Vec<String> {
+    if word.len() < 4 || max_out == 0 {
+        return Vec::new();
+    }
+    let tbl = all_pos_gloss_table();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(gs) = tbl.lemma_to_gloss.get(word) {
+        for g in gs {
+            if !out.contains(g) {
+                out.push(g.clone());
+                if out.len() >= max_out {
+                    return out;
+                }
+            }
+        }
+    }
+    if let Some(lems) = tbl.gloss_to_lemmas.get(word) {
+        for l in lems {
+            if !out.contains(l) {
+                out.push(l.clone());
+                if out.len() >= max_out {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

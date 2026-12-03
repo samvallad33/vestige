@@ -32,7 +32,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && (s_score[final_session_indices[0]] + bridge_boost[final_session_indices[0]])
             >= 1.35 * (s_score[final_session_indices[1]] + bridge_boost[final_session_indices[1]]);
     // Weapon 4: Greedy Submodular Set Cover for Top-K Turn Selection
-    let max_per_session_top5 = if eff_it.is_event_sequence {
+    let msr_active = !has_named_speakers_top
+        && crate::retrieval::fusion::msr_regime_cover_q16::detect_msr_regime(
+            &q.text,
+            eff_it,
+            ns,
+        ) != crate::retrieval::fusion::msr_regime_cover_q16::MsrRegime::None;
+    let max_per_session_top5 = if eff_it.is_event_sequence || msr_active {
         1
     } else if s0_dominant {
         3

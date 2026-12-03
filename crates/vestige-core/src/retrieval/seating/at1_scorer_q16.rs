@@ -5611,6 +5611,20 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
             }
         }
     }
+    // Unified Intra-Session Discourse Pinpointer (`SDRT-QUD` + Centering Slot-Hole + DeepQA TyCor)
+    // Pure intra-top-10 rotation strictly inside `s0` (0% session drift, 0% top-10 eviction).
+    if has_named_speakers_eff {
+        crate::retrieval::seating::intra_session_pinpoint_q16::apply_intra_session_pragmatic_pinpoint_q16(
+            ix,
+            plan,
+            eff_it,
+            &q.text,
+            &mut new_turns,
+            t_scene,
+            t_exact_mask,
+            t_exact_mask,
+        );
+    }
     new_turns.truncate(k);
     *final_turn_indices = new_turns;
     if !is_inferential_modal

@@ -7,6 +7,7 @@ pub(in crate::retrieval) mod focus;
 pub(in crate::retrieval) mod hobbs;
 pub(in crate::retrieval) mod intent;
 pub(in crate::retrieval) mod plan;
+pub(in crate::retrieval) mod pref_clauses;
 pub(in crate::retrieval) mod rst;
 pub(in crate::retrieval) mod stemming;
 pub(in crate::retrieval) mod tokens;

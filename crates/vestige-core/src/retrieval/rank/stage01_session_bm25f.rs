@@ -256,7 +256,7 @@ pub(in crate::retrieval) fn run<'a>(
                 tr.field == 0
                     && (tr.is_standing_policy
                         || tr.is_personal_constraint
-                        || tr.content.len() <= 10
+                        || (tr.content.len() <= 10 && !tr.is_pure_info_question)
                         || tr.body_for_headers
                             .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}')
                             .any(|w| {
