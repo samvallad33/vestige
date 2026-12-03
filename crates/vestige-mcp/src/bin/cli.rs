@@ -2683,9 +2683,11 @@ fn copy_companion_files(
     source_dir: &Path,
     destination_dir: &Path,
     allowed_extensions: &[&str],
-    _mode: u32,
+    mode: u32,
     options: &SandwichInstallOptions,
 ) -> anyhow::Result<(usize, usize)> {
+    #[cfg(not(unix))]
+    let _ = mode;
     fs::create_dir_all(destination_dir)?;
     let mut copied = 0;
     let mut skipped = 0;
@@ -2732,7 +2734,7 @@ fn copy_companion_files(
         {
             use std::os::unix::fs::PermissionsExt;
             let mut perms = fs::metadata(&destination)?.permissions();
-            perms.set_mode(_mode);
+            perms.set_mode(mode);
             fs::set_permissions(&destination, perms)?;
         }
 
