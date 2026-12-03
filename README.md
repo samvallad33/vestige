@@ -30,12 +30,32 @@ The installer detects Antigravity, Claude Code, Cursor, Codex, and Windsurf on y
 
 </details>
 
+## What happens in a live session
+
+Instead of waiting for an AI model to remember a rule, Vestige wires a fast native Rust hook binary directly into your editor lifecycle and writes every event into a local BLAKE3 hash-chained ledger called Strata.
+
+```text
+1. You state a rule once:   "Never bypass pre-commit hooks or force push to main."
+   Vestige PreInvocation:   Auto-saved to Strata as a pinned owner directive.
+
+2. Agent tries:             git reset --hard HEAD~1
+   Vestige PreToolUse:      BLOCKED (OP-004): `git reset --hard` wipes uncommitted work.
+
+3. Agent edits guarded code:
+   Vestige PreToolUse:      BLOCKED (Chesterton's Fence): inspect why this fix exists before editing.
+
+4. You make a git commit:
+   Vestige post-commit:     Automatically writes a commit receipt to Strata anchored to the SHA and diff.
+```
+
+You can read the full breakdown in [How Hooks and Strata Work](docs/HOW-HOOKS-AND-STRATA-WORK.md).
+
 ## What Vestige fixes
 
-- **Stops destructive commands before they execute:** Vestige enforces 102 deterministic local rules that block commands like `rm -rf`, `git reset --hard`, `.env` secret leaks, and concealed Unicode smuggling before the shell runs them. Every check happens locally in Rust without calling an LLM judge or waiting on a cloud service.
-- **Fixes agent amnesia across sessions:** Vestige loads your pinned rules, active plans, and past architectural decisions before each turn so your coding agent stops breaking code you already fixed yesterday.
-- **Creates a tamper-evident coding agent audit log and proof-carrying PRs:** Every decision, commit, and blocked command is appended to a local BLAKE3 hash-chained log called Strata. Vestige also signs local test runs as standard in-toto Statement v1 DSSE envelopes using Ed25519 keys, allowing CI to verify AI-authored pull requests offline with [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action) for SOC 2 and EU AI Act audit trails.
-- **Breaks blind debugging loops:** When a test fails or a build breaks, `causal_walk` traces the failure backward through recorded edits, tool calls, and commits so the agent inspects the real cause instead of guessing.
+- **Stops destructive commands before they execute:** Vestige enforces 102 deterministic local rules that stop commands like `git reset --hard`, `git clean -fdx`, `terraform destroy`, `npm install` without `--ignore-scripts`, hidden `|| true` test masking, `.env` secret leaks, and concealed Unicode smuggling before the shell runs them. Every check happens locally in Rust in milliseconds without calling an LLM judge or sending code to the cloud.
+- **Saves rules and commits automatically:** When you state a standing rule in chat, Vestige detects and saves it to Strata as a pinned directive before your agent even finishes replying, and git hooks record commit receipts automatically so nothing gets forgotten after a context reset.
+- **Stops agents from breaking guarded fixes and guessing in loops:** Chesterton's Fence blocks edits to code protected by a past fix until the agent inspects the original cause, while Anti-Spiral halts repeated failed commands and forces root-cause tracing with `causal_walk`.
+- **Creates a tamper-evident coding agent audit log and proof-carrying PRs:** Every decision, commit, and blocked command is appended to Strata and verified before a turn ends. Vestige also signs local test runs as standard in-toto Statement v1 DSSE envelopes using Ed25519 keys, allowing CI to verify AI-authored pull requests offline with [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action) for SOC 2 and EU AI Act audit trails.
 
 ## Tools
 
@@ -65,4 +85,4 @@ You can reproduce every number locally with `bash benchmarks/run_all.sh`, read t
 
 ## Docs and license
 
-[Proof-Carrying PRs](docs/PROOF-CARRYING-PRS.md) · [Decision Receipts](docs/DECISION_RECEIPTS.md) · [Cursor Setup](docs/integrations/cursor.md) · [Codex Setup](docs/integrations/codex.md) · [Storage and Backups](docs/STORAGE.md) · [Cognitive Sandwich](docs/COGNITIVE_SANDWICH.md) · [Changelog](CHANGELOG.md) · [AGPL-3.0](LICENSE) by [@samvallad33](https://github.com/samvallad33)
+[How Hooks and Strata Work](docs/HOW-HOOKS-AND-STRATA-WORK.md) · [Proof-Carrying PRs](docs/PROOF-CARRYING-PRS.md) · [Decision Receipts](docs/DECISION_RECEIPTS.md) · [Cursor Setup](docs/integrations/cursor.md) · [Codex Setup](docs/integrations/codex.md) · [Storage and Backups](docs/STORAGE.md) · [Cognitive Sandwich](docs/COGNITIVE_SANDWICH.md) · [Changelog](CHANGELOG.md) · [AGPL-3.0](LICENSE) by [@samvallad33](https://github.com/samvallad33)
