@@ -348,7 +348,9 @@ pub fn verify_done_citations(
     repo_root: Option<&std::path::Path>,
 ) -> Vec<String> {
     let mut unresolved: Vec<String> = Vec::new();
-    for tok in final_message.split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ';' | ')' | '(' | '[' | ']')) {
+    for tok in final_message
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ';' | ')' | '(' | '[' | ']'))
+    {
         let t = tok.trim_matches(|c: char| c == '.' || c == ':' || c == '"' || c == '\'');
         if t.is_empty() {
             continue;
@@ -368,7 +370,9 @@ pub fn verify_done_citations(
             let sha = second.trim_matches(|c: char| !c.is_ascii_alphanumeric());
             if (7..=40).contains(&sha.len())
                 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-                && !known_shas.iter().any(|k| k.starts_with(sha) || sha.starts_with(*k))
+                && !known_shas
+                    .iter()
+                    .any(|k| k.starts_with(sha) || sha.starts_with(*k))
             {
                 unresolved.push(sha.to_string());
             }
@@ -376,7 +380,9 @@ pub fn verify_done_citations(
     }
     if let Some(root) = repo_root {
         for tok in final_message.split('`').skip(1).step_by(2) {
-            if (tok.starts_with("crates/") || tok.starts_with("src/") || tok.starts_with("scripts/"))
+            if (tok.starts_with("crates/")
+                || tok.starts_with("src/")
+                || tok.starts_with("scripts/"))
                 && !tok.contains(' ')
                 && !root.join(tok).exists()
             {
@@ -712,7 +718,10 @@ mod tests {
             &["mem-0000166a"],
             None,
         );
-        assert_eq!(bad, vec!["deadbeef1234".to_string(), "mem-99999999".to_string()]);
+        assert_eq!(
+            bad,
+            vec!["deadbeef1234".to_string(), "mem-99999999".to_string()]
+        );
         let good = verify_done_citations(
             "Landed in commit 70851594 and saved mem-0000166a.",
             &["70851594abcd"],

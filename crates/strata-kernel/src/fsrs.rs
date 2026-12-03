@@ -103,12 +103,13 @@ pub const FSRS6_OFFICIAL_WEIGHTS: [f64; 21] = [
 /// pinned to [`ALGO_V4`].
 pub const FSRS7_WEIGHTS: [f64; 34] = [
     0.1104, 2.2395, 3.9221, 11.7841, // w0..w3: initial S_long(G=1..=4)
-    6.1686, 0.6457, 3.6807,          // w4..w6: D0 base/slope, difficulty delta
+    6.1686, 0.6457, 3.6807, // w4..w6: D0 base/slope, difficulty delta
     1.9795, 0.0, 1.3826, 0.7024, 0.5999, 0.8146, 0.6398, 1.0, // w7..w14: S_long updates (a=7)
-    1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162, 1.0869, // w15..w22: S_short updates (a=15)
-    0.1567, 0.0801, 0.2421, 0.9464,  // w23..w26: mixture decays & target anchors
-    0.1433, 0.7145, 0.0, 0.5667,     // w27..w30: mixture component weights
-    0.3734, 0.5333, 0.3048,          // w31..w33: difficulty & short-stability modulation
+    1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162,
+    1.0869, // w15..w22: S_short updates (a=15)
+    0.1567, 0.0801, 0.2421, 0.9464, // w23..w26: mixture decays & target anchors
+    0.1433, 0.7145, 0.0, 0.5667, // w27..w30: mixture component weights
+    0.3734, 0.5333, 0.3048, // w31..w33: difficulty & short-stability modulation
 ];
 
 /// Returns `true` when `version` is a known pinned FSRS algorithm version (`ALGO_V1`..=`ALGO_V4`).
@@ -262,10 +263,8 @@ impl FsrsFold {
     pub fn retrievability_v4(card: &CardState, s_short_q: Option<i64>, current_seq: u64) -> f64 {
         let elapsed = current_seq.saturating_sub(card.last_seq);
         let s_long = Self::dequantized_stability(card);
-        let s_short = s_short_q.map_or_else(
-            || (0.8 * s_long).max(S_MIN),
-            |q| from_q32_32(q).max(S_MIN),
-        );
+        let s_short =
+            s_short_q.map_or_else(|| (0.8 * s_long).max(S_MIN), |q| from_q32_32(q).max(S_MIN));
         let d = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
         Self::r_v4_mixture(s_long, s_short, d, elapsed).0
     }
@@ -313,7 +312,10 @@ impl FsrsFold {
     /// result to `[S_MIN, S_MAX]`. `target <= 0` (or NaN) gives `S_MIN`.
     /// `target >= 1`, or `elapsed_days == 0` (where every `S` recalls with
     /// certainty), gives `S_MAX`.
-    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed day counts stay well below 2^52")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "FSRS elapsed day counts stay well below 2^52"
+    )]
     pub fn stability_for_retrievability(
         target: f64,
         elapsed_days: u64,
@@ -354,7 +356,8 @@ impl FsrsFold {
                 let mut hi = S_MAX;
                 for _ in 0..64 {
                     let mid = f64::midpoint(lo, hi);
-                    let r_mid = Self::r_v4_mixture(mid, (0.8 * mid).max(S_MIN), 5.0, elapsed_days).0;
+                    let r_mid =
+                        Self::r_v4_mixture(mid, (0.8 * mid).max(S_MIN), 5.0, elapsed_days).0;
                     if r_mid < target {
                         lo = mid;
                     } else {
@@ -372,7 +375,10 @@ impl FsrsFold {
     }
 
     /// Power-law forgetting curve for `ALGO_V3` (exact official FSRS-6).
-    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed sequence counts stay well below 2^52")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "FSRS elapsed sequence counts stay well below 2^52"
+    )]
     fn r_v3(s: f64, elapsed: u64) -> f64 {
         if elapsed == 0 {
             return 1.0;
@@ -467,7 +473,10 @@ impl FsrsFold {
 
     /// Official FSRS-7 (`ALGO_V4`) 11-parameter two-component mixture forgetting curve.
     /// Returns `(R_mix, R_short, R_long)` using `libm` transcendental math only.
-    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed sequence counts stay well below 2^52")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "FSRS elapsed sequence counts stay well below 2^52"
+    )]
     pub fn r_v4_mixture(s_long: f64, s_short: f64, d: f64, elapsed: u64) -> (f64, f64, f64) {
         if elapsed == 0 {
             return (1.0, 1.0, 1.0);
@@ -570,10 +579,7 @@ impl FsrsFold {
                 let s_short = state
                     .short_stability_q
                     .get(&event.card_id)
-                    .map_or_else(
-                        || (0.8 * s_long).max(S_MIN),
-                        |&q| from_q32_32(q).max(S_MIN),
-                    );
+                    .map_or_else(|| (0.8 * s_long).max(S_MIN), |&q| from_q32_32(q).max(S_MIN));
                 let difficulty = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
                 let elapsed = event.event_seq.saturating_sub(card.last_seq);
 
@@ -584,9 +590,10 @@ impl FsrsFold {
                 let s_short_next = s_short_raw.min(0.8 * s_long_next).clamp(S_MIN, S_MAX);
 
                 let l_factor = if grade <= 1 { r_mix + 0.1 } else { 1.0 };
-                let delta_d = -weights[6] * (grade_f - 3.0) * ((10.0 - difficulty) / 9.0) * l_factor;
-                let d_next = (0.01 * Self::d0_v4(4.0) + 0.99 * (difficulty + delta_d))
-                    .clamp(D_MIN, D_MAX);
+                let delta_d =
+                    -weights[6] * (grade_f - 3.0) * ((10.0 - difficulty) / 9.0) * l_factor;
+                let d_next =
+                    (0.01 * Self::d0_v4(4.0) + 0.99 * (difficulty + delta_d)).clamp(D_MIN, D_MAX);
 
                 card.stability_q = to_q32_32(s_long_next);
                 card.difficulty_q = to_q32_32(d_next);
@@ -607,7 +614,10 @@ impl FsrsFold {
 
     /// Power-law forgetting curve. `base >= 1` always, `decay < 0` always,
     /// so the result lies in `[0, 1]`.
-    #[allow(clippy::cast_precision_loss, reason = "FSRS elapsed sequence counts stay well below 2^52")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "FSRS elapsed sequence counts stay well below 2^52"
+    )]
     fn r(s: f64, elapsed: u64, w: &[u32; 21]) -> f64 {
         let factor = milli(w, 19);
         let decay = -(0.5 + milli(w, 20));
@@ -616,7 +626,11 @@ impl FsrsFold {
     }
 
     fn initial(g: f64, seq: u64, w: &[u32; 21]) -> CardState {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rating g is clamped to 1.0..=4.0")]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rating g is clamped to 1.0..=4.0"
+        )]
         let s0_idx = (g as usize).saturating_sub(1);
         let s0 = milli(w, s0_idx).max(S_MIN);
         let d0 = Self::d0(g, w).clamp(D_MIN, D_MAX);
@@ -643,7 +657,11 @@ impl FsrsFold {
         let stability = Self::dequantized_stability(card);
         let difficulty = from_q32_32(card.difficulty_q).clamp(D_MIN, D_MAX);
         let elapsed = seq.saturating_sub(card.last_seq);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rating g is integer in 1.0..=4.0")]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rating g is integer in 1.0..=4.0"
+        )]
         let grade = g as u8;
 
         let s_next = if elapsed == 0 {
@@ -926,11 +944,31 @@ mod tests {
             let mut st1 = State::default();
             let mut st2 = State::default();
             let events = [
-                ReviewEvent { card_id: 42, rating: 3, event_seq: 1 },
-                ReviewEvent { card_id: 42, rating: 4, event_seq: 6 },
-                ReviewEvent { card_id: 42, rating: 2, event_seq: 20 },
-                ReviewEvent { card_id: 42, rating: 1, event_seq: 45 },
-                ReviewEvent { card_id: 42, rating: 3, event_seq: 52 },
+                ReviewEvent {
+                    card_id: 42,
+                    rating: 3,
+                    event_seq: 1,
+                },
+                ReviewEvent {
+                    card_id: 42,
+                    rating: 4,
+                    event_seq: 6,
+                },
+                ReviewEvent {
+                    card_id: 42,
+                    rating: 2,
+                    event_seq: 20,
+                },
+                ReviewEvent {
+                    card_id: 42,
+                    rating: 1,
+                    event_seq: 45,
+                },
+                ReviewEvent {
+                    card_id: 42,
+                    rating: 3,
+                    event_seq: 52,
+                },
             ];
             for e in &events {
                 kernel.apply(&mut st1, e);
@@ -956,14 +994,31 @@ mod tests {
 
         // Verify FSRS-7 (`ALGO_V4`) maintains the `S_short <= 0.8 * S_long` invariant and commits S_short into state_root.
         let mut st_v4 = State::default();
-        fold_v4(&mut st_v4, &ReviewEvent { card_id: 7, rating: 3, event_seq: 1 });
-        fold_v4(&mut st_v4, &ReviewEvent { card_id: 7, rating: 4, event_seq: 15 });
+        fold_v4(
+            &mut st_v4,
+            &ReviewEvent {
+                card_id: 7,
+                rating: 3,
+                event_seq: 1,
+            },
+        );
+        fold_v4(
+            &mut st_v4,
+            &ReviewEvent {
+                card_id: 7,
+                rating: 4,
+                event_seq: 15,
+            },
+        );
         let s_long = from_q32_32(st_v4.cards[&7].stability_q);
         let s_short = from_q32_32(st_v4.short_stability_q[&7]);
         assert!(s_short <= 0.8 * s_long + 1e-6);
         let root_a = crate::checkpoint::state_root(&st_v4);
         st_v4.short_stability_q.insert(7, to_q32_32(s_short * 0.5));
         let root_b = crate::checkpoint::state_root(&st_v4);
-        assert_ne!(root_a, root_b, "ALGO_V4 state_root must cryptographically commit S_short");
+        assert_ne!(
+            root_a, root_b,
+            "ALGO_V4 state_root must cryptographically commit S_short"
+        );
     }
 }

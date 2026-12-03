@@ -319,7 +319,9 @@ impl Modification {
             Self::UpdateEmotion {
                 sentiment_score,
                 sentiment_magnitude,
-            } => format!("Update emotion: score={sentiment_score:?}, magnitude={sentiment_magnitude:?}"),
+            } => format!(
+                "Update emotion: score={sentiment_score:?}, magnitude={sentiment_magnitude:?}"
+            ),
             Self::LinkMemory {
                 related_memory_id,
                 relationship,

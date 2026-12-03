@@ -28,7 +28,11 @@ fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     build_fixture(&out)?;
-    writeln!(std::io::stdout().lock(), "fixture written: {}", out.display())?;
+    writeln!(
+        std::io::stdout().lock(),
+        "fixture written: {}",
+        out.display()
+    )?;
     Ok(())
 }
 

@@ -140,7 +140,11 @@ pub fn encode_kernel_frame(seq: u64, event_hash: &[u8; 32], payload: &[u8]) -> V
     let mut out = Vec::with_capacity(KERNEL_HEADER_LEN + payload.len());
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(event_hash);
-    out.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     out.extend_from_slice(payload);
     out
 }
@@ -150,7 +154,11 @@ pub fn encode_gate_frame(seq: u64, kind: RecordKind, payload: &[u8]) -> Vec<u8> 
     let mut out = Vec::with_capacity(GATE_HEADER_LEN + payload.len());
     out.extend_from_slice(&seq.to_le_bytes());
     out.push(kind.to_u8());
-    out.extend_from_slice(&u32::try_from(payload.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     out.extend_from_slice(payload);
     out
 }

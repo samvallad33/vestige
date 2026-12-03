@@ -30,9 +30,9 @@
 //!    - `trust_audit` (compaction-proof cryptographic trust-floor audit)
 //!    - `env_drift` (`OOM-RL II` non-secret `env:*` / `cfg:*` drift detector)
 
-use std::fmt::Write as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,7 +45,13 @@ const FENCE_MAX_DEPTH: u32 = 6;
 const WHY_NOT_DIAG_DEPTH: u32 = 16;
 const MAX_ABLATE_HUNKS_CAP: usize = 32;
 
-const LINEAGE_LINKS: &[&str] = &["derived_from", "evidence_of", "closed_by", "closes", "corrects"];
+const LINEAGE_LINKS: &[&str] = &[
+    "derived_from",
+    "evidence_of",
+    "closed_by",
+    "closes",
+    "corrects",
+];
 
 // ---------------------------------------------------------------------------
 // Shared Git Plumbing Helpers (Local-Only, Safe Config Overrides)
@@ -115,13 +121,17 @@ fn validate_repo_dir(args: &Value) -> Result<PathBuf, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "repoPath is required and must be an absolute git checkout path".to_string())?;
+        .ok_or_else(|| {
+            "repoPath is required and must be an absolute git checkout path".to_string()
+        })?;
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
         return Err(format!("repoPath '{raw}' must be an absolute path"));
     }
     if !path.is_dir() {
-        return Err(format!("repoPath '{raw}' does not exist or is not a directory"));
+        return Err(format!(
+            "repoPath '{raw}' does not exist or is not a directory"
+        ));
     }
     Ok(path)
 }
@@ -151,7 +161,11 @@ fn actor_provenance(node: &KnowledgeNode) -> &'static str {
 }
 
 fn trust_tier(node: &KnowledgeNode) -> &'static str {
-    if node.tags.iter().any(|t| t == "pinned" || t == "owner-directive") {
+    if node
+        .tags
+        .iter()
+        .any(|t| t == "pinned" || t == "owner-directive")
+    {
         return "owner_pinned";
     }
     if node
@@ -743,32 +757,44 @@ fn unconstrained_diagnostic_path(
     for e in edges {
         match e.link_type.as_str() {
             "derived_from" | "corrects" => {
-                adj.entry(e.source_id.as_str())
-                    .or_default()
-                    .push((e.target_id.as_str(), e.link_type.as_str(), false));
+                adj.entry(e.source_id.as_str()).or_default().push((
+                    e.target_id.as_str(),
+                    e.link_type.as_str(),
+                    false,
+                ));
                 if allow_reverse {
-                    adj.entry(e.target_id.as_str())
-                        .or_default()
-                        .push((e.source_id.as_str(), e.link_type.as_str(), true));
+                    adj.entry(e.target_id.as_str()).or_default().push((
+                        e.source_id.as_str(),
+                        e.link_type.as_str(),
+                        true,
+                    ));
                 }
             }
             "evidence_of" | "closed_by" | "closes" => {
-                adj.entry(e.target_id.as_str())
-                    .or_default()
-                    .push((e.source_id.as_str(), e.link_type.as_str(), false));
+                adj.entry(e.target_id.as_str()).or_default().push((
+                    e.source_id.as_str(),
+                    e.link_type.as_str(),
+                    false,
+                ));
                 if allow_reverse {
-                    adj.entry(e.source_id.as_str())
-                        .or_default()
-                        .push((e.target_id.as_str(), e.link_type.as_str(), true));
+                    adj.entry(e.source_id.as_str()).or_default().push((
+                        e.target_id.as_str(),
+                        e.link_type.as_str(),
+                        true,
+                    ));
                 }
             }
             "touched" | "supersedes" => {
-                adj.entry(e.source_id.as_str())
-                    .or_default()
-                    .push((e.target_id.as_str(), e.link_type.as_str(), false));
-                adj.entry(e.target_id.as_str())
-                    .or_default()
-                    .push((e.source_id.as_str(), e.link_type.as_str(), allow_reverse));
+                adj.entry(e.source_id.as_str()).or_default().push((
+                    e.target_id.as_str(),
+                    e.link_type.as_str(),
+                    false,
+                ));
+                adj.entry(e.target_id.as_str()).or_default().push((
+                    e.source_id.as_str(),
+                    e.link_type.as_str(),
+                    allow_reverse,
+                ));
             }
             _ => {}
         }
@@ -879,7 +905,9 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         .map_err(|e| format!("failed to load edges: {e}"))?;
 
     // Check if already reached under exact constrained causal_walk rules!
-    if let Some(path) = constrained_backward_path(storage.as_ref(), scope, &start_id, &expected_id, &edges) {
+    if let Some(path) =
+        constrained_backward_path(storage.as_ref(), scope, &start_id, &expected_id, &edges)
+    {
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
@@ -1116,7 +1144,10 @@ impl WorktreeGuard {
         let wt_str = worktree
             .to_str()
             .ok_or_else(|| "non-UTF-8 worktree path".to_string())?;
-        git_stdout(repo, &["worktree", "add", "--detach", "--quiet", wt_str, rev])?;
+        git_stdout(
+            repo,
+            &["worktree", "add", "--detach", "--quiet", wt_str, rev],
+        )?;
         Ok(Self {
             repo: repo.to_path_buf(),
             worktree,
@@ -1207,7 +1238,11 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         .get("max_hunks")
         .or_else(|| raw.get("maxHunks"))
         .and_then(Value::as_u64)
-        .map_or(16, |n| usize::try_from(n).unwrap_or(usize::MAX).clamp(1, MAX_ABLATE_HUNKS_CAP));
+        .map_or(16, |n| {
+            usize::try_from(n)
+                .unwrap_or(usize::MAX)
+                .clamp(1, MAX_ABLATE_HUNKS_CAP)
+        });
 
     tokio::task::spawn_blocking(move || {
         let target_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &commit_ref])?
@@ -1393,7 +1428,10 @@ pub fn enrich_walk_response(storage: &Storage, response: &mut Value) {
     if let Some(obj) = response.as_object_mut() {
         obj.insert("diverse_causes".to_string(), json!(diverse_causes));
         obj.insert("interaction_pairs".to_string(), json!(interaction_pairs));
-        obj.insert("zombie_oscillations".to_string(), json!(zombie_oscillations));
+        obj.insert(
+            "zombie_oscillations".to_string(),
+            json!(zombie_oscillations),
+        );
         obj.insert("trust_audit".to_string(), trust_audit);
         obj.insert("env_drift".to_string(), json!(env_drift));
     }
@@ -1431,14 +1469,12 @@ fn select_diverse_causes(
                 continue;
             }
             let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-            let gain = nodes_by_id
-                .get(id)
-                .map_or(0, |n| {
-                    anchor_set(n)
-                        .into_iter()
-                        .filter(|a| !covered_anchors.contains(a))
-                        .count()
-                });
+            let gain = nodes_by_id.get(id).map_or(0, |n| {
+                anchor_set(n)
+                    .into_iter()
+                    .filter(|a| !covered_anchors.contains(a))
+                    .count()
+            });
             if best_idx.is_none() || gain > best_gain {
                 best_idx = Some(idx);
                 best_gain = gain;
@@ -1454,7 +1490,10 @@ fn select_diverse_causes(
             *slot = true;
         }
         chosen_indices.push(pick);
-        if let Some(id) = causes.get(pick).and_then(|c| c.get("id")).and_then(Value::as_str)
+        if let Some(id) = causes
+            .get(pick)
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
             && let Some(node) = nodes_by_id.get(id)
         {
             for a in anchor_set(node) {
@@ -1506,7 +1545,8 @@ fn detect_interaction_pairs(
     for (file, commits) in file_to_commits {
         for i in 0..commits.len() {
             for j in (i + 1)..commits.len() {
-                let (Some((id_a, sha_a)), Some((id_b, sha_b))) = (commits.get(i), commits.get(j)) else {
+                let (Some((id_a, sha_a)), Some((id_b, sha_b))) = (commits.get(i), commits.get(j))
+                else {
                     continue;
                 };
                 if sha_a == sha_b {
@@ -1615,10 +1655,7 @@ fn audit_trust_floor(
             if LINEAGE_LINKS.contains(&edge.link_type.as_str())
                 && untrusted_ids.contains(edge.target_id.as_str())
                 && let Some(downstream) = nodes_by_id.get(&edge.source_id)
-                && matches!(
-                    trust_tier(downstream),
-                    "owner_pinned" | "agent_derived"
-                )
+                && matches!(trust_tier(downstream), "owner_pinned" | "agent_derived")
             {
                 laundering_alerts.push(json!({
                     "code": "UNTRUSTED_UPSTREAM_LAUNDERING_RISK",
@@ -1777,11 +1814,7 @@ fn node_scoped_to_other_files(node: &KnowledgeNode, target_path: &str) -> bool {
 
 /// Synchronous, low-latency Chesterton's Fence check invoked inside Reflex `PreToolUse`
 /// right before an agent calls `Edit` / `Write` / `edit_file` / `write_file`.
-pub fn pre_edit_fence_summary(
-    storage: &Storage,
-    file: &str,
-    cwd: Option<&Path>,
-) -> Option<String> {
+pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>) -> Option<String> {
     let base = cwd.or_else(|| Path::new(file).parent())?;
     if !base.exists() {
         return None;
@@ -1967,7 +2000,11 @@ pub fn run_pr_audit(
             found.extend(strata_found);
         }
         for mut z in found {
-            let rev = z.get("reverted_commit").and_then(Value::as_str).unwrap_or("").to_string();
+            let rev = z
+                .get("reverted_commit")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if seen_zombie.insert((label.to_string(), rev)) {
                 if let Some(obj) = z.as_object_mut() {
                     obj.insert("offending_source".to_string(), json!(label));
@@ -1992,7 +2029,14 @@ pub fn run_pr_audit(
     // 2. Forward Chesterton's Fence Audit on old-side overwritten/deleted lines at `base_sha`.
     let diff_u0 = git_stdout(
         &cfg.repo,
-        &["diff", "-U0", "--no-ext-diff", "--no-color", &base_sha, &head_sha],
+        &[
+            "diff",
+            "-U0",
+            "--no-ext-diff",
+            "--no-color",
+            &base_sha,
+            &head_sha,
+        ],
     )
     .unwrap_or_default();
     let touched_old = parse_old_side_ranges(&diff_u0);
@@ -2032,9 +2076,10 @@ pub fn run_pr_audit(
                 }
                 let meta = git_stdout(&cfg.repo, &["show", "-s", "--format=%an\t%s", &sha])
                     .unwrap_or_default();
-                let (author, subject) = meta
-                    .trim()
-                    .split_once('\t').map_or_else(|| ("unknown".to_string(), String::new()), |(a, s)| (a.to_string(), s.to_string()));
+                let (author, subject) = meta.trim().split_once('\t').map_or_else(
+                    || ("unknown".to_string(), String::new()),
+                    |(a, s)| (a.to_string(), s.to_string()),
+                );
 
                 let mut strata_guards: Vec<String> = Vec::new();
                 if let Some(st) = storage {
@@ -2070,7 +2115,12 @@ pub fn run_pr_audit(
     // 3. Signed `refs/notes/vestige-proof` presence check across PR commits.
     let mut proof_notes_present = 0usize;
     for sha in &commit_shas {
-        if git_stdout(&cfg.repo, &["notes", "--ref=refs/notes/vestige-proof", "show", sha]).is_ok() {
+        if git_stdout(
+            &cfg.repo,
+            &["notes", "--ref=refs/notes/vestige-proof", "show", sha],
+        )
+        .is_ok()
+        {
             proof_notes_present += 1;
         }
     }
@@ -2156,16 +2206,26 @@ pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
     let _ = write!(
         md,
         "| **BLAKE3 Audit Digest** | `{}` |\n\n",
-        report.proof_digest_blake3.get(..24).unwrap_or(&report.proof_digest_blake3)
+        report
+            .proof_digest_blake3
+            .get(..24)
+            .unwrap_or(&report.proof_digest_blake3)
     );
 
     if !report.zombie_matches.is_empty() {
         md.push_str("### 🚨 Zombie-Regression Tombstone Hits (`git patch-id --stable`)\n\n");
         md.push_str("| PR Source | Re-Introduced Commit | Originally Reverted By | Canonical Patch-ID |\n| :--- | :--- | :--- | :--- |\n");
         for z in &report.zombie_matches {
-            let src = z.get("offending_source").and_then(Value::as_str).unwrap_or("?");
-            let rev = z.get("reverted_commit").and_then(Value::as_str).unwrap_or("?");
-            let by = z.get("reverted_by_commit")
+            let src = z
+                .get("offending_source")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let rev = z
+                .get("reverted_commit")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let by = z
+                .get("reverted_by_commit")
                 .and_then(Value::as_str)
                 .or_else(|| z.get("tombstone_memory_id").and_then(Value::as_str))
                 .unwrap_or("?");
@@ -2185,12 +2245,25 @@ pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
         md.push_str("### 🛡️ Forward Chesterton's Fence Audit (Prior Fixes/Reverts Modified)\n\n");
         md.push_str("| Severity | File & Lines (`base`) | Blamed Commit | Author | Original Guard Subject |\n| :--- | :--- | :--- | :--- | :--- |\n");
         for f in report.chesterton_fences.iter().take(20) {
-            let sev = f.get("severity").and_then(Value::as_str).unwrap_or("GUARDED_FENCE");
+            let sev = f
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("GUARDED_FENCE");
             let file = f.get("file").and_then(Value::as_str).unwrap_or("?");
-            let lines = f.get("lines_at_base").and_then(Value::as_str).unwrap_or("?");
-            let sha = f.get("blamed_commit").and_then(Value::as_str).unwrap_or("?");
+            let lines = f
+                .get("lines_at_base")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let sha = f
+                .get("blamed_commit")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
             let author = f.get("author").and_then(Value::as_str).unwrap_or("?");
-            let subj = f.get("subject").and_then(Value::as_str).unwrap_or("").replace('|', "\\|");
+            let subj = f
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .replace('|', "\\|");
             let _ = writeln!(
                 md,
                 "| `{sev}` | `{file}:{lines}` | `{}` | {author} | {subj} |",
@@ -2202,12 +2275,20 @@ pub fn render_pr_audit_markdown(report: &PrAuditReport) -> String {
 
     if let Some(ref abl) = report.ablation {
         md.push_str("### 🔬 Halpern–Pearl Counterfactual Hunk Ablation\n\n");
-        let status = abl.get("status").and_then(Value::as_str).unwrap_or("unknown");
-        let taut = abl.get("tautology_check").and_then(Value::as_str).unwrap_or("unknown");
-        let nec = abl.get("necessary_hunks")
+        let status = abl
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let taut = abl
+            .get("tautology_check")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let nec = abl
+            .get("necessary_hunks")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let sup = abl.get("superstitious_hunks")
+        let sup = abl
+            .get("superstitious_hunks")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         let _ = write!(
@@ -2322,7 +2403,13 @@ mod tests {
         (storage, dir)
     }
 
-    fn save_node(storage: &Arc<Storage>, scope: &str, content: &str, node_type: &str, tags: &[&str]) -> String {
+    fn save_node(
+        storage: &Arc<Storage>,
+        scope: &str,
+        content: &str,
+        node_type: &str,
+        tags: &[&str],
+    ) -> String {
         storage
             .ingest_in_scope(
                 IngestInput {
@@ -2370,16 +2457,30 @@ mod tests {
         git_run(repo.path(), &["config", "user.email", "sam@example.com"]);
         git_run(repo.path(), &["config", "user.name", "Sam"]);
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
-        std::fs::write(repo.path().join("src/guard.rs"), "pub fn guard() -> bool { true }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/guard.rs"),
+            "pub fn guard() -> bool { true }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "src/guard.rs"]);
         git_run(repo.path(), &["commit", "-q", "-m", "add critical guard"]);
-        let guard_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let guard_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
 
         // Bad commit that weakens guard, then gets reverted!
-        std::fs::write(repo.path().join("src/guard.rs"), "pub fn guard() -> bool { false }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/guard.rs"),
+            "pub fn guard() -> bool { false }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "src/guard.rs"]);
         git_run(repo.path(), &["commit", "-q", "-m", "bad weaken guard"]);
-        let bad_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let bad_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
         let bad_diff = git_stdout(repo.path(), &["show", "--format=", &bad_sha]).unwrap();
         git_run(repo.path(), &["revert", "--no-edit", &bad_sha]);
 
@@ -2389,7 +2490,11 @@ mod tests {
             "user",
             "Commit adding guard",
             "event",
-            &[&format!("commit:{guard_sha}"), "file:src/guard.rs", "actor:human-git"],
+            &[
+                &format!("commit:{guard_sha}"),
+                "file:src/guard.rs",
+                "actor:human-git",
+            ],
         );
         let pinned_rule_id = save_node(
             &storage,
@@ -2407,7 +2512,13 @@ mod tests {
             "event",
             &[&format!("commit:{bad_sha}"), "file:src/guard.rs"],
         );
-        let revert_mem_id = save_node(&storage, "user", "Reverted bad weaken guard", "event", &["revert"]);
+        let revert_mem_id = save_node(
+            &storage,
+            "user",
+            "Reverted bad weaken guard",
+            "event",
+            &["revert"],
+        );
         add_edge(&storage, &revert_mem_id, &bad_mem_id, "corrects");
 
         // Now ask `fence` BEFORE editing src/guard.rs:1 AND pass the zombie bad_diff!
@@ -2429,7 +2540,11 @@ mod tests {
             json!("ZOMBIE_REGRESSION_DETECTED"),
             "{out}"
         );
-        assert_eq!(out["fences"][0]["severity"], json!("CRITICAL_FENCE"), "{out}");
+        assert_eq!(
+            out["fences"][0]["severity"],
+            json!("CRITICAL_FENCE"),
+            "{out}"
+        );
         assert!(
             out["fences"][0]["guarding_records"]
                 .as_array()
@@ -2445,7 +2560,13 @@ mod tests {
         let (storage, _sdir) = open_store();
         let root = save_node(&storage, "user", "root cause", "event", &["file:src/a.rs"]);
         let mid = save_node(&storage, "user", "mid record", "event", &["file:src/a.rs"]);
-        let leaf = save_node(&storage, "user", "leaf symptom", "event", &["file:src/a.rs"]);
+        let leaf = save_node(
+            &storage,
+            "user",
+            "leaf symptom",
+            "event",
+            &["file:src/a.rs"],
+        );
         add_edge(&storage, &leaf, &mid, "touched");
         add_edge(&storage, &mid, &root, "touched");
 
@@ -2456,7 +2577,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cap["obstruction_code"], json!("TOUCHED_EDGE_CAP_OBSTRUCTION"), "{cap}");
+        assert_eq!(
+            cap["obstruction_code"],
+            json!("TOUCHED_EDGE_CAP_OBSTRUCTION"),
+            "{cap}"
+        );
         assert_eq!(cap["blocking_cut_edge"]["from"], json!(mid), "{cap}");
         assert_eq!(cap["blocking_cut_edge"]["to"], json!(root), "{cap}");
 
@@ -2480,7 +2605,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rev["obstruction_code"], json!("DIRECTION_REVERSED_OBSTRUCTION"), "{rev}");
+        assert_eq!(
+            rev["obstruction_code"],
+            json!("DIRECTION_REVERSED_OBSTRUCTION"),
+            "{rev}"
+        );
     }
 
     #[tokio::test]
@@ -2500,10 +2629,14 @@ mod tests {
         std::fs::write(repo.path().join("real.txt"), "FIXED\n").unwrap();
         std::fs::write(repo.path().join("noise.txt"), "hello_superstitious_sleep\n").unwrap();
         git_run(repo.path(), &["add", "."]);
-        git_run(repo.path(), &["commit", "-q", "-m", "fix with mountain of garbage"]);
+        git_run(
+            repo.path(),
+            &["commit", "-q", "-m", "fix with mountain of garbage"],
+        );
 
         // Oracle passes iff real.txt contains FIXED (cross-platform python one-liner).
-        let real_oracle = "python -c \"import sys; sys.exit(0 if 'FIXED' in open('real.txt').read() else 1)\"";
+        let real_oracle =
+            "python -c \"import sys; sys.exit(0 if 'FIXED' in open('real.txt').read() else 1)\"";
         let ablated = execute_ablate(Some(json!({
             "repoPath": repo.path().display().to_string(),
             "commit": "HEAD",
@@ -2514,11 +2647,31 @@ mod tests {
 
         assert_eq!(ablated["status"], json!("completed"), "{ablated}");
         assert_eq!(ablated["tautology_check"], json!("passed"), "{ablated}");
-        assert_eq!(ablated["necessary_hunks"].as_array().unwrap().len(), 1, "{ablated}");
-        assert_eq!(ablated["necessary_hunks"][0]["file"], json!("real.txt"), "{ablated}");
-        assert_eq!(ablated["superstitious_hunks"].as_array().unwrap().len(), 1, "{ablated}");
-        assert_eq!(ablated["superstitious_hunks"][0]["file"], json!("noise.txt"), "{ablated}");
-        assert_eq!(ablated["joint_minimality_verified"], json!(true), "{ablated}");
+        assert_eq!(
+            ablated["necessary_hunks"].as_array().unwrap().len(),
+            1,
+            "{ablated}"
+        );
+        assert_eq!(
+            ablated["necessary_hunks"][0]["file"],
+            json!("real.txt"),
+            "{ablated}"
+        );
+        assert_eq!(
+            ablated["superstitious_hunks"].as_array().unwrap().len(),
+            1,
+            "{ablated}"
+        );
+        assert_eq!(
+            ablated["superstitious_hunks"][0]["file"],
+            json!("noise.txt"),
+            "{ablated}"
+        );
+        assert_eq!(
+            ablated["joint_minimality_verified"],
+            json!(true),
+            "{ablated}"
+        );
 
         // Tautology test: oracle that ALWAYS exits 0 must be REJECTED!
         let fake_oracle = "python -c \"import sys; sys.exit(0)\"";
@@ -2530,7 +2683,11 @@ mod tests {
         .await
         .expect("tautology check");
         assert_eq!(taut["status"], json!("rejected_tautology"), "{taut}");
-        assert_eq!(taut["code"], json!("TAUTOLOGICAL_SELF_CONFIRMING_TEST"), "{taut}");
+        assert_eq!(
+            taut["code"],
+            json!("TAUTOLOGICAL_SELF_CONFIRMING_TEST"),
+            "{taut}"
+        );
     }
 
     #[test]
@@ -2615,32 +2772,68 @@ mod tests {
 
         // 1. Initial commit + a security/bug fix commit establishing a Chesterton's Fence.
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
-        std::fs::write(repo.path().join("src/guard.rs"), "pub fn check() -> bool { false }\n").unwrap();
-        std::fs::write(repo.path().join("src/zombie.rs"), "pub fn mode() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/guard.rs"),
+            "pub fn check() -> bool { false }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("src/zombie.rs"),
+            "pub fn mode() -> u8 { 1 }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "."]);
         git_run(repo.path(), &["commit", "-q", "-m", "init repo"]);
 
-        std::fs::write(repo.path().join("src/guard.rs"), "pub fn check() -> bool { true }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/guard.rs"),
+            "pub fn check() -> bool { true }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "src/guard.rs"]);
-        git_run(repo.path(), &["commit", "-q", "-m", "fix(auth): prevent bypass regression"]);
+        git_run(
+            repo.path(),
+            &["commit", "-q", "-m", "fix(auth): prevent bypass regression"],
+        );
 
         // 2. Bad commit on zombie.rs that gets reverted on main.
-        std::fs::write(repo.path().join("src/zombie.rs"), "pub fn mode() -> u8 { 99 }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/zombie.rs"),
+            "pub fn mode() -> u8 { 99 }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "src/zombie.rs"]);
         git_run(repo.path(), &["commit", "-q", "-m", "bad mode 99"]);
-        let bad_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let bad_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
         git_run(repo.path(), &["revert", "--no-edit", &bad_sha]);
-        let base_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let base_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
 
         // 3. PR commit modifies the Chesterton's Fence line in guard.rs AND re-applies the reverted zombie change!
-        std::fs::write(repo.path().join("src/guard.rs"), "pub fn check() -> bool { false }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/guard.rs"),
+            "pub fn check() -> bool { false }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "src/guard.rs"]);
         git_run(repo.path(), &["commit", "-q", "-m", "refactor guard"]);
 
-        std::fs::write(repo.path().join("src/zombie.rs"), "pub fn mode() -> u8 { 99 }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/zombie.rs"),
+            "pub fn mode() -> u8 { 99 }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "src/zombie.rs"]);
         git_run(repo.path(), &["commit", "-q", "-m", "reintroduce mode 99"]);
-        let head_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let head_sha = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
 
         let report = run_pr_audit(
             None,
@@ -2654,13 +2847,20 @@ mod tests {
         )
         .expect("run_pr_audit");
 
-        assert!(report.blocked_by_zombie, "must catch zombie regression: {report:?}");
+        assert!(
+            report.blocked_by_zombie,
+            "must catch zombie regression: {report:?}"
+        );
         assert!(!report.zombie_matches.is_empty(), "{report:?}");
         assert!(
             report
                 .chesterton_fences
                 .iter()
-                .any(|f| f["file"] == "src/guard.rs" && f["subject"].as_str().unwrap_or("").contains("prevent bypass")),
+                .any(|f| f["file"] == "src/guard.rs"
+                    && f["subject"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("prevent bypass")),
             "must surface fix(auth) Chesterton's Fence on src/guard.rs: {report:?}"
         );
 
@@ -2700,10 +2900,15 @@ mod tests {
             "user",
             "CRITICAL: never invert mutex order in settlement.rs",
             "decision",
-            &["pinned", "file:src/settlement.rs", &format!("commit:{head}")],
+            &[
+                "pinned",
+                "file:src/settlement.rs",
+                &format!("commit:{head}"),
+            ],
         );
 
-        let guarded = pre_edit_fence_summary(storage.as_ref(), "src/settlement.rs", Some(repo.path()));
+        let guarded =
+            pre_edit_fence_summary(storage.as_ref(), "src/settlement.rs", Some(repo.path()));
         assert!(
             guarded.is_some(),
             "expected CRITICAL_FENCE on explicitly anchored src/settlement.rs"

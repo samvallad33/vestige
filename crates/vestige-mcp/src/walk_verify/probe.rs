@@ -196,6 +196,10 @@ fn tail_reader<R: Read + Send + 'static>(stream: R) -> (Arc<Mutex<Vec<u8>>>, mps
 
 /// Kill the test and everything it started that stayed in its group.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX killpg(2) FFI terminates the isolated probe process group"
+)]
 fn kill_group(child: &mut std::process::Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: the child has not been waited for yet, so its id still

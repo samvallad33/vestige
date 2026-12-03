@@ -241,9 +241,7 @@ pub fn gate_writes(
 
         let ctx = WriteContext {
             source: Some(WriteSource::Agent),
-            node_type: node
-                .as_ref()
-                .map_or_default(|n| n.node_type.clone()),
+            node_type: node.as_ref().map_or_default(|n| n.node_type.clone()),
             content: node.as_ref().map_or_default(|n| n.content.clone()),
             tags: node.as_ref().map_or_default(|n| n.tags.clone()),
             contradicts_trust,
@@ -630,7 +628,10 @@ fn hash_content(content: &str) -> String {
 }
 
 fn pr_kind_phrase(kind: vestige_core::MemoryPrKind) -> &'static str {
-    use vestige_core::MemoryPrKind::{NewFact, StrengthenedFact, ContradictionDetected, MemorySuperseded, EdgeAdded, NodeDecayed, DreamConsolidation};
+    use vestige_core::MemoryPrKind::{
+        ContradictionDetected, DreamConsolidation, EdgeAdded, MemorySuperseded, NewFact,
+        NodeDecayed, StrengthenedFact,
+    };
     match kind {
         NewFact => "New fact pending review",
         StrengthenedFact => "Strengthened fact",
@@ -987,9 +988,10 @@ fn sign_retrieval_receipt(
     let predecessor = storage
         .latest_receipt_chain_entry()
         .map_err(|error| format!("receipt chain lookup failed: {error}"))?;
-    let chain_position = predecessor
-        .as_ref()
-        .map_or(AttestationChainPosition::Genesis, AttestationChainPosition::Successor);
+    let chain_position = predecessor.as_ref().map_or(
+        AttestationChainPosition::Genesis,
+        AttestationChainPosition::Successor,
+    );
     let prepared = ReceiptAttestationV1::build(
         Utc::now(),
         ProducerIdentity::new(
@@ -1062,13 +1064,17 @@ pub fn build_and_save_receipt(
     // best-first chain of the retrieved ids.
     let activation_path = result
         .get("reasoning")
-        .and_then(|v| v.as_str()).map_or_else(|| {
-            if retrieved.len() > 1 {
-                vec![retrieved.join(" -> ")]
-            } else {
-                Vec::new()
-            }
-        }, |s| vec![s.to_string()]);
+        .and_then(|v| v.as_str())
+        .map_or_else(
+            || {
+                if retrieved.len() > 1 {
+                    vec![retrieved.join(" -> ")]
+                } else {
+                    Vec::new()
+                }
+            },
+            |s| vec![s.to_string()],
+        );
 
     let mut receipt = Receipt::build(
         Utc::now(),

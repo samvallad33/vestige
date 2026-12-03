@@ -634,7 +634,9 @@ impl CausalWalkOptions {
         for (idx, start) in starts.iter().enumerate() {
             match start {
                 StartPoint::FailingTest { name, .. } => {
-                    let Some(Some(a)) = anchors.get(idx) else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else {
+                        continue;
+                    };
                     if a.record_ids.is_empty() {
                         continue; // pass A already reported the dead handle
                     }
@@ -704,7 +706,9 @@ impl CausalWalkOptions {
                     }
                 }
                 StartPoint::StackFrame { frame, .. } => {
-                    let Some(Some(a)) = anchors.get(idx) else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else {
+                        continue;
+                    };
                     let file = frame.split(':').next().unwrap_or(frame).trim();
                     let file_anchor = &a.entities.iter().next().cloned().unwrap_or_default();
                     let touches = |r: &WalkRecord| {
@@ -763,7 +767,9 @@ impl CausalWalkOptions {
                     }
                 }
                 StartPoint::CiRun { run_id, .. } => {
-                    let Some(Some(a)) = anchors.get(idx) else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else {
+                        continue;
+                    };
                     for r in records {
                         if anchor_record_ids.contains(r.id.as_str()) {
                             continue;
@@ -790,7 +796,9 @@ impl CausalWalkOptions {
                     }
                 }
                 StartPoint::LoggedWrite { node_id } => {
-                    let Some(Some(a)) = anchors.get(idx) else { continue };
+                    let Some(Some(a)) = anchors.get(idx) else {
+                        continue;
+                    };
                     let neighbours: Option<&Vec<String>> = ctx.edges.get(node_id);
                     for r in records {
                         if r.id == *node_id || anchor_record_ids.contains(r.id.as_str()) {
@@ -993,7 +1001,11 @@ impl CausalWalkOptions {
                     score: entity_term + recency_term + change_term,
                     path: s.hops.iter().take(MAX_HOPS).cloned().collect(),
                     shared_anchors: anchors_sorted,
-                    evidence_to: anchor_record_ids.iter().copied().map(ToString::to_string).collect(),
+                    evidence_to: anchor_record_ids
+                        .iter()
+                        .copied()
+                        .map(ToString::to_string)
+                        .collect(),
                 }
             })
             .collect();

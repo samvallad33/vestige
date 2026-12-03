@@ -99,10 +99,7 @@ pub(super) fn summary(content: &str) -> String {
         .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
         .unwrap_or(content)
         .trim();
-    let end = body
-        .find(". ")
-        .map_or(body.len(), |i| i + 1)
-        .min(240);
+    let end = body.find(". ").map_or(body.len(), |i| i + 1).min(240);
     body[..body.floor_char_boundary(end)].to_string()
 }
 
@@ -306,14 +303,17 @@ pub(super) fn annotate_items(
                 .iter()
                 .filter(|v| v.status != AnchorStatus::Unverifiable)
                 .count();
-            obj.insert("evidence".into(), serde_json::json!({
-                "state": if status.is_stale() { "needs_recheck" }
-                    else if matching == verdicts.len() && matching > 0 { "unchanged_evidence" }
-                    else if checked > 0 { "partial" } else { "unavailable" },
-                "checkedAnchors": checked, "matchingAnchors": matching,
-                "totalAnchors": verdicts.len(),
-                "claimVerified": false,
-            }));
+            obj.insert(
+                "evidence".into(),
+                serde_json::json!({
+                    "state": if status.is_stale() { "needs_recheck" }
+                        else if matching == verdicts.len() && matching > 0 { "unchanged_evidence" }
+                        else if checked > 0 { "partial" } else { "unavailable" },
+                    "checkedAnchors": checked, "matchingAnchors": matching,
+                    "totalAnchors": verdicts.len(),
+                    "claimVerified": false,
+                }),
+            );
             if status.is_stale() {
                 stale_ids.push(id);
                 let reason = verdicts

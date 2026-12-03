@@ -16,7 +16,10 @@ pub enum PrecedenceCourt {
 }
 
 pub fn resolve_stare_decisis<T>(candidates: &[(PrecedenceCourt, T)]) -> Option<&T> {
-    candidates.iter().max_by_key(|(court, _)| *court).map(|(_, v)| v)
+    candidates
+        .iter()
+        .max_by_key(|(court, _)| *court)
+        .map(|(_, v)| v)
 }
 
 /// #652: Observed routine proposals with mandatory owner confirmation (`AdversePossession`).
@@ -102,7 +105,12 @@ pub fn hearsay_admissible_for_mutation(kind: TestimonyKind, _urgent_claimed: boo
 }
 
 /// #657: Age- and relevance-aware interruption restraint (`Laches`).
-pub fn barred_by_laches(created_ms: u64, now_ms: u64, max_actionable_delay_ms: u64, high_severity: bool) -> bool {
+pub fn barred_by_laches(
+    created_ms: u64,
+    now_ms: u64,
+    max_actionable_delay_ms: u64,
+    high_severity: bool,
+) -> bool {
     !high_severity && now_ms.saturating_sub(created_ms) > max_actionable_delay_ms
 }
 

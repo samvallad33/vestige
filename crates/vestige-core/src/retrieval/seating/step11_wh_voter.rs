@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 // ---- moved verbatim from former `src/steps11_20.rs` (was `include!()`d into retrieval.rs) ----
 // Wave 2: Steps 11-20 helpers (included from retrieval.rs right after steps7_10.rs).
 // All ranking helpers use `DetHashMap`/`DetHashSet`/`BTreeMap`/`BTreeSet` and never read
@@ -81,7 +80,9 @@ pub(in crate::retrieval) fn apply_step11_kemeny_wh_slot_voter(
                     }
                 } else if who_person {
                     let has_ent_a = !turn_a.is_short_question
-                        && (turn_a.form_handle || turn_a.form_midcap || turn_a.slot_entities_clean >= 1);
+                        && (turn_a.form_handle
+                            || turn_a.form_midcap
+                            || turn_a.slot_entities_clean >= 1);
                     let has_novel_ent_b = !turn_b.is_short_question
                         && turn_b.content.len() >= 8
                         && (turn_b.form_handle || turn_b.form_midcap)

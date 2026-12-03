@@ -112,12 +112,15 @@ pub(in crate::retrieval) fn compute_bethe_hessian_session_lifts_q16(
     let r_c_q16 = isqrt_u128(mean_excess_q16 << 16).max((Q16_U64 + (Q16_U64 >> 2)) as u128) as u64;
     // Evaluate SPD resolvent at `r_+ = (9/8) * r_c` so `(r_+^2 - 1)I - r_+ A + D` is strictly diagonally dominant:
     let r_plus = ((r_c_q16 * 9) >> 3).clamp(81_920, 393_216);
-    let r2_minus_1 = mul_u64_q16(r_plus, r_plus).saturating_sub(Q16_U64).max(Q16_U64 >> 1);
+    let r2_minus_1 = mul_u64_q16(r_plus, r_plus)
+        .saturating_sub(Q16_U64)
+        .max(Q16_U64 >> 1);
 
     // Normalize source potential `s_lex` in `[0, Q16]`:
     let mut s_norm = vec![0u64; ns];
     for si in 0..ns {
-        s_norm[si] = div_u64_q16(pre_sight_q16.get(si).copied().unwrap_or(0), smax_q16).min(Q16_U64);
+        s_norm[si] =
+            div_u64_q16(pre_sight_q16.get(si).copied().unwrap_or(0), smax_q16).min(Q16_U64);
     }
 
     let mut x = s_norm.clone();
@@ -217,8 +220,10 @@ pub(in crate::retrieval) fn compute_hatano_nelson_causal_lifts_q16(
             if let Some(prev_ep) = ix.session_episode_prev[s_lat]
                 && prev_ep < ns
             {
-                next[prev_ep] = next[prev_ep].saturating_add(mul_u64_q16(hop_later_to_earlier >> 1, psi[s_lat]));
-                next[s_lat] = next[s_lat].saturating_add(mul_u64_q16(hop_earlier_to_later >> 1, psi[prev_ep]));
+                next[prev_ep] = next[prev_ep]
+                    .saturating_add(mul_u64_q16(hop_later_to_earlier >> 1, psi[s_lat]));
+                next[s_lat] = next[s_lat]
+                    .saturating_add(mul_u64_q16(hop_earlier_to_later >> 1, psi[prev_ep]));
             }
         }
         for v in &mut next {
@@ -335,6 +340,11 @@ mod tests {
         let mut sight = vec![0u64; 8];
         sight[0] = Q16_U64;
         let lifts = compute_bethe_hessian_session_lifts_q16(&ix, &sight, 0, Q16_U64);
-        assert!(lifts[4] > lifts[2], "Expected specific Orion mate s4 ({}) > unrelated s2 ({})", lifts[4], lifts[2]);
+        assert!(
+            lifts[4] > lifts[2],
+            "Expected specific Orion mate s4 ({}) > unrelated s2 ({})",
+            lifts[4],
+            lifts[2]
+        );
     }
 }

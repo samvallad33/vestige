@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use crate::retrieval::DetHashMap;
-use crate::retrieval::fusion::aspect_coverage_q16::{isqrt_q16, Q16_ONE};
+use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, isqrt_q16};
 
 /// Seconds per Gregorian day for day-bucket diversity partitioning.
 const SECS_PER_DAY: i64 = 86_400;
@@ -214,7 +214,8 @@ pub(in crate::retrieval) fn apply_rsb_retroactive_backfill_q16(
             if shared_w == 0 && !has_causal {
                 continue;
             }
-            let overlap_q16 = (((shared_w as u128) << 16) / (later_norm as u128)).min(Q16_ONE as u128) as u64;
+            let overlap_q16 =
+                (((shared_w as u128) << 16) / (later_norm as u128)).min(Q16_ONE as u128) as u64;
             let causal_bonus = if has_causal { Q16_ONE / 2 } else { 0 };
             let coupling_q16 = overlap_q16.saturating_add(causal_bonus).min(Q16_ONE);
             // Alpha = 0.25 retroactive transfer bounded by cap.
@@ -245,7 +246,12 @@ pub(in crate::retrieval) fn select_and_order_topic_thread_q16(
     }
     let ppr = bipartite_entity_session_ppr_q16(nodes, seed_entities_q16, 8);
     let mut scores: BTreeMap<usize, u64> = BTreeMap::new();
-    let max_base = nodes.iter().map(|n| n.base_score_q16).max().unwrap_or(0).max(1);
+    let max_base = nodes
+        .iter()
+        .map(|n| n.base_score_q16)
+        .max()
+        .unwrap_or(0)
+        .max(1);
     let max_ppr = ppr.values().copied().max().unwrap_or(0).max(1);
 
     for n in nodes {

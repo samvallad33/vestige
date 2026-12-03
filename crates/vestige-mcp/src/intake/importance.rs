@@ -162,10 +162,7 @@ fn shannon_entropy_bits_per_byte(content: &str) -> f64 {
 /// Unique words / total words over a whitespace split, lowercased; 0.0 for
 /// empty input.
 fn type_token_ratio(content: &str) -> f64 {
-    let words: Vec<String> = content
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect();
+    let words: Vec<String> = content.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         return 0.0;
     }

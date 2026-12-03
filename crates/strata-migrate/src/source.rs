@@ -203,8 +203,12 @@ impl Scratch {
 
 fn push_hex_lower(out: &mut String, byte: u8) {
     const HEX: [u8; 16] = *b"0123456789abcdef";
-    out.push(char::from(HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0')));
-    out.push(char::from(HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0')));
+    out.push(char::from(
+        HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+    ));
+    out.push(char::from(
+        HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+    ));
 }
 
 impl LiveScratch {
@@ -897,10 +901,7 @@ fn read_table(
     let mut stmt = conn
         .prepare(&format!("SELECT * FROM {quoted} ORDER BY rowid"))
         .map_err(|e| MigrationError::Source(format!("read {table_name}: {e}")))?;
-    let columns: Vec<String> = stmt
-        .column_names()
-        .map(str::to_string)
-        .collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let column_count = columns.len();
 
     let rows = stmt

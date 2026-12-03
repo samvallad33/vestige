@@ -276,7 +276,11 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
         }
     }
     let ldf: Vec<f64> = (0..=max_age_usize)
-        .map(|age| factors.get(age..).map_or(1.0, |s| s.iter().product::<f64>()))
+        .map(|age| {
+            factors
+                .get(age..)
+                .map_or(1.0, |s| s.iter().product::<f64>())
+        })
         .collect();
     let mut used_exposure = 0.0;
     let mut observed_total = 0.0;
@@ -313,8 +317,8 @@ fn project(closes: &[Close], matched: &[Matched], as_of_ms: i64) -> Projection {
         let age = usize::try_from((as_of_week - week).clamp(0, max_age)).unwrap_or(0);
         let ldf_age = ldf.get(age).copied().unwrap_or(1.0);
         let developed = if ldf_age == 0.0 { 1.0 } else { 1.0 / ldf_age };
-        let cape = (i64_to_f64(exposure.get(row).copied().unwrap_or(0)) * mu * (1.0 - developed))
-            .max(0.0);
+        let cape =
+            (i64_to_f64(exposure.get(row).copied().unwrap_or(0)) * mu * (1.0 - developed)).max(0.0);
         // Prefer Cape Cod when the current week has no observed reopens yet;
         // classic chain-ladder would project zero from a zero start.
         if cumulative

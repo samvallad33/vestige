@@ -22,7 +22,9 @@ pub(in crate::retrieval) fn is_standing_constraint_utterance(tokens: &[&str]) ->
     let low: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
 
     // Pattern 1: First-person pronoun + closed-class deontic/habitual marker.
-    let has_1sg = low.iter().any(|w| matches!(w.as_str(), "i" | "my" | "me" | "we" | "our"));
+    let has_1sg = low
+        .iter()
+        .any(|w| matches!(w.as_str(), "i" | "my" | "me" | "we" | "our"));
     let has_deontic = low.iter().any(|w| {
         matches!(
             w.as_str(),
@@ -34,7 +36,10 @@ pub(in crate::retrieval) fn is_standing_constraint_utterance(tokens: &[&str]) ->
     }
 
     // Pattern 2: Clause-initial imperative constraint ("always ...", "never ...", "don't ...", "make sure ...").
-    if matches!(low[0].as_str(), "always" | "never" | "don't" | "dont" | "please") {
+    if matches!(
+        low[0].as_str(),
+        "always" | "never" | "don't" | "dont" | "please"
+    ) {
         return true;
     }
     if low.windows(2).any(|w| w[0] == "make" && w[1] == "sure") {
@@ -124,18 +129,39 @@ mod tests {
 
     #[test]
     fn detects_closed_class_deontic_and_first_person_constraints() {
-        assert!(is_standing_constraint_utterance(&["I", "always", "use", "metric", "units"]));
-        assert!(is_standing_constraint_utterance(&["Never", "reply", "with", "bullet", "points"]));
-        assert!(is_standing_constraint_utterance(&["Make", "sure", "to", "cite", "sources"]));
-        assert!(!is_standing_constraint_utterance(&["The", "train", "arrived", "at", "noon"]));
+        assert!(is_standing_constraint_utterance(&[
+            "I", "always", "use", "metric", "units"
+        ]));
+        assert!(is_standing_constraint_utterance(&[
+            "Never", "reply", "with", "bullet", "points"
+        ]));
+        assert!(is_standing_constraint_utterance(&[
+            "Make", "sure", "to", "cite", "sources"
+        ]));
+        assert!(!is_standing_constraint_utterance(&[
+            "The", "train", "arrived", "at", "noon"
+        ]));
     }
 
     #[test]
     fn detects_first_person_habitual_aspect_separately_from_one_offs() {
-        assert!(is_habitual_first_person_utterance(&["I", "usually", "run", "on", "Sundays"]));
-        assert!(is_habitual_first_person_utterance(&["We", "used", "to", "camp", "there"]));
-        assert!(!is_habitual_first_person_utterance(&["I", "went", "to", "the", "park", "yesterday"]));
-        assert!(!is_habitual_first_person_utterance(&["She", "usually", "drinks", "tea"]));
+        assert!(is_habitual_first_person_utterance(&[
+            "I", "usually", "run", "on", "Sundays"
+        ]));
+        assert!(is_habitual_first_person_utterance(&[
+            "We", "used", "to", "camp", "there"
+        ]));
+        assert!(!is_habitual_first_person_utterance(&[
+            "I",
+            "went",
+            "to",
+            "the",
+            "park",
+            "yesterday"
+        ]));
+        assert!(!is_habitual_first_person_utterance(&[
+            "She", "usually", "drinks", "tea"
+        ]));
     }
 
     #[test]

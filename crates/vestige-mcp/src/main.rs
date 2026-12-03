@@ -76,7 +76,10 @@ fn parse_args() -> Config {
     parse_args_from(std::env::args_os().collect(), data_dir_from_env())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "main and unit tests pass owned Vec<OsString>")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "main and unit tests pass owned Vec<OsString>"
+)]
 fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config {
     let mut data_dir = env_data_dir;
     let mut http_port: u16 = std::env::var("VESTIGE_HTTP_PORT")
@@ -190,7 +193,9 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
                     std::process::exit(1);
                 };
                 let port = val.to_string_lossy();
-                http_port = if let Ok(p) = port.parse() { p } else {
+                http_port = if let Ok(p) = port.parse() {
+                    p
+                } else {
                     eprintln!("error: invalid port number '{port}'");
                     std::process::exit(1);
                 };
@@ -198,7 +203,9 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
             arg if arg.starts_with("--http-port=") => {
                 http_enabled = true;
                 let val = arg.strip_prefix("--http-port=").unwrap_or("");
-                http_port = if let Ok(p) = val.parse() { p } else {
+                http_port = if let Ok(p) = val.parse() {
+                    p
+                } else {
                     eprintln!("error: invalid port number '{val}'");
                     std::process::exit(1);
                 };
@@ -354,13 +361,19 @@ fn leave_without_running_exit_handlers(code: i32) -> ! {
     let _ = io::stderr().flush();
 
     #[cfg(unix)]
-    // SAFETY: `_exit` ends this process at once. It runs no user code and does
-    // not return, so there is nothing for a still-running thread to race.
-    unsafe {
-        unsafe extern "C" {
-            fn _exit(code: i32) -> !;
+    #[allow(
+        unsafe_code,
+        reason = "POSIX _exit(2) FFI avoids CRT teardown races on immediate process exit"
+    )]
+    {
+        // SAFETY: `_exit` ends this process at once. It runs no user code and does
+        // not return, so there is nothing for a still-running thread to race.
+        unsafe {
+            unsafe extern "C" {
+                fn _exit(code: i32) -> !;
+            }
+            _exit(code)
         }
-        _exit(code)
     }
     // Off unix there is no teardown-free exit here: `std::process::exit` still
     // runs the CRT's atexit list and the DLL detach routines. That narrows the
@@ -460,7 +473,8 @@ async fn serve() {
     let (strata_dir, db_path) = match storage_path.as_deref() {
         Some(db_path) => {
             let dir = db_path
-                .parent().map_or_else(|| db_path.to_path_buf(), std::path::Path::to_path_buf);
+                .parent()
+                .map_or_else(|| db_path.to_path_buf(), std::path::Path::to_path_buf);
             (dir, db_path.to_path_buf())
         }
         None => match default_strata_dir() {
@@ -621,7 +635,10 @@ async fn serve() {
                 let should_run = match storage_clone.get_last_consolidation() {
                     Ok(Some(last)) => {
                         let elapsed = chrono::Utc::now() - last;
-                        let stale = elapsed > chrono::Duration::hours(i64::try_from(interval_hours).unwrap_or(i64::MAX));
+                        let stale = elapsed
+                            > chrono::Duration::hours(
+                                i64::try_from(interval_hours).unwrap_or(i64::MAX),
+                            );
                         if !stale {
                             info!(
                                 last_consolidation = %last,
@@ -686,14 +703,12 @@ async fn serve() {
                 // should not accumulate an unread review queue. Every change
                 // it produces is a reviewable PR — it never mutates a memory
                 // row — so enabling it is safe, just not silent.
-                if std::env::var("VESTIGE_DREAM_COMPILE_AUTOFIRE")
-                    .is_ok_and(|v| {
-                        let v = v.trim();
-                        v.eq_ignore_ascii_case("1")
-                            || v.eq_ignore_ascii_case("true")
-                            || v.eq_ignore_ascii_case("on")
-                    })
-                {
+                if std::env::var("VESTIGE_DREAM_COMPILE_AUTOFIRE").is_ok_and(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("1")
+                        || v.eq_ignore_ascii_case("true")
+                        || v.eq_ignore_ascii_case("on")
+                }) {
                     let config = vestige_core::DreamCompileConfig::default();
                     match vestige_mcp::tools::dream_compile::run_strata_dream_compile(
                         &*storage_clone,

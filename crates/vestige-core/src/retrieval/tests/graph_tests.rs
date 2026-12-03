@@ -2,21 +2,44 @@
 
 use super::*;
 
-
 #[test]
 fn knowledge_update_prefers_newest_state() {
     let req = RankRequest {
         sessions: vec![
-            Session { id: "old".into(), date: "2024/01/10 (Wed) 09:15".into(), timestamp: 0, turns: vec![turn("user", "My brother just moved to Seattle for a new job.")] },
-            Session { id: "noise".into(), date: "2024/02/01 (Thu) 09:15".into(), timestamp: 0, turns: vec![turn("user", "I baked sourdough bread this weekend.")] },
-            Session { id: "new".into(), date: "2024/03/22 (Fri) 18:40".into(), timestamp: 0, turns: vec![turn("user", "My brother hated the rain in Seattle so he relocated to Austin, Texas.")] },
+            Session {
+                id: "old".into(),
+                date: "2024/01/10 (Wed) 09:15".into(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "My brother just moved to Seattle for a new job.",
+                )],
+            },
+            Session {
+                id: "noise".into(),
+                date: "2024/02/01 (Thu) 09:15".into(),
+                timestamp: 0,
+                turns: vec![turn("user", "I baked sourdough bread this weekend.")],
+            },
+            Session {
+                id: "new".into(),
+                date: "2024/03/22 (Fri) 18:40".into(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "My brother hated the rain in Seattle so he relocated to Austin, Texas.",
+                )],
+            },
         ],
-        queries: vec![Query { text: "Where does my brother currently live?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Where does my brother currently live?".into(),
+            date: String::new(),
+        }],
         top_k: 3,
         params: Params::default(),
     };
     let r = rank(&req);
-    assert!(! r.results[0].intent.current_state);
+    assert!(!r.results[0].intent.current_state);
     // Without a current-state phrase, the earlier Seattle mention outranks the move.
     assert_eq!(r.results[0].sessions[0].id, "old");
 }
@@ -29,18 +52,46 @@ fn answer_turn_inherits_question_entities() {
             date: String::new(),
             timestamp: 0,
             turns: vec![
-                Turn { id: "D1:1".into(), role: "Caroline".into(), content: "I went hiking with my dog.".into(), ..Turn::default() },
-                Turn { id: "D1:2".into(), role: "Melanie".into(), content: "Are you still painting that sunrise landscape?".into(), ..Turn::default() },
-                Turn { id: "D1:3".into(), role: "Caroline".into(), content: "Yeah, I switched to acrylics for it yesterday.".into(), ..Turn::default() },
-                Turn { id: "D1:4".into(), role: "Melanie".into(), content: "My kids love the beach.".into(), ..Turn::default() },
+                Turn {
+                    id: "D1:1".into(),
+                    role: "Caroline".into(),
+                    content: "I went hiking with my dog.".into(),
+                    ..Turn::default()
+                },
+                Turn {
+                    id: "D1:2".into(),
+                    role: "Melanie".into(),
+                    content: "Are you still painting that sunrise landscape?".into(),
+                    ..Turn::default()
+                },
+                Turn {
+                    id: "D1:3".into(),
+                    role: "Caroline".into(),
+                    content: "Yeah, I switched to acrylics for it yesterday.".into(),
+                    ..Turn::default()
+                },
+                Turn {
+                    id: "D1:4".into(),
+                    role: "Melanie".into(),
+                    content: "My kids love the beach.".into(),
+                    ..Turn::default()
+                },
             ],
         }],
-        queries: vec![Query { text: "What medium did Caroline use for her sunrise landscape?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "What medium did Caroline use for her sunrise landscape?".into(),
+            date: String::new(),
+        }],
         top_k: 5,
         params: Params::default(),
     };
     let r = rank(&req);
-    let top2: Vec<&str> = r.results[0].turns.iter().take(2).map(|t| t.id.as_str()).collect();
+    let top2: Vec<&str> = r.results[0]
+        .turns
+        .iter()
+        .take(2)
+        .map(|t| t.id.as_str())
+        .collect();
     assert!(top2.contains(&"D1:3"), "{top2:?}");
 }
 
@@ -49,24 +100,75 @@ fn ppr_turn_scores_remain_bounded_and_length_fair() {
     let filler_essay = "flask app code ".repeat(120);
     let req = RankRequest {
         sessions: vec![
-            Session { id: "s1".into(), date: String::new(), timestamp: 0, turns: vec![
-                Turn { id: "gold".into(), role: "user".into(), content: "My first sprint ends on March 29 for login features.".into(), ..Turn::default() },
-                Turn { id: "reply".into(), role: "assistant".into(), content: format!("Here is a sprint plan ending March 29: {filler_essay}"), ..Turn::default() },
-            ]},
-            Session { id: "s2".into(), date: String::new(), timestamp: 0, turns: vec![
-                Turn { id: "noise".into(), role: "assistant".into(), content: format!("Another unrelated deployment guide: {filler_essay}"), ..Turn::default() },
-            ]},
-            Session { id: "s3".into(), date: String::new(), timestamp: 0, turns: vec![
-                Turn { id: "noise2".into(), role: "user".into(), content: "Unrelated question about SQLite migrations.".into(), ..Turn::default() },
-                Turn { id: "noise3".into(), role: "assistant".into(), content: "Sure, here are SQLite migration commands.".into(), ..Turn::default() },
-                Turn { id: "noise4".into(), role: "user".into(), content: "Thanks!".into(), ..Turn::default() },
-            ]},
+            Session {
+                id: "s1".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![
+                    Turn {
+                        id: "gold".into(),
+                        role: "user".into(),
+                        content: "My first sprint ends on March 29 for login features.".into(),
+                        ..Turn::default()
+                    },
+                    Turn {
+                        id: "reply".into(),
+                        role: "assistant".into(),
+                        content: format!("Here is a sprint plan ending March 29: {filler_essay}"),
+                        ..Turn::default()
+                    },
+                ],
+            },
+            Session {
+                id: "s2".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![Turn {
+                    id: "noise".into(),
+                    role: "assistant".into(),
+                    content: format!("Another unrelated deployment guide: {filler_essay}"),
+                    ..Turn::default()
+                }],
+            },
+            Session {
+                id: "s3".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![
+                    Turn {
+                        id: "noise2".into(),
+                        role: "user".into(),
+                        content: "Unrelated question about SQLite migrations.".into(),
+                        ..Turn::default()
+                    },
+                    Turn {
+                        id: "noise3".into(),
+                        role: "assistant".into(),
+                        content: "Sure, here are SQLite migration commands.".into(),
+                        ..Turn::default()
+                    },
+                    Turn {
+                        id: "noise4".into(),
+                        role: "user".into(),
+                        content: "Thanks!".into(),
+                        ..Turn::default()
+                    },
+                ],
+            },
         ],
-        queries: vec![Query { text: "When does my first sprint end?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "When does my first sprint end?".into(),
+            date: String::new(),
+        }],
         top_k: 5,
         params: Params::default(),
     };
-    let top2: Vec<String> = rank(&req).results[0].turns.iter().take(2).map(|t| t.id.clone()).collect();
+    let top2: Vec<String> = rank(&req).results[0]
+        .turns
+        .iter()
+        .take(2)
+        .map(|t| t.id.clone())
+        .collect();
     assert!(top2.contains(&"gold".to_string()), "{top2:?}");
     assert_ne!(rank(&req).results[0].turns[0].id, "noise");
 }
@@ -87,20 +189,54 @@ fn session_multihop_bridges_second_hop() {
         top_k: 5,
         params: Params::default(),
     };
-    let top5: Vec<String> = rank(&req).results[0].sessions.iter().map(|s| s.id.clone()).collect();
+    let top5: Vec<String> = rank(&req).results[0]
+        .sessions
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
     assert_eq!(top5[0], "hop1");
-    assert!(top5.contains(&"hop2".to_string()), "Expected hop2 bridged into top5: {top5:?}");
+    assert!(
+        top5.contains(&"hop2".to_string()),
+        "Expected hop2 bridged into top5: {top5:?}"
+    );
 }
 
 #[test]
 fn previous_state_matches_and_zero_hit_bridge_skips_preference() {
     let req = RankRequest {
         sessions: vec![
-            Session { id: "gold".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "I worked as a marketing specialist in my previous role at a startup.")] },
-            Session { id: "d1".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Here is a general list of common occupation titles across industries.")] },
-            Session { id: "d2".into(), date: String::new(), timestamp: 0, turns: vec![turn("assistant", "Waiters and teachers are common occupation categories.")] },
+            Session {
+                id: "gold".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "I worked as a marketing specialist in my previous role at a startup.",
+                )],
+            },
+            Session {
+                id: "d1".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Here is a general list of common occupation titles across industries.",
+                )],
+            },
+            Session {
+                id: "d2".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "assistant",
+                    "Waiters and teachers are common occupation categories.",
+                )],
+            },
         ],
-        queries: vec![Query { text: "What was my previous occupation?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "What was my previous occupation?".into(),
+            date: String::new(),
+        }],
         top_k: 3,
         params: Params::default(),
     };
@@ -108,16 +244,47 @@ fn previous_state_matches_and_zero_hit_bridge_skips_preference() {
 
     let pref_req = RankRequest {
         sessions: vec![
-            Session { id: "s1".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Can you recommend a great show to watch on Paramount Plus tonight?")] },
-            Session { id: "zero".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Paramount Plus runs on Apple TV and Roku devices.")] },
-            Session { id: "pref".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "I love comedy specials and standup shows.")] },
+            Session {
+                id: "s1".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Can you recommend a great show to watch on Paramount Plus tonight?",
+                )],
+            },
+            Session {
+                id: "zero".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Paramount Plus runs on Apple TV and Roku devices.",
+                )],
+            },
+            Session {
+                id: "pref".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn("user", "I love comedy specials and standup shows.")],
+            },
         ],
-        queries: vec![Query { text: "Can you recommend a show or movie for me to watch tonight?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Can you recommend a show or movie for me to watch tonight?".into(),
+            date: String::new(),
+        }],
         top_k: 2,
         params: Params::default(),
     };
-    let top2: Vec<String> = rank(&pref_req).results[0].sessions.iter().map(|s| s.id.clone()).collect();
-    assert!(!top2.contains(&"zero".to_string()), "zero-overlap bridge should not enter preference top2: {top2:?}");
+    let top2: Vec<String> = rank(&pref_req).results[0]
+        .sessions
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(
+        !top2.contains(&"zero".to_string()),
+        "zero-overlap bridge should not enter preference top2: {top2:?}"
+    );
 }
 
 #[test]
@@ -130,36 +297,115 @@ fn short_reply_inherits_the_neighbor_turn() {
             turns: vec![
                 turn("alex", "The walnut cabinet needs another coat of oil."),
                 turn("blair", "Done."),
-                turn("alex", "Unrelated note about train tickets and a station platform."),
+                turn(
+                    "alex",
+                    "Unrelated note about train tickets and a station platform.",
+                ),
             ],
         }],
-        queries: vec![Query { text: "Who finished the walnut cabinet oil?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Who finished the walnut cabinet oil?".into(),
+            date: String::new(),
+        }],
         top_k: 2,
         params: Params::default(),
     };
     let ranked = rank(&req);
-    let ids: Vec<&str> = ranked.results[0].turns.iter().map(|t| t.id.as_str()).collect();
-    assert!(ids.iter().any(|id| id.ends_with("#1")), "short reply missed the neighbor words: {ids:?}");
+    let ids: Vec<&str> = ranked.results[0]
+        .turns
+        .iter()
+        .map(|t| t.id.as_str())
+        .collect();
+    assert!(
+        ids.iter().any(|id| id.ends_with("#1")),
+        "short reply missed the neighbor words: {ids:?}"
+    );
 }
 
 #[test]
 fn single_token_entity_and_header_title_bridge_second_hop() {
     let req = RankRequest {
         sessions: vec![
-            Session { id: "hop1".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "The Harbor Glassworks exhibition was curated by Mateo in Lisbon.")] },
-            Session { id: "d1".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Harbor Glassworks opened a small gift counter near the ferry.")] },
-            Session { id: "d2".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Visitors praised the Harbor Glassworks lighting display.")] },
-            Session { id: "d3".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Tickets for Harbor Glassworks sold out by noon.")] },
-            Session { id: "d4".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Catalogs from Harbor Glassworks listed twelve bowls.")] },
-            Session { id: "hop2".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Mateo (ceramist)\nMateo trained at the Porto Kiln Guild before curating glass.")] },
-            Session { id: "noise".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Sourdough starter hydration depends on flour protein.")] },
+            Session {
+                id: "hop1".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "The Harbor Glassworks exhibition was curated by Mateo in Lisbon.",
+                )],
+            },
+            Session {
+                id: "d1".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Harbor Glassworks opened a small gift counter near the ferry.",
+                )],
+            },
+            Session {
+                id: "d2".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Visitors praised the Harbor Glassworks lighting display.",
+                )],
+            },
+            Session {
+                id: "d3".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Tickets for Harbor Glassworks sold out by noon.",
+                )],
+            },
+            Session {
+                id: "d4".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Catalogs from Harbor Glassworks listed twelve bowls.",
+                )],
+            },
+            Session {
+                id: "hop2".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Mateo (ceramist)\nMateo trained at the Porto Kiln Guild before curating glass.",
+                )],
+            },
+            Session {
+                id: "noise".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "Sourdough starter hydration depends on flour protein.",
+                )],
+            },
         ],
-        queries: vec![Query { text: "Where did the curator of the Harbor Glassworks exhibition train?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Where did the curator of the Harbor Glassworks exhibition train?".into(),
+            date: String::new(),
+        }],
         top_k: 5,
         params: Params::default(),
     };
-    let top5: Vec<String> = rank(&req).results[0].sessions.iter().map(|s| s.id.clone()).collect();
-    assert!(top5.contains(&"hop2".to_string()), "single-token proper bridge missed: {top5:?}");
+    let top5: Vec<String> = rank(&req).results[0]
+        .sessions
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(
+        top5.contains(&"hop2".to_string()),
+        "single-token proper bridge missed: {top5:?}"
+    );
 }
 
 #[test]
@@ -174,7 +420,11 @@ fn exact_edge_replaces_a_weaker_slot_without_shared_words() {
                     id: "trigger".into(),
                     role: "user".into(),
                     content: "The ledger key is cedar.".into(),
-                    links: vec![TurnLink { kind: "backfill".into(), to: "earlier".into(), degree: 2 }],
+                    links: vec![TurnLink {
+                        kind: "backfill".into(),
+                        to: "earlier".into(),
+                        degree: 2,
+                    }],
                     stability: 4.0,
                 }],
             },
@@ -190,19 +440,49 @@ fn exact_edge_replaces_a_weaker_slot_without_shared_words() {
                     ..Turn::default()
                 }],
             },
-            Session { id: "n1".into(), date: String::new(), timestamp: 3, turns: vec![turn("user", "marble compass on the table")] },
-            Session { id: "n2".into(), date: String::new(), timestamp: 4, turns: vec![turn("user", "linen harbor in the fog")] },
-            Session { id: "n3".into(), date: String::new(), timestamp: 5, turns: vec![turn("user", "pewter lantern by the door")] },
-            Session { id: "n4".into(), date: String::new(), timestamp: 6, turns: vec![turn("user", "silk orchard past the gate")] },
+            Session {
+                id: "n1".into(),
+                date: String::new(),
+                timestamp: 3,
+                turns: vec![turn("user", "marble compass on the table")],
+            },
+            Session {
+                id: "n2".into(),
+                date: String::new(),
+                timestamp: 4,
+                turns: vec![turn("user", "linen harbor in the fog")],
+            },
+            Session {
+                id: "n3".into(),
+                date: String::new(),
+                timestamp: 5,
+                turns: vec![turn("user", "pewter lantern by the door")],
+            },
+            Session {
+                id: "n4".into(),
+                date: String::new(),
+                timestamp: 6,
+                turns: vec![turn("user", "silk orchard past the gate")],
+            },
         ],
-        queries: vec![Query { text: "Where is the ledger key?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Where is the ledger key?".into(),
+            date: String::new(),
+        }],
         top_k: 5,
         params: Params::default(),
     };
     let ranked = rank(&req);
-    let ids: Vec<String> = ranked.results[0].turns.iter().map(|t| t.id.clone()).collect();
+    let ids: Vec<String> = ranked.results[0]
+        .turns
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
     assert!(ids.iter().any(|id| id == "trigger"), "{ids:?}");
-    assert!(ids.iter().any(|id| id == "earlier"), "exact edge missed the zero-overlap turn: {ids:?}");
+    assert!(
+        ids.iter().any(|id| id == "earlier"),
+        "exact edge missed the zero-overlap turn: {ids:?}"
+    );
 }
 
 #[test]
@@ -216,7 +496,11 @@ fn a_backward_edge_lands_inside_the_first_five_not_the_tail() {
                 id: "trigger".into(),
                 role: "user".into(),
                 content: "The ledger key is cedar.".into(),
-                links: vec![TurnLink { kind: "backfill".into(), to: "earlier".into(), degree: 2 }],
+                links: vec![TurnLink {
+                    kind: "backfill".into(),
+                    to: "earlier".into(),
+                    degree: 2,
+                }],
                 ..Turn::default()
             }],
         },
@@ -242,35 +526,65 @@ fn a_backward_edge_lands_inside_the_first_five_not_the_tail() {
     }
     let req = RankRequest {
         sessions,
-        queries: vec![Query { text: "Where is the ledger key?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Where is the ledger key?".into(),
+            date: String::new(),
+        }],
         top_k: 10,
         params: Params::default(),
     };
     let ranked = rank(&req);
-    let rows: Vec<String> = ranked.results[0].turns.iter().map(|t| format!("{}:{:.3}", t.id, t.score)).collect();
+    let rows: Vec<String> = ranked.results[0]
+        .turns
+        .iter()
+        .map(|t| format!("{}:{:.3}", t.id, t.score))
+        .collect();
     let pos = rows.iter().position(|row| row.starts_with("earlier:"));
-    assert!(pos.is_some_and(|p| p < 5), "backward edge parked in the tail: {rows:?}");
+    assert!(
+        pos.is_some_and(|p| p < 5),
+        "backward edge parked in the tail: {rows:?}"
+    );
 }
 
 #[test]
 fn wordnet_hypernym_bridges_a_query_word_the_corpus_never_used() {
     let req = RankRequest {
         sessions: vec![
-            Session { id: "noise".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "We repainted the fence and planted tomatoes.")] },
-            Session { id: "gold".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "We brought home a puppy from the shelter.")] },
+            Session {
+                id: "noise".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn("user", "We repainted the fence and planted tomatoes.")],
+            },
+            Session {
+                id: "gold".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn("user", "We brought home a puppy from the shelter.")],
+            },
         ],
-        queries: vec![Query { text: "Where did we get our dog?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Where did we get our dog?".into(),
+            date: String::new(),
+        }],
         top_k: 2,
         params: Params::default(),
     };
     let ranked = rank(&req);
-    assert_eq!(ranked.results[0].sessions[0].id, "gold", "{:?}", ranked.results[0].sessions);
+    assert_eq!(
+        ranked.results[0].sessions[0].id, "gold",
+        "{:?}",
+        ranked.results[0].sessions
+    );
     assert!(ranked.results[0].sessions[0].score > 0.0);
 
     // Control (1): any lexical overlap closes the gate, so "dog" is not expanded
     // and the turn that shares "fence" wins.
     let overlap = RankRequest {
-        queries: vec![Query { text: "Did the dog jump the fence?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "Did the dog jump the fence?".into(),
+            date: String::new(),
+        }],
         ..req
     };
     assert_eq!(rank(&overlap).results[0].sessions[0].id, "noise");
@@ -278,7 +592,9 @@ fn wordnet_hypernym_bridges_a_query_word_the_corpus_never_used() {
 
 #[test]
 fn issue_854_outcome_conductance_redirects_current_with_receipts_and_bit_exact_replay() {
-    use crate::retrieval::graph::ghostcurrent_mdl_q16::{GhostCurrentInput, run_ghostcurrent_mdl_q16};
+    use crate::retrieval::graph::ghostcurrent_mdl_q16::{
+        GhostCurrentInput, run_ghostcurrent_mdl_q16,
+    };
 
     let make_corpus = |links_on_seed: Vec<TurnLink>| -> Vec<Session> {
         vec![
@@ -358,15 +674,38 @@ fn issue_854_outcome_conductance_redirects_current_with_receipts_and_bit_exact_r
     assert!(base.witness_receipt_ids.is_empty());
     let base_g1 = base.target_scores.get(&1).copied().unwrap_or(0);
     let base_g2 = base.target_scores.get(&2).copied().unwrap_or(0);
-    assert_eq!(base_g1, base_g2, "symmetric branches must tie with zero outcomes");
+    assert_eq!(
+        base_g1, base_g2,
+        "symmetric branches must tie with zero outcomes"
+    );
 
     // 2. Plasticized with recorded Strata outcomes: reinforce (t0 -> t2), damp (t0 -> t1)
     let fwd_links = vec![
-        TurnLink { kind: "outcome:dead_end:rcpt-dead-1".into(), to: "t1".into(), degree: 2 },
-        TurnLink { kind: "outcome:closed_by_false_assumption:rcpt-false-2".into(), to: "t1".into(), degree: 2 },
-        TurnLink { kind: "outcome:helpful:rcpt-help-3".into(), to: "t2".into(), degree: 2 },
-        TurnLink { kind: "outcome:accepted:rcpt-acc-4".into(), to: "t2".into(), degree: 2 },
-        TurnLink { kind: "outcome:causal_walk_proved:rcpt-prove-5".into(), to: "t2".into(), degree: 2 },
+        TurnLink {
+            kind: "outcome:dead_end:rcpt-dead-1".into(),
+            to: "t1".into(),
+            degree: 2,
+        },
+        TurnLink {
+            kind: "outcome:closed_by_false_assumption:rcpt-false-2".into(),
+            to: "t1".into(),
+            degree: 2,
+        },
+        TurnLink {
+            kind: "outcome:helpful:rcpt-help-3".into(),
+            to: "t2".into(),
+            degree: 2,
+        },
+        TurnLink {
+            kind: "outcome:accepted:rcpt-acc-4".into(),
+            to: "t2".into(),
+            degree: 2,
+        },
+        TurnLink {
+            kind: "outcome:causal_walk_proved:rcpt-prove-5".into(),
+            to: "t2".into(),
+            degree: 2,
+        },
     ];
     let plast = run_gc(&make_corpus(fwd_links.clone()));
     assert_eq!(
@@ -376,11 +715,22 @@ fn issue_854_outcome_conductance_redirects_current_with_receipts_and_bit_exact_r
     );
     let plast_g1 = plast.target_scores.get(&1).copied().unwrap_or(0);
     let plast_g2 = plast.target_scores.get(&2).copied().unwrap_or(0);
-    assert!(plast_g2 > base_g2, "reinforced branch conductance must increase ({plast_g2} > {base_g2})");
-    assert!(plast_g1 < base_g1 && plast_g1 > 0, "damped dead_end branch must stay finite and drop ({plast_g1} < {base_g1})");
+    assert!(
+        plast_g2 > base_g2,
+        "reinforced branch conductance must increase ({plast_g2} > {base_g2})"
+    );
+    assert!(
+        plast_g1 < base_g1 && plast_g1 > 0,
+        "damped dead_end branch must stay finite and drop ({plast_g1} < {base_g1})"
+    );
     assert!(plast.witness_receipt_ids.iter().any(|r| r == "rcpt-help-3"));
     assert!(plast.witness_receipt_ids.iter().any(|r| r == "rcpt-acc-4"));
-    assert!(plast.witness_receipt_ids.iter().any(|r| r == "rcpt-prove-5"));
+    assert!(
+        plast
+            .witness_receipt_ids
+            .iter()
+            .any(|r| r == "rcpt-prove-5")
+    );
 
     // 3. Bit-exact order-independent replay determinism
     let mut rev_links = fwd_links;
@@ -393,7 +743,9 @@ fn issue_854_outcome_conductance_redirects_current_with_receipts_and_bit_exact_r
 
 #[test]
 fn issue_853_ac_constructive_interference_vs_analepsis_flashback_and_negation() {
-    use crate::retrieval::graph::ghostcurrent_mdl_q16::{GhostCurrentInput, run_ghostcurrent_mdl_q16};
+    use crate::retrieval::graph::ghostcurrent_mdl_q16::{
+        GhostCurrentInput, run_ghostcurrent_mdl_q16,
+    };
 
     let sessions = vec![
         Session {
@@ -403,7 +755,8 @@ fn issue_853_ac_constructive_interference_vs_analepsis_flashback_and_negation() 
             turns: vec![Turn {
                 id: "t0".into(),
                 role: "user".into(),
-                content: "Next month VortexEngine will ship with CobaltMesh and QuartzCache.".into(),
+                content: "Next month VortexEngine will ship with CobaltMesh and QuartzCache."
+                    .into(),
                 links: Vec::new(),
                 stability: 0.0,
             }],
@@ -795,7 +1148,10 @@ fn issue_855_broken_chain_missing_final_hop_flags_open_circuit_and_exact_frontie
     };
     let res = run_ghostcurrent_mdl_q16(&inp);
     assert!(res.deficit_fired);
-    assert!(res.open_circuit, "broken chain missing final hop must raise open_circuit=true");
+    assert!(
+        res.open_circuit,
+        "broken chain missing final hop must raise open_circuit=true"
+    );
     assert!(res.best_absorbed_q16 < GROUND_FLOOR_Q16);
     assert_eq!(
         res.frontier_turn_idx,
@@ -812,14 +1168,19 @@ fn issue_855_broken_chain_missing_final_hop_flags_open_circuit_and_exact_frontie
         params: p,
     };
     let pc = &rank(&req).results[0].premise_coverage;
-    assert!(pc.open_circuit, "PremiseCoverage must expose open_circuit=true: {pc:?}");
+    assert!(
+        pc.open_circuit,
+        "PremiseCoverage must expose open_circuit=true: {pc:?}"
+    );
     assert_eq!(pc.frontier_turn_id.as_deref(), Some("t1_bridge"));
     assert_eq!(pc.unresolved_slot_type, Some("LOC"));
 }
 
 #[test]
 fn issue_855_retracted_superseded_chain_with_no_live_leaf_flags_open_circuit() {
-    use crate::retrieval::graph::ghostcurrent_mdl_q16::{GhostCurrentInput, run_ghostcurrent_mdl_q16};
+    use crate::retrieval::graph::ghostcurrent_mdl_q16::{
+        GhostCurrentInput, run_ghostcurrent_mdl_q16,
+    };
 
     let sessions = vec![
         Session {

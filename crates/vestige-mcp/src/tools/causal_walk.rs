@@ -52,12 +52,12 @@
 //! identities it shares (`joined_on`). A hub tag is listed apart and not
 //! counted. The order arranges hypotheses; it proves nothing.
 
-use std::fmt::Write as _;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -387,7 +387,10 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
     for c in &result.causes {
         let mut v = serde_json::to_value(c).map_err(|e| e.to_string())?;
         if let Some(obj) = v.as_object_mut() {
-            obj.insert("score".to_string(), json!((c.score * 100.0).round() / 100.0));
+            obj.insert(
+                "score".to_string(),
+                json!((c.score * 100.0).round() / 100.0),
+            );
             obj.insert("content_preview".to_string(), json!(preview_of(&c.id)));
         }
         causes.push(v);
@@ -503,7 +506,12 @@ pub(crate) fn recorded_backward_walk(
     if scope.is_empty() {
         return Err("scope must not be empty".into());
     }
-    let node_cap = usize::try_from(args.scan_limit.unwrap_or(DEFAULT_SCAN_LIMIT).clamp(10, 5000)).unwrap_or(10);
+    let node_cap = usize::try_from(
+        args.scan_limit
+            .unwrap_or(DEFAULT_SCAN_LIMIT)
+            .clamp(10, 5000),
+    )
+    .unwrap_or(10);
 
     let mut rows = start_rows(&args);
     let mut starts = classify_starts(storage, scope, &mut rows)?;
@@ -1309,9 +1317,7 @@ fn classify_starts(
             } else {
                 String::new()
             };
-            row.reason = Some(format!(
-                "node is not recorded in scope '{scope}'{hint}"
-            ));
+            row.reason = Some(format!("node is not recorded in scope '{scope}'{hint}"));
         } else {
             row.status = "walked";
             walkable.push(id);
@@ -1542,7 +1548,10 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
             if let Some(evidence) = walk.ranking.evidence.get(&node.id) {
                 obj.insert("start".to_string(), json!(node.start));
                 obj.insert("shared_count".to_string(), json!(evidence.count));
-                obj.insert("joined_on".to_string(), json!(with_carriers(&evidence.shared)));
+                obj.insert(
+                    "joined_on".to_string(),
+                    json!(with_carriers(&evidence.shared)),
+                );
                 obj.insert(
                     "not_counted_hub_tags".to_string(),
                     json!(with_carriers(&evidence.hub_tags)),
@@ -2477,7 +2486,8 @@ fn upstream_note_for(
     }
     let lockfile_cause = causes.iter().any(|cause| {
         storage
-            .get_connections_for_memory(&cause.id).is_ok_and(|edges| {
+            .get_connections_for_memory(&cause.id)
+            .is_ok_and(|edges| {
                 edges.iter().any(|edge| {
                     edge.source_id == cause.id
                         && edge.link_type == "touched"
@@ -4599,10 +4609,8 @@ mod strata_walk {
             .as_array()
             .unwrap_or_else(|| panic!("expected touched_edge_cap hint: {capped}"));
         assert!(
-            capped_hints
-                .iter()
-                .any(|h| h["code"] == "touched_edge_cap"
-                    && h["blocked_edges"].as_u64().unwrap_or(0) >= 1),
+            capped_hints.iter().any(|h| h["code"] == "touched_edge_cap"
+                && h["blocked_edges"].as_u64().unwrap_or(0) >= 1),
             "expected touched_edge_cap hint: {capped}"
         );
 

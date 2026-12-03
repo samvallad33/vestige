@@ -34,7 +34,10 @@ pub enum Caveat {
 }
 
 impl Caveat {
-    #[allow(clippy::expect_used, reason = "Caveat contains only primitive strings/integers/sets; JSON serialization is infallible")]
+    #[allow(
+        clippy::expect_used,
+        reason = "Caveat contains only primitive strings/integers/sets; JSON serialization is infallible"
+    )]
     fn canonical_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("caveat serializes deterministically")
     }
@@ -245,7 +248,11 @@ pub struct ProvenanceRecord {
 }
 
 impl ProvenanceRecord {
-    pub fn new(memory_id: impl Into<String>, actor_id: impl Into<String>, voice: VoiceRole) -> Self {
+    pub fn new(
+        memory_id: impl Into<String>,
+        actor_id: impl Into<String>,
+        voice: VoiceRole,
+    ) -> Self {
         let aid = actor_id.into();
         let mut corroborating_actors = BTreeSet::new();
         if voice != VoiceRole::TaintedSession {
@@ -264,7 +271,8 @@ impl ProvenanceRecord {
         if voice == VoiceRole::TaintedSession || reinforcing_actor == self.actor_id {
             return false;
         }
-        self.corroborating_actors.insert(reinforcing_actor.to_string())
+        self.corroborating_actors
+            .insert(reinforcing_actor.to_string())
     }
 
     pub fn independent_count(&self) -> usize {
@@ -281,7 +289,8 @@ pub fn verify_supersession(
     if challenger_voice == VoiceRole::TaintedSession {
         return Err("TaintedSessionCannotSupersede");
     }
-    if existing.voice == VoiceRole::Owner && challenger_voice != VoiceRole::Owner && !owner_approved {
+    if existing.voice == VoiceRole::Owner && challenger_voice != VoiceRole::Owner && !owner_approved
+    {
         return Err("AgentCannotSupersedeOwnerWithoutApproval");
     }
     Ok(())
@@ -293,9 +302,16 @@ pub fn verify_completion_claim(
     execution_receipt_hash: Option<&[u8; 32]>,
 ) -> Result<bool, &'static str> {
     let low = claim_text.to_ascii_lowercase();
-    let claims_done = ["completed", "fixed", "deployed", "merged", "executed", "resolved"]
-        .iter()
-        .any(|kw| low.contains(kw));
+    let claims_done = [
+        "completed",
+        "fixed",
+        "deployed",
+        "merged",
+        "executed",
+        "resolved",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
     if claims_done && execution_receipt_hash.is_none() {
         return Err("ForgedReasoningMissingExecutionReceipt");
     }
@@ -335,7 +351,12 @@ pub struct AnchorWatchRegistry {
 }
 
 impl AnchorWatchRegistry {
-    pub fn watch(&mut self, decision_id: impl Into<String>, file_path: impl Into<String>, content: &[u8]) {
+    pub fn watch(
+        &mut self,
+        decision_id: impl Into<String>,
+        file_path: impl Into<String>,
+        content: &[u8],
+    ) {
         let norm = file_path.into().replace('\\', "/");
         let hash = *blake3::hash(content).as_bytes();
         self.watches
@@ -447,7 +468,9 @@ pub fn build_session_start_capsule(
 ) -> SessionStartCapsule {
     let inherited_taint = match kind {
         SessionStartKind::Startup | SessionStartKind::Clear => false,
-        SessionStartKind::Resume | SessionStartKind::Compact | SessionStartKind::Fork => prior_taint,
+        SessionStartKind::Resume | SessionStartKind::Compact | SessionStartKind::Fork => {
+            prior_taint
+        }
     };
     SessionStartCapsule {
         kind,
@@ -545,7 +568,11 @@ impl McpStatelessTaskRouter {
         }
     }
 
-    pub fn create_task(&mut self, task_id: impl Into<String>, session_id: Option<String>) -> McpTaskRecord {
+    pub fn create_task(
+        &mut self,
+        task_id: impl Into<String>,
+        session_id: Option<String>,
+    ) -> McpTaskRecord {
         let id = task_id.into();
         let rec = McpTaskRecord {
             task_id: id.clone(),
@@ -557,7 +584,11 @@ impl McpStatelessTaskRouter {
         rec
     }
 
-    pub fn complete_task(&mut self, task_id: &str, result_json: impl Into<String>) -> Option<McpTaskRecord> {
+    pub fn complete_task(
+        &mut self,
+        task_id: &str,
+        result_json: impl Into<String>,
+    ) -> Option<McpTaskRecord> {
         let rec = self.tasks.get_mut(task_id)?;
         if rec.state == McpTaskState::Working {
             rec.state = McpTaskState::Completed;
@@ -644,7 +675,10 @@ mod tests {
             verify_supersession(&owner_rec, VoiceRole::Agent, false),
             Err("AgentCannotSupersedeOwnerWithoutApproval")
         );
-        assert_eq!(verify_supersession(&owner_rec, VoiceRole::Agent, true), Ok(()));
+        assert_eq!(
+            verify_supersession(&owner_rec, VoiceRole::Agent, true),
+            Ok(())
+        );
 
         // #566 forged reasoning check
         assert_eq!(
@@ -703,7 +737,10 @@ mod tests {
 
     #[test]
     fn issue_370_396_420_569_lifecycle_guard_and_july_mcp_tasks() {
-        assert_eq!(StrataReasonCode::UnavailableIn4_0.as_str(), "unavailable_in_4_0");
+        assert_eq!(
+            StrataReasonCode::UnavailableIn4_0.as_str(),
+            "unavailable_in_4_0"
+        );
 
         let cap_compact = build_session_start_capsule(
             SessionStartKind::Compact,
@@ -711,17 +748,17 @@ mod tests {
             true,
         );
         assert!(cap_compact.inherited_taint);
-        let cap_clear = build_session_start_capsule(
-            SessionStartKind::Clear,
-            vec!["mem-pin".to_string()],
-            true,
-        );
+        let cap_clear =
+            build_session_start_capsule(SessionStartKind::Clear, vec!["mem-pin".to_string()], true);
         assert!(!cap_clear.inherited_taint);
 
         let verdict = check_claim_against_memories(
             "We erased the audit segment",
             &[("mem-1".to_string(), "append-only".to_string())],
-            &[("mem-rule-append".to_string(), "erased the audit".to_string())],
+            &[(
+                "mem-rule-append".to_string(),
+                "erased the audit".to_string(),
+            )],
         );
         assert_eq!(verdict.verdict, GuardVerdictKind::Contradicted);
         assert_eq!(verdict.cited_memories, vec!["mem-rule-append"]);

@@ -74,7 +74,10 @@ const WITHHELD_CODES: [&str; 3] = [
 const NOT_IMPLEMENTED_SUFFIX: &str = " is not implemented by this backend";
 
 impl ApiError {
-    #[allow(clippy::needless_pass_by_value, reason = "callers pass owned String into serde_json::json!")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "callers pass owned String into serde_json::json!"
+    )]
     fn reason(status: StatusCode, code: &str, error: String) -> Self {
         Self {
             status,
@@ -97,7 +100,10 @@ impl ApiError {
         }
         let method = message.strip_suffix(NOT_IMPLEMENTED_SUFFIX)?;
         let method = method.rsplit(": ").next().unwrap_or(method);
-        let what = withheld_what(method).map_or_else(|| format!("{method} is not available on a Strata log"), str::to_string);
+        let what = withheld_what(method).map_or_else(
+            || format!("{method} is not available on a Strata log"),
+            str::to_string,
+        );
         Some(Self::reason(
             StatusCode::NOT_IMPLEMENTED,
             "unavailable_in_4_0",
@@ -130,7 +136,10 @@ fn withheld_what(method: &str) -> Option<&'static str> {
 }
 
 /// Map a store error to the answer the page shows.
-#[allow(clippy::needless_pass_by_value, reason = "passed directly as Result::map_err(storage_error) callback")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "passed directly as Result::map_err(storage_error) callback"
+)]
 fn storage_error(err: StorageError) -> ApiError {
     match &err {
         StorageError::NotFound(what) => ApiError::reason(
@@ -272,7 +281,10 @@ pub async fn list_memories(
             .map(|r| {
                 let mut row = memory_list_row(&r.node);
                 if let Some(obj) = row.as_object_mut() {
-                    obj.insert("combinedScore".to_string(), serde_json::json!(r.combined_score));
+                    obj.insert(
+                        "combinedScore".to_string(),
+                        serde_json::json!(r.combined_score),
+                    );
                 }
                 row
             })
@@ -530,7 +542,8 @@ pub async fn suppress_memory(
     // A Strata suppression is a retirement: no labile window to undo it in.
     let reversible = !crate::strata_memory::is_strata_backend(state.storage.as_ref());
     let reversible_until = node
-        .suppressed_at.map_or_else(chrono::Utc::now, |t| sys.reversible_until(t));
+        .suppressed_at
+        .map_or_else(chrono::Utc::now, |t| sys.reversible_until(t));
     let retrieval_penalty = sys.retrieval_penalty(node.suppression_count);
 
     tracing::info!(
@@ -647,9 +660,10 @@ pub async fn get_sanhedrin_telemetry(
 ) -> Result<Json<Value>, ApiError> {
     let state_dir = sanhedrin_state_dir();
     let days = params.days.unwrap_or(7).clamp(1, 90);
-    let telemetry = tokio::task::spawn_blocking(move || build_sanhedrin_telemetry(&state_dir, days))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let telemetry =
+        tokio::task::spawn_blocking(move || build_sanhedrin_telemetry(&state_dir, days))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(telemetry))
 }
 
@@ -666,62 +680,64 @@ fn build_sanhedrin_telemetry(state_dir: &FsPath, days: i64) -> Value {
     let mut last_run_at: Option<DateTime<Utc>> = None;
 
     for path in bounded_receipt_entries(&receipts_dir, cutoff) {
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let Some(created_at) = parse_sanhedrin_timestamp(receipt.get("createdAt").unwrap_or(&Value::Null)) else {
-                continue;
-            };
-            if created_at < cutoff {
-                continue;
-            }
-            total_runs += 1;
-            if last_run_at.is_none_or(|last| created_at > last) {
-                last_run_at = Some(created_at);
-            }
-            let verdict = receipt
-                .get("verdictBar")
-                .and_then(Value::as_str)
-                .unwrap_or("NOTE")
-                .to_ascii_uppercase();
-            increment_json_counter(&mut by_verdict, &verdict);
-            let day = created_at.date_naive().to_string();
-            let bucket = daily.entry(day).or_insert_with(|| {
-                let mut map = serde_json::Map::new();
-                map.insert("date".to_string(), Value::String(String::new()));
-                map.insert("total".to_string(), Value::from(0));
-                map.insert("pass".to_string(), Value::from(0));
-                map.insert("note".to_string(), Value::from(0));
-                map.insert("caution".to_string(), Value::from(0));
-                map.insert("veto".to_string(), Value::from(0));
-                map.insert("appealed".to_string(), Value::from(0));
-                map.insert("failOpen".to_string(), Value::from(0));
-                map
-            });
-            increment_json_counter(bucket, "total");
-            match verdict.as_str() {
-                "PASS" => increment_json_counter(bucket, "pass"),
-                "CAUTION" => increment_json_counter(bucket, "caution"),
-                "VETO" => increment_json_counter(bucket, "veto"),
-                "APPEALED" => increment_json_counter(bucket, "appealed"),
-                _ => increment_json_counter(bucket, "note"),
-            }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(created_at) =
+            parse_sanhedrin_timestamp(receipt.get("createdAt").unwrap_or(&Value::Null))
+        else {
+            continue;
+        };
+        if created_at < cutoff {
+            continue;
+        }
+        total_runs += 1;
+        if last_run_at.is_none_or(|last| created_at > last) {
+            last_run_at = Some(created_at);
+        }
+        let verdict = receipt
+            .get("verdictBar")
+            .and_then(Value::as_str)
+            .unwrap_or("NOTE")
+            .to_ascii_uppercase();
+        increment_json_counter(&mut by_verdict, &verdict);
+        let day = created_at.date_naive().to_string();
+        let bucket = daily.entry(day).or_insert_with(|| {
+            let mut map = serde_json::Map::new();
+            map.insert("date".to_string(), Value::String(String::new()));
+            map.insert("total".to_string(), Value::from(0));
+            map.insert("pass".to_string(), Value::from(0));
+            map.insert("note".to_string(), Value::from(0));
+            map.insert("caution".to_string(), Value::from(0));
+            map.insert("veto".to_string(), Value::from(0));
+            map.insert("appealed".to_string(), Value::from(0));
+            map.insert("failOpen".to_string(), Value::from(0));
+            map
+        });
+        increment_json_counter(bucket, "total");
+        match verdict.as_str() {
+            "PASS" => increment_json_counter(bucket, "pass"),
+            "CAUTION" => increment_json_counter(bucket, "caution"),
+            "VETO" => increment_json_counter(bucket, "veto"),
+            "APPEALED" => increment_json_counter(bucket, "appealed"),
+            _ => increment_json_counter(bucket, "note"),
+        }
 
-            if let Some(claims) = receipt.get("claims").and_then(Value::as_array) {
-                for claim in claims {
-                    let class = known_sanhedrin_class(
-                        claim
-                            .get("class")
-                            .and_then(Value::as_str)
-                            .unwrap_or("UNKNOWN"),
-                    );
-                    *by_class.entry(class).or_insert(0) += 1;
-                }
+        if let Some(claims) = receipt.get("claims").and_then(Value::as_array) {
+            for claim in claims {
+                let class = known_sanhedrin_class(
+                    claim
+                        .get("class")
+                        .and_then(Value::as_str)
+                        .unwrap_or("UNKNOWN"),
+                );
+                *by_class.entry(class).or_insert(0) += 1;
             }
         }
+    }
     let truncated = total_runs >= 5_000;
 
     let appeals = count_jsonl_since(&state_dir.join("appeals.jsonl"), cutoff, false);
@@ -780,10 +796,7 @@ pub async fn appeal_sanhedrin(
     if expected_receipt_id != receipt_id_ref {
         return Err(StatusCode::CONFLICT.into());
     }
-    if receipt
-        .get("verdictBar")
-        .and_then(Value::as_str) != Some("VETO")
-    {
+    if receipt.get("verdictBar").and_then(Value::as_str) != Some("VETO") {
         return Err(StatusCode::CONFLICT.into());
     }
     let claim = mark_sanhedrin_claim(&mut receipt, &reason, &note, req.claim_id.as_deref())?;
@@ -911,7 +924,9 @@ fn count_jsonl_since(path: &FsPath, cutoff: DateTime<Utc>, distinct_run: bool) -
         let Ok(item) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let Some(timestamp) = parse_sanhedrin_timestamp(item.get("timestamp").unwrap_or(&Value::Null)) else {
+        let Some(timestamp) =
+            parse_sanhedrin_timestamp(item.get("timestamp").unwrap_or(&Value::Null))
+        else {
             continue;
         };
         if timestamp < cutoff {
@@ -1109,12 +1124,18 @@ fn render_sanhedrin_receipt_html(receipt: &Value) -> String {
                         .get("summary")
                         .and_then(Value::as_str)
                         .unwrap_or("Precedent recorded.");
-                    let _ = std::fmt::Write::write_fmt(&mut precedents, format_args!("<li>{}</li>", escape_html(summary)));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut precedents,
+                        format_args!("<li>{}</li>", escape_html(summary)),
+                    );
                 }
             }
-            let _ = std::fmt::Write::write_fmt(&mut claims_html, format_args!(
-                "<section class='claim'><div class='meta'>{decision} / {evidence_state}</div><h2>{text}</h2><p><strong>Fix:</strong> {fix}</p><p><strong>Appeal:</strong> stale | wrong | too_strict</p><ul>{precedents}</ul></section>"
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut claims_html,
+                format_args!(
+                    "<section class='claim'><div class='meta'>{decision} / {evidence_state}</div><h2>{text}</h2><p><strong>Fix:</strong> {fix}</p><p><strong>Appeal:</strong> stale | wrong | too_strict</p><ul>{precedents}</ul></section>"
+                ),
+            );
         }
     }
 
@@ -1151,9 +1172,16 @@ pub async fn get_stats(State(state): State<AppState>) -> Result<Json<Value>, Api
     Ok(Json(dashboard_stats_response(&stats)))
 }
 
-#[allow(clippy::cast_precision_loss, reason = "node counts for percentage telemetry fit comfortably within f64 52-bit mantissa")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "node counts for percentage telemetry fit comfortably within f64 52-bit mantissa"
+)]
 fn count_pct(part: i64, total: i64) -> f64 {
-    if total > 0 { (part as f64 / total as f64) * 100.0 } else { 0.0 }
+    if total > 0 {
+        (part as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    }
 }
 
 fn dashboard_stats_response(stats: &vestige_core::memory::MemoryStats) -> Value {
@@ -1737,8 +1765,10 @@ pub async fn trigger_dream(State(state): State<AppState>) -> Result<Json<Value>,
             memories_replayed: i32::try_from(dream_memories.len()).unwrap_or(i32::MAX),
             connections_found: i32::try_from(connections_persisted).unwrap_or(i32::MAX),
             insights_generated: i32::try_from(insights_generated).unwrap_or(i32::MAX),
-            memories_strengthened: i32::try_from(dream_result.memories_strengthened).unwrap_or(i32::MAX),
-            memories_compressed: i32::try_from(dream_result.memories_compressed).unwrap_or(i32::MAX),
+            memories_strengthened: i32::try_from(dream_result.memories_strengthened)
+                .unwrap_or(i32::MAX),
+            memories_compressed: i32::try_from(dream_result.memories_compressed)
+                .unwrap_or(i32::MAX),
             phase_nrem1_ms: None,
             phase_nrem3_ms: None,
             phase_rem_ms: None,
@@ -1810,7 +1840,12 @@ pub async fn explore_connections(
             // Use hybrid search with source content to find associated memories
             let results = state
                 .storage
-                .hybrid_search(&source_node.content, i32::try_from(limit).unwrap_or(i32::MAX), 0.3, 0.7)
+                .hybrid_search(
+                    &source_node.content,
+                    i32::try_from(limit).unwrap_or(i32::MAX),
+                    0.3,
+                    0.7,
+                )
                 .map_err(storage_error)?;
 
             let formatted: Vec<Value> = results
@@ -2818,7 +2853,8 @@ pub async fn call_tool(
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         let message = structured
             .get("error")
-            .and_then(Value::as_str).map_or_else(|| structured.to_string(), str::to_string);
+            .and_then(Value::as_str)
+            .map_or_else(|| structured.to_string(), str::to_string);
         return Err(ApiError::withheld(&message).unwrap_or_else(|| {
             ApiError::reason(StatusCode::UNPROCESSABLE_ENTITY, "tool_error", message)
         }));
@@ -3026,7 +3062,8 @@ pub async fn act_on_memory_pr(
                         suppression_count: node.suppression_count,
                         estimated_cascade: 0,
                         reversible_until: node
-                            .suppressed_at.map_or_else(Utc::now, |at| at + Duration::hours(24)),
+                            .suppressed_at
+                            .map_or_else(Utc::now, |at| at + Duration::hours(24)),
                         timestamp: Utc::now(),
                     });
                 }
@@ -3065,7 +3102,9 @@ pub async fn act_on_memory_pr(
 
 /// Short label for a Memory PR action, for log lines.
 fn action_label(action: vestige_core::MemoryPrAction) -> &'static str {
-    use vestige_core::MemoryPrAction::{Promote, Merge, Supersede, Quarantine, Forget, AskAgentWhy};
+    use vestige_core::MemoryPrAction::{
+        AskAgentWhy, Forget, Merge, Promote, Quarantine, Supersede,
+    };
     match action {
         Promote => "promote",
         Merge => "merge",
@@ -3156,7 +3195,10 @@ pub struct DuplicatesApplyBody {
 
 /// Map a `dedup` tool error onto an HTTP status with the message kept, so the
 /// dashboard can show the same words the MCP caller would see.
-#[allow(clippy::needless_pass_by_value, reason = "passed directly to Result::map_err(dedup_tool_error)")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "passed directly to Result::map_err(dedup_tool_error)"
+)]
 fn dedup_tool_error(message: String) -> (StatusCode, Json<Value>) {
     let lower = message.to_ascii_lowercase();
     let status = if lower.contains("not found") {
@@ -3300,7 +3342,10 @@ pub struct ContradictionsParams {
 /// heuristics, trust gate), but built directly against the nodes so the
 /// response carries nodeType/createdAt and chronological a→b ordering
 /// (a = older, b = newer — b is the memory that supersedes a).
-#[allow(clippy::cast_precision_loss, reason = "word overlap counts fit comfortably within f32 24-bit mantissa")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "word overlap counts fit comfortably within f32 24-bit mantissa"
+)]
 fn ratio_f32(num: usize, den: usize) -> f32 {
     num as f32 / den as f32
 }

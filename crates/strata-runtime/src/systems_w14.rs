@@ -51,10 +51,24 @@ impl ZkCircuitReceipt {
 /// #764: Kernel-level eBPF syscall, file, and socket truth feed record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EbpfSyscallEvent {
-    Execve { pid: u32, argv0: String },
-    OpenAt { pid: u32, path: String, flags: u32 },
-    Connect { pid: u32, dst_addr: String },
-    Kill { caller_pid: u32, target_pid: u32, sig: i32 },
+    Execve {
+        pid: u32,
+        argv0: String,
+    },
+    OpenAt {
+        pid: u32,
+        path: String,
+        flags: u32,
+    },
+    Connect {
+        pid: u32,
+        dst_addr: String,
+    },
+    Kill {
+        caller_pid: u32,
+        target_pid: u32,
+        sig: i32,
+    },
 }
 
 /// #765: Deterministic, key-isolated sandboxed ingestor host boundary.
@@ -65,7 +79,11 @@ pub struct SandboxLimits {
     pub expose_signing_keys: bool,
 }
 
-pub fn run_sandboxed_ingestor<F>(limits: &SandboxLimits, cost: u64, f: F) -> Result<String, &'static str>
+pub fn run_sandboxed_ingestor<F>(
+    limits: &SandboxLimits,
+    cost: u64,
+    f: F,
+) -> Result<String, &'static str>
 where
     F: FnOnce() -> String,
 {
@@ -219,7 +237,8 @@ pub struct OrSetCrdt {
 
 impl OrSetCrdt {
     pub fn add(&mut self, value: &str, unique_tag: &str) {
-        self.added.insert((value.to_string(), unique_tag.to_string()));
+        self.added
+            .insert((value.to_string(), unique_tag.to_string()));
     }
 
     pub fn remove(&mut self, value: &str) {

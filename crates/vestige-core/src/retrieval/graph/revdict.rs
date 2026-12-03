@@ -238,8 +238,12 @@ fn wordnet_rev_backlink_count(tok: &str) -> usize {
 /// Definition-side Information Content `IC_def(tok)` in `Q16.16` derived from back-link fanout
 /// and optional corpus IDF.
 fn def_ic_q16(ix: &Index, tok: &str, backlinks: usize) -> i64 {
-    let lex_ic = (ONE - q16_div(ln_q16((backlinks as u64).saturating_add(1)), LN_WN_MAX_NODES_Q16))
-        .clamp(ONE >> 3, ONE);
+    let lex_ic = (ONE
+        - q16_div(
+            ln_q16((backlinks as u64).saturating_add(1)),
+            LN_WN_MAX_NODES_Q16,
+        ))
+    .clamp(ONE >> 3, ONE);
     if let Some(vid) = ix.vocab.get(tok) {
         let df = ix.t_own_stats.df.get(&vid).copied().unwrap_or(0);
         if df > 0 {
@@ -478,9 +482,13 @@ pub(in crate::retrieval) fn reverse_dict_headwords(
             backlink_counts
                 .entry(nid)
                 .or_insert_with(|| wordnet_rev_backlink_count(nbr));
-            rev_gloss
-                .entry(nid)
-                .or_insert_with(|| crate::wordnet::synsets_with_gloss(nbr).iter().take(24).copied().collect());
+            rev_gloss.entry(nid).or_insert_with(|| {
+                crate::wordnet::synsets_with_gloss(nbr)
+                    .iter()
+                    .take(24)
+                    .copied()
+                    .collect()
+            });
         }
         fwd_hop1.insert(tid, nbr_ids);
     }
@@ -519,9 +527,7 @@ pub(in crate::retrieval) fn reverse_dict_headwords(
                     let Some(name) = ix.vocab.names.get(cid as usize) else {
                         continue;
                     };
-                    if name.starts_with('\u{1}')
-                        || name.len() < 3
-                        || q_set.contains(name.as_str())
+                    if name.starts_with('\u{1}') || name.len() < 3 || q_set.contains(name.as_str())
                     {
                         continue;
                     }
@@ -650,7 +656,10 @@ impl LocalPprGraph {
             }
         }
         for (u, edges) in temp.into_iter().enumerate() {
-            let row_sum: i64 = edges.iter().map(|&(_, w)| w).fold(0i64, i64::saturating_add);
+            let row_sum: i64 = edges
+                .iter()
+                .map(|&(_, w)| w)
+                .fold(0i64, i64::saturating_add);
             if row_sum <= 0 {
                 continue;
             }
@@ -756,22 +765,25 @@ fn query_local_push_ppr(ix: &Index, q_words: &[String]) -> Vec<(String, i64)> {
     let mut raw_seeds: Vec<(u32, i64)> = Vec::new();
     let n_docs = (ix.t_own_stats.n as u64).max(ix.turns.len() as u64).max(1);
 
-    let add_undirected =
-        |g: &mut LocalPprGraph, edges: &mut BTreeMap<(u32, u32), i64>, u: u32, nbr: &str, w: i64| {
-            let clean = clean_word_lower(nbr);
-            if clean.chars().count() < 3 || !is_content(&clean) {
-                return;
-            }
-            let deg = estimate_lexicon_degree(&clean);
-            if let Some(v) = g.intern(&clean, deg, PPR_MAX_NODES)
-                && v != u
-            {
-                let e_uv = edges.entry((u, v)).or_insert(0);
-                *e_uv = (*e_uv).max(w);
-                let e_vu = edges.entry((v, u)).or_insert(0);
-                *e_vu = (*e_vu).max(w);
-            }
-        };
+    let add_undirected = |g: &mut LocalPprGraph,
+                          edges: &mut BTreeMap<(u32, u32), i64>,
+                          u: u32,
+                          nbr: &str,
+                          w: i64| {
+        let clean = clean_word_lower(nbr);
+        if clean.chars().count() < 3 || !is_content(&clean) {
+            return;
+        }
+        let deg = estimate_lexicon_degree(&clean);
+        if let Some(v) = g.intern(&clean, deg, PPR_MAX_NODES)
+            && v != u
+        {
+            let e_uv = edges.entry((u, v)).or_insert(0);
+            *e_uv = (*e_uv).max(w);
+            let e_vu = edges.entry((v, u)).or_insert(0);
+            *e_vu = (*e_vu).max(w);
+        }
+    };
 
     // Seed nodes with `v_i = IDF(q_k) / max(|senses(q_k)|, 1)`.
     for qw in q_words.iter().take(10) {
@@ -822,7 +834,10 @@ fn query_local_push_ppr(ix: &Index, q_words: &[String]) -> Vec<(String, i64)> {
             add_undirected(&mut graph, &mut raw_edges, uid, nbr, w_q16);
         }
         // Wikidata CC0: upward containers + direct typed edges.
-        for cont in crate::wikidata::upward_containers(&w, 2).into_iter().take(5) {
+        for cont in crate::wikidata::upward_containers(&w, 2)
+            .into_iter()
+            .take(5)
+        {
             for part in cont.split_ascii_whitespace() {
                 add_undirected(&mut graph, &mut raw_edges, uid, part, 52_428);
             }
@@ -1014,12 +1029,7 @@ fn word_intrinsic_ic_q16(ancestors: &[(u32, u32)]) -> i64 {
 
 /// Lin (1998) taxonomic similarity in `Q16.16` over precomputed specific ancestor synsets:
 /// `sim_Lin(c1, c2) = 2 * IC(LCS) / (IC(c1) + IC(c2))`, automatically `0` at root hubs.
-fn lin_similarity_q16(
-    anc1: &[(u32, u32)],
-    ic1: i64,
-    anc2: &[(u32, u32)],
-    ic2: i64,
-) -> i64 {
+fn lin_similarity_q16(anc1: &[(u32, u32)], ic1: i64, anc2: &[(u32, u32)], ic2: i64) -> i64 {
     if anc1.is_empty() || anc2.is_empty() || ic1 + ic2 <= 0 {
         return 0;
     }
@@ -1193,7 +1203,10 @@ fn build_word_profile(word: &str) -> WordSymbolicProfile {
         add_esa(gt, ONE);
     }
     // 2nd-order gloss tokens from immediate hypernyms (`scale = 0.75`, capped at 2 parents).
-    for hyp in crate::wordnet::upward_hypernyms(word, 1).into_iter().take(2) {
+    for hyp in crate::wordnet::upward_hypernyms(word, 1)
+        .into_iter()
+        .take(2)
+    {
         add_esa(hyp, UPWARD_HOP_DECAY_Q16[1]);
         for hgt in crate::wordnet::gloss_tokens_of(hyp).into_iter().take(8) {
             add_esa(hgt, UPWARD_HOP_DECAY_Q16[1]);
@@ -1205,7 +1218,10 @@ fn build_word_profile(word: &str) -> WordSymbolicProfile {
         add_esa(cn, scale);
     }
     // Wikidata CC0 upward container concepts (`scale = 0.75`).
-    for cont in crate::wikidata::upward_containers(word, 2).into_iter().take(6) {
+    for cont in crate::wikidata::upward_containers(word, 2)
+        .into_iter()
+        .take(6)
+    {
         for part in cont.split_ascii_whitespace() {
             add_esa(part, UPWARD_HOP_DECAY_Q16[1]);
         }
@@ -1262,15 +1278,16 @@ fn sparse_esa_overlap_q16(a: &[(String, i64)], b: &[(String, i64)]) -> i64 {
         return 0;
     }
     // Histogram-intersection similarity in `[0, ONE]` with multi-facet reinforcement.
-    let mult = if shared_cnt >= 2 { ONE + (ONE >> 2) } else { ONE };
+    let mult = if shared_cnt >= 2 {
+        ONE + (ONE >> 2)
+    } else {
+        ONE
+    };
     q16_mul(shared_mass.saturating_mul(2), mult).clamp(0, ONE)
 }
 
 /// Pairwise taxonomic + derivational + 4-hop upward + `supersense_mask` compatibility score.
-fn pair_symbolic_similarity_q16(
-    q_prof: &WordSymbolicProfile,
-    d_prof: &WordSymbolicProfile,
-) -> i64 {
+fn pair_symbolic_similarity_q16(q_prof: &WordSymbolicProfile, d_prof: &WordSymbolicProfile) -> i64 {
     if q_prof.word == d_prof.word {
         return ONE;
     }
@@ -1313,9 +1330,11 @@ fn pair_symbolic_similarity_q16(
         upward_sim = upward_sim.max(heyt_q16);
     }
     // Derivational morphology match (`bake <-> bakery`, `educate <-> educational`, `unhappy <-> happy`).
-    let deriv_match = q_prof.derivs.iter().any(|dq| {
-        dq == &d_prof.word || d_prof.derivs.iter().any(|dd| dd == dq)
-    }) || d_prof.derivs.iter().any(|dd| dd == &q_prof.word);
+    let deriv_match = q_prof
+        .derivs
+        .iter()
+        .any(|dq| dq == &d_prof.word || d_prof.derivs.iter().any(|dd| dd == dq))
+        || d_prof.derivs.iter().any(|dd| dd == &q_prof.word);
     if deriv_match {
         upward_sim = upward_sim.max(55_706); // 0.85
     }
@@ -1440,7 +1459,11 @@ fn local_harmonic_bridge_q16(
         for (g, w_g) in qp.sparse_esa.iter().take(6) {
             let deg = estimate_lexicon_degree(g);
             if let Some(gid) = intern(g, deg, &mut node_idx, &mut node_deg) {
-                raw_edges.push((qid, gid, q16_mul((*w_g).saturating_mul(4).min(ONE), qp.ic_q16)));
+                raw_edges.push((
+                    qid,
+                    gid,
+                    q16_mul((*w_g).saturating_mul(4).min(ONE), qp.ic_q16),
+                ));
             }
         }
     }
@@ -1458,7 +1481,11 @@ fn local_harmonic_bridge_q16(
         }
         for (g, w_g) in dp.sparse_esa.iter().take(6) {
             if let Some(&gid) = node_idx.get(g) {
-                raw_edges.push((did, gid, q16_mul((*w_g).saturating_mul(4).min(ONE), dp.ic_q16)));
+                raw_edges.push((
+                    did,
+                    gid,
+                    q16_mul((*w_g).saturating_mul(4).min(ONE), dp.ic_q16),
+                ));
             }
         }
     }
@@ -1559,12 +1586,7 @@ fn sag2_extract_bridge_terms(
     }
     let n_docs = (ix.t_own_stats.n as u64).max(ix.turns.len() as u64).max(1);
     let max_bridge_df = ((ix.turns.len() * 25) / 100).max(6) as u32;
-    let max_s = seeds
-        .iter()
-        .map(|&(_, s)| s)
-        .max()
-        .unwrap_or(0)
-        .max(1);
+    let max_s = seeds.iter().map(|&(_, s)| s).max().unwrap_or(0).max(1);
 
     let mut best_a: BTreeMap<u32, i64> = BTreeMap::new();
 
@@ -1702,7 +1724,9 @@ fn lowest_df_star_bit(ctx: &RankCtx<'_>, speaker_lowers: &[String]) -> u64 {
         if name.starts_with('\u{1}') || name.chars().count() < 3 || stop.contains(name.as_str()) {
             continue;
         }
-        let is_sp = speaker_lowers.iter().any(|sp| sp.eq_ignore_ascii_case(name));
+        let is_sp = speaker_lowers
+            .iter()
+            .any(|sp| sp.eq_ignore_ascii_case(name));
         if best_any.is_none_or(|(bdf, bg)| df < bdf || (df == bdf && gi < bg)) {
             best_any = Some((df, gi));
         }
@@ -1710,9 +1734,7 @@ fn lowest_df_star_bit(ctx: &RankCtx<'_>, speaker_lowers: &[String]) -> u64 {
             best_non_sp = Some((df, gi));
         }
     }
-    best_non_sp
-        .or(best_any)
-        .map_or(0, |(_, gi)| 1u64 << gi)
+    best_non_sp.or(best_any).map_or(0, |(_, gi)| 1u64 << gi)
 }
 
 /// Extract up to `cap` cleanest content words of turn `ti`, prioritized by lowest corpus DF.
@@ -1806,9 +1828,11 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
                 && (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & star_bit) != 0
         });
     let top5_has_any_exact = q_mask != 0
-        && ctx.final_turn_indices.iter().take(5).any(|&ti| {
-            (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & q_mask) != 0
-        });
+        && ctx
+            .final_turn_indices
+            .iter()
+            .take(5)
+            .any(|&ti| (ctx.t_exact_mask.get(ti).copied().unwrap_or(0) & q_mask) != 0);
     let is_inferential = is_open_domain_inferential_shape(&q_refs);
     let is_bio_hypernym = is_biographical_hypernym_shape(&q_refs);
     // Restrict reverse-dictionary/harmonic expansion strictly to genuine zero-overlap deficits,
@@ -1874,7 +1898,11 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
 
     // 4. Assemble bounded candidate pool: Top-24 sessions + SAG2/RD unseen declarative turns.
     let mut cand_sessions: Vec<usize> = Vec::with_capacity(MAX_CANDIDATE_SESSIONS);
-    for &si in ctx.final_session_indices.iter().take(MAX_CANDIDATE_SESSIONS) {
+    for &si in ctx
+        .final_session_indices
+        .iter()
+        .take(MAX_CANDIDATE_SESSIONS)
+    {
         if !cand_sessions.contains(&si) {
             cand_sessions.push(si);
         }
@@ -1919,11 +1947,7 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
             return;
         }
         let tr = &ix.turns[ti];
-        if tr.is_question
-            || tr.is_backchannel
-            || turn_is_superseded(ix, ti)
-            || !speaker_ok(ti)
-        {
+        if tr.is_question || tr.is_backchannel || turn_is_superseded(ix, ti) || !speaker_ok(ti) {
             return;
         }
         list.push(ti);
@@ -1959,7 +1983,10 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
             .copied()
             .filter(|&ti| {
                 let tr = &ix.turns[ti];
-                !tr.is_question && !tr.is_backchannel && !turn_is_superseded(ix, ti) && speaker_ok(ti)
+                !tr.is_question
+                    && !tr.is_backchannel
+                    && !turn_is_superseded(ix, ti)
+                    && speaker_ok(ti)
             })
             .map(|ti| {
                 let sc = ieee754_bits_to_q16(ctx.t_scene.get(ti).copied().unwrap_or(0.0).to_bits());
@@ -2058,17 +2085,13 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
     }
 
     // Final deterministic ranking of proven symbolic bridge candidates.
-    evals.sort_unstable_by(|a, b| {
-        b.total_q16
-            .cmp(&a.total_q16)
-            .then_with(|| a.ti.cmp(&b.ti))
-    });
+    evals.sort_unstable_by(|a, b| b.total_q16.cmp(&a.total_q16).then_with(|| a.ti.cmp(&b.ti)));
 
     // 6. Owner-Directive Bounded Score Updates (`<= 0.35 * max_bm25` when `star_bit` is covered).
-    let max_t_bm25_q16 = ieee754_bits_to_q16(ctx.lexical_tmax.max(1.0).to_bits())
-        .min(i64::MAX as u64) as i64;
-    let max_s_bm25_q16 = ieee754_bits_to_q16(ctx.smax.max(1.0).to_bits())
-        .min(i64::MAX as u64) as i64;
+    let max_t_bm25_q16 =
+        ieee754_bits_to_q16(ctx.lexical_tmax.max(1.0).to_bits()).min(i64::MAX as u64) as i64;
+    let max_s_bm25_q16 =
+        ieee754_bits_to_q16(ctx.smax.max(1.0).to_bits()).min(i64::MAX as u64) as i64;
     let cap_ratio_q16 = if top5_has_star_bit || top5_has_any_exact {
         STAR_COVERED_CAP_Q16
     } else {
@@ -2110,11 +2133,7 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
         && let Some(top_ev) = evals.first()
         && top_ev.total_q16 >= STRONG_SLOT0_PROOF_Q16
     {
-        if let Some(pos) = ctx
-            .final_turn_indices
-            .iter()
-            .position(|&x| x == top_ev.ti)
-        {
+        if let Some(pos) = ctx.final_turn_indices.iter().position(|&x| x == top_ev.ti) {
             ctx.final_turn_indices.remove(pos);
         }
         ctx.final_turn_indices.insert(0, top_ev.ti);
@@ -2448,7 +2467,10 @@ mod tests {
         let utf8_q = ["café", "résumé", "naïve", "東京", "über", "baking"];
         let utf8_d = ["bakery", "café", "pâtisserie", "東京", "sourdough"];
         let sc = score_turn_harmonic_esa_q16(&utf8_q, &utf8_d);
-        assert!(sc > 0, "expected positive harmonic-ESA score on UTF-8 inputs");
+        assert!(
+            sc > 0,
+            "expected positive harmonic-ESA score on UTF-8 inputs"
+        );
 
         // 2. Owner Directive `star_bit` Slot-0 protection in `apply_revdict_harmonic_bridge`:
         // Slot 0 holds a declarative turn containing the lowest-DF exact query noun ("quokka").

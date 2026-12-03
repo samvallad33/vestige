@@ -132,7 +132,10 @@ pub fn compute_dominators(
 }
 
 /// #703: Tropical `(min, +)` shortest causal path times + Green provenance semiring `N[X]`.
-pub fn tropical_all_pairs_shortest(n: usize, weighted_edges: &[(usize, usize, u64)]) -> Vec<Vec<u64>> {
+pub fn tropical_all_pairs_shortest(
+    n: usize,
+    weighted_edges: &[(usize, usize, u64)],
+) -> Vec<Vec<u64>> {
     let inf = u64::MAX / 4;
     let mut dist = vec![vec![inf; n]; n];
     for (i, row) in dist.iter_mut().enumerate() {
@@ -164,7 +167,10 @@ pub fn tropical_all_pairs_shortest(n: usize, weighted_edges: &[(usize, usize, u6
 
 /// Tropical `(max, +)` 2-hop semiring squaring: returns `M^2[i][j] = max_k (M[i][k] + M[k][j])`
 /// over non-zero directed edges (`0` marks unreachable / `-inf` in the tropical semiring).
-pub fn tropical_max_plus_two_hop(n: usize, weighted_edges: &[(usize, usize, u64)]) -> Vec<Vec<u64>> {
+pub fn tropical_max_plus_two_hop(
+    n: usize,
+    weighted_edges: &[(usize, usize, u64)],
+) -> Vec<Vec<u64>> {
     let mut adj = vec![vec![0u64; n]; n];
     for &(u, v, w) in weighted_edges {
         if let Some(cell) = adj.get_mut(u).and_then(|row| row.get_mut(v))
@@ -254,9 +260,14 @@ pub fn galois_attribute_closure(
     closed
 }
 
-pub fn mdl_setup_turn_bits(schema_bits: usize, explained_turns: usize, bits_saved_per_turn: usize) -> isize {
+pub fn mdl_setup_turn_bits(
+    schema_bits: usize,
+    explained_turns: usize,
+    bits_saved_per_turn: usize,
+) -> isize {
     let lhs = isize::try_from(schema_bits).unwrap_or(isize::MAX);
-    let rhs = isize::try_from(explained_turns.saturating_mul(bits_saved_per_turn)).unwrap_or(isize::MAX);
+    let rhs =
+        isize::try_from(explained_turns.saturating_mul(bits_saved_per_turn)).unwrap_or(isize::MAX);
     lhs.saturating_sub(rhs)
 }
 
@@ -331,7 +342,9 @@ impl CongruenceEGraph {
     }
 
     pub fn equiv(&self, a: &str, b: &str) -> bool {
-        self.classes.get(a).is_some_and(|ca| self.classes.get(b) == Some(ca))
+        self.classes
+            .get(a)
+            .is_some_and(|ca| self.classes.get(b) == Some(ca))
     }
 }
 

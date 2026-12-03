@@ -29,13 +29,17 @@ const DATA_ADJ: &str = include_str!("../data/wordnet-3.1/data.adj");
 const DATA_ADV: &str = include_str!("../data/wordnet-3.1/data.adv");
 
 /// sha256 of [`DATA_NOUN`]; checked by unit test and `scripts/hardcode_scan.sh`.
-pub const DATA_NOUN_SHA256: &str = "2cad22fe43461ee7ae61a564ae6a518c57445c8597e53542caddb5c26a6a5d94";
+pub const DATA_NOUN_SHA256: &str =
+    "2cad22fe43461ee7ae61a564ae6a518c57445c8597e53542caddb5c26a6a5d94";
 /// sha256 of [`DATA_VERB`]; checked by unit test and `scripts/hardcode_scan.sh`.
-pub const DATA_VERB_SHA256: &str = "eb1cf196dab6e1b815a1c86fa20c909fb7413b2f34250d7fe60a0fb35ef59e03";
+pub const DATA_VERB_SHA256: &str =
+    "eb1cf196dab6e1b815a1c86fa20c909fb7413b2f34250d7fe60a0fb35ef59e03";
 /// sha256 of [`DATA_ADJ`]; checked by unit test and `scripts/hardcode_scan.sh`.
-pub const DATA_ADJ_SHA256: &str = "ca1033bf627eb95f6cbb2864f8990be8e6a01a3c182e7d7c7094ccf8ead242cc";
+pub const DATA_ADJ_SHA256: &str =
+    "ca1033bf627eb95f6cbb2864f8990be8e6a01a3c182e7d7c7094ccf8ead242cc";
 /// sha256 of [`DATA_ADV`]; checked by unit test and `scripts/hardcode_scan.sh`.
-pub const DATA_ADV_SHA256: &str = "aea301f39ac1b24be9a880dbc6cc6331bc5391f58c7525a1b298a13c922f2ed3";
+pub const DATA_ADV_SHA256: &str =
+    "aea301f39ac1b24be9a880dbc6cc6331bc5391f58c7525a1b298a13c922f2ed3";
 
 #[derive(Default)]
 struct Tables {
@@ -154,17 +158,24 @@ fn parse(data: &str) -> Tables {
                     .filter(|p| !p.is_empty())
                     .collect();
                 if (2..=5).contains(&all_parts.len())
-                    && all_parts
-                        .iter()
-                        .all(|p| p.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b'-'))
+                    && all_parts.iter().all(|p| {
+                        p.bytes()
+                            .all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b'-')
+                    })
                 {
                     let phrase_key = all_parts.join(" ");
-                    push_unique(out.phrase_senses.entry(phrase_key.clone()).or_default(), own);
+                    push_unique(
+                        out.phrase_senses.entry(phrase_key.clone()).or_default(),
+                        own,
+                    );
                     push_unique(out.phrases.entry(own).or_default(), phrase_key.clone());
                     if let Some(stripped) = phrase_key.strip_prefix("the ")
                         && stripped.len() >= 3
                     {
-                        push_unique(out.phrase_senses.entry(stripped.to_string()).or_default(), own);
+                        push_unique(
+                            out.phrase_senses.entry(stripped.to_string()).or_default(),
+                            own,
+                        );
                     }
                     if is_instance_syn
                         && let Some(tail) = all_parts.last()
@@ -280,10 +291,19 @@ fn parse(data: &str) -> Tables {
     for (syn, gtoks) in raw_gloss {
         let mut kept: Vec<String> = Vec::new();
         for tok in gtoks {
-            let candidate = if out.senses.get(&tok).is_some_and(|s| !s.is_empty() && s.len() <= 5) {
+            let candidate = if out
+                .senses
+                .get(&tok)
+                .is_some_and(|s| !s.is_empty() && s.len() <= 5)
+            {
                 Some(tok)
             } else if let Some(sing) = tok.strip_suffix('s') {
-                if sing.len() >= 3 && out.senses.get(sing).is_some_and(|s| !s.is_empty() && s.len() <= 5) {
+                if sing.len() >= 3
+                    && out
+                        .senses
+                        .get(sing)
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 5)
+                {
                     Some(sing.to_string())
                 } else {
                     None
@@ -397,7 +417,11 @@ fn parse(data: &str) -> Tables {
                     depth = depth.saturating_sub(1);
                     cleaned.push(' ');
                 } else if depth == 0 {
-                    cleaned.push(if ch.is_ascii_alphabetic() || ch == '-' { ch } else { ' ' });
+                    cleaned.push(if ch.is_ascii_alphabetic() || ch == '-' {
+                        ch
+                    } else {
+                        ' '
+                    });
                 }
             }
             let words: Vec<&str> = cleaned.split_ascii_whitespace().collect();
@@ -423,15 +447,20 @@ fn parse(data: &str) -> Tables {
                     for &w in words.iter().skip(st).take(10) {
                         // hardcode-scan: closed-class (conjunctions, determiners, prepositions)
                         if matches!(w, "or" | "and" | "nor") {
-                            if let Some(first_n) = seg.iter().find_map(|t| norm_noun(t, &out.senses)) {
+                            if let Some(first_n) =
+                                seg.iter().find_map(|t| norm_noun(t, &out.senses))
+                            {
                                 push_unique(syn_excludes.entry(syn).or_default(), first_n);
                             }
                             if seg.len() >= 2 {
                                 let ph = seg.join(" ");
                                 if out.phrase_senses.contains_key(&ph) {
                                     push_unique(syn_excludes.entry(syn).or_default(), ph);
-                                } else if let Some(s_last) = seg.last().and_then(|t| norm_noun(t, &out.senses)) {
-                                    let prefix = seg.get(..seg.len().saturating_sub(1)).unwrap_or(&[]);
+                                } else if let Some(s_last) =
+                                    seg.last().and_then(|t| norm_noun(t, &out.senses))
+                                {
+                                    let prefix =
+                                        seg.get(..seg.len().saturating_sub(1)).unwrap_or(&[]);
                                     let ph_sing = format!("{} {s_last}", prefix.join(" "));
                                     if out.phrase_senses.contains_key(&ph_sing) {
                                         push_unique(syn_excludes.entry(syn).or_default(), ph_sing);
@@ -442,7 +471,20 @@ fn parse(data: &str) -> Tables {
                             continue;
                         }
                         // hardcode-scan: closed-class (prepositional/quantifier boundary markers)
-                        if matches!(w, "at" | "in" | "on" | "from" | "with" | "for" | "by" | "to" | "of" | "that" | "which" | "who") {
+                        if matches!(
+                            w,
+                            "at" | "in"
+                                | "on"
+                                | "from"
+                                | "with"
+                                | "for"
+                                | "by"
+                                | "to"
+                                | "of"
+                                | "that"
+                                | "which"
+                                | "who"
+                        ) {
                             break;
                         }
                         // hardcode-scan: closed-class (indefinite quantifiers/articles)
@@ -459,7 +501,9 @@ fn parse(data: &str) -> Tables {
                             let ph = seg.join(" ");
                             if out.phrase_senses.contains_key(&ph) {
                                 push_unique(syn_excludes.entry(syn).or_default(), ph);
-                            } else if let Some(s_last) = seg.last().and_then(|t| norm_noun(t, &out.senses)) {
+                            } else if let Some(s_last) =
+                                seg.last().and_then(|t| norm_noun(t, &out.senses))
+                            {
                                 let prefix = seg.get(..seg.len().saturating_sub(1)).unwrap_or(&[]);
                                 let ph_sing = format!("{} {s_last}", prefix.join(" "));
                                 if out.phrase_senses.contains_key(&ph_sing) {
@@ -481,7 +525,9 @@ fn parse(data: &str) -> Tables {
                 let comp_start = if ((tok == "parts" || tok == "consisting" || tok == "composed")
                     && words.get(idx + 1) == Some(&"of"))
                     || (tok == "made"
-                        && words.get(idx + 1).is_some_and(|w| matches!(*w, "of" | "from" | "with")))
+                        && words
+                            .get(idx + 1)
+                            .is_some_and(|w| matches!(*w, "of" | "from" | "with")))
                 {
                     Some(idx + 2)
                 } else {
@@ -491,13 +537,27 @@ fn parse(data: &str) -> Tables {
                     let mut seg: Vec<&str> = Vec::new();
                     for &w in words.iter().skip(st).take(8) {
                         if matches!(w, "and" | "or") {
-                            if let Some(head_n) = seg.last().and_then(|t| norm_noun(t, &out.senses)) {
+                            if let Some(head_n) = seg.last().and_then(|t| norm_noun(t, &out.senses))
+                            {
                                 push_unique(syn_has_part.entry(syn).or_default(), head_n);
                             }
                             seg.clear();
                             continue;
                         }
-                        if matches!(w, "with" | "in" | "on" | "for" | "to" | "by" | "topped" | "served" | "cooked" | "baked" | "fried") {
+                        if matches!(
+                            w,
+                            "with"
+                                | "in"
+                                | "on"
+                                | "for"
+                                | "to"
+                                | "by"
+                                | "topped"
+                                | "served"
+                                | "cooked"
+                                | "baked"
+                                | "fried"
+                        ) {
                             break;
                         }
                         if matches!(w, "a" | "an" | "the" | "equal") {
@@ -529,10 +589,18 @@ fn parse(data: &str) -> Tables {
 
     // Inherit `excludes` across 1-hop `@` hypernym (`vegan` -> `vegetarian` -> `["meat", "fish", "animal"]`)
     // and materialize keyed by both single-word lemmas and multi-word phrases.
-    let all_syns: Vec<u32> = out.lemmas.keys().chain(out.phrases.keys()).copied().collect();
+    let all_syns: Vec<u32> = out
+        .lemmas
+        .keys()
+        .chain(out.phrases.keys())
+        .copied()
+        .collect();
     for syn in all_syns {
         let mut ex_all: Vec<String> = syn_excludes.get(&syn).cloned().unwrap_or_default();
-        if out.lemmas.get(&syn).is_some_and(|ls| ls.iter().any(|l| out.senses.get(l).is_some_and(|s| s.len() == 1))) {
+        if out.lemmas.get(&syn).is_some_and(|ls| {
+            ls.iter()
+                .any(|l| out.senses.get(l).is_some_and(|s| s.len() == 1))
+        }) {
             for &p in out.parents.get(&syn).map_or([].as_slice(), Vec::as_slice) {
                 if let Some(pex) = syn_excludes.get(&p) {
                     for item in pex {
@@ -857,8 +925,7 @@ pub fn upward_hypernyms(word: &str, max_hops: usize) -> Vec<&'static str> {
 type HopCache = std::sync::Mutex<HashMap<(String, usize), Vec<&'static str>>>;
 
 pub fn holonyms_and_upward(word: &str, max_hops: usize) -> Vec<&'static str> {
-    static CACHE: OnceLock<HopCache> =
-        OnceLock::new();
+    static CACHE: OnceLock<HopCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let key = (word.to_string(), max_hops);
     if let Ok(guard) = cache.lock()
@@ -880,7 +947,12 @@ pub fn holonyms_and_upward(word: &str, max_hops: usize) -> Vec<&'static str> {
                 .get(&s)
                 .map_or([].as_slice(), Vec::as_slice)
                 .iter()
-                .chain(t.holonyms.get(&s).map_or([].as_slice(), Vec::as_slice).iter())
+                .chain(
+                    t.holonyms
+                        .get(&s)
+                        .map_or([].as_slice(), Vec::as_slice)
+                        .iter(),
+                )
             {
                 if !visited.contains(&p) {
                     visited.push(p);
@@ -997,7 +1069,11 @@ pub fn direct_mono_gloss_concepts(word: &str) -> Vec<&'static str> {
     let t = table();
     let ss = senses(word);
     let mut out: Vec<&'static str> = Vec::new();
-    let use_ss: &[u32] = if ss.len() <= 2 { ss } else { ss.get(..1).unwrap_or(&[]) };
+    let use_ss: &[u32] = if ss.len() <= 2 {
+        ss
+    } else {
+        ss.get(..1).unwrap_or(&[])
+    };
     for &s in use_ss {
         if let Some(gl) = t.gloss_lemmas.get(&s) {
             for g in gl {
@@ -1104,11 +1180,7 @@ pub fn opposite_cardinal_direction(word: &str) -> Option<&'static str> {
 }
 
 // hardcode-scan: closed-class (derivational adjectival-to-nominal suffixes `-ant -> -ance`, `-ent -> -ence`)
-const ADJ_NOMINAL_DETACH: &[(&str, &str)] = &[
-    ("ant", "ance"),
-    ("ent", "ence"),
-    ("ic", "ia"),
-];
+const ADJ_NOMINAL_DETACH: &[(&str, &str)] = &[("ant", "ance"), ("ent", "ence"), ("ic", "ia")];
 
 fn normalize_nominal_phrase(term: &str) -> Option<String> {
     let tbl = table();
@@ -1131,7 +1203,9 @@ fn normalize_nominal_phrase(term: &str) -> Option<String> {
                     rebuilt.push(' ');
                     rebuilt.push_str(stem_b);
                     rebuilt.push_str(rep);
-                    if tbl.phrase_senses.contains_key(&rebuilt) || tbl.excludes_edges.contains_key(&rebuilt) {
+                    if tbl.phrase_senses.contains_key(&rebuilt)
+                        || tbl.excludes_edges.contains_key(&rebuilt)
+                    {
                         return Some(rebuilt);
                     }
                 }
@@ -1236,12 +1310,7 @@ fn syn_key(pos_id: u32, offset: u32) -> u32 {
 
 fn parse_full_wordnet() -> FullLexicon {
     let mut lex = FullLexicon::default();
-    let files: [(u32, &str); 4] = [
-        (0, DATA_NOUN),
-        (1, DATA_VERB),
-        (2, DATA_ADJ),
-        (3, DATA_ADV),
-    ];
+    let files: [(u32, &str); 4] = [(0, DATA_NOUN), (1, DATA_VERB), (2, DATA_ADJ), (3, DATA_ADV)];
     for (src_pos, data) in files {
         for line in data.lines() {
             if !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
@@ -1293,7 +1362,9 @@ fn parse_full_wordnet() -> FullLexicon {
 
             for k in 0..p_cnt {
                 let b = p_at + 1 + 4 * k;
-                let (Some(&sym), Some(&t_off_s), Some(&t_pos_s)) = (f.get(b), f.get(b + 1), f.get(b + 2)) else {
+                let (Some(&sym), Some(&t_off_s), Some(&t_pos_s)) =
+                    (f.get(b), f.get(b + 1), f.get(b + 2))
+                else {
                     break;
                 };
                 let (Some(t_pos), Ok(t_off)) = (pos_code(t_pos_s), t_off_s.parse::<u32>()) else {
@@ -1301,7 +1372,7 @@ fn parse_full_wordnet() -> FullLexicon {
                 };
                 let dst = syn_key(t_pos, t_off);
                 let rel_w: Option<u16> = match sym {
-                    "+" | "\\" => Some(95),            // derivationally related form, pertainym
+                    "+" | "\\" => Some(95),              // derivationally related form, pertainym
                     "&" | "=" | "@i" | "~i" => Some(85), // similar-to, attribute, instance hyper/hyponym
                     "@" | "~" | "*" | ">" => Some(72),   // hypernym, hyponym, entailment, cause
                     "#p" | "#m" | "%p" | "%m" => Some(62), // part/member holonym & meronym
@@ -1433,7 +1504,11 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
                 }
                 dc == 1 || (dc == 2 && transposed)
             } else {
-                let (s, l) = if wb.len() < kb.len() { (wb, kb) } else { (kb, wb) };
+                let (s, l) = if wb.len() < kb.len() {
+                    (wb, kb)
+                } else {
+                    (kb, wb)
+                };
                 let (mut i, mut j, mut skip) = (0usize, 0usize, false);
                 let mut good = true;
                 while let (Some(&sb), Some(&lb)) = (s.get(i), l.get(j)) {
@@ -1498,8 +1573,16 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
                     }
                 }
             }
-            for &par in noun_tbl.parents.get(&isyn).map_or([].as_slice(), Vec::as_slice) {
-                for pl in noun_tbl.lemmas.get(&par).map_or([].as_slice(), Vec::as_slice) {
+            for &par in noun_tbl
+                .parents
+                .get(&isyn)
+                .map_or([].as_slice(), Vec::as_slice)
+            {
+                for pl in noun_tbl
+                    .lemmas
+                    .get(&par)
+                    .map_or([].as_slice(), Vec::as_slice)
+                {
                     if pl != &key {
                         let e = scores.entry(pl.as_str()).or_insert(0);
                         *e = (*e).max(95);
@@ -1513,14 +1596,28 @@ pub fn full_lexicon_neighbors(word: &str) -> Vec<(&'static str, u16)> {
                         }
                     }
                 }
-                for &sib in noun_tbl.children.get(&par).map_or([].as_slice(), Vec::as_slice).iter().take(40) {
-                    for sl in noun_tbl.lemmas.get(&sib).map_or([].as_slice(), Vec::as_slice) {
+                for &sib in noun_tbl
+                    .children
+                    .get(&par)
+                    .map_or([].as_slice(), Vec::as_slice)
+                    .iter()
+                    .take(40)
+                {
+                    for sl in noun_tbl
+                        .lemmas
+                        .get(&sib)
+                        .map_or([].as_slice(), Vec::as_slice)
+                    {
                         if sl != &key {
                             let e = scores.entry(sl.as_str()).or_insert(0);
                             *e = (*e).max(78);
                         }
                     }
-                    for ph in noun_tbl.phrases.get(&sib).map_or([].as_slice(), Vec::as_slice) {
+                    for ph in noun_tbl
+                        .phrases
+                        .get(&sib)
+                        .map_or([].as_slice(), Vec::as_slice)
+                    {
                         if let Some(last) = ph.split_ascii_whitespace().last()
                             && last.len() >= 4
                             && last != key.as_str()
@@ -1566,7 +1663,11 @@ pub fn class_to_instances(class_word: &str, max_depth: usize) -> Vec<&'static st
     for _ in 0..max_depth.min(2) {
         let mut next: Vec<u32> = Vec::new();
         for s in frontier {
-            for &ch in lex.down_children.get(&s).map_or([].as_slice(), Vec::as_slice) {
+            for &ch in lex
+                .down_children
+                .get(&s)
+                .map_or([].as_slice(), Vec::as_slice)
+            {
                 if !visited.contains(&ch) && visited.len() < 1500 {
                     visited.push(ch);
                     next.push(ch);
@@ -1663,7 +1764,10 @@ pub fn strict_co_hyponym_siblings(word: &str) -> Vec<&'static str> {
                     }
                     if let Some(ls) = t.lemmas.get(&sib) {
                         for l in ls {
-                            if l.len() >= 3 && l.as_str() != key && !own_lemmas.contains(&l.as_str()) {
+                            if l.len() >= 3
+                                && l.as_str() != key
+                                && !own_lemmas.contains(&l.as_str())
+                            {
                                 out.push(l.as_str());
                             }
                         }
@@ -1903,7 +2007,9 @@ mod tests {
     fn full_wordnet_cross_pos_and_class_instances_work() {
         let lonely_nbrs = full_lexicon_neighbors("lonely");
         assert!(
-            lonely_nbrs.iter().any(|&(w, _)| w == "alone" || w == "solitary" || w == "loneliness"),
+            lonely_nbrs
+                .iter()
+                .any(|&(w, _)| w == "alone" || w == "solitary" || w == "loneliness"),
             "expected adj/derived neighbors for lonely: {lonely_nbrs:?}"
         );
         let hols = class_to_instances("holiday", 2);
@@ -1926,7 +2032,11 @@ mod tests {
             .filter(|l| l.as_bytes().first().is_some_and(u8::is_ascii_digit))
             .count();
         assert!(synsets > 80_000, "data.noun synsets: {synsets}");
-        assert!(table().senses.len() > 50_000, "keyed lemmas: {}", table().senses.len());
+        assert!(
+            table().senses.len() > 50_000,
+            "keyed lemmas: {}",
+            table().senses.len()
+        );
     }
 
     #[test]
@@ -1934,7 +2044,10 @@ mod tests {
         let dog = expansion_lemmas("dog");
         assert!(dog.contains(&"puppy"), "hyponym missing");
         assert!(dog.contains(&"canine"), "hypernym missing");
-        let plural: Vec<&str> = expansion_lemmas("dogs").into_iter().filter(|l| *l != "dog").collect();
+        let plural: Vec<&str> = expansion_lemmas("dogs")
+            .into_iter()
+            .filter(|l| *l != "dog")
+            .collect();
         assert_eq!(plural, dog);
         assert!(!dog.contains(&"dog"));
         assert!(expansion_lemmas("qzxv").is_empty());
@@ -1946,19 +2059,37 @@ mod tests {
     #[test]
     fn holonyms_and_gloss_concepts_reach_geography_and_ingredients() {
         let frankfurt_up = holonyms_and_upward("frankfurt", 2);
-        assert!(frankfurt_up.contains(&"germany"), "Frankfurt #p Germany missing: {frankfurt_up:?}");
+        assert!(
+            frankfurt_up.contains(&"germany"),
+            "Frankfurt #p Germany missing: {frankfurt_up:?}"
+        );
         let dresden_up = holonyms_and_upward("dresden", 2);
-        assert!(dresden_up.contains(&"germany"), "Dresden #p Germany missing: {dresden_up:?}");
+        assert!(
+            dresden_up.contains(&"germany"),
+            "Dresden #p Germany missing: {dresden_up:?}"
+        );
 
         let cappuccino_gloss = gloss_and_compound_concepts("cappuccino");
-        assert!(cappuccino_gloss.contains(&"milk"), "cappuccino -> milk missing: {cappuccino_gloss:?}");
-        assert!(cappuccino_gloss.contains(&"lactose"), "cappuccino -> milk -> lactose missing: {cappuccino_gloss:?}");
+        assert!(
+            cappuccino_gloss.contains(&"milk"),
+            "cappuccino -> milk missing: {cappuccino_gloss:?}"
+        );
+        assert!(
+            cappuccino_gloss.contains(&"lactose"),
+            "cappuccino -> milk -> lactose missing: {cappuccino_gloss:?}"
+        );
 
         let milk_gloss = gloss_and_compound_concepts("milk");
-        assert!(milk_gloss.contains(&"lactose"), "milk -> lactose inverse gloss missing: {milk_gloss:?}");
+        assert!(
+            milk_gloss.contains(&"lactose"),
+            "milk -> lactose inverse gloss missing: {milk_gloss:?}"
+        );
 
         let omelette_gloss = gloss_and_compound_concepts("omelette");
-        assert!(omelette_gloss.contains(&"egg"), "omelette -> egg missing: {omelette_gloss:?}");
+        assert!(
+            omelette_gloss.contains(&"egg"),
+            "omelette -> egg missing: {omelette_gloss:?}"
+        );
 
         assert_eq!(opposite_cardinal_direction("north"), Some("south"));
         assert_eq!(opposite_cardinal_direction("south"), Some("north"));
@@ -1967,19 +2098,34 @@ mod tests {
         assert_eq!(opposite_cardinal_direction("kitchen"), None);
 
         let vegan_mono = direct_mono_gloss_concepts("vegan");
-        assert!(vegan_mono.contains(&"fish"), "vegan -> vegetarian -> fish missing: {vegan_mono:?}");
-        assert!(vegan_mono.contains(&"meat"), "vegan -> vegetarian -> meat missing: {vegan_mono:?}");
+        assert!(
+            vegan_mono.contains(&"fish"),
+            "vegan -> vegetarian -> fish missing: {vegan_mono:?}"
+        );
+        assert!(
+            vegan_mono.contains(&"meat"),
+            "vegan -> vegetarian -> meat missing: {vegan_mono:?}"
+        );
         let sushi_mono = direct_mono_gloss_concepts("sushi");
-        assert!(sushi_mono.contains(&"fish"), "sushi -> fish missing: {sushi_mono:?}");
+        assert!(
+            sushi_mono.contains(&"fish"),
+            "sushi -> fish missing: {sushi_mono:?}"
+        );
     }
 
     #[test]
     fn strict_co_hyponym_siblings_separates_mutually_exclusive_peers() {
         let wed_sibs = strict_co_hyponym_siblings("wednesday");
-        assert!(wed_sibs.contains(&"tuesday"), "expected tuesday sibling of wednesday: {wed_sibs:?}");
+        assert!(
+            wed_sibs.contains(&"tuesday"),
+            "expected tuesday sibling of wednesday: {wed_sibs:?}"
+        );
         assert!(!wed_sibs.contains(&"wednesday"));
         let bro_sibs = strict_co_hyponym_siblings("brother");
-        assert!(bro_sibs.contains(&"sister"), "expected sister sibling of brother: {bro_sibs:?}");
+        assert!(
+            bro_sibs.contains(&"sister"),
+            "expected sister sibling of brother: {bro_sibs:?}"
+        );
         assert!(strict_co_hyponym_siblings("thing").is_empty());
     }
 
@@ -1987,8 +2133,14 @@ mod tests {
     fn heyting_implication_is_asymmetric_specific_to_general() {
         let up = heyting_implication_ic_q16("cappuccino", "coffee");
         let down = heyting_implication_ic_q16("coffee", "cappuccino");
-        assert!(up >= 80, "expected specific => general implication >= 80, got {up}");
-        assert!(up > down, "expected asymmetric Heyting implication ({up} > {down})");
+        assert!(
+            up >= 80,
+            "expected specific => general implication >= 80, got {up}"
+        );
+        assert!(
+            up > down,
+            "expected asymmetric Heyting implication ({up} > {down})"
+        );
         assert_eq!(heyting_implication_ic_q16("cappuccino", "cappuccino"), 100);
     }
 }

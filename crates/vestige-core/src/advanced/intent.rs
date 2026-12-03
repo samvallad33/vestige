@@ -156,7 +156,10 @@ impl DetectedIntent {
             Self::Refactoring { target, .. } | Self::Optimization { target, .. } => {
                 vec![target.as_str()]
             }
-            Self::NewFeature { feature_description, .. } => vec![feature_description.as_str()],
+            Self::NewFeature {
+                feature_description,
+                ..
+            } => vec![feature_description.as_str()],
             Self::Learning { topic, .. } => vec![topic.as_str()],
             Self::Maintenance { target, .. } => target.iter().map(String::as_str).collect(),
             Self::CodeReview { files, .. } => files.iter().map(String::as_str).collect(),
@@ -620,9 +623,9 @@ impl IntentDetector {
                         match &action.action_type {
                             ActionType::FileCreated => {
                                 if let Some(file) = &action.file {
-                                    description = file
-                                        .file_name()
-                                        .map_or_else(String::new, |n| n.to_string_lossy().to_string());
+                                    description = file.file_name().map_or_else(String::new, |n| {
+                                        n.to_string_lossy().to_string()
+                                    });
                                 }
                             }
                             ActionType::FileOpened | ActionType::FileEdited => {

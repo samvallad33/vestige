@@ -79,34 +79,190 @@ fn truncate_turn_text(text: &str, max_chars: usize) -> String {
 fn is_prefilter_stopword(tok: &str) -> bool {
     matches!(
         tok,
-        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "have" | "has" | "had"
-            | "are" | "was" | "were" | "will" | "would" | "could" | "should" | "can" | "cant"
-            | "not" | "but" | "you" | "your" | "youre" | "our" | "their" | "them" | "they"
-            | "she" | "him" | "his" | "her" | "its" | "about" | "into" | "onto" | "over"
-            | "under" | "what" | "whats" | "when" | "where" | "which" | "while" | "who"
-            | "why" | "how" | "hows" | "just" | "like" | "then" | "than" | "there" | "here"
-            | "been" | "being" | "did" | "didnt" | "does" | "doesnt" | "dont" | "doing"
-            | "done" | "also" | "very" | "much" | "more" | "most" | "some" | "many" | "any"
-            | "all" | "every" | "still" | "again" | "already" | "really" | "actually"
-            | "literally" | "today" | "yesterday" | "tomorrow" | "morning" | "night" | "bro"
-            | "dude" | "damn" | "fuck" | "fucking" | "wtf" | "hello" | "hey" | "thanks"
-            | "please" | "okay" | "yeah" | "yep" | "nope" | "worked" | "going" | "let"
-            | "else" | "look" | "know" | "think" | "thought" | "tell" | "make" | "made"
+        "the"
+            | "and"
+            | "for"
+            | "that"
+            | "this"
+            | "with"
+            | "from"
+            | "have"
+            | "has"
+            | "had"
+            | "are"
+            | "was"
+            | "were"
+            | "will"
+            | "would"
+            | "could"
+            | "should"
+            | "can"
+            | "cant"
+            | "not"
+            | "but"
+            | "you"
+            | "your"
+            | "youre"
+            | "our"
+            | "their"
+            | "them"
+            | "they"
+            | "she"
+            | "him"
+            | "his"
+            | "her"
+            | "its"
+            | "about"
+            | "into"
+            | "onto"
+            | "over"
+            | "under"
+            | "what"
+            | "whats"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "who"
+            | "why"
+            | "how"
+            | "hows"
+            | "just"
+            | "like"
+            | "then"
+            | "than"
+            | "there"
+            | "here"
+            | "been"
+            | "being"
+            | "did"
+            | "didnt"
+            | "does"
+            | "doesnt"
+            | "dont"
+            | "doing"
+            | "done"
+            | "also"
+            | "very"
+            | "much"
+            | "more"
+            | "most"
+            | "some"
+            | "many"
+            | "any"
+            | "all"
+            | "every"
+            | "still"
+            | "again"
+            | "already"
+            | "really"
+            | "actually"
+            | "literally"
+            | "today"
+            | "yesterday"
+            | "tomorrow"
+            | "morning"
+            | "night"
+            | "bro"
+            | "dude"
+            | "damn"
+            | "fuck"
+            | "fucking"
+            | "wtf"
+            | "hello"
+            | "hey"
+            | "thanks"
+            | "please"
+            | "okay"
+            | "yeah"
+            | "yep"
+            | "nope"
+            | "worked"
+            | "going"
+            | "let"
+            | "else"
+            | "look"
+            | "know"
+            | "think"
+            | "thought"
+            | "tell"
+            | "make"
+            | "made"
     )
 }
 
 fn is_bogus_person_name(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "this" | "that" | "these" | "those" | "what" | "which" | "who" | "where" | "when"
-            | "why" | "how" | "here" | "there" | "it" | "its" | "they" | "them" | "we"
-            | "us" | "you" | "your" | "our" | "he" | "she" | "him" | "her" | "someone"
-            | "everyone" | "anyone" | "nobody" | "nothing" | "something" | "everything"
-            | "error" | "agent" | "user" | "system" | "memory" | "reflex" | "hook" | "hooks"
-            | "plugin" | "bridge" | "server" | "client" | "windows" | "linux" | "macos"
-            | "rust" | "node" | "python" | "claude" | "cursor" | "antigravity" | "vestige"
-            | "strata" | "benchmark" | "cache" | "lock" | "pipe" | "socket" | "branch"
-            | "commit" | "merge" | "deploy" | "test" | "tests" | "build" | "check"
+        "this"
+            | "that"
+            | "these"
+            | "those"
+            | "what"
+            | "which"
+            | "who"
+            | "where"
+            | "when"
+            | "why"
+            | "how"
+            | "here"
+            | "there"
+            | "it"
+            | "its"
+            | "they"
+            | "them"
+            | "we"
+            | "us"
+            | "you"
+            | "your"
+            | "our"
+            | "he"
+            | "she"
+            | "him"
+            | "her"
+            | "someone"
+            | "everyone"
+            | "anyone"
+            | "nobody"
+            | "nothing"
+            | "something"
+            | "everything"
+            | "error"
+            | "agent"
+            | "user"
+            | "system"
+            | "memory"
+            | "reflex"
+            | "hook"
+            | "hooks"
+            | "plugin"
+            | "bridge"
+            | "server"
+            | "client"
+            | "windows"
+            | "linux"
+            | "macos"
+            | "rust"
+            | "node"
+            | "python"
+            | "claude"
+            | "cursor"
+            | "antigravity"
+            | "vestige"
+            | "strata"
+            | "benchmark"
+            | "cache"
+            | "lock"
+            | "pipe"
+            | "socket"
+            | "branch"
+            | "commit"
+            | "merge"
+            | "deploy"
+            | "test"
+            | "tests"
+            | "build"
+            | "check"
     )
 }
 
@@ -177,11 +333,9 @@ fn build_retrieval_engine_subset(
         };
         let day = node.created_at.format("%Y/%m/%d").to_string();
         let ts = node.created_at.timestamp();
-        let role = if node
-            .tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("assistant") || t.eq_ignore_ascii_case("role:assistant"))
-        {
+        let role = if node.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("assistant") || t.eq_ignore_ascii_case("role:assistant")
+        }) {
             "assistant".to_string()
         } else if node
             .tags
@@ -215,14 +369,19 @@ fn build_retrieval_engine_subset(
     }
     let sessions: Vec<vestige_core::retrieval::Session> = by_day
         .into_iter()
-        .map(|(day, (timestamp, turns))| vestige_core::retrieval::Session {
-            id: format!("day:{day}"),
-            date: day,
-            timestamp,
-            turns,
-        })
+        .map(
+            |(day, (timestamp, turns))| vestige_core::retrieval::Session {
+                id: format!("day:{day}"),
+                date: day,
+                timestamp,
+                turns,
+            },
+        )
         .collect();
-    vestige_core::retrieval::RetrievalEngine::new(&sessions, vestige_core::retrieval::Params::default())
+    vestige_core::retrieval::RetrievalEngine::new(
+        &sessions,
+        vestige_core::retrieval::Params::default(),
+    )
 }
 
 fn select_prefilter_candidates(
@@ -253,7 +412,8 @@ fn select_prefilter_candidates(
     }
 
     let mut ranked_bm25: Vec<(usize, f32)> = bm25.into_iter().collect();
-    let bm25_cmp = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let bm25_cmp =
+        |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     if ranked_bm25.len() > 96 {
         ranked_bm25.select_nth_unstable_by(96, bm25_cmp);
         if let Some(top) = ranked_bm25.get_mut(..96) {
@@ -267,7 +427,10 @@ fn select_prefilter_candidates(
     let mut chosen: Vec<usize> = Vec::with_capacity(PREFILTER_CANDIDATE_CAP);
     let mut seen: HashSet<usize> = HashSet::with_capacity(PREFILTER_CANDIDATE_CAP * 2);
     let mut push = |idx: usize| -> bool {
-        if snapshot.nodes.get(idx).is_some_and(|node| !is_auto_hook_prose(node))
+        if snapshot
+            .nodes
+            .get(idx)
+            .is_some_and(|node| !is_auto_hook_prose(node))
             && chosen.len() < PREFILTER_CANDIDATE_CAP
             && seen.insert(idx)
         {
@@ -322,7 +485,8 @@ fn fast_bridges(
     seed_indexes: &[usize],
     limit: usize,
 ) -> Vec<lexical::TagBridge> {
-    const IDENTITY_PREFIXES: &[&str] = &["person:", "place:", "food:", "file:", "service:", "symbol:"];
+    const IDENTITY_PREFIXES: &[&str] =
+        &["person:", "place:", "food:", "file:", "service:", "symbol:"];
     if limit == 0 || seed_indexes.is_empty() {
         return Vec::new();
     }
@@ -378,11 +542,7 @@ fn fast_bridges(
                     }
                     found.push(lexical::TagBridge {
                         index: far,
-                        path: [
-                            shared.to_string(),
-                            mid_node.id.clone(),
-                            onward.clone(),
-                        ],
+                        path: [shared.to_string(), mid_node.id.clone(), onward.clone()],
                     });
                     if found.len() >= limit {
                         return found;
@@ -421,7 +581,10 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         RapidHashMap::with_capacity(receipts.len());
     for (ri, row) in receipts.iter().enumerate().rev() {
         if let Some(id) = row["memory_id"].as_str() {
-            receipts_by_memory.entry(id.to_owned()).or_default().push(ri);
+            receipts_by_memory
+                .entry(id.to_owned())
+                .or_default()
+                .push(ri);
         }
     }
     let has_temporal_bounds = live_nodes
@@ -440,7 +603,6 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                 degree: 0,
             });
     }
-
 
     let mut pos_by_id: HashMap<String, usize> = HashMap::with_capacity(live_nodes.len());
     let mut entity_seen: HashSet<String> = HashSet::new();
@@ -472,7 +634,12 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
             if raw.len() == 10
                 && let Some(date) = parse_iso_or_slash_date(raw)
             {
-                let key = format!("day:{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+                let key = format!(
+                    "day:{:04}-{:02}-{:02}",
+                    date.year(),
+                    date.month(),
+                    date.day()
+                );
                 push_idx_tag(&key);
             }
         }
@@ -490,7 +657,12 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                     if raw.len() == 10
                         && let Some(date) = parse_iso_or_slash_date(raw)
                     {
-                        let key = format!("day:{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+                        let key = format!(
+                            "day:{:04}-{:02}-{:02}",
+                            date.year(),
+                            date.month(),
+                            date.day()
+                        );
                         push_idx_tag(&key);
                     }
                 }
@@ -504,9 +676,8 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                 nodes_by_entity.entry(tag.clone()).or_default().push(idx);
                 if entity_seen.insert(tag.clone()) {
                     let lower = tag.to_lowercase();
-                    let surface_lower = lower
-                        .split_once(':')
-                        .map_or_default(|(_, s)| s.to_string());
+                    let surface_lower =
+                        lower.split_once(':').map_or_default(|(_, s)| s.to_string());
                     let (leaf_lower, leaf_spaced_lower) = if lower.starts_with("symbol:")
                         && let Some((_, leaf)) = lower.rsplit_once(':')
                         && !leaf.is_empty()
@@ -529,11 +700,7 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
                     && !is_bogus_person_name(&name.to_lowercase())
                     && person_seen.insert(tag.clone())
                 {
-                    person_surfaces.push((
-                        tag.clone(),
-                        tag.to_lowercase(),
-                        name.to_lowercase(),
-                    ));
+                    person_surfaces.push((tag.clone(), tag.to_lowercase(), name.to_lowercase()));
                 }
             }
         }
@@ -616,18 +783,66 @@ fn load_cached_snapshot(storage: &Storage, scope: &str) -> Result<PacketSnapshot
         for (ei, (_, lower, surface_lower, leaf_lower, leaf_spaced_lower)) in
             entity_surfaces.iter().enumerate()
         {
-            register_pat(lower, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
-            register_pat(surface_lower, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            register_pat(
+                lower,
+                Some(ei),
+                None,
+                &mut pat_to_id,
+                &mut patterns,
+                &mut se,
+                &mut sp,
+            );
+            register_pat(
+                surface_lower,
+                Some(ei),
+                None,
+                &mut pat_to_id,
+                &mut patterns,
+                &mut se,
+                &mut sp,
+            );
             if let Some(ref leaf) = *leaf_lower {
-                register_pat(leaf, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+                register_pat(
+                    leaf,
+                    Some(ei),
+                    None,
+                    &mut pat_to_id,
+                    &mut patterns,
+                    &mut se,
+                    &mut sp,
+                );
             }
             if let Some(ref spaced) = *leaf_spaced_lower {
-                register_pat(spaced, Some(ei), None, &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+                register_pat(
+                    spaced,
+                    Some(ei),
+                    None,
+                    &mut pat_to_id,
+                    &mut patterns,
+                    &mut se,
+                    &mut sp,
+                );
             }
         }
         for (pi, (_, lower, name_lower)) in person_surfaces.iter().enumerate() {
-            register_pat(lower, None, Some(pi), &mut pat_to_id, &mut patterns, &mut se, &mut sp);
-            register_pat(name_lower, None, Some(pi), &mut pat_to_id, &mut patterns, &mut se, &mut sp);
+            register_pat(
+                lower,
+                None,
+                Some(pi),
+                &mut pat_to_id,
+                &mut patterns,
+                &mut se,
+                &mut sp,
+            );
+            register_pat(
+                name_lower,
+                None,
+                Some(pi),
+                &mut pat_to_id,
+                &mut patterns,
+                &mut se,
+                &mut sp,
+            );
         }
         let ac = if patterns.is_empty() {
             None
@@ -732,7 +947,10 @@ fn phrase_lower(text_lower: &str, surface_lower: &str) -> bool {
     }
     text_lower.match_indices(surface_lower).any(|(at, _)| {
         let word = |c: char| c.is_alphanumeric() || c == '_';
-        text_lower[..at].chars().next_back().is_none_or(|c| !word(c))
+        text_lower[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !word(c))
             && text_lower[at + surface_lower.len()..]
                 .chars()
                 .next()
@@ -871,7 +1089,12 @@ fn content_matches_day_hit(content: &str, hits: &BTreeSet<String>) -> bool {
         if raw.len() == 10
             && let Some(date) = parse_iso_or_slash_date(raw)
         {
-            let key = format!("day:{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+            let key = format!(
+                "day:{:04}-{:02}-{:02}",
+                date.year(),
+                date.month(),
+                date.day()
+            );
             if hits.contains(&key) {
                 return true;
             }
@@ -1243,7 +1466,11 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let q_stem4: HashSet<[u8; 4]> = q_content_terms
         .iter()
         .filter(|q| q.len() >= 4 && q.is_char_boundary(4))
-        .filter_map(|q| q.as_bytes().get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()))
+        .filter_map(|q| {
+            q.as_bytes()
+                .get(..4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        })
         .collect();
     let node_has_stem_overlap = |node: &KnowledgeNode| -> bool {
         if q_stem4.is_empty() {
@@ -1268,10 +1495,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(node) = nodes.get(index) else {
             continue;
         };
-        if !is_valid_now(node)
-            || is_auto_hook_prose(node)
-            || !seen_idx.insert(index)
-        {
+        if !is_valid_now(node) || is_auto_hook_prose(node) || !seen_idx.insert(index) {
             continue;
         }
         let is_standing = standing_rule_indexes.contains(&index);
@@ -1304,10 +1528,7 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         let Some(node) = nodes.get(index) else {
             continue;
         };
-        if !is_valid_now(node)
-            || is_auto_hook_prose(node)
-            || !seen_idx.insert(index)
-        {
+        if !is_valid_now(node) || is_auto_hook_prose(node) || !seen_idx.insert(index) {
             continue;
         }
         if standing_rule_indexes.contains(&index) {
@@ -1342,7 +1563,11 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
     let mut indexes: Vec<usize> = hits
         .iter()
         .map(|hit| hit.index)
-        .filter(|index| nodes.get(*index).is_some_and(|n| lexical::allows_person(n, &named)))
+        .filter(|index| {
+            nodes
+                .get(*index)
+                .is_some_and(|n| lexical::allows_person(n, &named))
+        })
         .collect();
     let mut seen_out: HashSet<usize> = indexes.iter().copied().collect();
     // Exact entity matches via O(1) `nodes_by_entity` map.
@@ -1390,8 +1615,8 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
                 && !is_auto_hook_prose(node)
                 && lexical::allows_person(node, &named)
             {
-                let strong_index = !non_day_index_hits.is_empty()
-                    && joins_index(node, &non_day_index_hits, false);
+                let strong_index =
+                    !non_day_index_hits.is_empty() && joins_index(node, &non_day_index_hits, false);
                 let day_index = has_day_hits
                     && joins_index(node, &index_hits, true)
                     && (!has_topic_terms || node_has_lexical_overlap(node));
@@ -1439,7 +1664,14 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
             if low.len() >= 3
                 && !matches!(
                     low.as_str(),
-                    "users" | "home" | "worktrees" | "documents" | "vestige" | "projects" | "repos" | "src"
+                    "users"
+                        | "home"
+                        | "worktrees"
+                        | "documents"
+                        | "vestige"
+                        | "projects"
+                        | "repos"
+                        | "src"
                 )
                 && !toks.contains(&low)
             {
@@ -1448,7 +1680,9 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         }
         for raw in prompt.split_whitespace() {
             if let Some(repo) = raw.strip_prefix("repo:") {
-                let low = repo.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_ascii_lowercase();
+                let low = repo
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                    .to_ascii_lowercase();
                 if low.len() >= 3 && low != "vestige" && !toks.contains(&low) {
                     toks.push(low);
                 }
@@ -1487,12 +1721,13 @@ pub(crate) fn packet(storage: &Storage, scope: &str, args: &Value) -> Result<Val
         })
         .collect();
     keyed.sort_by(|(ka, ia), (kb, ib)| {
-        kb.cmp(ka).then_with(|| match (nodes.get(*ia), nodes.get(*ib)) {
-            (Some(a), Some(b)) => compare(a, b, scores),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        })
+        kb.cmp(ka)
+            .then_with(|| match (nodes.get(*ia), nodes.get(*ib)) {
+                (Some(a), Some(b)) => compare(a, b, scores),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
     });
     let packed_hits: Vec<lexical::LexicalHit> = keyed
         .into_iter()
@@ -1594,8 +1829,16 @@ mod tests {
     fn an_untagged_memory_joins_by_the_dates_in_its_words() {
         let mut node = KnowledgeNode::default();
         node.content = "Dentist on 2026-11-03".into();
-        assert!(joins_index(&node, &index_tags("what is on 2026-11-03"), true));
-        assert!(!joins_index(&node, &index_tags("plans for November 3"), false));
+        assert!(joins_index(
+            &node,
+            &index_tags("what is on 2026-11-03"),
+            true
+        ));
+        assert!(!joins_index(
+            &node,
+            &index_tags("plans for November 3"),
+            false
+        ));
         node.content = "hot tubs are fun".into();
         assert!(!joins_index(&node, &index_tags("book a hot tub"), false));
     }
@@ -1637,7 +1880,8 @@ mod tests {
             }
             false
         };
-        let phrase = |text: &str, surface: &str| phrase_lower(&text.to_lowercase(), &surface.to_lowercase());
+        let phrase =
+            |text: &str, surface: &str| phrase_lower(&text.to_lowercase(), &surface.to_lowercase());
         assert!(phrase("Where should MAYA go?", "Maya"));
         assert!(!phrase("Mayakovsky", "Maya"));
         assert!(phrase("try Bangkok Garden?", "Bangkok Garden"));
@@ -1694,9 +1938,18 @@ mod tests {
 
         // 1. Empty prompt short-circuits immediately (<250 ms even on debug builds).
         let t0 = std::time::Instant::now();
-        let empty = packet(storage.as_ref(), "user", &json!({ "prompt": "", "limit": 5 })).unwrap();
+        let empty = packet(
+            storage.as_ref(),
+            "user",
+            &json!({ "prompt": "", "limit": 5 }),
+        )
+        .unwrap();
         assert!(empty["memories"].as_array().is_some());
-        assert!(t0.elapsed().as_millis() < 250, "empty prompt too slow: {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed().as_millis() < 250,
+            "empty prompt too slow: {:?}",
+            t0.elapsed()
+        );
 
         // 2. Warm entity query on >300-node noisy store recalls Maya's exact node via fast prefilter!
         let query_args = json!({ "prompt": "What allergy does Maya have in Kyoto?", "limit": 5 });
@@ -1710,8 +1963,14 @@ mod tests {
             .iter()
             .filter_map(|m| m["id"].as_str())
             .collect();
-        assert!(ids.contains(&target_id.as_str()), "expected Maya node in {ids:?}");
-        assert!(elapsed_ms < 2_500, "large-store warm memory_packet exceeded budget: {elapsed_ms}ms");
+        assert!(
+            ids.contains(&target_id.as_str()),
+            "expected Maya node in {ids:?}"
+        );
+        assert!(
+            elapsed_ms < 2_500,
+            "large-store warm memory_packet exceeded budget: {elapsed_ms}ms"
+        );
     }
 
     #[test]
@@ -1722,7 +1981,8 @@ mod tests {
         let prose = storage
             .ingest_in_scope(
                 vestige_core::IngestInput {
-                    content: "Look at the system message for vestige hooks deployment right now".into(),
+                    content: "Look at the system message for vestige hooks deployment right now"
+                        .into(),
                     node_type: "note".into(),
                     tags: vec!["auto-hook".into(), "auto-verified".into()],
                     ..vestige_core::IngestInput::default()
@@ -1774,11 +2034,18 @@ mod tests {
             .iter()
             .filter_map(|m| m["id"].as_str())
             .collect();
-        assert_eq!(ids.first().copied(), Some(scoped.as_str()), "expected workspace-scoped decision first, got {ids:?} (prose={prose}, unrelated={unrelated})");
+        assert_eq!(
+            ids.first().copied(),
+            Some(scoped.as_str()),
+            "expected workspace-scoped decision first, got {ids:?} (prose={prose}, unrelated={unrelated})"
+        );
         let prose_pos = ids.iter().position(|&id| id == prose);
         let scoped_pos = ids.iter().position(|&id| id == scoped).unwrap();
         if let Some(p) = prose_pos {
-            assert!(scoped_pos < p, "auto-hook prose must rank behind real workspace decisions: {ids:?}");
+            assert!(
+                scoped_pos < p,
+                "auto-hook prose must rank behind real workspace decisions: {ids:?}"
+            );
         }
     }
 }

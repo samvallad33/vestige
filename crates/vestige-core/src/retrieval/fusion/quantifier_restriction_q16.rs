@@ -148,7 +148,9 @@ fn quantifier_np_start(toks: &[String], q_low: &str) -> Option<usize> {
     if toks.len() >= 3 && toks[0] == "how" && toks[1] == "many" {
         return Some(2);
     }
-    if let Some(pos) = toks.windows(2).position(|w| w[0] == "how" && w[1] == "many")
+    if let Some(pos) = toks
+        .windows(2)
+        .position(|w| w[0] == "how" && w[1] == "many")
         && pos + 2 < toks.len()
     {
         return Some(pos + 2);
@@ -202,7 +204,10 @@ pub(in crate::retrieval) fn extract_quantifier_restriction_ids(
             i += 1;
             continue;
         }
-        if matches!(w, "a" | "an" | "the" | "my" | "our" | "their" | "these" | "those") {
+        if matches!(
+            w,
+            "a" | "an" | "the" | "my" | "our" | "their" | "these" | "those"
+        ) {
             i += 1;
             continue;
         }
@@ -478,7 +483,11 @@ pub(in crate::retrieval) fn apply_quantifier_restriction_all5(ctx: &mut RankCtx<
             let Some(new_ti) = best_ti else {
                 continue;
             };
-            let min_slot = if ctx.final_session_indices[0] == psi { 0 } else { 1 };
+            let min_slot = if ctx.final_session_indices[0] == psi {
+                0
+            } else {
+                1
+            };
             let victim_t_slot = (min_slot..5usize)
                 .rev()
                 .find(|&slot| tier_of(ctx.ix.turns[ctx.final_turn_indices[slot]].session) < 3);
@@ -526,16 +535,25 @@ mod tests {
     #[test]
     fn extracts_rare_head_noun_and_partitive_coordination() {
         let sessions = vec![
-            mk_s("s0", "I attended two movie festivals this summer.", "Sounds fun!"),
+            mk_s(
+                "s0",
+                "I attended two movie festivals this summer.",
+                "Sounds fun!",
+            ),
             mk_s("s1", "I watched a movie at home last night.", "Nice!"),
             mk_s("s2", "I watched another movie with friends.", "Great!"),
-            mk_s("s3", "I did two hours of jogging and one hour of yoga.", "Good workout!"),
+            mk_s(
+                "s3",
+                "I did two hours of jogging and one hour of yoga.",
+                "Good workout!",
+            ),
             mk_s("s4", "I spent three hours reading.", "Nice!"),
         ];
         let p = Params::default();
         let ix = build_index(&sessions, &p);
 
-        let r_fest = extract_quantifier_restriction_ids(&ix, "How many movie festivals did I attend?");
+        let r_fest =
+            extract_quantifier_restriction_ids(&ix, "How many movie festivals did I attend?");
         assert!(
             session_hits_restriction(&ix, 0, &r_fest, true),
             "festival session must match restriction"

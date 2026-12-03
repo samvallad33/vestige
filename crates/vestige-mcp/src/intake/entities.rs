@@ -408,13 +408,11 @@ fn in_uuid(chars: &[(usize, char)], i: usize, j: usize) -> bool {
     (at.saturating_sub(4)..=at).any(|w| {
         w >= first
             && w + 5 <= last
-            && groups
-                .get(w..w + 5)
-                .is_some_and(|win| {
-                    win.iter()
-                        .zip([8, 4, 4, 4, 12])
-                        .all(|(group, len)| group.len() == len)
-                })
+            && groups.get(w..w + 5).is_some_and(|win| {
+                win.iter()
+                    .zip([8, 4, 4, 4, 12])
+                    .all(|(group, len)| group.len() == len)
+            })
     })
 }
 

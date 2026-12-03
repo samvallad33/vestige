@@ -169,7 +169,8 @@ pub async fn execute(
     // The `lean` profile suppresses the inline memory date to save tokens.
     let show_dates = output_config.show_timestamps;
 
-    let token_budget = usize::try_from(args.token_budget.unwrap_or(1000).clamp(100, 100_000)).unwrap_or(1000);
+    let token_budget =
+        usize::try_from(args.token_budget.unwrap_or(1000).clamp(100, 100_000)).unwrap_or(1000);
     let budget_chars = token_budget * 4;
     let include_status = args.include_status.unwrap_or(true);
     let include_intentions = args.include_intentions.unwrap_or(true);
@@ -307,10 +308,7 @@ pub async fn execute(
         &mut seen_ids,
     );
     if !changed_kept.is_empty() {
-        context_parts.push(format!(
-            "**Changed files:**\n{}",
-            changed_kept.join("\n")
-        ));
+        context_parts.push(format!("**Changed files:**\n{}", changed_kept.join("\n")));
     }
     let predicted_kept = budget_id_lines(
         prediction_hits,
@@ -398,10 +396,9 @@ pub async fn execute(
     let last_backup = storage.last_backup_timestamp();
     let now = Utc::now();
 
-    let needs_dream = last_dream
-        .is_none_or(|dt| now - dt > Duration::hours(24) || saves_since_last_dream > 50);
-    let needs_backup = last_backup
-        .is_none_or(|dt| now - dt > Duration::days(7));
+    let needs_dream =
+        last_dream.is_none_or(|dt| now - dt > Duration::hours(24) || saves_since_last_dream > 50);
+    let needs_backup = last_backup.is_none_or(|dt| now - dt > Duration::days(7));
     let needs_gc = status == "degraded" || status == "critical";
 
     if include_status {
@@ -746,9 +743,10 @@ fn content_names_file(content: &str, variants: &[String]) -> bool {
             if token.is_empty() {
                 continue;
             }
-            if variants.iter().any(|variant| {
-                variant == &token || normalize_repo_path(variant) == token
-            }) {
+            if variants
+                .iter()
+                .any(|variant| variant == &token || normalize_repo_path(variant) == token)
+            {
                 return true;
             }
         }
@@ -776,9 +774,7 @@ fn strata_node_selectable(
     if node.valid_from.is_some_and(|t| t > now) || node.valid_until.is_some_and(|t| t <= now) {
         return false;
     }
-    storage
-        .node_is_in_scope(&node.id, scope)
-        .unwrap_or(false)
+    storage.node_is_in_scope(&node.id, scope).unwrap_or(false)
 }
 
 fn file_hit_rank(node: &vestige_core::KnowledgeNode) -> u8 {
@@ -818,15 +814,15 @@ fn strata_changed_file_lines(
     cwd: Option<&str>,
     superseded: &HashSet<String>,
 ) -> Vec<(String, String)> {
-    let variants: Vec<String> = files
-        .iter()
-        .flat_map(|file| path_variants(file, cwd))
-        .fold(Vec::new(), |mut acc, variant| {
+    let variants: Vec<String> = files.iter().flat_map(|file| path_variants(file, cwd)).fold(
+        Vec::new(),
+        |mut acc, variant| {
             if !acc.iter().any(|kept: &String| kept == &variant) {
                 acc.push(variant);
             }
             acc
-        });
+        },
+    );
     if variants.is_empty() {
         return Vec::new();
     }
@@ -932,21 +928,31 @@ fn strata_prediction_lines(
     for file in targets.into_iter().take(16) {
         let mut context = serde_json::json!({ "current_file": file });
         if let Some(obj) = context.as_object_mut() {
-            if let Some(codebase) = args.context.as_ref().and_then(|spec| spec.codebase.as_ref()) {
+            if let Some(codebase) = args
+                .context
+                .as_ref()
+                .and_then(|spec| spec.codebase.as_ref())
+            {
                 obj.insert(
                     "codebase".to_string(),
                     serde_json::Value::String(codebase.clone()),
                 );
             }
             if let Some(cwd) = cwd {
-                obj.insert("cwd".to_string(), serde_json::Value::String(cwd.to_string()));
+                obj.insert(
+                    "cwd".to_string(),
+                    serde_json::Value::String(cwd.to_string()),
+                );
             }
         }
         let Ok(predicted) = crate::strata_memory::ghostlink::predict(storage, Some(&context))
         else {
             continue;
         };
-        let Some(rows) = predicted.get("predictions").and_then(|value| value.as_array()) else {
+        let Some(rows) = predicted
+            .get("predictions")
+            .and_then(|value| value.as_array())
+        else {
             continue;
         };
         for row in rows {
@@ -965,7 +971,8 @@ fn strata_prediction_lines(
             let preview = row
                 .get("content_preview")
                 .and_then(|value| value.as_str())
-                .filter(|text| !text.is_empty()).map_or_else(|| first_sentence(&node.content), str::to_string);
+                .filter(|text| !text.is_empty())
+                .map_or_else(|| first_sentence(&node.content), str::to_string);
             let confidence = row
                 .get("confidence")
                 .and_then(serde_json::Value::as_f64)
@@ -975,10 +982,7 @@ fn strata_prediction_lines(
         }
     }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked
-        .into_iter()
-        .map(|(_, id, line)| (id, line))
-        .collect()
+    ranked.into_iter().map(|(_, id, line)| (id, line)).collect()
 }
 
 fn budget_id_lines(

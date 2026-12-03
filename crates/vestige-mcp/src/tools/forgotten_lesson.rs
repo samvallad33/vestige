@@ -40,7 +40,9 @@ pub const FORGOTTEN_THRESHOLD: f64 = 0.5;
 pub fn lesson_tagged(tags: &[String]) -> bool {
     tags.iter().any(|t| {
         let t = t.trim();
-        t.eq_ignore_ascii_case("lesson") || t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("lesson:"))
+        t.eq_ignore_ascii_case("lesson")
+            || t.get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("lesson:"))
     })
 }
 
@@ -89,7 +91,11 @@ pub fn detect_lesson<S: std::hash::BuildHasher>(
     // returns 1.0 for non-positive elapsed (accessed at/after the failure),
     // which correctly reads as "was retrievable then" and never flags.
     let elapsed_secs = (failure_at - node.last_accessed).num_seconds();
-    let elapsed_days = f64::from(i32::try_from(elapsed_secs).unwrap_or(if elapsed_secs < 0 { i32::MIN } else { i32::MAX })) / 86_400.0;
+    let elapsed_days = f64::from(i32::try_from(elapsed_secs).unwrap_or(if elapsed_secs < 0 {
+        i32::MIN
+    } else {
+        i32::MAX
+    })) / 86_400.0;
     let retention = retrievability(node.stability, elapsed_days);
     if retention >= FORGOTTEN_THRESHOLD {
         return None;
@@ -346,7 +352,10 @@ struct Args {
     scan_limit: Option<i32>,
 }
 
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     if crate::strata_memory::is_strata_backend(storage.as_ref()) {
         return recorded_causes(storage, args);

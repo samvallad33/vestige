@@ -161,7 +161,11 @@ pub(super) fn float_repr(value: f64) -> String {
             exponent.unsigned_abs()
         )
     } else if exponent < 0 {
-        let zeros = "0".repeat(usize::try_from(exponent.unsigned_abs()).unwrap_or(0).saturating_sub(1));
+        let zeros = "0".repeat(
+            usize::try_from(exponent.unsigned_abs())
+                .unwrap_or(0)
+                .saturating_sub(1),
+        );
         format!("{sign}0.{zeros}{digits}")
     } else {
         let whole = usize::try_from(exponent).unwrap_or(0) + 1;

@@ -31,7 +31,10 @@ pub fn activation_energy_gate(
 }
 
 /// #633: Limiting-reagent all-required-participants gate.
-pub fn limiting_reagent_gate(required: &BTreeSet<String>, signed: &BTreeSet<String>) -> Result<(), Vec<String>> {
+pub fn limiting_reagent_gate(
+    required: &BTreeSet<String>,
+    signed: &BTreeSet<String>,
+) -> Result<(), Vec<String>> {
     let missing: Vec<String> = required.difference(signed).cloned().collect();
     if missing.is_empty() {
         Ok(())
@@ -59,7 +62,11 @@ impl ChiralRoleBinding {
 }
 
 /// #635: Buffered response to emotional hyperbole (clamps single-turn salience spike).
-pub fn buffer_hyperbole_salience(base_milli: u64, raw_spike_milli: u64, max_step_milli: u64) -> u64 {
+pub fn buffer_hyperbole_salience(
+    base_milli: u64,
+    raw_spike_milli: u64,
+    max_step_milli: u64,
+) -> u64 {
     base_milli + raw_spike_milli.min(max_step_milli)
 }
 

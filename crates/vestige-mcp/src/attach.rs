@@ -139,6 +139,10 @@ pub fn try_serve_lock(data_dir: &Path) -> io::Result<Option<File>> {
 /// Drop group and other permission bits from a path this user owns. Never
 /// loosens, and leaves a path owned by someone else alone.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid(2) FFI verifies current process owner uid on Unix"
+)]
 fn owner_only(path: &Path, mode: u32) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let Ok(meta) = fs::metadata(path) else {
@@ -325,6 +329,10 @@ impl Listener {
 
 /// This user's uid. The attach socket is not a capability for other accounts.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX geteuid(2) FFI reads current process uid for Unix socket peer verification"
+)]
 fn our_uid() -> u32 {
     // Safety: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
@@ -958,8 +966,7 @@ struct ClientSession {
 
 impl ClientSession {
     fn new() -> Self {
-        let nonce = new_token()
-            .map_or_default(|token| token[..16].to_string());
+        let nonce = new_token().map_or_default(|token| token[..16].to_string());
         Self {
             initialize: None,
             initialize_answered: false,

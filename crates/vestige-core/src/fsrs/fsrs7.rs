@@ -10,12 +10,13 @@ use super::scheduler::Rating;
 /// Official FSRS-7 34-parameter default weights (`w[0..34]`).
 pub const FSRS7_WEIGHTS: [f64; 34] = [
     0.1104, 2.2395, 3.9221, 11.7841, // w0..w3: initial S_long(G=1..=4)
-    6.1686, 0.6457, 3.6807,          // w4..w6: D0 base/slope, difficulty delta
+    6.1686, 0.6457, 3.6807, // w4..w6: D0 base/slope, difficulty delta
     1.9795, 0.0, 1.3826, 0.7024, 0.5999, 0.8146, 0.6398, 1.0, // w7..w14: S_long updates (a=7)
-    1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162, 1.0869, // w15..w22: S_short updates (a=15)
-    0.1567, 0.0801, 0.2421, 0.9464,  // w23..w26: mixture decays & anchors
-    0.1433, 0.7145, 0.0, 0.5667,     // w27..w30: mixture component weights
-    0.3734, 0.5333, 0.3048,          // w31..w33: difficulty & short-stability modulation
+    1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162,
+    1.0869, // w15..w22: S_short updates (a=15)
+    0.1567, 0.0801, 0.2421, 0.9464, // w23..w26: mixture decays & anchors
+    0.1433, 0.7145, 0.0, 0.5667, // w27..w30: mixture component weights
+    0.3734, 0.5333, 0.3048, // w31..w33: difficulty & short-stability modulation
 ];
 
 /// Dual-stability FSRS-7 memory state `(S_long, S_short, D)`.
@@ -141,7 +142,11 @@ pub fn next_state_fsrs7_with_weights(
         .clamp(MIN_STABILITY, MAX_STABILITY);
 
     let g = f64::from(grade.as_i32());
-    let l_factor = if grade == Rating::Again { r_mix + 0.1 } else { 1.0 };
+    let l_factor = if grade == Rating::Again {
+        r_mix + 0.1
+    } else {
+        1.0
+    };
     let delta_d = -w[6] * (g - 3.0) * ((10.0 - d) / 9.0) * l_factor;
     let d_init_4 = initial_difficulty_fsrs7(Rating::Easy, w);
     let difficulty = (0.01 * d_init_4 + 0.99 * (d + delta_d)).clamp(MIN_DIFFICULTY, MAX_DIFFICULTY);
@@ -202,6 +207,9 @@ mod tests {
 
         let ivl = next_interval_fsrs7(s1, 0.90);
         let r_at_ivl = retrievability_fsrs7(s1, ivl);
-        assert!((r_at_ivl - 0.90).abs() < 1e-4, "got R={r_at_ivl} at t={ivl}");
+        assert!(
+            (r_at_ivl - 0.90).abs() < 1e-4,
+            "got R={r_at_ivl} at t={ivl}"
+        );
     }
 }

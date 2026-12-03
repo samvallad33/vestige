@@ -194,7 +194,9 @@ fn store_root_secret(storage: &Storage) -> [u8; 32] {
 /// sink conductance immediately.
 pub fn labile_memory_ids(storage: &Storage) -> HashSet<String> {
     let dir = storage.data_dir().to_path_buf();
-    let reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.get(&dir)
         .map_or_default(|k| k.labile_anchors.keys().cloned().collect())
 }
@@ -216,10 +218,7 @@ pub fn extract_exclusive_slots(content: &str) -> Vec<(String, String, String, Ch
                 .trim()
                 .trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-')
                 .to_ascii_lowercase();
-            let rhs_clean = rhs
-                .trim()
-                .trim_end_matches(['.', ';', ','])
-                .to_string();
+            let rhs_clean = rhs.trim().trim_end_matches(['.', ';', ',']).to_string();
             if !lhs_clean.is_empty()
                 && lhs_clean.len() <= 64
                 && lhs_clean.split_whitespace().count() <= 3
@@ -315,7 +314,10 @@ pub struct IntakeWriteRequest<'a> {
 /// - File/symbol BLAKE3 Anchor Watch registration
 /// - Native Strata 9-hour Synaptic Tagging & Capture (`STC`)
 /// - Incremental `ZSet` delta notification for `circuit_index`
-pub fn compile_ingest_write(storage: &Storage, req: &IntakeWriteRequest<'_>) -> IntakeCompileReport {
+pub fn compile_ingest_write(
+    storage: &Storage,
+    req: &IntakeWriteRequest<'_>,
+) -> IntakeCompileReport {
     let IntakeWriteRequest {
         node_id,
         content,
@@ -326,7 +328,9 @@ pub fn compile_ingest_write(storage: &Storage, req: &IntakeWriteRequest<'_>) -> 
         files,
     } = *req;
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     k.seq += 1;
 
@@ -357,11 +361,9 @@ pub fn compile_ingest_write(storage: &Storage, req: &IntakeWriteRequest<'_>) -> 
         if let Some(prev_id) = existing_id
             && prev_id != node_id
         {
-            let prev_prov = k
-                .slot_provenance
-                .get(&prev_id)
-                .cloned()
-                .unwrap_or_else(|| ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent));
+            let prev_prov = k.slot_provenance.get(&prev_id).cloned().unwrap_or_else(|| {
+                ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent)
+            });
             match verify_supersession(&prev_prov, voice, is_owner) {
                 Ok(()) => {
                     k.slots.assign(&subj, &attr, node_id);
@@ -495,7 +497,9 @@ pub fn compile_ingest_write(storage: &Storage, req: &IntakeWriteRequest<'_>) -> 
 /// and emit a crisp Reflex ledger line once.
 pub fn sweep_anchor_watch(storage: &Storage, touched_file: Option<&str>) -> Vec<StaleAnchorAlert> {
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     k.seq += 1;
     let seq_now = k.seq;
@@ -604,7 +608,10 @@ pub fn issue_subagent_passport(
             passport = passport.attenuate(Caveat::AllowTools(set));
         }
     }
-    if let Some(arr) = tool_input.get("allow_path_prefixes").and_then(Value::as_array) {
+    if let Some(arr) = tool_input
+        .get("allow_path_prefixes")
+        .and_then(Value::as_array)
+    {
         let set: BTreeSet<String> = arr
             .iter()
             .filter_map(Value::as_str)
@@ -631,17 +638,25 @@ pub fn issue_subagent_passport(
         passport = passport.attenuate(Caveat::ReadOnly);
     }
     if let Some(ttl_secs) = tool_input.get("ttl_secs").and_then(Value::as_u64) {
-        let exp = Utc::now().timestamp_millis().max(0).cast_unsigned()
+        let exp = Utc::now()
+            .timestamp_millis()
+            .max(0)
+            .cast_unsigned()
             .saturating_add(ttl_secs.saturating_mul(1000));
         passport = passport.attenuate(Caveat::ExpiresAtMs(exp));
     }
 
     let branch_name = format!("branch:{child_agent}");
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
-    k.passports.insert(child_agent.to_string(), passport.clone());
-    k.subagent_produced.entry(child_agent.to_string()).or_default();
+    k.passports
+        .insert(child_agent.to_string(), passport.clone());
+    k.subagent_produced
+        .entry(child_agent.to_string())
+        .or_default();
     k.branch_dag.fork("main", &branch_name);
     k.vector_clock.tick(child_agent);
 
@@ -661,7 +676,9 @@ pub fn verify_subagent_tool(
         return Ok(());
     }
     let dir = storage.data_dir().to_path_buf();
-    let reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(passport) = reg.get(&dir).and_then(|k| k.passports.get(child_agent)) else {
         return Ok(());
     };
@@ -687,7 +704,9 @@ pub fn stage_subagent_write(storage: &Storage, child_agent: &str, mem_id: &str) 
         return;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     let branch_name = format!("branch:{child_agent}");
     k.branch_dag.append(&branch_name, mem_id.to_string());
@@ -705,14 +724,19 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
         return None;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     let passport = k.passports.remove(child_agent)?;
     let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
     let trail_edges = fold_child_trail(&passport, &produced);
     let branch_name = format!("branch:{child_agent}");
     let (branch_merged, merged_count, merge_error) =
-        match k.branch_dag.guarded_merge(&branch_name, "main", "UNVERIFIED:") {
+        match k
+            .branch_dag
+            .guarded_merge(&branch_name, "main", "UNVERIFIED:")
+        {
             Ok(n) => (true, n, None),
             Err(e) => (false, 0, Some(e.to_string())),
         };
@@ -759,9 +783,8 @@ pub fn simulate_edit_blast_radius(
     let norm = target_file.replace('\\', "/");
     let leaf = norm.rsplit('/').next().unwrap_or(&norm);
     let leaf_lower = leaf.to_ascii_lowercase();
-    let specific_leaf = !leaf.is_empty()
-        && leaf.len() >= 5
-        && !GENERIC_LEAVES.contains(&leaf_lower.as_str());
+    let specific_leaf =
+        !leaf.is_empty() && leaf.len() >= 5 && !GENERIC_LEAVES.contains(&leaf_lower.as_str());
     let file_tag = format!("file:{norm}");
     let suffix_norm = format!("/{norm}");
     let suffix_leaf = format!("/{leaf}");
@@ -791,9 +814,10 @@ pub fn simulate_edit_blast_radius(
                 || (specific_leaf && t_norm.ends_with(&suffix_leaf))
         }) || (specific_leaf && content.contains(leaf));
 
-        let is_failure = tags.iter().any(|t| {
-            t == "operator-stop" || t == "failure" || t == "bug" || t == "regression"
-        }) || node_type == "event";
+        let is_failure = tags
+            .iter()
+            .any(|t| t == "operator-stop" || t == "failure" || t == "bug" || t == "regression")
+            || node_type == "event";
 
         if touches_file {
             if is_failure {
@@ -853,7 +877,10 @@ pub fn simulate_edit_blast_radius(
             parts.push(format!("anchored=[{}]", anchored_memories.join(", ")));
         }
         if !labile_drifted_memories.is_empty() {
-            parts.push(format!("labile_drifted=[{}]", labile_drifted_memories.join(", ")));
+            parts.push(format!(
+                "labile_drifted=[{}]",
+                labile_drifted_memories.join(", ")
+            ));
         }
         if !historical_failures.is_empty() {
             parts.push(format!(
@@ -952,7 +979,9 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     .any(|p| low.contains(p));
     if !edited_files.is_empty() && claims_verified_pass && passed_gates.is_empty() {
         let receipt_hash: Option<[u8; 32]> = None;
-        if let Err(code) = verify_completion_claim("tests completed and fixed", receipt_hash.as_ref()) {
+        if let Err(code) =
+            verify_completion_claim("tests completed and fixed", receipt_hash.as_ref())
+        {
             reasons.push(format!(
                 "Output Operator blocked ({code}): claimed passing tests after editing [{}] with zero passing witness gates this turn.",
                 edited_files.join(", ")
@@ -993,7 +1022,9 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
         return;
     }
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
     for (id, summary) in due_items {
         if k.announced_due.insert(id.clone()) {
@@ -1005,7 +1036,9 @@ pub fn push_due_intentions(storage: &Storage, due_items: &[(String, String)]) {
 /// Drain pending due intentions on the very next `UserPromptSubmit` or `PreToolUse` hook firing.
 pub fn drain_due_intention_lines(storage: &Storage) -> Vec<String> {
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(k) = reg.get_mut(&dir) else {
         return Vec::new();
     };
@@ -1038,9 +1071,10 @@ pub fn induce_standing_laws(
         if retired.contains(&node.id) {
             continue;
         }
-        let is_failure = node.tags.iter().any(|t| {
-            t == "operator-stop" || t == "failure" || t == "bug" || t == "regression"
-        });
+        let is_failure = node
+            .tags
+            .iter()
+            .any(|t| t == "operator-stop" || t == "failure" || t == "bug" || t == "regression");
         let attrs: BTreeSet<String> = node
             .tags
             .iter()
@@ -1056,7 +1090,10 @@ pub fn induce_standing_laws(
 
         if is_failure && !attrs.is_empty() {
             for a in &attrs {
-                attr_witnesses.entry(a.clone()).or_default().push(node.id.clone());
+                attr_witnesses
+                    .entry(a.clone())
+                    .or_default()
+                    .push(node.id.clone());
             }
             failure_objects.push((node.id.clone(), attrs));
         } else {
@@ -1075,12 +1112,10 @@ pub fn induce_standing_laws(
         if !titration.promoted {
             continue;
         }
-        let closure: Vec<String> = galois_attribute_closure(
-            &failure_objects,
-            &BTreeSet::from([seed_attr.clone()]),
-        )
-        .into_iter()
-        .collect();
+        let closure: Vec<String> =
+            galois_attribute_closure(&failure_objects, &BTreeSet::from([seed_attr.clone()]))
+                .into_iter()
+                .collect();
         if closure.is_empty() || !seen_closures.insert(closure.clone()) {
             continue;
         }
@@ -1165,7 +1200,9 @@ pub fn induce_standing_laws(
 /// Inspect live kernel telemetry (for health/status/tests).
 pub fn kernel_telemetry(storage: &Storage) -> Value {
     let dir = storage.data_dir().to_path_buf();
-    let reg = kernel_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reg = kernel_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(k) = reg.get(&dir) else {
         return json!({
             "active": true,
@@ -1250,8 +1287,12 @@ pub mod autopilot {
         storage: Arc<Storage>,
         event_tx: broadcast::Sender<VestigeEvent>,
     ) {
-        if let Ok("0" | "false" | "no" | "off") = std::env::var("VESTIGE_AUTOPILOT_ENABLED").as_deref() {
-            info!("Autopilot disabled via VESTIGE_AUTOPILOT_ENABLED — cognitive modules remain passive");
+        if let Ok("0" | "false" | "no" | "off") =
+            std::env::var("VESTIGE_AUTOPILOT_ENABLED").as_deref()
+        {
+            info!(
+                "Autopilot disabled via VESTIGE_AUTOPILOT_ENABLED — cognitive modules remain passive"
+            );
             return;
         }
 
@@ -1330,7 +1371,9 @@ pub mod autopilot {
             });
         }
 
-        info!("Cognitive kernel autopilot spawned (event-subscriber + prospective poller, supervised)");
+        info!(
+            "Cognitive kernel autopilot spawned (event-subscriber + prospective poller, supervised)"
+        );
     }
 
     async fn run_event_subscriber(
@@ -1346,7 +1389,9 @@ pub mod autopilot {
                     handle_event(event, &cognitive, &storage, &event_tx, &mut sweep_state).await;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Autopilot lagged {n} events — increase channel capacity if this persists");
+                    warn!(
+                        "Autopilot lagged {n} events — increase channel capacity if this persists"
+                    );
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     info!("Autopilot event bus closed — subscriber exiting");
@@ -1369,7 +1414,9 @@ pub mod autopilot {
                 let mut cog = cognitive.lock().await;
                 cog.activity_tracker.record_activity();
                 if !cog.synaptic_tagging.has_active_tag(&id) {
-                    let _ = cog.synaptic_tagging.tag_memory_with_context(&id, &node_type);
+                    let _ = cog
+                        .synaptic_tagging
+                        .tag_memory_with_context(&id, &node_type);
                 }
                 for edge in &edges {
                     cog.activation_network.add_edge(
@@ -1393,7 +1440,8 @@ pub mod autopilot {
                             .map(|snapshot| (id.clone(), snapshot))
                     })
                     .collect();
-                let co_retrieved: Vec<String> = retrieved.iter().map(|(id, _)| id.clone()).collect();
+                let co_retrieved: Vec<String> =
+                    retrieved.iter().map(|(id, _)| id.clone()).collect();
                 let mut cog = cognitive.lock().await;
                 cog.activity_tracker.record_activity();
                 for (id, snapshot) in retrieved {
@@ -1429,7 +1477,8 @@ pub mod autopilot {
             VestigeEvent::MemoryPromoted { id, timestamp, .. } => {
                 let mut cog = cognitive.lock().await;
                 let spread = cog.activation_network.activate(&id, 0.3);
-                let activated_ids: Vec<String> = spread.into_iter().map(|hit| hit.memory_id).collect();
+                let activated_ids: Vec<String> =
+                    spread.into_iter().map(|hit| hit.memory_id).collect();
                 let n_activated = activated_ids.len();
                 drop(cog);
                 if n_activated > 0 {
@@ -1471,7 +1520,9 @@ pub mod autopilot {
                                 timestamp: chrono::Utc::now(),
                             });
                         }
-                        Err(e) => warn!(memory_id = %mid, error = %e, "Autopilot: auto-promote failed"),
+                        Err(e) => {
+                            warn!(memory_id = %mid, error = %e, "Autopilot: auto-promote failed");
+                        }
                     }
                 }
             }
@@ -1480,9 +1531,9 @@ pub mod autopilot {
                     return;
                 }
                 let now = Instant::now();
-                let cooldown_elapsed = sweep_state
-                    .last_fired
-                    .is_none_or(|t| now.duration_since(t).as_secs() >= DUPLICATES_SWEEP_COOLDOWN_SECS);
+                let cooldown_elapsed = sweep_state.last_fired.is_none_or(|t| {
+                    now.duration_since(t).as_secs() >= DUPLICATES_SWEEP_COOLDOWN_SECS
+                });
                 if !cooldown_elapsed {
                     return;
                 }
@@ -1491,12 +1542,19 @@ pub mod autopilot {
                 let handle = tokio::spawn(async move {
                     let drifted = super::sweep_anchor_watch(storage.as_ref(), None);
                     if !drifted.is_empty() {
-                        info!(drifted_count = drifted.len(), "Autopilot: Anchor Watch detected drifted code memories");
+                        info!(
+                            drifted_count = drifted.len(),
+                            "Autopilot: Anchor Watch detected drifted code memories"
+                        );
                     }
                     let _ = super::induce_standing_laws(storage.as_ref(), "user", true);
                     if crate::tools::backfill::autofire_enabled() {
                         match storage.run_consolidation() {
-                            Ok(result) => debug!(nodes_processed = result.nodes_processed, decay_applied = result.decay_applied, "Autopilot: Heartbeat ran Strata consolidation"),
+                            Ok(result) => debug!(
+                                nodes_processed = result.nodes_processed,
+                                decay_applied = result.decay_applied,
+                                "Autopilot: Heartbeat ran Strata consolidation"
+                            ),
                             Err(error) => debug!(%error, "Autopilot: Strata consolidation failed"),
                         }
                     }
@@ -1551,7 +1609,10 @@ pub mod autopilot {
             let mut surfaced: Vec<String> = Vec::new();
             match triggered {
                 Ok(intentions) if !intentions.is_empty() => {
-                    info!(n_triggered = intentions.len(), "Autopilot: prospective memory triggered intentions");
+                    info!(
+                        n_triggered = intentions.len(),
+                        "Autopilot: prospective memory triggered intentions"
+                    );
                     surfaced.extend(intentions.into_iter().map(|i| i.id));
                 }
                 Ok(_) => {}
@@ -1568,10 +1629,12 @@ pub mod autopilot {
                             }
                             let deadline_due = intention.deadline.is_some_and(|d| d <= now);
                             let trigger_due =
-                                crate::tools::intention_unified::stored_prospective_trigger(&intention)
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|t| t.is_triggered(&context, &[]));
+                                crate::tools::intention_unified::stored_prospective_trigger(
+                                    &intention,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some_and(|t| t.is_triggered(&context, &[]));
                             if !deadline_due && !trigger_due {
                                 continue;
                             }

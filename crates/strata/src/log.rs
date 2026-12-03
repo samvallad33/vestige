@@ -17,8 +17,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 
 use crate::error::{HaltDetail, StrataError};
 use crate::format::{
-    self, Frame, FrameRecord, SegmentHeader, SegmentTrailer, GENESIS_PREV_SEGMENT_HASH,
-    HEADER_WIRE_SIZE, SEGMENT_MAGIC, SEGMENT_VERSION, TRAILER_WIRE_SIZE,
+    self, Frame, FrameRecord, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE, SEGMENT_MAGIC,
+    SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_WIRE_SIZE,
 };
 use crate::lockfile::DirLock;
 use crate::sync::{self, Site, SyncPurpose};
@@ -240,7 +240,10 @@ struct WriterState {
 // Fail-stop helpers
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::panic, reason = "fail-stop WAL abort on unrecoverable commit error")]
+#[allow(
+    clippy::panic,
+    reason = "fail-stop WAL abort on unrecoverable commit error"
+)]
 fn fail_stop_io(last_acked_seq: u64, op: &str, err: &io::Error) -> ! {
     panic!(
         "strata fail-stop {{ op: {op}, errno: {:?}, detail: {err}, last_acked_seq: {last_acked_seq} }} \
@@ -249,7 +252,10 @@ fn fail_stop_io(last_acked_seq: u64, op: &str, err: &io::Error) -> ! {
     )
 }
 
-#[allow(clippy::panic, reason = "fail-stop WAL abort on unrecoverable commit error")]
+#[allow(
+    clippy::panic,
+    reason = "fail-stop WAL abort on unrecoverable commit error"
+)]
 fn fail_stop_msg(last_acked_seq: u64, op: &str, detail: &str) -> ! {
     panic!(
         "strata fail-stop {{ op: {op}, errno: None, detail: {detail}, last_acked_seq: {last_acked_seq} }} \
@@ -596,10 +602,7 @@ pub(crate) enum TailStop {
         offset: usize,
     },
     /// First bad frame: torn, short, zero, blake3 mismatch, or chain break.
-    Torn {
-        offset: usize,
-        reason: String,
-    },
+    Torn { offset: usize, reason: String },
 }
 
 pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, ScanState) {
@@ -1105,7 +1108,11 @@ fn commit_batch(
 
     // DURABLE: atomically replace the acked watermark.
     let Some(last_written) = written.last() else {
-        fail_stop_msg(watermark_before, "watermark", "empty batch in commit pipeline");
+        fail_stop_msg(
+            watermark_before,
+            "watermark",
+            "empty batch in commit pipeline",
+        );
     };
     let new_watermark = last_written.seq;
     if let Err(e) = stage_head_state(dir, new_watermark) {
@@ -1153,7 +1160,10 @@ fn refusal_error(g: &Group) -> StrataError {
     }
 }
 
-#[allow(clippy::panic, reason = "fail-stop WAL abort when group commit is poisoned")]
+#[allow(
+    clippy::panic,
+    reason = "fail-stop WAL abort when group commit is poisoned"
+)]
 fn poisoned_panic(reason: &str, last_acked_seq: u64) -> ! {
     panic!(
         "strata fail-stop {{ op: group, errno: None, detail: {reason}, \
@@ -1326,7 +1336,7 @@ impl StrataLog {
                             *no,
                             bytes.len() as u64,
                             "sealed segment is missing its trailer",
-                        ))
+                        ));
                     }
                     TailStop::Torn { offset, reason } => {
                         return Err(halt_err(
@@ -1334,7 +1344,7 @@ impl StrataLog {
                             *no,
                             offset as u64,
                             format!("sealed segment damaged: {reason}"),
-                        ))
+                        ));
                     }
                 }
                 prev_hash_expected = format::hash_slice(&bytes);
@@ -1380,7 +1390,11 @@ impl StrataLog {
                             format!(
                                 "last segment trailer: {reason} (frames through seq {last_seq_here}, \
                                  acked watermark {last_acked_seq}{})",
-                                if watermark_known { "" } else { ", head.state missing" }
+                                if watermark_known {
+                                    ""
+                                } else {
+                                    ", head.state missing"
+                                }
                             ),
                         ));
                     }
@@ -1461,27 +1475,27 @@ impl StrataLog {
             ));
         };
         let (w_no, w_path, w_header, w_state, w_file) = match active_setup {
-                ActiveSetup::Existing {
-                    no,
-                    path,
-                    header,
-                    state,
-                } => {
-                    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
-                    file.seek(SeekFrom::Start(state.end_offset as u64))?;
-                    (no, path, header, state, file)
-                }
-                ActiveSetup::New { no, prev } => {
-                    let (path, header, file) = create_segment(&dir, no, prev, seed.as_ref())?;
-                    let state = ScanState {
-                        frame_count: 0,
-                        last_frame_hash: format::header_hash(&header),
-                        leaves: Vec::new(),
-                        end_offset: HEADER_WIRE_SIZE,
-                    };
-                    (no, path, header, state, file)
-                }
-            };
+            ActiveSetup::Existing {
+                no,
+                path,
+                header,
+                state,
+            } => {
+                let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+                file.seek(SeekFrom::Start(state.end_offset as u64))?;
+                (no, path, header, state, file)
+            }
+            ActiveSetup::New { no, prev } => {
+                let (path, header, file) = create_segment(&dir, no, prev, seed.as_ref())?;
+                let state = ScanState {
+                    frame_count: 0,
+                    last_frame_hash: format::header_hash(&header),
+                    leaves: Vec::new(),
+                    end_offset: HEADER_WIRE_SIZE,
+                };
+                (no, path, header, state, file)
+            }
+        };
 
         let writer = WriterState {
             file: w_file,
@@ -1736,7 +1750,8 @@ impl StrataLog {
             }
         };
         let trailer_at = files.offset;
-        if let Err(e) = sync::guard_space(Site::Trailer).and_then(|()| files.file.write_all(&wire)) {
+        if let Err(e) = sync::guard_space(Site::Trailer).and_then(|()| files.file.write_all(&wire))
+        {
             if is_storage_full(&e) {
                 // Cut the partial trailer off and leave the segment open.
                 let cut = files

@@ -82,7 +82,10 @@ pub fn classify(text: &str) -> QueryIntent {
         .iter()
         .filter(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()))
         .count();
-    let digit_groups = raw.iter().filter(|w| w.chars().any(|c| c.is_ascii_digit())).count();
+    let digit_groups = raw
+        .iter()
+        .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+        .count();
     let temporal = (slots & WH_TIME) != 0
         || !dates.is_empty()
         || year_count > 0
@@ -107,7 +110,11 @@ pub fn classify(text: &str) -> QueryIntent {
         .filter(|d| d.starts_with("__SEASON__"))
         .collect::<DetHashSet<_>>()
         .len();
-    let content_groups = raw.iter().filter(|w| is_content(w)).collect::<DetHashSet<_>>().len();
+    let content_groups = raw
+        .iter()
+        .filter(|w| is_content(w))
+        .collect::<DetHashSet<_>>()
+        .len();
     QueryIntent {
         // Public Skeptic-Audit contract: `classify` leaves `preference` false and sets
         // `is_event_sequence` strictly from >=2 distinct explicit calendar markers; internal effective
@@ -132,7 +139,6 @@ pub fn classify(text: &str) -> QueryIntent {
     }
 }
 
-
 pub(in crate::retrieval) fn detect_question(content: &str, raw_len: usize) -> (bool, bool) {
     let prose = content.split("```").next().unwrap_or(content).trim_end();
     if let Some(q_pos) = prose.rfind('?') {
@@ -148,9 +154,8 @@ pub(in crate::retrieval) fn detect_question(content: &str, raw_len: usize) -> (b
 /// Closed-class interrogatives and auxiliaries. Not a topical vocabulary.
 // hardcode-scan: closed-class (question words)
 pub(in crate::retrieval) const INFO_Q_WORDS: &[&str] = &[
-    "who", "whom", "whose", "what", "where", "when", "why", "which", "how",
-    "did", "do", "does", "is", "are", "was", "were",
-    "have", "has", "had", "can", "could", "would", "should", "will",
+    "who", "whom", "whose", "what", "where", "when", "why", "which", "how", "did", "do", "does",
+    "is", "are", "was", "were", "have", "has", "had", "can", "could", "would", "should", "will",
 ];
 
 pub(in crate::retrieval) fn take_word(text: &str) -> Option<(&str, &str)> {
@@ -160,7 +165,11 @@ pub(in crate::retrieval) fn take_word(text: &str) -> Option<(&str, &str)> {
         .find(|(_, c)| !c.is_ascii_alphanumeric())
         .map(|(i, _)| i)
         .unwrap_or(text.len());
-    if end == 0 { None } else { Some((&text[..end], &text[end..])) }
+    if end == 0 {
+        None
+    } else {
+        Some((&text[..end], &text[end..]))
+    }
 }
 
 pub(in crate::retrieval) fn skip_comma(text: &str) -> &str {
@@ -175,10 +184,15 @@ pub(in crate::retrieval) fn is_speaker_alias(tok: &str, names: &DetHashSet<Strin
     if tok.len() < 3 || stopwords().contains(tok) {
         return false;
     }
-    names.iter().any(|n| n.len() >= tok.len() + 3 && n.starts_with(tok))
+    names
+        .iter()
+        .any(|n| n.len() >= tok.len() + 3 && n.starts_with(tok))
 }
 
-pub(in crate::retrieval) fn strip_one_question_lead<'a>(text: &'a str, names: &DetHashSet<String>) -> Option<&'a str> {
+pub(in crate::retrieval) fn strip_one_question_lead<'a>(
+    text: &'a str,
+    names: &DetHashSet<String>,
+) -> Option<&'a str> {
     let s = text.trim_start();
     let (tok, rest) = take_word(s)?;
     let low = tok.to_ascii_lowercase();
@@ -191,7 +205,9 @@ pub(in crate::retrieval) fn strip_one_question_lead<'a>(text: &'a str, names: &D
 
 pub(in crate::retrieval) fn info_question_start(clause: &str) -> bool {
     let s = clause.trim_start();
-    let Some((tok, rest)) = take_word(s) else { return false };
+    let Some((tok, rest)) = take_word(s) else {
+        return false;
+    };
     let low = tok.to_ascii_lowercase();
     if low == "what" {
         if let Some((next, _)) = take_word(skip_comma(rest)) {
@@ -204,7 +220,10 @@ pub(in crate::retrieval) fn info_question_start(clause: &str) -> bool {
     INFO_Q_WORDS.contains(&low.as_str())
 }
 
-pub(in crate::retrieval) fn stripped_question_clause<'a>(clause: &'a str, names: &DetHashSet<String>) -> &'a str {
+pub(in crate::retrieval) fn stripped_question_clause<'a>(
+    clause: &'a str,
+    names: &DetHashSet<String>,
+) -> &'a str {
     let mut s = clause.trim();
     for _ in 0..8 {
         if info_question_start(s) {
@@ -232,7 +251,10 @@ pub(in crate::retrieval) fn last_sentence_boundary(head: &str) -> Option<usize> 
         let ok = match bytes[rel] {
             b'.' => {
                 let prev_digit = rel > 0 && bytes[rel - 1].is_ascii_digit();
-                let next_ok = head[rel + 1..].chars().next().is_none_or(|c| c.is_whitespace());
+                let next_ok = head[rel + 1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace());
                 !prev_digit && next_ok
             }
             _ => true,
@@ -263,10 +285,30 @@ pub(in crate::retrieval) fn token_is_temporal_word(w: &str) -> bool {
     MONTHS.contains(&w)
         || WEEKDAYS.contains(&w)
         || [
-            "yesterday", "tomorrow", "ago", "today", "tonight",
-            "week", "weeks", "weekend", "month", "months", "year", "years",
-            "days", "spring", "summer", "autumn", "winter",
-            "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+            "yesterday",
+            "tomorrow",
+            "ago",
+            "today",
+            "tonight",
+            "week",
+            "weeks",
+            "weekend",
+            "month",
+            "months",
+            "year",
+            "years",
+            "days",
+            "spring",
+            "summer",
+            "autumn",
+            "winter",
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri",
+            "sat",
+            "sun",
         ]
         .contains(&w)
         || (w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()))
@@ -279,7 +321,11 @@ pub(in crate::retrieval) fn pre_has_answer_payload(pre: &str) -> bool {
     raw_tokens(pre).iter().any(|w| token_is_temporal_word(w))
 }
 
-pub(in crate::retrieval) fn content_term_ids(vocab: &mut Vocab, text: &str, stemming: bool) -> DetHashSet<u32> {
+pub(in crate::retrieval) fn content_term_ids(
+    vocab: &mut Vocab,
+    text: &str,
+    stemming: bool,
+) -> DetHashSet<u32> {
     let mut ids = DetHashSet::default();
     for w in raw_tokens(text).into_iter().filter(|w| is_content(w)) {
         ids.insert(vocab.intern(&w));

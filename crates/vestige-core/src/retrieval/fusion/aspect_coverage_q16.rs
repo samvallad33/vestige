@@ -109,7 +109,8 @@ pub(in crate::retrieval) fn select_xquad_residual_sessions_q16(
                 if r_q16 == 0 || c_q16 == 0 {
                     continue;
                 }
-                let eff_c = ((c_q16.min(Q16_ONE) as u128).saturating_mul(r_q16 as u128) >> 16) as u64;
+                let eff_c =
+                    ((c_q16.min(Q16_ONE) as u128).saturating_mul(r_q16 as u128) >> 16) as u64;
                 let contrib = ((w_q16 as u128).saturating_mul(eff_c as u128) >> 16) as u64;
                 d_sum = d_sum.saturating_add(contrib);
             }
@@ -124,14 +125,17 @@ pub(in crate::retrieval) fn select_xquad_residual_sessions_q16(
             if used_sessions.contains(&cand.session_idx) {
                 continue;
             }
-            let rel_norm = (((cand.base_score_q16 as u128) << 16) / (smax_q16 as u128)).min(Q16_ONE as u128) as u64;
+            let rel_norm = (((cand.base_score_q16 as u128) << 16) / (smax_q16 as u128))
+                .min(Q16_ONE as u128) as u64;
             let div_norm = if max_div > 0 {
                 (((raw_divs[idx] as u128) << 16) / (div_denom as u128)).min(Q16_ONE as u128) as u64
             } else {
                 0
             };
-            let total_gain = (((step_rel_w as u128).saturating_mul(rel_norm as u128)
-                .saturating_add((step_lambda as u128).saturating_mul(div_norm as u128))) >> 16) as u64;
+            let total_gain = (((step_rel_w as u128)
+                .saturating_mul(rel_norm as u128)
+                .saturating_add((step_lambda as u128).saturating_mul(div_norm as u128)))
+                >> 16) as u64;
             let better = match best {
                 None => true,
                 Some((_, b_gain, b_base, b_ts, b_sid)) => {

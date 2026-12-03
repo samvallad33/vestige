@@ -98,7 +98,10 @@ impl WitnessRecord {
         self.tree == tree && self.tree_before.as_deref() == Some(tree)
     }
 
-    #[allow(clippy::expect_used, reason = "WitnessRecord derives Serialize over strings/u64; JSON serialization is infallible")]
+    #[allow(
+        clippy::expect_used,
+        reason = "WitnessRecord derives Serialize over strings/u64; JSON serialization is infallible"
+    )]
     pub fn seal(&self, keyid: &str, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Envelope {
         let body = serde_json::to_vec(self).expect("a witness record always serializes");
         dsse::seal(WITNESS_PAYLOAD_TYPE, &body, keyid, sign)

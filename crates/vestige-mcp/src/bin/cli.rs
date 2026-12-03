@@ -1534,7 +1534,14 @@ fn main() -> anyhow::Result<()> {
             source_file,
             resume,
             dry_run,
-        } => run_universal_import(store, list_sources, collection, source_file, resume, dry_run),
+        } => run_universal_import(
+            store,
+            list_sources,
+            collection,
+            source_file,
+            resume,
+            dry_run,
+        ),
         Commands::Update {
             version,
             install_dir,
@@ -1589,7 +1596,7 @@ fn main() -> anyhow::Result<()> {
             to,
             dry_run,
             accept_wal_snapshot,
-        } => run_migrate_to_strata(from, to, dry_run, accept_wal_snapshot),
+        } => run_migrate_to_strata(&from, to, dry_run, accept_wal_snapshot),
         Commands::StrataVerify { dir, expect_key } => run_strata_verify(dir, expect_key),
         Commands::Reflex { since, replay } => run_reflex(since, replay),
         Commands::Coach { replay } => run_coach(replay),
@@ -1889,9 +1896,8 @@ fn main() -> anyhow::Result<()> {
             fail_on_finding,
         } => {
             let repo_abs = std::fs::canonicalize(&repo).unwrap_or(repo);
-            let report =
-                vestige_mcp::tools::bot_fleet::run_shield_audit(&repo_abs, &base, &head)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+            let report = vestige_mcp::tools::bot_fleet::run_shield_audit(&repo_abs, &base, &head)
+                .map_err(|e| anyhow::anyhow!(e))?;
             if let Some(ref sp) = sarif_out {
                 let sarif_doc = vestige_mcp::tools::bot_fleet::render_shield_sarif(&report);
                 std::fs::write(sp, serde_json::to_string_pretty(&sarif_doc)?)?;
@@ -2025,10 +2031,9 @@ fn main() -> anyhow::Result<()> {
             session,
         } => {
             let data_dir = cli_data_dir()?;
-            let item = vestige_mcp::tools::reflex::lease::push_steer(
-                &data_dir, &message, halt, session,
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
+            let item =
+                vestige_mcp::tools::reflex::lease::push_steer(&data_dir, &message, halt, session)
+                    .map_err(|e| anyhow::anyhow!(e))?;
             println!("{}", serde_json::to_string_pretty(&item)?);
             Ok(())
         }
@@ -2064,10 +2069,9 @@ fn main() -> anyhow::Result<()> {
             current,
             other,
         } => {
-            let verdict = vestige_mcp::tools::distribution::run_vestige_merge_driver(
-                &base, &current, &other,
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
+            let verdict =
+                vestige_mcp::tools::distribution::run_vestige_merge_driver(&base, &current, &other)
+                    .map_err(|e| anyhow::anyhow!(e))?;
             eprintln!("{}", verdict.message);
             if !verdict.allowed {
                 std::process::exit(1);
@@ -2101,8 +2105,7 @@ fn main() -> anyhow::Result<()> {
             before,
             after,
         } => {
-            let trailer =
-                vestige_mcp::tools::distribution::format_ablation_trailer(before, after);
+            let trailer = vestige_mcp::tools::distribution::format_ablation_trailer(before, after);
             let appended =
                 vestige_mcp::tools::distribution::append_commit_trailer(&msg_file, &trailer)
                     .map_err(|e| anyhow::anyhow!(e))?;
@@ -2211,7 +2214,9 @@ fn main() -> anyhow::Result<()> {
             dry_run,
         } => {
             if !clean {
-                println!("vestige uninstall: pass --clean to remove hooks, aliases, merge-driver rules, and active leases (add --dry-run to preview).");
+                println!(
+                    "vestige uninstall: pass --clean to remove hooks, aliases, merge-driver rules, and active leases (add --dry-run to preview)."
+                );
                 return Ok(());
             }
             let data_dir = cli_data_dir()?;
@@ -2252,7 +2257,10 @@ fn main() -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("{}", vestige_mcp::tools::viral_cli::render_demo_ascii(&report));
+                println!(
+                    "{}",
+                    vestige_mcp::tools::viral_cli::render_demo_ascii(&report)
+                );
             }
             Ok(())
         }
@@ -2392,9 +2400,7 @@ fn release_download_url(asset: ReleaseAsset, version: Option<&str>) -> String {
     match version {
         Some(version) => {
             let tag = normalize_release_tag(version);
-            format!(
-                "https://github.com/samvallad33/vestige/releases/download/{tag}/{archive_name}"
-            )
+            format!("https://github.com/samvallad33/vestige/releases/download/{tag}/{archive_name}")
         }
         None => format!(
             "https://github.com/samvallad33/vestige/releases/latest/download/{archive_name}"
@@ -2411,9 +2417,7 @@ fn normalize_release_tag(version: &str) -> String {
 }
 
 fn source_archive_url(tag: &str) -> String {
-    format!(
-        "https://github.com/samvallad33/vestige/archive/refs/tags/{tag}.tar.gz"
-    )
+    format!("https://github.com/samvallad33/vestige/archive/refs/tags/{tag}.tar.gz")
 }
 
 fn download_file(url: &str, output: &Path, action: &str) -> anyhow::Result<()> {
@@ -3289,7 +3293,10 @@ fn replace_binary(source: &Path, destination: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_update(
     version: Option<String>,
     install_dir: Option<PathBuf>,
@@ -3499,7 +3506,10 @@ fn run_stats(show_tagging: bool, show_states: bool) -> anyhow::Result<()> {
     }
 
     // Embedding coverage
-    #[allow(clippy::cast_precision_loss, reason = "node counts fit comfortably within f64 52-bit mantissa")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "node counts fit comfortably within f64 52-bit mantissa"
+    )]
     let embedding_coverage = if stats.total_nodes > 0 {
         (stats.nodes_with_active_embeddings as f64 / stats.total_nodes as f64) * 100.0
     } else {
@@ -3609,7 +3619,10 @@ fn compute_state_distribution(
 
 /// Print a distribution bar
 fn print_distribution_bar(label: &str, count: usize, total: usize, color: &str) {
-    #[allow(clippy::cast_precision_loss, reason = "distribution counts fit within f64 52-bit mantissa")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "distribution counts fit within f64 52-bit mantissa"
+    )]
     let percentage = if total > 0 {
         (count as f64 / total as f64) * 100.0
     } else {
@@ -3617,7 +3630,12 @@ fn print_distribution_bar(label: &str, count: usize, total: usize, color: &str) 
     };
 
     let bar_width: usize = 30;
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "percentage is clamped to [0, 100] and bar_width is 30")]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "percentage is clamped to [0, 100] and bar_width is 30"
+    )]
     let filled = ((percentage.clamp(0.0, 100.0) / 100.0) * bar_width as f64) as usize;
     let empty = bar_width.saturating_sub(filled);
 
@@ -3630,9 +3648,7 @@ fn print_distribution_bar(label: &str, count: usize, total: usize, color: &str) 
         _ => bar.white(),
     };
 
-    println!(
-        "  {label:15} [{colored_bar:30}] {count:>4} ({percentage:>5.1}%)"
-    );
+    println!("  {label:15} [{colored_bar:30}] {count:>4} ({percentage:>5.1}%)");
 }
 
 /// Run health check
@@ -3679,7 +3695,10 @@ fn run_health() -> anyhow::Result<()> {
     );
 
     // Embedding coverage
-    #[allow(clippy::cast_precision_loss, reason = "node counts fit comfortably within f64 52-bit mantissa")]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "node counts fit comfortably within f64 52-bit mantissa"
+    )]
     let embedding_coverage = if stats.total_nodes > 0 {
         (stats.nodes_with_active_embeddings as f64 / stats.total_nodes as f64) * 100.0
     } else {
@@ -3796,7 +3815,10 @@ fn run_health() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_reflex(since: String, replay: Vec<PathBuf>) -> anyhow::Result<()> {
     let view = if replay.is_empty() {
         vestige_mcp::tools::reflex::report(&cli_data_dir()?, &since)
@@ -3807,7 +3829,10 @@ fn run_reflex(since: String, replay: Vec<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_coach(replay: Vec<PathBuf>) -> anyhow::Result<()> {
     let view = vestige_mcp::tools::reflex::coach_replay_jsonl(&replay);
     println!("{}", serde_json::to_string_pretty(&view)?);
@@ -3852,7 +3877,10 @@ fn cli_db_path() -> anyhow::Result<PathBuf> {
 }
 
 /// Import a v3 `vestige.db` by running `vestige-upgrade`. The file is not opened.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_universal_import(
     store: Option<String>,
     list_sources: bool,
@@ -3875,10 +3903,13 @@ fn run_universal_import(
     }
 
     let slug = store.ok_or_else(|| {
-        anyhow::anyhow!("store slug required (or pass `--list-sources` to inspect supported stores)")
+        anyhow::anyhow!(
+            "store slug required (or pass `--list-sources` to inspect supported stores)"
+        )
     })?;
-    let cat = strata_import::lookup_catalog(&slug)
-        .ok_or_else(|| anyhow::anyhow!("unknown store '{slug}'; run `vestige import --list-sources`"))?;
+    let cat = strata_import::lookup_catalog(&slug).ok_or_else(|| {
+        anyhow::anyhow!("unknown store '{slug}'; run `vestige import --list-sources`")
+    })?;
     let file_path = source_file.ok_or_else(|| {
         anyhow::anyhow!("`--source-file <path>` required to pull snapshot records for '{slug}'")
     })?;
@@ -3960,7 +3991,10 @@ fn run_upgrade(dry_run: bool) -> anyhow::Result<()> {
 }
 
 /// Run consolidation cycle
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
 fn run_consolidate() -> anyhow::Result<()> {
     println!("{}", "=== Vestige Consolidation ===".cyan().bold());
     println!();
@@ -4028,7 +4062,10 @@ fn run_consolidate() -> anyhow::Result<()> {
 }
 
 /// Run restore from backup
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_restore(backup_path: PathBuf) -> anyhow::Result<()> {
     println!("{}", "=== Vestige Restore ===".cyan().bold());
     println!();
@@ -4110,7 +4147,10 @@ fn run_restore(backup_path: PathBuf) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    #[allow(clippy::items_after_statements, reason = "local deserialization helper scoped to restore")]
+    #[allow(
+        clippy::items_after_statements,
+        reason = "local deserialization helper scoped to restore"
+    )]
     #[derive(serde::Deserialize)]
     struct BackupWrapper {
         #[serde(rename = "type")]
@@ -4300,16 +4340,18 @@ fn path_size(path: &Path) -> u64 {
     if !meta.is_dir() {
         return meta.len();
     }
-    std::fs::read_dir(path)
-        .map_or(0, |entries| {
-            entries
-                .flatten()
-                .map(|entry| path_size(&entry.path()))
-                .sum()
-        })
+    std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| path_size(&entry.path()))
+            .sum()
+    })
 }
 
-#[allow(clippy::cast_precision_loss, reason = "file byte size precision loss is acceptable for human-readable MB/KB display")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "file byte size precision loss is acceptable for human-readable MB/KB display"
+)]
 fn format_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -4328,8 +4370,14 @@ fn get_default_db_path() -> anyhow::Result<PathBuf> {
 /// Verify a STRATA directory. Same report as the `strata-verify` binary.
 /// Creates nothing in `dir`. Log and receipt checks only. The v3 SQLite
 /// comparison is `sqlite-reader`, which this path does not enable.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
-#[allow(clippy::unnecessary_wraps, reason = "matches Result<()> CLI subcommand dispatch contract")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches Result<()> CLI subcommand dispatch contract"
+)]
 fn run_strata_verify(dir: PathBuf, expect_key: Option<String>) -> anyhow::Result<()> {
     let report = strata_verify::verify_path(&dir);
     println!("{}", report.json);
@@ -4361,7 +4409,7 @@ fn run_strata_verify(dir: PathBuf, expect_key: Option<String>) -> anyhow::Result
 /// is never opened read-write, migrated in place, or modified in any way;
 /// its path and BLAKE3 are printed and keeping the file is recommended.
 fn run_migrate_to_strata(
-    from: PathBuf,
+    from: &Path,
     to: Option<PathBuf>,
     dry_run: bool,
     accept_wal_snapshot: bool,
@@ -4379,7 +4427,7 @@ fn run_migrate_to_strata(
 
 #[cfg(feature = "migrate-to-strata")]
 fn run_migrate_to_strata_linked(
-    from: PathBuf,
+    from: &Path,
     to: Option<PathBuf>,
     dry_run: bool,
     accept_wal_snapshot: bool,
@@ -4393,7 +4441,7 @@ fn run_migrate_to_strata_linked(
         accept_wal_snapshot,
         ..Default::default()
     };
-    let report = strata_migrate::migrate_with_options(&from, &destination, options)?;
+    let report = strata_migrate::migrate_with_options(from, &destination, options)?;
 
     println!("{}", "=== Vestige migrate-to-strata ===".cyan().bold());
     println!(
@@ -4531,7 +4579,10 @@ fn fetch_all_nodes(storage: &Arc<Storage>) -> anyhow::Result<Vec<vestige_core::K
 /// Back up the live store. A Strata log is copied as a directory through
 /// `Storage::backup_to`, the same path as the MCP `maintain backup`; a
 /// legacy SQLite store is written as one consistent snapshot file.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_backup(output: PathBuf) -> anyhow::Result<()> {
     println!("{}", "=== Vestige Backup ===".cyan().bold());
     println!();
@@ -4644,8 +4695,10 @@ fn run_backup_through_server(data_dir: &Path, output: &Path) -> anyhow::Result<(
             // at the requested path.
             let staged = output.with_file_name(format!(
                 ".{}.partial-{}",
-                output
-                    .file_name().map_or_else(|| "backup".to_string(), |name| name.to_string_lossy().into_owned()),
+                output.file_name().map_or_else(
+                    || "backup".to_string(),
+                    |name| name.to_string_lossy().into_owned()
+                ),
                 std::process::id()
             ));
             let copied = copy_dir_all(&made, &staged).and_then(|()| fs::rename(&staged, output));
@@ -4734,8 +4787,8 @@ fn check_strata_backup_destination(data_dir: &Path, output: &Path) -> anyhow::Re
 }
 
 fn print_strata_backup_summary(data_dir: &Path, output: &Path) {
-    let files = std::fs::read_dir(output.join("log"))
-        .map_or(0, |entries| entries.flatten().count());
+    let files =
+        std::fs::read_dir(output.join("log")).map_or(0, |entries| entries.flatten().count());
     let size_display = format_size(path_size(output));
 
     println!();
@@ -4800,7 +4853,8 @@ fn run_selftest() -> anyhow::Result<()> {
         .block_on(vestige_mcp::tools::selftest::execute(&storage, None))
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let is_recorded = result.get("kind").and_then(serde_json::Value::as_str) == Some("recorded_edge_walk");
+    let is_recorded =
+        result.get("kind").and_then(serde_json::Value::as_str) == Some("recorded_edge_walk");
     let empty_val = serde_json::Value::Null;
     let res_get = |k: &str| result.get(k).unwrap_or(&empty_val);
     if is_recorded {
@@ -4808,7 +4862,8 @@ fn run_selftest() -> anyhow::Result<()> {
         // not the backfill hit@k rounds a legacy SQLite store reports.
         let line = format!(
             "recorded-edge walk: {}/{} checks passed",
-            res_get("checks_passed"), res_get("checks_total")
+            res_get("checks_passed"),
+            res_get("checks_total")
         );
         if res_get("all_passed") == &serde_json::Value::Bool(true) {
             println!("{}", line.green().bold());
@@ -4822,7 +4877,10 @@ fn run_selftest() -> anyhow::Result<()> {
             "{}",
             format!(
                 "hit@1 {}/{} · hit@3 {}/{} · gap calibration OK",
-                res_get("hits"), res_get("rounds"), res_get("hit_at_3"), res_get("rounds")
+                res_get("hits"),
+                res_get("rounds"),
+                res_get("hit_at_3"),
+                res_get("rounds")
             )
             .green()
             .bold()
@@ -4841,7 +4899,8 @@ fn run_selftest() -> anyhow::Result<()> {
             .yellow()
         );
     }
-    let is_recorded = result.get("kind").and_then(serde_json::Value::as_str) == Some("recorded_edge_walk");
+    let is_recorded =
+        result.get("kind").and_then(serde_json::Value::as_str) == Some("recorded_edge_walk");
     let empty_val = serde_json::Value::Null;
     let res_get = |k: &str| result.get(k).unwrap_or(&empty_val);
     if is_recorded {
@@ -4849,7 +4908,8 @@ fn run_selftest() -> anyhow::Result<()> {
             "{}",
             format!(
                 "(live store touched: {}; temp log deleted: {})",
-                res_get("live_store_touched"), res_get("temp_store_deleted")
+                res_get("live_store_touched"),
+                res_get("temp_store_deleted")
             )
             .dimmed()
         );
@@ -4861,7 +4921,8 @@ fn run_selftest() -> anyhow::Result<()> {
     let passed = if is_recorded {
         res_get("all_passed") == &serde_json::Value::Bool(true)
     } else {
-        res_get("hits") == res_get("rounds") && res_get("gap_calibration") == &serde_json::Value::Bool(true)
+        res_get("hits") == res_get("rounds")
+            && res_get("gap_calibration") == &serde_json::Value::Bool(true)
     };
     if !passed {
         anyhow::bail!("selftest failed: not every check passed (see the result above)");
@@ -4871,7 +4932,10 @@ fn run_selftest() -> anyhow::Result<()> {
 
 /// Run the forgotten-lesson scan (the MCP `forgotten_lesson` tool) from the
 /// CLI: decayed fix/lesson memories sharing an exact anchor with a failure.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_forgotten_lesson(
     failure_id: String,
     scope: Option<String>,
@@ -4898,7 +4962,9 @@ fn run_forgotten_lesson(
     // A Strata log links lessons by recorded causal edges (`edge_path`); a
     // legacy SQLite store by a shared exact anchor (`shared_anchor`).
     let strata = is_strata(&storage);
-    let lessons = result.get("forgotten_lessons").unwrap_or(&serde_json::Value::Null)
+    let lessons = result
+        .get("forgotten_lessons")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -4953,7 +5019,10 @@ fn run_forgotten_lesson(
 }
 
 /// Run export command - exports memories in JSON or JSONL format
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_export(
     output: PathBuf,
     format: String,
@@ -4980,14 +5049,12 @@ fn run_export(
     };
 
     // Parse tags filter
-    let tag_filter: Vec<String> = tags
-        .as_deref()
-        .map_or_default(|t| {
-            t.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+    let tag_filter: Vec<String> = tags.as_deref().map_or_default(|t| {
+        t.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
 
     let storage = open_storage()?;
     let all_nodes = fetch_all_nodes(&storage)?;
@@ -5103,8 +5170,14 @@ struct ExportedMemory<'a> {
 }
 
 /// Run exact portable archive export.
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_portable_export(output: PathBuf) -> anyhow::Result<()> {
     println!("{}", "=== Vestige Portable Export ===".cyan().bold());
     println!();
@@ -5148,8 +5221,14 @@ fn run_portable_export(output: PathBuf) -> anyhow::Result<()> {
 }
 
 /// Run exact portable archive import.
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_portable_import(input: PathBuf, merge: bool) -> anyhow::Result<()> {
     println!("{}", "=== Vestige Portable Import ===".cyan().bold());
     println!();
@@ -5211,7 +5290,10 @@ fn run_portable_import(input: PathBuf, merge: bool) -> anyhow::Result<()> {
 }
 
 /// Run file-backed two-way sync.
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
 fn run_sync(archive: Option<PathBuf>, cloud: bool, endpoint: Option<String>) -> anyhow::Result<()> {
     if cloud {
         run_sync_cloud(endpoint)
@@ -5225,8 +5307,14 @@ fn run_sync(archive: Option<PathBuf>, cloud: bool, endpoint: Option<String>) -> 
     }
 }
 
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_sync_file(archive: PathBuf) -> anyhow::Result<()> {
     println!("{}", "=== Vestige File Sync ===".cyan().bold());
     println!();
@@ -5241,7 +5329,10 @@ fn run_sync_file(archive: PathBuf) -> anyhow::Result<()> {
 
 /// Sync (file or cloud) merges portable archives, which a Strata log does not
 /// write or read in 4.0.
-#[allow(dead_code, reason = "legacy v3 subcommand helper retained for user-facing unavailability message")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand helper retained for user-facing unavailability message"
+)]
 fn refuse_sync_on_strata(storage: &Arc<Storage>) -> anyhow::Result<()> {
     if is_strata(storage) {
         let paired = mesh_peers_present();
@@ -5258,7 +5349,10 @@ fn refuse_sync_on_strata(storage: &Arc<Storage>) -> anyhow::Result<()> {
 }
 
 /// What works on a Strata log in place of a portable archive.
-#[allow(dead_code, reason = "legacy v3 subcommand error copy retained for CLI hint")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand error copy retained for CLI hint"
+)]
 const STRATA_PORTABLE_ALTERNATIVES: &str = "Use `vestige export <file> --format json` (or jsonl) for the memories, or `vestige backup <dir>` for an exact copy of the log. For another device, use `vestige mesh sync`.";
 
 fn mesh_peers_present() -> bool {
@@ -5438,7 +5532,10 @@ fn run_sync_cloud(endpoint: Option<String>) -> anyhow::Result<()> {
 }
 
 #[cfg(not(feature = "cloud-sync"))]
-#[allow(dead_code, reason = "legacy cloud sync error helper retained for CLI help consistency")]
+#[allow(
+    dead_code,
+    reason = "legacy cloud sync error helper retained for CLI help consistency"
+)]
 fn run_sync_cloud(_endpoint: Option<String>) -> anyhow::Result<()> {
     anyhow::bail!(
         "this build was compiled without the `cloud-sync` feature. 4.0 builds leave \
@@ -5446,7 +5543,10 @@ fn run_sync_cloud(_endpoint: Option<String>) -> anyhow::Result<()> {
     )
 }
 
-#[allow(dead_code, reason = "legacy v3 portable sync printer kept alongside disabled subcommand")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 portable sync printer kept alongside disabled subcommand"
+)]
 fn print_sync_report(report: &vestige_core::PortableSyncReport) {
     if let Some(pull) = &report.pull {
         println!("{}", "Pull: merged remote archive".yellow());
@@ -5478,7 +5578,10 @@ fn print_sync_report(report: &vestige_core::PortableSyncReport) {
 }
 
 /// Run garbage collection command
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
 fn run_gc(
     min_retention: f64,
     max_age_days: Option<u64>,
@@ -5686,7 +5789,10 @@ fn receipt_store() -> anyhow::Result<vestige_mcp::commit_receipt::ReceiptStore> 
     ))
 }
 
-#[allow(clippy::unnecessary_wraps, reason = "matches Result<()> CLI subcommand dispatch contract")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches Result<()> CLI subcommand dispatch contract"
+)]
 fn run_hook_post_commit(repo: Option<PathBuf>, gate_output: Option<PathBuf>) -> anyhow::Result<()> {
     // A post-commit hook cannot undo the commit: report and exit 0.
     let result = (|| -> anyhow::Result<(String, String)> {
@@ -5708,7 +5814,10 @@ fn run_hook_post_commit(repo: Option<PathBuf>, gate_output: Option<PathBuf>) -> 
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_hook_pre_commit(repo: Option<PathBuf>, stop_window: String) -> anyhow::Result<()> {
     let repo = hook_repo(repo)?;
     let dir = cli_data_dir()?;
@@ -5753,7 +5862,10 @@ fn run_init(git_hooks: bool, repo: Option<PathBuf>, force: bool) -> anyhow::Resu
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_ingest(
     content: String,
     tags: Option<String>,
@@ -5779,14 +5891,12 @@ fn run_ingest(
         anyhow::bail!("--ago-days and --created-at are mutually exclusive");
     }
 
-    let tag_list: Vec<String> = tags
-        .as_deref()
-        .map_or_default(|t| {
-            t.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+    let tag_list: Vec<String> = tags.as_deref().map_or_default(|t| {
+        t.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
 
     let storage = open_storage()?;
     // The Strata adapter does not expose a creation-time rewrite in 4.0.
@@ -6151,7 +6261,10 @@ fn run_scan_secrets(
     clippy::too_many_arguments,
     reason = "CLI backfill handler maps flat clap subcommand flags cleanly"
 )]
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_backfill(
     trigger: Option<String>,
     receipt: Option<String>,
@@ -6441,7 +6554,10 @@ fn run_causal_walk(
 /// Causal walk on a Strata log: the MCP `causal_walk` tool's recorded-edge
 /// path, a bounded backward BFS from one memory over recorded causal edges.
 /// Read-only: nothing is persisted, whatever --no-promote says.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_causal_walk_strata(
     storage: &Arc<Storage>,
     start_points: Vec<serde_json::Value>,
@@ -6469,7 +6585,10 @@ fn run_causal_walk_strata(
     );
     println!();
 
-    if let Some(report) = result.get("needs_report").and_then(serde_json::Value::as_object) {
+    if let Some(report) = result
+        .get("needs_report")
+        .and_then(serde_json::Value::as_object)
+    {
         println!("{}", "NEEDS REPORT (the walk refused):".yellow().bold());
         for missing in report
             .get("missing")
@@ -6491,16 +6610,27 @@ fn run_causal_walk_strata(
     }
 
     let preview = |value: &serde_json::Value| truncate(value.as_str().unwrap_or(""), 100);
-    if let Some(start) = result.get("nodes").and_then(serde_json::Value::as_array).and_then(|nodes| nodes.first()) {
+    if let Some(start) = result
+        .get("nodes")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|nodes| nodes.first())
+    {
         println!(
             "{} {}  {}",
             "Start:".white().bold(),
-            start.get("id").and_then(serde_json::Value::as_str).unwrap_or("?"),
+            start
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?"),
             preview(start.get("content").unwrap_or(&serde_json::Value::Null)).dimmed()
         );
         println!();
     }
-    let causes = result.get("causes").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    let causes = result
+        .get("causes")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let ranking = result.get("ranking").unwrap_or(&serde_json::Value::Null);
     if causes.is_empty() {
         println!(
@@ -6512,13 +6642,17 @@ fn run_causal_walk_strata(
             "{} {} (scope: {} memories)",
             "Order:".white().bold(),
             order,
-            ranking.get("scope_size").unwrap_or(&serde_json::Value::Null)
+            ranking
+                .get("scope_size")
+                .unwrap_or(&serde_json::Value::Null)
         );
         println!();
     }
     // `kind:value (N of M)`: an identity and how many memories of the scope
     // record it.
-    let scope_size = ranking.get("scope_size").unwrap_or(&serde_json::Value::Null);
+    let scope_size = ranking
+        .get("scope_size")
+        .unwrap_or(&serde_json::Value::Null);
     let with_carriers = |entries: &serde_json::Value| -> Vec<String> {
         entries
             .as_array()
@@ -6592,7 +6726,8 @@ fn run_causal_walk_strata(
         println!(
             "  {} {} touched edge(s) lead on from the memories above to {} other memor{}. A path follows at most one touched edge: two memories naming the same thing is a lead, and it does not chain.",
             "not followed:".yellow(),
-            held.get("touched_edges").unwrap_or(&serde_json::Value::Null),
+            held.get("touched_edges")
+                .unwrap_or(&serde_json::Value::Null),
             held["memories"],
             if held["memories"] == 1 { "y" } else { "ies" }
         );
@@ -6682,7 +6817,10 @@ fn run_causal_walk_strata(
 /// Normalized remote identity for a repo: `git config remote.origin.url`
 /// stripped of protocol and `.git` (`https://github.com/a/b.git`,
 /// `git@github.com:a/b` -> `github.com/a/b`). None when no remote is set.
-#[allow(dead_code, reason = "legacy v3 git-ingest helper retained for URI canonicalization parity")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 git-ingest helper retained for URI canonicalization parity"
+)]
 fn git_repo_identity(path: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -6712,8 +6850,14 @@ fn git_repo_identity(path: &Path) -> Option<String> {
 /// query-time entity extractor turns those into the causal join keys. Records
 /// upsert on `(git, "<repo>#<sha>")`, so re-running is free, and created_at is
 /// the commit time so the backward reach is exact.
-#[allow(dead_code, reason = "legacy v3 subcommand retained for user-facing unavailability message")]
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    dead_code,
+    reason = "legacy v3 subcommand retained for user-facing unavailability message"
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_ingest_git(
     path: PathBuf,
     since: Option<String>,
@@ -6728,7 +6872,8 @@ fn run_ingest_git(
         );
     }
     let repo_display = path
-        .file_name().map_or_else(|| "repo".to_string(), |n| n.to_string_lossy().to_string());
+        .file_name()
+        .map_or_else(|| "repo".to_string(), |n| n.to_string_lossy().to_string());
     // Identity = remote URL (normalized), not the directory basename: two
     // clones named "vestige" in different paths would otherwise share one
     // source-key namespace and project tag.
@@ -6864,7 +7009,10 @@ struct ConnectPair {
 /// source): the older memory of a pair is the source. Pairs already joined
 /// by a recorded edge — either direction — are skipped, so re-running is
 /// free.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_connect(
     dry_run: bool,
     min_shared: usize,
@@ -6984,11 +7132,7 @@ fn run_connect(
             let (Some(later), Some(set_j)) = (nodes.get(j), identity_sets.get(j)) else {
                 continue;
             };
-            let joining = auto_connect::joining_identities(
-                set_i,
-                set_j,
-                &common_tags,
-            );
+            let joining = auto_connect::joining_identities(set_i, set_j, &common_tags);
             if auto_connect::distinct_values(&joining) < min_shared {
                 continue;
             }
@@ -7214,7 +7358,11 @@ fn session_start_output(
                 .map(|node| (node.content.trim().to_string(), node.id.clone()))
         })
         .collect();
-    let rules = rules_hook::render_context(resolved.get(..rule_tag_count).unwrap_or(&resolved), &input.source, limits);
+    let rules = rules_hook::render_context(
+        resolved.get(..rule_tag_count).unwrap_or(&resolved),
+        &input.source,
+        limits,
+    );
     let flags = rules_hook::rules_file_flags(&cwd, &failed);
     let context = vestige_mcp::rulebook::inject(&owner, rules.as_deref(), &flags, limits.max_bytes);
     serde_json::to_string(&rules_hook::hook_output(&context)).ok()
@@ -7476,14 +7624,24 @@ fn print_handle_recall(handle: &str, value: &serde_json::Value, json: bool) -> a
             edge["from"].as_str().unwrap_or("?"),
             edge["link_type"].as_str().unwrap_or("?"),
             edge["to"].as_str().unwrap_or("?"),
-            truncate(edge.get("node").and_then(|n| n.get("content")).and_then(serde_json::Value::as_str).unwrap_or(""), 70).dimmed()
+            truncate(
+                edge.get("node")
+                    .and_then(|n| n.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                70
+            )
+            .dimmed()
         );
     }
     Ok(())
 }
 
 /// Project the durable subset of a scope into a fenced rule-file region.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_project(
     out: PathBuf,
     format: String,
@@ -7573,7 +7731,10 @@ fn run_project(
 }
 
 /// `vestige compose` on a Strata log: GhostLink `propose`, proofs included.
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_ghostlink_propose(
     storage: &Arc<Storage>,
     limit: i32,
@@ -7588,13 +7749,12 @@ fn run_ghostlink_propose(
     if scope.as_deref().is_some_and(str::is_empty) {
         anyhow::bail!("--scope must not be empty");
     }
-    let tags: Vec<String> = tags
-        .map_or_default(|t| {
-            t.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+    let tags: Vec<String> = tags.map_or_default(|t| {
+        t.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
     let request = ProposeRequest {
         lens,
         scope: Some(scope.unwrap_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string())),
@@ -7605,7 +7765,11 @@ fn run_ghostlink_propose(
     };
     let answer =
         propose(storage.as_ref(), &request).map_err(|e| anyhow::anyhow!("compose error: {e}"))?;
-    let candidates = answer.get("candidates").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    let candidates = answer
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if json {
         // The 4.0.0 `--json` contract: an array of pairs with a_id / b_id and
         // the legacy keys. Each pair also carries its lens, lane and proof.
@@ -7633,7 +7797,10 @@ fn run_ghostlink_propose(
             })
             .collect();
         if pairs.is_empty()
-            && let Some(why) = answer.get("admission").and_then(|a| a.get("emptyBecause")).and_then(serde_json::Value::as_str)
+            && let Some(why) = answer
+                .get("admission")
+                .and_then(|a| a.get("emptyBecause"))
+                .and_then(serde_json::Value::as_str)
         {
             eprintln!("compose: {why}");
         }
@@ -7642,7 +7809,10 @@ fn run_ghostlink_propose(
     }
     let scope_label = request.scope.as_deref().unwrap_or("user");
     if candidates.is_empty() {
-        let why = answer.get("admission").and_then(|a| a.get("emptyBecause")).and_then(serde_json::Value::as_str)
+        let why = answer
+            .get("admission")
+            .and_then(|a| a.get("emptyBecause"))
+            .and_then(serde_json::Value::as_str)
             .unwrap_or("nothing qualifies under this lens");
         println!(
             "{}  {} lens: no pairs in scope {}: {}",
@@ -7689,7 +7859,12 @@ fn run_ghostlink_propose(
             .filter(|path| !path.is_empty())
         {
             // The proof itself: each recorded edge, in walk order.
-            let mut line = path.first().and_then(|s| s.get("from")).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
+            let mut line = path
+                .first()
+                .and_then(|s| s.get("from"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?")
+                .to_string();
             for step in path {
                 let kind = step["kind"].as_str().unwrap_or("?");
                 let arrow = if step["reversed"].as_bool().unwrap_or(false) {
@@ -8058,8 +8233,14 @@ async fn open_cli_attach_point(
     }
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
-#[allow(clippy::unnecessary_wraps, reason = "matches Result<()> CLI subcommand dispatch contract")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches Result<()> CLI subcommand dispatch contract"
+)]
 fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
     let mut raw = String::new();
@@ -8095,7 +8276,10 @@ fn run_gate_hook(source: String, write_receipt: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_gate_check(
     tool: String,
     command: Option<String>,
@@ -8130,7 +8314,10 @@ fn run_gate_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::unnecessary_wraps, reason = "matches Result<()> CLI subcommand dispatch contract")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches Result<()> CLI subcommand dispatch contract"
+)]
 fn run_gate_verify() -> anyhow::Result<()> {
     let home = vestige_mcp::native_gate::operator_home_dir();
     let (count, breaks) = vestige_mcp::native_gate::verify_receipts_chain(&home);
@@ -8146,7 +8333,10 @@ fn run_gate_verify() -> anyhow::Result<()> {
     }
 }
 
-#[allow(clippy::unnecessary_wraps, reason = "matches Result<()> CLI subcommand dispatch contract")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches Result<()> CLI subcommand dispatch contract"
+)]
 fn run_gate_test() -> anyhow::Result<()> {
     let (cases, passed) = vestige_mcp::native_gate::run_self_test();
     let failed = cases.saturating_sub(passed);
@@ -8157,7 +8347,10 @@ fn run_gate_test() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_gate_approve(action_digest: String) -> anyhow::Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
@@ -8178,7 +8371,10 @@ fn run_gate_approve(action_digest: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_gate_verify_gpu(script: PathBuf, summary: Option<String>) -> anyhow::Result<()> {
     let summary_text = summary.unwrap_or_else(|| "verified local dry-run".to_string());
     let (sha, out_path) =
@@ -8196,7 +8392,10 @@ fn run_gate_verify_gpu(script: PathBuf, summary: Option<String>) -> anyhow::Resu
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI subcommand handler receives owned clap arguments")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI subcommand handler receives owned clap arguments"
+)]
 fn run_hook_dispatch(runtime: String, event: String, write_receipt: bool) -> anyhow::Result<()> {
     use std::io::Read;
     let mut raw = String::new();
@@ -8205,7 +8404,11 @@ fn run_hook_dispatch(runtime: String, event: String, write_receipt: bool) -> any
     if let Some(err) = res.stderr_message {
         eprintln!("{err}");
     }
-    if !res.stdout_json.as_object().is_some_and(serde_json::Map::is_empty) {
+    if !res
+        .stdout_json
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty)
+    {
         println!("{}", serde_json::to_string(&res.stdout_json)?);
     }
     if res.exit_code != 0 {

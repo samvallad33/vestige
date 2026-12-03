@@ -1,16 +1,13 @@
 //! Greedy submodular session and turn set selection.
 
-use crate::retrieval::*;
 use crate::retrieval::rank::context::RankCtx;
+use crate::retrieval::*;
 
 /// Returns `true` when the query requires a deep scored session pool prior to
 /// the final `top_k` cut (`event_ordering` and `summarization` only).
 /// All other query types stay strictly on the existing `k` cut (byte-identical).
 #[inline]
-pub(in crate::retrieval) fn deep_session_pool_enabled(
-    eff_it: &QueryIntent,
-    query: &str,
-) -> bool {
+pub(in crate::retrieval) fn deep_session_pool_enabled(eff_it: &QueryIntent, query: &str) -> bool {
     eff_it.is_event_sequence || eff_summary_request(query)
 }
 
@@ -41,10 +38,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
 
     if p.enable_submodular && ns > 1 && eff_summary_request(&ctx.q.text) {
         use crate::retrieval::event_ordering::topic_thread::{
-            apply_rsb_retroactive_backfill_q16, bipartite_entity_session_ppr_q16, ThreadSessionNode,
+            ThreadSessionNode, apply_rsb_retroactive_backfill_q16, bipartite_entity_session_ppr_q16,
         };
         use crate::retrieval::fusion::aspect_coverage_q16::{
-            aspect_ic_q16, select_xquad_residual_sessions_q16, AspectSessionCand, Q16_ONE,
+            AspectSessionCand, Q16_ONE, aspect_ic_q16, select_xquad_residual_sessions_q16,
         };
         use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
         use std::collections::{BTreeMap, BTreeSet};
@@ -108,7 +105,14 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 .map(|(_, tail)| tail)
                 .unwrap_or(q_clean.as_str());
             let mut cut = after_pre;
-            for stop in [" across ", " throughout ", " during ", " over time", " so far", "?"] {
+            for stop in [
+                " across ",
+                " throughout ",
+                " during ",
+                " over time",
+                " so far",
+                "?",
+            ] {
                 if let Some((head, _)) = cut.split_once(stop) {
                     if head.trim().len() >= 6 {
                         cut = head;
@@ -138,7 +142,9 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             if qt.exact_hit {
                 q_term_ids.insert(qt.id);
                 let user_df = (0..ns)
-                    .filter(|&si| !is_rule_only_sess(si) && ix.session_bags[si].tf[0].contains_key(&qt.id))
+                    .filter(|&si| {
+                        !is_rule_only_sess(si) && ix.session_bags[si].tf[0].contains_key(&qt.id)
+                    })
                     .count() as u32;
                 let df = if user_df > 0 {
                     user_df
@@ -159,8 +165,11 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                             && ix
                                 .vocab
                                 .get(&format!("\u{1}ent:{bare}"))
-                                .is_some_and(|eid| ix.s_stats.df.get(&eid).copied().unwrap_or(0) > 0));
-                    let is_rare_anchor = in_topic && ((1..=rare_anchor_df_cap).contains(&df) || is_ent);
+                                .is_some_and(|eid| {
+                                    ix.s_stats.df.get(&eid).copied().unwrap_or(0) > 0
+                                }));
+                    let is_rare_anchor =
+                        in_topic && ((1..=rare_anchor_df_cap).contains(&df) || is_ent);
                     let w = if is_rare_anchor {
                         q_rare_anchors.insert(qt.id);
                         if !bare.is_empty()
@@ -193,7 +202,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                     }
                 }
             };
-            for (lem, _) in crate::wordnet::full_lexicon_neighbors(aw).into_iter().take(16) {
+            for (lem, _) in crate::wordnet::full_lexicon_neighbors(aw)
+                .into_iter()
+                .take(16)
+            {
                 add_al(lem);
             }
             for (lem, _) in crate::roget::conceptual_neighbors(aw, 16) {
@@ -202,7 +214,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             for (lem, _) in crate::conceptnet::two_hop_neighbors(aw, 8) {
                 add_al(lem);
             }
-            for cont in crate::wikidata::upward_containers(aw, 1).into_iter().take(4) {
+            for cont in crate::wikidata::upward_containers(aw, 1)
+                .into_iter()
+                .take(4)
+            {
                 for part in cont.split_ascii_whitespace() {
                     if part.len() >= 4 {
                         add_al(part);
@@ -235,7 +250,11 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             let open_ti = ix.session_turns[si]
                 .iter()
                 .copied()
-                .find(|&ti| ix.turns[ti].field == 0 && !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
+                .find(|&ti| {
+                    ix.turns[ti].field == 0
+                        && !ix.turns[ti].is_backchannel
+                        && !ix.turns[ti].is_standing_policy
+                })
                 .or_else(|| ix.session_turns[si].first().copied());
             incipit_turn[si] = open_ti;
             if let Some(ti) = open_ti {
@@ -315,7 +334,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                     .flatten()
                     .map(|id| {
                         (0..ns)
-                            .filter(|&si| !is_rule_only_sess(si) && ix.session_bags[si].tf[0].contains_key(&id))
+                            .filter(|&si| {
+                                !is_rule_only_sess(si)
+                                    && ix.session_bags[si].tf[0].contains_key(&id)
+                            })
                             .count() as u32
                     })
                     .min()
@@ -371,12 +393,9 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             let mut f_lex_ids: Vec<(u32, u64)> = Vec::new();
             let mut seen_lex: BTreeSet<u32> = BTreeSet::new();
             for fw in &facets[fi] {
-                for cand_id in [
-                    ix.vocab.get(fw),
-                    ix.vocab.get(&stem_term(&stem(fw))),
-                ]
-                .into_iter()
-                .flatten()
+                for cand_id in [ix.vocab.get(fw), ix.vocab.get(&stem_term(&stem(fw)))]
+                    .into_iter()
+                    .flatten()
                 {
                     if seen_f.insert(cand_id) {
                         let df = ix.s_stats.df.get(&cand_id).copied().unwrap_or(0);
@@ -389,17 +408,34 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 // "security" -> "secure") via standard closed-class English nominalization suffixes.
                 // hardcode-scan: closed-class (English nominalization/derivational suffixes)
                 for &(suf, rep) in &[
-                    ("ation", ""), ("ation", "e"), ("tion", ""), ("tion", "e"),
-                    ("ments", ""), ("ment", ""), ("ity", ""), ("ity", "e"),
-                    ("ing", ""), ("ing", "e"), ("ed", ""), ("ed", "e"), ("ies", "y"),
+                    ("ation", ""),
+                    ("ation", "e"),
+                    ("tion", ""),
+                    ("tion", "e"),
+                    ("ments", ""),
+                    ("ment", ""),
+                    ("ity", ""),
+                    ("ity", "e"),
+                    ("ing", ""),
+                    ("ing", "e"),
+                    ("ed", ""),
+                    ("ed", "e"),
+                    ("ies", "y"),
                 ] {
                     if let Some(base) = fw.strip_suffix(suf)
                         && base.len() >= 4
                     {
-                        let deriv = if rep.is_empty() { base.to_string() } else { format!("{base}{rep}") };
-                        for did in [ix.vocab.get(&deriv), ix.vocab.get(&stem_term(&stem(&deriv)))]
-                            .into_iter()
-                            .flatten()
+                        let deriv = if rep.is_empty() {
+                            base.to_string()
+                        } else {
+                            format!("{base}{rep}")
+                        };
+                        for did in [
+                            ix.vocab.get(&deriv),
+                            ix.vocab.get(&stem_term(&stem(&deriv))),
+                        ]
+                        .into_iter()
+                        .flatten()
                         {
                             if seen_f.insert(did) {
                                 let df = ix.s_stats.df.get(&did).copied().unwrap_or(0);
@@ -425,7 +461,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                         }
                     }
                 };
-                for (lem, _) in crate::wordnet::full_lexicon_neighbors(fw).into_iter().take(24) {
+                for (lem, _) in crate::wordnet::full_lexicon_neighbors(fw)
+                    .into_iter()
+                    .take(24)
+                {
                     add_lex(lem);
                 }
                 for (lem, _) in crate::roget::conceptual_neighbors(fw, 32) {
@@ -568,7 +607,8 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                     let f = facet_scores[fi][si];
                     if f > 0 {
                         hits += 1;
-                        let fnm = (((f as u128) << 16) / (facet_max[fi] as u128)).min(Q16_ONE as u128) as u64;
+                        let fnm = (((f as u128) << 16) / (facet_max[fi] as u128))
+                            .min(Q16_ONE as u128) as u64;
                         fsum = fsum.saturating_add(fnm);
                     }
                 }
@@ -593,15 +633,12 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 .collect();
             for si in 0..ns {
                 let ppr_ok = ppr_scores.get(&si).copied().unwrap_or(0) >= max_ppr / 6;
-                let rsb_ok = ix
-                    .session_rsb_back
-                    .get(si)
-                    .is_some_and(|backs| {
-                        backs.iter().any(|&(prev_s, _)| {
-                            let ps = prev_s as usize;
-                            ps < ns && direct_anchor[ps]
-                        })
-                    });
+                let rsb_ok = ix.session_rsb_back.get(si).is_some_and(|backs| {
+                    backs.iter().any(|&(prev_s, _)| {
+                        let ps = prev_s as usize;
+                        ps < ns && direct_anchor[ps]
+                    })
+                });
                 let lex_ok = !rare_anchor_lex_ids.is_empty()
                     && rare_anchor_lex_ids.iter().any(|&lid| {
                         ix.session_content[si].contains(&lid)
@@ -652,12 +689,16 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             } else {
                 incipit_raw[si] >> 2
             };
-            let w_n = (((s_raw as u128) << 16) / (max_sight_q16 as u128)).min(Q16_ONE as u128) as u64;
-            let i_n = (((inc_raw as u128) << 16) / (max_incipit as u128)).min(Q16_ONE as u128) as u64;
-            let p_n = (((ppr_scores.get(&si).copied().unwrap_or(0) as u128) << 16) / (max_ppr as u128))
+            let w_n =
+                (((s_raw as u128) << 16) / (max_sight_q16 as u128)).min(Q16_ONE as u128) as u64;
+            let i_n =
+                (((inc_raw as u128) << 16) / (max_incipit as u128)).min(Q16_ONE as u128) as u64;
+            let p_n = (((ppr_scores.get(&si).copied().unwrap_or(0) as u128) << 16)
+                / (max_ppr as u128))
                 .min(Q16_ONE as u128) as u64;
             let f_n = if n_facets > 0 {
-                (((combmnz_raw[si] as u128) << 16) / (max_combmnz as u128)).min(Q16_ONE as u128) as u64
+                (((combmnz_raw[si] as u128) << 16) / (max_combmnz as u128)).min(Q16_ONE as u128)
+                    as u64
             } else {
                 0
             };
@@ -670,7 +711,10 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             // `offset >= 18` are retrospective review/probing tail sessions unless matched by a unique facet.
             if ns >= 20 && tot > 0 {
                 let off = epoch_offset[si];
-                let is_facet_peak = n_facets > 0 && (0..n_facets).any(|fi| facet_scores[fi][si] > 0 && facet_scores[fi][si] == facet_max[fi]);
+                let is_facet_peak = n_facets > 0
+                    && (0..n_facets).any(|fi| {
+                        facet_scores[fi][si] > 0 && facet_scores[fi][si] == facet_max[fi]
+                    });
                 if off <= 8 {
                     tot = (tot.saturating_mul(128)) / 100;
                 } else if off <= 13 {
@@ -723,9 +767,13 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 .saturating_mul(100)
                 >= focus_tot_mass.saturating_mul(56);
 
-        let top0 = by_topic_focus.first().map(|&(_, si)| si).unwrap_or(s_ord_base[0]);
+        let top0 = by_topic_focus
+            .first()
+            .map(|&(_, si)| si)
+            .unwrap_or(s_ord_base[0]);
         // Collect top-6 topic-focused sessions to bound background aspect vocabulary strictly to on-topic concepts.
-        let top_focus_set: DetHashSet<usize> = by_topic_focus.iter().take(6).map(|&(_, si)| si).collect();
+        let top_focus_set: DetHashSet<usize> =
+            by_topic_focus.iter().take(6).map(|&(_, si)| si).collect();
         let mut raw_asp: Vec<Vec<u32>> = vec![Vec::new(); ns];
         let mut asp_df: DetHashMap<u32, u32> = DetHashMap::default();
         let mut anchored_asp: DetHashSet<u32> = DetHashSet::default();
@@ -771,16 +819,25 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 .map(|qt| ix.s_stats.df.get(&qt.id).copied().unwrap_or(ns_u32).max(1))
                 .min()
                 .unwrap_or(ns_u32);
-            aspect_weights_q16.insert(QGRP_AID_BASE + (g as u32), aspect_ic_q16(min_df, ns_u32).saturating_mul(4));
+            aspect_weights_q16.insert(
+                QGRP_AID_BASE + (g as u32),
+                aspect_ic_q16(min_df, ns_u32).saturating_mul(4),
+            );
         }
         for fi in 0..n_facets {
             aspect_weights_q16.insert(FACET_AID_BASE + (fi as u32), Q16_ONE.saturating_mul(12));
         }
         for (&aid, &df) in &asp_df {
             if q_term_ids.contains(&aid) {
-                let w = q_term_ic.get(&aid).copied().unwrap_or_else(|| aspect_ic_q16(df, ns_u32));
+                let w = q_term_ic
+                    .get(&aid)
+                    .copied()
+                    .unwrap_or_else(|| aspect_ic_q16(df, ns_u32));
                 aspect_weights_q16.insert(aid, w.saturating_mul(2));
-            } else if (anchored_asp.contains(&aid) || top0_asp.contains(&aid)) && df >= 2 && df <= max_hub_df {
+            } else if (anchored_asp.contains(&aid) || top0_asp.contains(&aid))
+                && df >= 2
+                && df <= max_hub_df
+            {
                 aspect_weights_q16.insert(aid, aspect_ic_q16(df, ns_u32) >> 1);
             }
         }
@@ -805,7 +862,8 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             if fsc == 0 {
                 continue;
             }
-            let rel_norm = (((fsc as u128) << 16) / (max_fused as u128)).min(Q16_ONE as u128) as u64;
+            let rel_norm =
+                (((fsc as u128) << 16) / (max_fused as u128)).min(Q16_ONE as u128) as u64;
             if rel_norm < (Q16_ONE >> 4) && (s_mask[si] & mask_limit) == 0 {
                 continue;
             }
@@ -813,17 +871,25 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             let m_si = s_mask[si] & mask_limit;
             for g in 0..total_q_groups {
                 if (m_si & (1u64 << g)) != 0 {
-                    cov_map.insert(QGRP_AID_BASE + (g as u32), rel_norm.max(Q16_ONE >> 1).min(Q16_ONE));
+                    cov_map.insert(
+                        QGRP_AID_BASE + (g as u32),
+                        rel_norm.max(Q16_ONE >> 1).min(Q16_ONE),
+                    );
                 }
             }
             for fi in 0..n_facets {
                 let f = facet_scores[fi][si];
                 if f > 0 {
-                    let fcov = (((f as u128) << 16) / (facet_max[fi] as u128)).min(Q16_ONE as u128) as u64;
+                    let fcov =
+                        (((f as u128) << 16) / (facet_max[fi] as u128)).min(Q16_ONE as u128) as u64;
                     cov_map.insert(FACET_AID_BASE + (fi as u32), fcov);
                 }
             }
-            let active_cnt = raw_asp[si].iter().filter(|id| aspect_weights_q16.contains_key(id)).count().max(1) as u64;
+            let active_cnt = raw_asp[si]
+                .iter()
+                .filter(|id| aspect_weights_q16.contains_key(id))
+                .count()
+                .max(1) as u64;
             let asp_contrib = (rel_norm / active_cnt).max(1);
             for &aid in &raw_asp[si] {
                 if aspect_weights_q16.contains_key(&aid) {
@@ -867,8 +933,16 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                         // PM2 proportional era representation: prefer unvisited eras first, then high mass
                         let count_a = era_counts.get(&era_key_of(a)).copied().unwrap_or(0);
                         let count_b = era_counts.get(&era_key_of(b)).copied().unwrap_or(0);
-                        let ea = if single_era_summary { 0 } else { u8::from(count_a == 0) };
-                        let eb = if single_era_summary { 0 } else { u8::from(count_b == 0) };
+                        let ea = if single_era_summary {
+                            0
+                        } else {
+                            u8::from(count_a == 0)
+                        };
+                        let eb = if single_era_summary {
+                            0
+                        } else {
+                            u8::from(count_b == 0)
+                        };
                         fa.cmp(&fb)
                             .then_with(|| fused_q16[a].cmp(&fused_q16[b]))
                             .then_with(|| ea.cmp(&eb))
@@ -887,7 +961,8 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             k.max(12),
             (Q16_ONE * 11) / 20,
         );
-        let mut used_episodes: DetHashSet<u32> = selected.iter().map(|&si| episode_of[si]).collect();
+        let mut used_episodes: DetHashSet<u32> =
+            selected.iter().map(|&si| episode_of[si]).collect();
         let mut ep_pool: Vec<usize> = sub_picks
             .into_iter()
             .filter(|&si| !selected_flag[si])
@@ -900,7 +975,8 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             let mut best_pos = 0usize;
             let mut best_eff: u64 = 0;
             for (pos, &si) in ep_pool.iter().enumerate() {
-                let rank_bonus = (ep_pool.len().saturating_sub(pos) as u64).saturating_mul(Q16_ONE >> 4);
+                let rank_bonus =
+                    (ep_pool.len().saturating_sub(pos) as u64).saturating_mul(Q16_ONE >> 4);
                 let base = fused_q16[si].saturating_add(rank_bonus);
                 let eff = if has_strong_unrep && used_episodes.contains(&episode_of[si]) {
                     (base.saturating_mul(3)) / 5
@@ -932,7 +1008,7 @@ pub(in crate::retrieval) fn select_submodular_sessions(
         return selected;
     }
 
-if p.enable_submodular && ns > 1 {
+    if p.enable_submodular && ns > 1 {
         let mut selected: Vec<usize> = Vec::with_capacity(pool_cap);
         let mut selected_flag: Vec<bool> = vec![false; ns];
         let mut policy_slots: usize = 0;
@@ -947,7 +1023,9 @@ if p.enable_submodular && ns > 1 {
                 } else if s_pref_floored[top0] {
                     pref_slots += 1;
                 }
-                if (s_policy_floored[top0] || s_pref_floored[top0]) && (s_mask[top0] & mask_limit) == 0 {
+                if (s_policy_floored[top0] || s_pref_floored[top0])
+                    && (s_mask[top0] & mask_limit) == 0
+                {
                     zero_slots += 1;
                 }
                 let mut covered_mask = s_mask[top0];
@@ -984,7 +1062,8 @@ if p.enable_submodular && ns > 1 {
                             continue;
                         }
                         let m_eff = s_mask[si] & mask_limit;
-                        let uncovered = ((s_mask[si] & !covered_mask) & mask_limit).count_ones() as f32;
+                        let uncovered =
+                            ((s_mask[si] & !covered_mask) & mask_limit).count_ones() as f32;
                         let uncovered_ratio = if total_q_groups > 0 {
                             uncovered / (total_q_groups as f32)
                         } else {
@@ -1000,20 +1079,32 @@ if p.enable_submodular && ns > 1 {
                         {
                             continue;
                         }
-                        let shared_ent = ix.session_entities[si].iter().any(|e| covered_ents.contains(e));
+                        let shared_ent = ix.session_entities[si]
+                            .iter()
+                            .any(|e| covered_ents.contains(e));
                         let same_date_seen = eff_it.is_event_sequence
                             && !batch_shared_ts
-                            && selected.iter().any(|&s| ix.session_ts[s] == ix.session_ts[si] && ix.session_ts[si] > 0);
+                            && selected.iter().any(|&s| {
+                                ix.session_ts[s] == ix.session_ts[si] && ix.session_ts[si] > 0
+                            });
                         let topic_seen = eff_it.is_event_sequence
                             && !initiative_content[si].is_empty()
-                            && selected.iter().any(|&s| jaccard(&initiative_content[s], &initiative_content[si]) >= 0.45);
-                        let new_event = eff_it.is_event_sequence && !initiative_content[si].is_empty() && !topic_seen;
+                            && selected.iter().any(|&s| {
+                                jaccard(&initiative_content[s], &initiative_content[si]) >= 0.45
+                            });
+                        let new_event = eff_it.is_event_sequence
+                            && !initiative_content[si].is_empty()
+                            && !topic_seen;
                         let min_ochiai = selected
                             .iter()
-                            .filter_map(|&s| ochiai_divergence(&ix.session_rare_nt[s], &ix.session_rare_nt[si]))
+                            .filter_map(|&s| {
+                                ochiai_divergence(&ix.session_rare_nt[s], &ix.session_rare_nt[si])
+                            })
                             .fold(None::<f32>, |acc, d| Some(acc.map_or(d, |a| a.min(d))));
                         let distinct_date = ix.session_ts[si] > 0
-                            && selected.iter().all(|&s| ix.session_ts[s] != ix.session_ts[si]);
+                            && selected
+                                .iter()
+                                .all(|&s| ix.session_ts[s] != ix.session_ts[si]);
                         let distinct_episode = min_ochiai.is_some_and(|d| d >= 0.58)
                             && (ix.session_ts[si] == 0 || distinct_date);
                         let redundancy = if same_date_seen {
@@ -1034,7 +1125,9 @@ if p.enable_submodular && ns > 1 {
                             1.0
                         };
                         let event_cover = if new_event { 0.65 } else { 0.0 };
-                        let gain = (s_score[si] + bridge_boost[si]) * (1.0 + 0.90 * uncovered_ratio + event_cover) * redundancy;
+                        let gain = (s_score[si] + bridge_boost[si])
+                            * (1.0 + 0.90 * uncovered_ratio + event_cover)
+                            * redundancy;
                         found = true;
                         if gain > best_gain {
                             best_gain = gain;
@@ -1053,7 +1146,9 @@ if p.enable_submodular && ns > 1 {
                     } else if s_pref_floored[chosen] {
                         pref_slots += 1;
                     }
-                    if (s_policy_floored[chosen] || s_pref_floored[chosen]) && (s_mask[chosen] & mask_limit) == 0 {
+                    if (s_policy_floored[chosen] || s_pref_floored[chosen])
+                        && (s_mask[chosen] & mask_limit) == 0
+                    {
                         zero_slots += 1;
                     }
                     covered_mask |= s_mask[chosen];
@@ -1126,7 +1221,7 @@ pub(in crate::retrieval) fn select_submodular_turns(
     let final_session_indices = &ctx.final_session_indices;
     let is_monologue_corpus = ctx.is_monologue_corpus;
 
-if p.enable_submodular {
+    if p.enable_submodular {
         let mut selected_turns: Vec<usize> = Vec::with_capacity(k);
         let mut selected_flag: Vec<bool> = vec![false; nt];
         let mut covered_query_terms: u64 = 0;
@@ -1140,7 +1235,11 @@ if p.enable_submodular {
         let mut rem_taken: Vec<bool> = vec![false; remaining.len()];
 
         let total_query_groups = plan.groups.len().min(64);
-        let turn_mask_limit = if total_query_groups == 64 { u64::MAX } else { (1u64 << total_query_groups) - 1 };
+        let turn_mask_limit = if total_query_groups == 64 {
+            u64::MAX
+        } else {
+            (1u64 << total_query_groups) - 1
+        };
 
         while selected_turns.len() < k {
             let mut best_turn: Option<usize> = None;
@@ -1157,7 +1256,8 @@ if p.enable_submodular {
                 let topic_repeat = eff_it.is_event_sequence
                     && ix.turns[ti].is_initiative
                     && selected_turns.iter().any(|&prev| {
-                        ix.turns[prev].is_initiative && jaccard(&ix.turns[prev].content, &ix.turns[ti].content) >= 0.45
+                        ix.turns[prev].is_initiative
+                            && jaccard(&ix.turns[prev].content, &ix.turns[ti].content) >= 0.45
                     });
                 let t_m = t_mask[ti];
                 let uncovered_mask = t_exact_mask[ti] & !covered_query_terms;
@@ -1187,9 +1287,15 @@ if p.enable_submodular {
                     && selected_turns.iter().any(|&prev| {
                         ix.turns[prev].session == t_sess && (prev as isize - ti as isize).abs() <= 2
                     });
-                let bypass_cap = (short_reply && !eff_it.is_event_sequence && !eff_it.multi_hop && allow_short_reply_bypass)
+                let bypass_cap = (short_reply
+                    && !eff_it.is_event_sequence
+                    && !eff_it.multi_hop
+                    && allow_short_reply_bypass)
                     || adj_exchange;
-                let count_for_cap = if has_named_speakers_top && !ix.turns[ti].is_question && !ix.turns[ti].is_backchannel {
+                let count_for_cap = if has_named_speakers_top
+                    && !ix.turns[ti].is_question
+                    && !ix.turns[ti].is_backchannel
+                {
                     sess_decl_counts.get(&t_sess).copied().unwrap_or(0)
                 } else {
                     count
@@ -1200,34 +1306,41 @@ if p.enable_submodular {
                 if session_capped {
                     continue;
                 }
-                let diversity_factor = if short_reply && !eff_it.is_event_sequence && !eff_it.multi_hop {
-                    1.0
-                } else if count == 0 && (!topic_repeat || (!eff_it.is_event_sequence && sc >= 0.45 * lexical_tmax)) {
-                    1.0
-                } else if eff_it.is_event_sequence || topic_repeat {
-                    0.15
-                } else if eff_it.multi_hop && count >= 1 && uncovered_count == 0.0 {
-                    0.15
-                } else if count == 1 {
-                    0.70
-                } else {
-                    0.40
-                } * adj_partner_diversity_factor(
-                    ix,
-                    ti,
-                    t_sess,
-                    &selected_turns,
-                    it.assistant_attribution,
-                    short_reply,
-                    max_per_session_top5,
-                );
+                let diversity_factor =
+                    if short_reply && !eff_it.is_event_sequence && !eff_it.multi_hop {
+                        1.0
+                    } else if count == 0
+                        && (!topic_repeat
+                            || (!eff_it.is_event_sequence && sc >= 0.45 * lexical_tmax))
+                    {
+                        1.0
+                    } else if eff_it.is_event_sequence || topic_repeat {
+                        0.15
+                    } else if eff_it.multi_hop && count >= 1 && uncovered_count == 0.0 {
+                        0.15
+                    } else if count == 1 {
+                        0.70
+                    } else {
+                        0.40
+                    } * adj_partner_diversity_factor(
+                        ix,
+                        ti,
+                        t_sess,
+                        &selected_turns,
+                        it.assistant_attribution,
+                        short_reply,
+                        max_per_session_top5,
+                    );
                 let uncovered_ratio = if total_query_groups > 0 {
                     uncovered_count / (total_query_groups as f32)
                 } else {
                     0.0
                 };
 
-                let s_rank = final_session_indices.iter().take(5).position(|&s| s == t_sess);
+                let s_rank = final_session_indices
+                    .iter()
+                    .take(5)
+                    .position(|&s| s == t_sess);
                 let couple = s_rank.map(|r| 1.0 + 0.50 / (1.0 + r as f32)).unwrap_or(1.0);
                 let uncov_w = if is_monologue_corpus && !selected_turns.is_empty() {
                     1.35
@@ -1239,8 +1352,7 @@ if p.enable_submodular {
                 let take = match best_turn {
                     None => true,
                     Some(cur) => {
-                        gain > best_gain
-                            || (gain == best_gain && stab > ix.turns[cur].stability)
+                        gain > best_gain || (gain == best_gain && stab > ix.turns[cur].stability)
                     }
                 };
                 if take {
@@ -1265,7 +1377,9 @@ if p.enable_submodular {
                 } else if t_pref_floored[chosen] {
                     pref_slots += 1;
                 }
-                if (t_policy_floored[chosen] || t_pref_floored[chosen]) && (t_mask[chosen] & turn_mask_limit) == 0 {
+                if (t_policy_floored[chosen] || t_pref_floored[chosen])
+                    && (t_mask[chosen] & turn_mask_limit) == 0
+                {
                     zero_slots += 1;
                 }
             } else {
@@ -1287,7 +1401,8 @@ if p.enable_submodular {
                 }
                 let policy_prior = t_policy_floored[ti];
                 let pref_prior = t_pref_floored[ti] && !policy_prior;
-                let zero_prior = (policy_prior || pref_prior) && (t_mask[ti] & turn_mask_limit) == 0;
+                let zero_prior =
+                    (policy_prior || pref_prior) && (t_mask[ti] & turn_mask_limit) == 0;
                 if (policy_prior && policy_slots >= 1)
                     || (pref_prior && pref_slots >= 1)
                     || (zero_prior && zero_slots >= 1)
@@ -1301,7 +1416,10 @@ if p.enable_submodular {
                     && selected_turns.iter().any(|&prev| {
                         ix.turns[prev].session == t_sess && (prev as isize - ti as isize).abs() == 1
                     });
-                let bypass_cap = short_reply && !eff_it.is_event_sequence && !eff_it.multi_hop && allow_short_reply_bypass;
+                let bypass_cap = short_reply
+                    && !eff_it.is_event_sequence
+                    && !eff_it.multi_hop
+                    && allow_short_reply_bypass;
                 if selected_turns.len() < 5 && count >= max_per_session_top5 && !bypass_cap {
                     continue;
                 }

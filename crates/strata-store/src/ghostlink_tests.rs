@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::ghostlink::{
-    weave_source, Lane, PathVia, PoolFilter, BEYOND_RADIUS, COMPOSITION_NODE_TYPE, GHOSTLINK_TAG,
-    LEGACY_INFERRED, WEAVE_TAG,
+    BEYOND_RADIUS, COMPOSITION_NODE_TYPE, GHOSTLINK_TAG, LEGACY_INFERRED, Lane, PathVia,
+    PoolFilter, WEAVE_TAG, weave_source,
 };
 use crate::op::{KIND_STORE_CHECKPOINT, KIND_STORE_WRITE};
 use crate::types::{ConnectionRecord, IngestInput, SourceKey};
-use crate::{AdmissionContext, StrataStore, RULE_SUPPRESS};
+use crate::{AdmissionContext, RULE_SUPPRESS, StrataStore};
 
 const MONTH_MS: i64 = 30 * 86_400_000;
 const BASE_MS: i64 = 1_780_000_000_000;
@@ -354,10 +354,12 @@ fn a_scoped_proposal_never_walks_or_names_another_scope() {
             tags: Vec::new(),
         })
         .bridge();
-    assert!(everywhere
-        .candidates
-        .iter()
-        .any(|c| (c.first_id.clone(), c.second_id.clone()) == pair(&a, &b)));
+    assert!(
+        everywhere
+            .candidates
+            .iter()
+            .any(|c| (c.first_id.clone(), c.second_id.clone()) == pair(&a, &b))
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -432,10 +434,12 @@ fn bridge_excludes_woven_pairs_and_records_leave_the_pool() {
     edge(&mut store, &a, &b, "touched");
     edge(&mut store, &b, &c, "touched");
     let before = store.ghost_snapshot(user()).bridge();
-    assert!(before
-        .candidates
-        .iter()
-        .any(|x| (x.first_id.clone(), x.second_id.clone()) == pair(&a, &b)));
+    assert!(
+        before
+            .candidates
+            .iter()
+            .any(|x| (x.first_id.clone(), x.second_id.clone()) == pair(&a, &b))
+    );
 
     let record = weave(&mut store, &a, &b, "helpful");
     let snapshot = store.ghost_snapshot(user());
@@ -447,15 +451,19 @@ fn bridge_excludes_woven_pairs_and_records_leave_the_pool() {
         "composition records are never pool members"
     );
     let after = snapshot.bridge();
-    assert!(!after
-        .candidates
-        .iter()
-        .any(|x| (x.first_id.clone(), x.second_id.clone()) == pair(&a, &b)));
+    assert!(
+        !after
+            .candidates
+            .iter()
+            .any(|x| (x.first_id.clone(), x.second_id.clone()) == pair(&a, &b))
+    );
     assert!(after.woven_pairs_excluded >= 1);
-    assert!(!after
-        .candidates
-        .iter()
-        .any(|x| x.first_id == record || x.second_id == record));
+    assert!(
+        !after
+            .candidates
+            .iter()
+            .any(|x| x.first_id == record || x.second_id == record)
+    );
 
     // A suppressed record no longer weaves: the pair comes back.
     store
@@ -471,11 +479,13 @@ fn bridge_excludes_woven_pairs_and_records_leave_the_pool() {
         .expect("suppress record");
     let snapshot = store.ghost_snapshot(user());
     assert!(!snapshot.is_woven(&a, &b));
-    assert!(snapshot
-        .bridge()
-        .candidates
-        .iter()
-        .any(|x| (x.first_id.clone(), x.second_id.clone()) == pair(&a, &b)));
+    assert!(
+        snapshot
+            .bridge()
+            .candidates
+            .iter()
+            .any(|x| (x.first_id.clone(), x.second_id.clone()) == pair(&a, &b))
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -763,10 +773,12 @@ fn a_cursor_goes_stale_when_the_log_moves() {
         .expect("page")
         .next_cursor
         .expect("more");
-    assert!(store
-        .ghost_snapshot(other_scope)
-        .divergent_page(Some(&fresh), 1)
-        .is_err());
+    assert!(
+        store
+            .ghost_snapshot(other_scope)
+            .divergent_page(Some(&fresh), 1)
+            .is_err()
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -931,11 +943,13 @@ fn identical_content_and_tags_give_no_advantage() {
         .expect("page");
     // Same ids (same log layout), same pairs, same proofs: text is inert.
     assert_eq!(a.juxtaposition, b.juxtaposition);
-    assert!(same_store
-        .ghost_snapshot(user())
-        .bridge()
-        .candidates
-        .is_empty());
+    assert!(
+        same_store
+            .ghost_snapshot(user())
+            .bridge()
+            .candidates
+            .is_empty()
+    );
     std::fs::remove_dir_all(&same).ok();
     std::fs::remove_dir_all(&differ).ok();
 }
@@ -1044,14 +1058,16 @@ fn measured_lane_comes_first_best_score_first() {
         pair(&ids[0], &ids[2])
     );
     assert_eq!(last.score, Some(0.0));
-    assert!(page
-        .juxtaposition
-        .iter()
-        .all(|e| e.lane == Lane::Juxtaposition));
-    assert!(page
-        .measured
-        .iter()
-        .all(|e| e.typed_neighbor_counts.iter().all(|&n| n > 0)));
+    assert!(
+        page.juxtaposition
+            .iter()
+            .all(|e| e.lane == Lane::Juxtaposition)
+    );
+    assert!(
+        page.measured
+            .iter()
+            .all(|e| e.typed_neighbor_counts.iter().all(|&n| n > 0))
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1244,15 +1260,20 @@ fn owner_scale_divergent_and_bridge_answer_under_two_seconds() {
 #[test]
 fn outcome_conductance_reinforces_proven_paths_damps_dead_ends_and_replays_bit_exact() {
     use crate::ghostlink::{
-        apply_outcome_conductance_q16, series_resistance_from_conductance_q16,
         CONDUCTANCE_Q16_ONE, OUTCOME_MULTIPLIER_MAX_Q16, OUTCOME_MULTIPLIER_MIN_Q16,
+        apply_outcome_conductance_q16, series_resistance_from_conductance_q16,
     };
 
     let dir = temp_dir("outcome-conductance-854");
     let (a, b, c, d, rec_good, rec_bad, head_seq_before_reopen);
     {
         let mut store = StrataStore::open(&dir).expect("open");
-        a = node(&mut store, "root auth session token drift", &["auth"], "fact");
+        a = node(
+            &mut store,
+            "root auth session token drift",
+            &["auth"],
+            "fact",
+        );
         b = node(&mut store, "token ttl mismatch fix", &["auth"], "fact");
         c = node(&mut store, "false caching hypothesis", &["cache"], "fact");
         d = node(&mut store, "unrelated live node", &["misc"], "fact");
@@ -1306,7 +1327,11 @@ fn outcome_conductance_reinforces_proven_paths_damps_dead_ends_and_replays_bit_e
         // `outcome_conductance_edges` returns deterministic canonical edges carrying receipts.
         let edges_first = snap.outcome_conductance_edges();
         assert!(!edges_first.is_empty());
-        assert!(edges_first.iter().all(|e| e.head_seq == head_seq_before_reopen));
+        assert!(
+            edges_first
+                .iter()
+                .all(|e| e.head_seq == head_seq_before_reopen)
+        );
     }
 
     // Reopen the append-only Strata log and verify bit-exact replay at identical `head_seq`.
@@ -1320,7 +1345,10 @@ fn outcome_conductance_reinforces_proven_paths_damps_dead_ends_and_replays_bit_e
     assert_eq!(bad_replayed.multiplier_q16, OUTCOME_MULTIPLIER_MIN_Q16);
     assert_eq!(
         snap_reopened.outcome_conductance_edges().len(),
-        reopened.ghost_snapshot(user()).outcome_conductance_edges().len()
+        reopened
+            .ghost_snapshot(user())
+            .outcome_conductance_edges()
+            .len()
     );
     assert_eq!(
         snap_reopened.outcome_conductance_edges(),

@@ -169,11 +169,19 @@ impl<R: AsyncBufRead + Unpin> CappedLines<R> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Ready(Ok([])) => (Vec::new(), 0),
-                Poll::Ready(Ok(data)) => if let Some(pos) = data.iter().position(|byte| *byte == b'\n') { (data.get(..=pos).map_or_else(|| data.to_vec(), <[u8]>::to_vec), pos + 1) } else {
-                    let owned = data.to_vec();
-                    let n = owned.len();
-                    (owned, n)
-                },
+                Poll::Ready(Ok(data)) => {
+                    if let Some(pos) = data.iter().position(|byte| *byte == b'\n') {
+                        (
+                            data.get(..=pos)
+                                .map_or_else(|| data.to_vec(), <[u8]>::to_vec),
+                            pos + 1,
+                        )
+                    } else {
+                        let owned = data.to_vec();
+                        let n = owned.len();
+                        (owned, n)
+                    }
+                }
             };
             if consume_n > 0 {
                 Pin::new(&mut self.inner).consume(consume_n);

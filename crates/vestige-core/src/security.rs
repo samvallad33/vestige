@@ -443,10 +443,9 @@ fn pem_private_key_runs(content: &str) -> Vec<&str> {
             let Some(tail) = content.get(start + header.len()..) else {
                 continue;
             };
-            let end = tail.find(footer).map_or(
-                start + header.len(),
-                |offset| start + header.len() + offset + footer.len(),
-            );
+            let end = tail.find(footer).map_or(start + header.len(), |offset| {
+                start + header.len() + offset + footer.len()
+            });
             if let Some(pem) = content.get(start..end) {
                 values.push(pem);
             }

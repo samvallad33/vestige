@@ -154,8 +154,12 @@ impl ActivityTracker {
             .count();
 
         let window_secs = f64::from(
-            i32::try_from(self.activity_window.num_seconds().clamp(0, i64::from(i32::MAX)))
-                .unwrap_or(i32::MAX),
+            i32::try_from(
+                self.activity_window
+                    .num_seconds()
+                    .clamp(0, i64::from(i32::MAX)),
+            )
+            .unwrap_or(i32::MAX),
         );
         let window_minutes = window_secs / 60.0;
         if window_minutes > 0.0 {
@@ -373,7 +377,11 @@ impl ConsolidationScheduler {
 
         // Generate synthetic combinations (test pairs that might have hidden connections)
         let mut synthetic_combinations = Vec::new();
-        for (i, first) in sorted.iter().enumerate().take(sorted.len().saturating_sub(1)) {
+        for (i, first) in sorted
+            .iter()
+            .enumerate()
+            .take(sorted.len().saturating_sub(1))
+        {
             if let Some(window) = sorted.get((i + 1)..sorted.len().min(i + 5)) {
                 for second in window {
                     // Only combine memories within a close window
@@ -758,16 +766,14 @@ impl ConnectionGraph {
 
     /// Get number of connections for a memory
     pub fn connection_count(&self, memory_id: &str) -> usize {
-        self.connections
-            .get(memory_id)
-            .map_or(0, Vec::len)
+        self.connections.get(memory_id).map_or(0, Vec::len)
     }
 
     /// Get total connection strength for a memory
     pub fn total_connection_strength(&self, memory_id: &str) -> f64 {
-        self.connections
-            .get(memory_id)
-            .map_or(0.0, |connections| connections.iter().map(|c| c.strength).sum())
+        self.connections.get(memory_id).map_or(0.0, |connections| {
+            connections.iter().map(|c| c.strength).sum()
+        })
     }
 
     /// Get all connections for a memory
@@ -1307,7 +1313,9 @@ impl MemoryDreamer {
 
     /// Get all generated insights
     pub fn get_insights(&self) -> Vec<SynthesizedInsight> {
-        self.insights.read().map_or_else(|_| Vec::new(), |i| i.clone())
+        self.insights
+            .read()
+            .map_or_else(|_| Vec::new(), |i| i.clone())
     }
 
     /// Get insights by type
@@ -1362,7 +1370,8 @@ impl MemoryDreamer {
                     let similarity = Self::calculate_similarity(mem_a, mem_b);
 
                     if similarity >= min_similarity {
-                        let connection_type = Self::determine_connection_type(mem_a, mem_b, similarity);
+                        let connection_type =
+                            Self::determine_connection_type(mem_a, mem_b, similarity);
                         let reasoning =
                             Self::generate_connection_reasoning(mem_a, mem_b, &connection_type);
 
@@ -1495,9 +1504,9 @@ impl MemoryDreamer {
 
         for conn in connections {
             // Find existing cluster containing either endpoint
-            let found_idx = clusters
-                .iter()
-                .position(|cluster| cluster.contains(&conn.from_id) || cluster.contains(&conn.to_id));
+            let found_idx = clusters.iter().position(|cluster| {
+                cluster.contains(&conn.from_id) || cluster.contains(&conn.to_id)
+            });
 
             if let Some(cluster) = found_idx.and_then(|i| clusters.get_mut(i)) {
                 cluster.insert(conn.from_id.clone());
@@ -1719,8 +1728,11 @@ impl MemoryDreamer {
         let count_f = f64::from(u32::try_from(memories.len()).unwrap_or(u32::MAX));
         let count_factor = (count_f / 5.0).min(1.0) * 0.4;
 
-        let avg_access =
-            memories.iter().map(|m| f64::from(m.access_count)).sum::<f64>() / count_f;
+        let avg_access = memories
+            .iter()
+            .map(|m| f64::from(m.access_count))
+            .sum::<f64>()
+            / count_f;
         let access_factor = (avg_access / 10.0).min(1.0) * 0.3;
 
         let tag_overlap = Self::average_tag_overlap(memories);
@@ -1769,7 +1781,9 @@ impl MemoryDreamer {
         let avg_connections = if connection_counts.is_empty() {
             0.0
         } else {
-            let sum_f = f64::from(u32::try_from(connection_counts.values().sum::<usize>()).unwrap_or(u32::MAX));
+            let sum_f = f64::from(
+                u32::try_from(connection_counts.values().sum::<usize>()).unwrap_or(u32::MAX),
+            );
             let len_f = f64::from(u32::try_from(connection_counts.len()).unwrap_or(u32::MAX));
             sum_f / len_f
         };
@@ -1818,7 +1832,8 @@ impl MemoryDreamer {
                             .signed_duration_since(c.discovered_at)
                             .num_seconds()
                             .clamp(0, i64::from(i32::MAX));
-                        let age_days = f64::from(i32::try_from(secs).unwrap_or(i32::MAX)) / 86_400.0;
+                        let age_days =
+                            f64::from(i32::try_from(secs).unwrap_or(i32::MAX)) / 86_400.0;
                         let recency = (0.5_f64).powf(age_days / 7.0);
                         c.similarity * 0.6 + recency * 0.4
                     };

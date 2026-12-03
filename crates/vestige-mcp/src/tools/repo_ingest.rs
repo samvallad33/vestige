@@ -140,7 +140,10 @@ pub async fn execute(storage: &Arc<Storage>, req: Request) -> Result<Value, Stri
     .map_err(|e| format!("ingest_repo task failed: {e}"))?
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "Request owns parsed ingest options")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Request owns parsed ingest options"
+)]
 fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
     let root = std::fs::canonicalize(&req.repo_path).map_err(|_| {
         format!(

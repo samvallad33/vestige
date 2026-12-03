@@ -4,8 +4,8 @@
 //! where `lambda_t = df_t / N` and `tf_norm = tf * log2(1 + avgdl / dl)`.
 //! Empirically sharper than Okapi BM25 on short conversational turns with 1..2 rare factual tokens.
 
-use crate::retrieval::index::{Bag, Stats};
 use crate::retrieval::QueryPlan;
+use crate::retrieval::index::{Bag, Stats};
 
 const Q16_ONE: u64 = 65_536;
 

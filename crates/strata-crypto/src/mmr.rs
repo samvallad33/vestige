@@ -137,11 +137,7 @@ impl MmrTree {
         None
     }
 
-    fn collect_siblings(
-        slice: &[[u8; 32]],
-        rel_idx: usize,
-        out: &mut Vec<([u8; 32], bool)>,
-    ) {
+    fn collect_siblings(slice: &[[u8; 32]], rel_idx: usize, out: &mut Vec<([u8; 32], bool)>) {
         if slice.len() <= 1 {
             return;
         }
@@ -160,7 +156,11 @@ impl MmrTree {
         }
     }
 
-    pub fn verify_inclusion(payload: &[u8], proof: &InclusionProof, expected_root: &[u8; 32]) -> bool {
+    pub fn verify_inclusion(
+        payload: &[u8],
+        proof: &InclusionProof,
+        expected_root: &[u8; 32],
+    ) -> bool {
         let Some(&peak) = proof.all_peaks.get(proof.peak_index) else {
             return false;
         };
@@ -202,7 +202,9 @@ impl RekorCheckpoint {
         let tree_size = tree.len();
         let root_hex = blake3::Hash::from_bytes(tree.root()).to_hex().to_string();
         let body = format!("{origin}\n{tree_size}\n{root_hex}\n");
-        let signature_hex = blake3::keyed_hash(key, body.as_bytes()).to_hex().to_string();
+        let signature_hex = blake3::keyed_hash(key, body.as_bytes())
+            .to_hex()
+            .to_string();
         Self {
             origin,
             tree_size,
@@ -295,7 +297,12 @@ fn xor_keystream(key: &[u8; 32], mem_id: &str, data: &[u8]) -> Vec<u8> {
 }
 
 impl CryptoErasureVault {
-    pub fn seal_memory(&mut self, memory_id: impl Into<String>, data_key: [u8; 32], plaintext: &[u8]) {
+    pub fn seal_memory(
+        &mut self,
+        memory_id: impl Into<String>,
+        data_key: [u8; 32],
+        plaintext: &[u8],
+    ) {
         let id = memory_id.into();
         let ct = xor_keystream(&data_key, &id, plaintext);
         self.keyring.insert(id.clone(), data_key);
@@ -321,7 +328,8 @@ impl CryptoErasureVault {
             key_destroyed: true,
             ciphertext_blake3: blake3::hash(ct).to_hex().to_string(),
         };
-        self.tombstones.insert(memory_id.to_string(), receipt.clone());
+        self.tombstones
+            .insert(memory_id.to_string(), receipt.clone());
         Ok(receipt)
     }
 

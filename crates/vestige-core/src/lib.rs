@@ -111,10 +111,10 @@ pub mod advanced;
 /// Codebase memory - Vestige's killer differentiator for AI code understanding
 pub mod codebase;
 pub mod projection;
-/// Pluggable public provider boundaries (`SeedGuardProvider`, `RerankProvider`).
-pub mod providers;
 /// Seven-field provenance receipts and `prove_causal_chain`.
 pub mod provenance;
+/// Pluggable public provider boundaries (`SeedGuardProvider`, `RerankProvider`).
+pub mod providers;
 
 /// Neuroscience-inspired memory mechanisms
 ///

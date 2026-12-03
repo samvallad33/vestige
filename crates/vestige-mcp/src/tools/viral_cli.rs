@@ -13,9 +13,7 @@ use serde::Serialize;
 use strata_kernel::canonical::from_q32_32;
 use strata_kernel::checkpoint::{Checkpoint, checkpoint_hash, state_root};
 use strata_kernel::event::ReviewEvent;
-use strata_kernel::fsrs::{
-    ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FsrsFold, is_known_algo_version,
-};
+use strata_kernel::fsrs::{ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FsrsFold, is_known_algo_version};
 use strata_kernel::kernel::Kernel;
 use strata_kernel::state::State;
 use vestige_core::fsrs::{
@@ -124,7 +122,11 @@ pub fn run_bench_proof() -> BenchProofReport {
                     date: "2026-06-01".into(),
                     timestamp: 1,
                     turns: vec![
-                        mk_turn("t_noise", "user", "Let us check the general settings before launch."),
+                        mk_turn(
+                            "t_noise",
+                            "user",
+                            "Let us check the general settings before launch.",
+                        ),
                         mk_turn(
                             "t_gold",
                             "user",
@@ -264,10 +266,26 @@ pub fn run_bench_proof() -> BenchProofReport {
         let c_start = Instant::now();
         if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
             let events = [
-                ReviewEvent { card_id: 1, rating: 3, event_seq: 1 },
-                ReviewEvent { card_id: 1, rating: 4, event_seq: 5 },
-                ReviewEvent { card_id: 1, rating: 1, event_seq: 20 },
-                ReviewEvent { card_id: 1, rating: 3, event_seq: 23 },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 3,
+                    event_seq: 1,
+                },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 4,
+                    event_seq: 5,
+                },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 1,
+                    event_seq: 20,
+                },
+                ReviewEvent {
+                    card_id: 1,
+                    rating: 3,
+                    event_seq: 23,
+                },
             ];
             let mut s1 = State::default();
             let mut s2 = State::default();
@@ -278,8 +296,10 @@ pub fn run_bench_proof() -> BenchProofReport {
             let r1 = state_root(&s1);
             let r2 = state_root(&s2);
             let ok = if let Some(c) = s1.cards.get(&1) {
-                let ret_now = FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 23);
-                let ret_30d = FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 53);
+                let ret_now =
+                    FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 23);
+                let ret_30d =
+                    FsrsFold::retrievability_v4(c, s1.short_stability_q.get(&1).copied(), 53);
                 r1 == r2 && (ret_now - 1.0).abs() < 1e-12 && ret_30d < ret_now && ret_30d > 0.0
             } else {
                 false
@@ -470,12 +490,28 @@ pub fn run_demo() -> DemoReport {
     let (strata_state_root, checkpoint_hash) =
         if let Ok(k) = Kernel::<ReviewEvent>::for_version(ALGO_V4) {
             let mut state = State::default();
-            k.apply(&mut state, &ReviewEvent { card_id: 101, rating: 3, event_seq: 1 });
-            k.apply(&mut state, &ReviewEvent { card_id: 101, rating: 4, event_seq: 4 });
+            k.apply(
+                &mut state,
+                &ReviewEvent {
+                    card_id: 101,
+                    rating: 3,
+                    event_seq: 1,
+                },
+            );
+            k.apply(
+                &mut state,
+                &ReviewEvent {
+                    card_id: 101,
+                    rating: 4,
+                    event_seq: 4,
+                },
+            );
             let genesis = Checkpoint::genesis(ALGO_V4);
             let sealed = Checkpoint::seal(ALGO_V4, 4, checkpoint_hash(&genesis), &state);
             (
-                blake3::Hash::from_bytes(sealed.state_root).to_hex().to_string(),
+                blake3::Hash::from_bytes(sealed.state_root)
+                    .to_hex()
+                    .to_string(),
                 blake3::Hash::from_bytes(sealed.hash()).to_hex().to_string(),
             )
         } else {
@@ -564,12 +600,7 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
     let mut strongest = Vec::new();
 
     for n in &nodes {
-        let excerpt: String = n
-            .content
-            .replace('\n', " ")
-            .chars()
-            .take(88)
-            .collect();
+        let excerpt: String = n.content.replace('\n', " ").chars().take(88).collect();
         let item = MindDiffItem {
             id: n.id.clone(),
             node_type: n.node_type.clone(),
@@ -587,9 +618,21 @@ pub fn run_diff_mind(storage: &Storage, since_days: i64) -> Result<DiffMindRepor
         }
     }
 
-    added.sort_by(|a, b| b.stability_days.partial_cmp(&a.stability_days).unwrap_or(std::cmp::Ordering::Equal));
-    fading.sort_by(|a, b| a.retention_pct.partial_cmp(&b.retention_pct).unwrap_or(std::cmp::Ordering::Equal));
-    strongest.sort_by(|a, b| b.stability_days.partial_cmp(&a.stability_days).unwrap_or(std::cmp::Ordering::Equal));
+    added.sort_by(|a, b| {
+        b.stability_days
+            .partial_cmp(&a.stability_days)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    fading.sort_by(|a, b| {
+        a.retention_pct
+            .partial_cmp(&b.retention_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    strongest.sort_by(|a, b| {
+        b.stability_days
+            .partial_cmp(&a.stability_days)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let added_count = added.len();
     let fading_count = fading.len();
@@ -885,15 +928,41 @@ fn algo_name(v: u32) -> &'static str {
 /// Deterministic time-travel replay of a Strata review trace under `algo_version` (`1..=4`).
 pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, String> {
     if !is_known_algo_version(algo_version) {
-        return Err(format!("unknown algorithm version {algo_version} (supported: 1, 2, 3, 4)"));
+        return Err(format!(
+            "unknown algorithm version {algo_version} (supported: 1, 2, 3, 4)"
+        ));
     }
     let trace = [
-        ReviewEvent { card_id: 1, rating: 3, event_seq: 1 },
-        ReviewEvent { card_id: 1, rating: 3, event_seq: 5 },
-        ReviewEvent { card_id: 1, rating: 4, event_seq: 16 },
-        ReviewEvent { card_id: 1, rating: 1, event_seq: 40 },
-        ReviewEvent { card_id: 1, rating: 3, event_seq: 42 },
-        ReviewEvent { card_id: 1, rating: 4, event_seq: 56 },
+        ReviewEvent {
+            card_id: 1,
+            rating: 3,
+            event_seq: 1,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 3,
+            event_seq: 5,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 4,
+            event_seq: 16,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 1,
+            event_seq: 40,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 3,
+            event_seq: 42,
+        },
+        ReviewEvent {
+            card_id: 1,
+            rating: 4,
+            event_seq: 56,
+        },
     ];
     let kernel = Kernel::<ReviewEvent>::for_version(algo_version)
         .map_err(|e| format!("kernel error: {e}"))?;
@@ -903,7 +972,12 @@ pub fn run_replay(algo_version: u32, compare: bool) -> Result<ReplayReport, Stri
     let mut steps = Vec::with_capacity(trace.len());
     for (idx, ev) in trace.iter().enumerate() {
         kernel.apply(&mut state, ev);
-        let cp = Checkpoint::seal(algo_version, ev.event_seq, checkpoint_hash(&prev_cp), &state);
+        let cp = Checkpoint::seal(
+            algo_version,
+            ev.event_seq,
+            checkpoint_hash(&prev_cp),
+            &state,
+        );
         let card = state
             .cards
             .get(&1)
@@ -987,7 +1061,14 @@ pub fn render_replay_text(r: &ReplayReport) -> String {
         let _ = writeln!(
             out,
             "  step {:>2} | seq={:<3} G={} | S={:>6.2}d{} D={:.2} | root={} cp={}",
-            s.step, s.event_seq, s.rating, s.s_long_days, ss, s.difficulty, s.state_root, s.checkpoint_hash
+            s.step,
+            s.event_seq,
+            s.rating,
+            s.s_long_days,
+            ss,
+            s.difficulty,
+            s.state_root,
+            s.checkpoint_hash
         );
     }
     let _ = writeln!(out, "Final BLAKE3 state_root: {}", r.final_state_root);
@@ -1018,7 +1099,11 @@ mod tests {
     #[test]
     fn bench_proof_passes_all_five_deterministic_checks() {
         let r = run_bench_proof();
-        assert_eq!(r.passed, r.total, "expected 5/5 bench-proof checks to pass: {:#?}", r.cases);
+        assert_eq!(
+            r.passed, r.total,
+            "expected 5/5 bench-proof checks to pass: {:#?}",
+            r.cases
+        );
         assert_eq!(r.vectors, 0);
         assert_eq!(r.cost_usd, 0.0);
         assert_eq!(r.receipt_blake3.len(), 64);

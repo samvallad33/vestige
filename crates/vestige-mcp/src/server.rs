@@ -51,8 +51,10 @@ fn record_canonical_tool_event(
     // Skip internal hook RPC traffic (`session(action="reflex"|"context")` / `memory_hook`).
     if tool == "session"
         && let Some(a) = args
-        && (matches!(a.get("action").and_then(|v| v.as_str()), Some("reflex" | "context"))
-            || a.get("memory_hook").is_some())
+        && (matches!(
+            a.get("action").and_then(|v| v.as_str()),
+            Some("reflex" | "context")
+        ) || a.get("memory_hook").is_some())
     {
         return;
     }
@@ -70,12 +72,20 @@ fn record_canonical_tool_event(
     }
     let now_ms = Utc::now().timestamp_millis();
     let action = args
-        .and_then(|a| a.get("action").or_else(|| a.get("query")).and_then(|v| v.as_str()))
+        .and_then(|a| {
+            a.get("action")
+                .or_else(|| a.get("query"))
+                .and_then(|v| v.as_str())
+        })
         .unwrap_or("");
     let mut files: Vec<String> = Vec::new();
     if let Some(a) = args {
         for key in ["file", "from_handle", "handle"] {
-            if let Some(s) = a.get(key).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            if let Some(s) = a
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
                 files.push(s.trim().to_string());
             }
         }
@@ -101,14 +111,27 @@ fn record_canonical_tool_event(
             }
         }
     }
-    let (ok, error_str, node_id, causes_len, nodes_len, contradictions, retired_ids) = match result {
-        Err(e) => (false, Some(e.chars().take(240).collect::<String>()), None, None, None, Vec::new(), Vec::new()),
+    let (ok, error_str, node_id, causes_len, nodes_len, contradictions, retired_ids) = match result
+    {
+        Err(e) => (
+            false,
+            Some(e.chars().take(240).collect::<String>()),
+            None,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        ),
         Ok(val) => {
-            let err_field = val
-                .get("error")
-                .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())));
+            let err_field = val.get("error").and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| Some(v.to_string()))
+            });
             let is_err = val.get("isError").and_then(serde_json::Value::as_bool) == Some(true)
-                || err_field.as_deref().is_some_and(|s| !s.trim().is_empty() && s != "null");
+                || err_field
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty() && s != "null");
             let nid = val
                 .get("nodeId")
                 .or_else(|| val.get("echoNodeId"))
@@ -133,15 +156,18 @@ fn record_canonical_tool_event(
                         .get("id")
                         .or_else(|| item.get("nodeId"))
                         .or_else(|| item.get("memory_id"))
-                        .and_then(|v| v.as_str()).map_or_else(|| item.to_string(), str::to_string);
+                        .and_then(|v| v.as_str())
+                        .map_or_else(|| item.to_string(), str::to_string);
                     contras.push(cid);
                 }
             }
             let mut retired = Vec::new();
             if let Some(arr) = n_arr {
                 for item in arr {
-                    let is_ret = item.get("retired").and_then(serde_json::Value::as_bool) == Some(true)
-                        || item.get("suppressed").and_then(serde_json::Value::as_bool) == Some(true)
+                    let is_ret = item.get("retired").and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                        || item.get("suppressed").and_then(serde_json::Value::as_bool)
+                            == Some(true)
                         || item.get("supersededBy").is_some()
                         || item.get("superseded_by").is_some();
                     if is_ret
@@ -157,7 +183,15 @@ fn record_canonical_tool_event(
                     }
                 }
             }
-            (!is_err, err_field.map(|s| s.chars().take(240).collect()), nid, c_len, n_len, contras, retired)
+            (
+                !is_err,
+                err_field.map(|s| s.chars().take(240).collect()),
+                nid,
+                c_len,
+                n_len,
+                contras,
+                retired,
+            )
         }
     };
     let record = serde_json::json!({
@@ -173,7 +207,9 @@ fn record_canonical_tool_event(
         "retired": retired_ids,
         "files": files,
     });
-    let _guard = TOOL_EVENT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = TOOL_EVENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = storage.data_dir().join("reflex");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -219,7 +255,9 @@ fn audit_legacy_call(storage: &Storage, name: &str) {
     });
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let _guard = ALIAS_AUDIT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ALIAS_AUDIT_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -232,7 +270,9 @@ fn audit_legacy_call(storage: &Storage, name: &str) {
         file.sync_data()
     })();
     match result {
-        Ok(()) => warn!(tool = name, receipt_id = %receipt.get("receipt_id").unwrap_or(&serde_json::Value::Null), "Legacy MCP tripwire"),
+        Ok(()) => {
+            warn!(tool = name, receipt_id = %receipt.get("receipt_id").unwrap_or(&serde_json::Value::Null), "Legacy MCP tripwire");
+        }
         Err(error) => warn!(tool = name, %error, "Legacy MCP tripwire persistence failed"),
     }
 }
@@ -244,7 +284,9 @@ fn migration_runtime_status(storage: &Storage) -> serde_json::Value {
     let mut first = None;
     let mut last = None;
     let mut read_error = None;
-    let _guard = ALIAS_AUDIT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = ALIAS_AUDIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match std::fs::File::open(&path) {
         Ok(file) => {
             for line in BufReader::new(file).lines() {
@@ -253,7 +295,12 @@ fn migration_runtime_status(storage: &Storage) -> serde_json::Value {
                 }) {
                     Ok(row) => {
                         *counts
-                            .entry(row.get("tool").and_then(serde_json::Value::as_str).unwrap_or("unknown").to_owned())
+                            .entry(
+                                row.get("tool")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_owned(),
+                            )
                             .or_default() += 1;
                         if first.is_none() {
                             first = row.get("timestamp").cloned();
@@ -640,7 +687,9 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
         _ => None,
     };
     if let Some(target) = nested {
-        let raw = args.as_ref().ok_or_else(|| format!("{} action={action} requires object 'params'", request.name))?;
+        let raw = args
+            .as_ref()
+            .ok_or_else(|| format!("{} action={action} requires object 'params'", request.name))?;
         let mut params = raw
             .get("params")
             .filter(|p| p.is_object())
@@ -1202,9 +1251,7 @@ impl McpServer {
             )),
             "tools/list" => self.handle_tools_list(request.params.as_ref(), era),
             "tools/call" => self.handle_tools_call(request.params).await,
-            "resources/list" => {
-                Self::handle_resources_list(request.params.as_ref(), era)
-            }
+            "resources/list" => Self::handle_resources_list(request.params.as_ref(), era),
             "resources/templates/list" => {
                 Self::handle_resources_templates_list(request.params.as_ref(), era)
             }
@@ -1932,7 +1979,9 @@ impl McpServer {
                     // "quarantined" for those would be false.
                     let held = opened
                         .iter()
-                        .filter(|o| o.get("held").and_then(serde_json::Value::as_bool) == Some(true))
+                        .filter(|o| {
+                            o.get("held").and_then(serde_json::Value::as_bool) == Some(true)
+                        })
                         .count();
                     let recorded = opened.len() - held;
                     let mut parts = Vec::new();
@@ -1963,13 +2012,20 @@ impl McpServer {
             // the retrieval receipt. Account for the actual attached metadata
             // here; a caller-supplied trace ID may be arbitrarily long, so omit
             // that optional echo if necessary (the receipt keeps correlation).
-            if let Some(budget) = content.get("tokenBudgetLimit").and_then(serde_json::Value::as_u64) {
+            if let Some(budget) = content
+                .get("tokenBudgetLimit")
+                .and_then(serde_json::Value::as_u64)
+            {
                 content["budgetUnit"] = serde_json::json!("utf8_bytes_div_4_ceiling");
                 for _ in 0..3 {
                     let bytes = content.to_string().len();
                     content["tokensUsed"] = serde_json::json!(bytes.div_ceil(4));
                 }
-                if content.to_string().len() > usize::try_from(budget).unwrap_or(usize::MAX / 4).saturating_mul(4) {
+                if content.to_string().len()
+                    > usize::try_from(budget)
+                        .unwrap_or(usize::MAX / 4)
+                        .saturating_mul(4)
+                {
                     if let Some(object) = content.as_object_mut() {
                         object.remove("runId");
                         object.insert("runIdOmitted".into(), serde_json::json!(true));
@@ -2027,8 +2083,16 @@ impl McpServer {
                     .get("receiptId")
                     .and_then(|v| v.as_str())
                     .or_else(|| content.get("receipt_id").and_then(|v| v.as_str()))
-                    .or_else(|| content.pointer("/receipt/receipt_id").and_then(|v| v.as_str()))
-                    .or_else(|| content.pointer("/autoConnect/receiptId").and_then(|v| v.as_str()))
+                    .or_else(|| {
+                        content
+                            .pointer("/receipt/receipt_id")
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| {
+                        content
+                            .pointer("/autoConnect/receiptId")
+                            .and_then(|v| v.as_str())
+                    })
                     .unwrap_or("local-verified");
                 let elapsed_us = call_started.elapsed().as_micros();
                 let badge = format!(
@@ -2071,11 +2135,10 @@ impl McpServer {
 
         // Inline consolidation trigger: uses ConsolidationScheduler instead of fixed count
         let count = self.tool_call_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let should_consolidate = self
-            .cognitive
-            .try_lock()
-            .ok()
-            .map_or_else(|| count.is_multiple_of(100), |cog| cog.consolidation_scheduler.should_consolidate()); // Fallback to count-based if lock unavailable
+        let should_consolidate = self.cognitive.try_lock().ok().map_or_else(
+            || count.is_multiple_of(100),
+            |cog| cog.consolidation_scheduler.should_consolidate(),
+        ); // Fallback to count-based if lock unavailable
 
         // The claim is what holds this to one worker at a time; the predicate
         // above cannot, because it reads state it never changes.
@@ -3361,14 +3424,13 @@ impl McpServer {
                     .to_string();
                 let results = result.get("results").and_then(|r| r.as_array());
                 let result_count = results.map_or(0, std::vec::Vec::len);
-                let result_ids: Vec<String> = results
-                    .map_or_default(|r| {
-                        r.iter()
-                            .filter_map(|item| {
-                                item.get("id").and_then(|v| v.as_str()).map(String::from)
-                            })
-                            .collect()
-                    });
+                let result_ids: Vec<String> = results.map_or_default(|r| {
+                    r.iter()
+                        .filter_map(|item| {
+                            item.get("id").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect()
+                });
                 let duration_ms = result
                     .get("durationMs")
                     .or_else(|| result.get("duration_ms"))

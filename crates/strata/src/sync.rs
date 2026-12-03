@@ -52,7 +52,10 @@ static FULL_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 #[repr(u32)]
 #[cfg_attr(
     not(any(test, feature = "failpoints")),
-    allow(dead_code, reason = "variants used when failpoints/test feature is enabled")
+    allow(
+        dead_code,
+        reason = "variants used when failpoints/test feature is enabled"
+    )
 )]
 pub(crate) enum Site {
     Frame = 0,
@@ -67,7 +70,10 @@ pub(crate) enum Site {
 /// Compiles to `Ok(())` outside tests and `failpoints` builds.
 #[cfg_attr(
     not(any(test, feature = "failpoints")),
-    allow(unused_variables, reason = "parameter used when failpoints/test feature is enabled")
+    allow(
+        unused_variables,
+        reason = "parameter used when failpoints/test feature is enabled"
+    )
 )]
 #[allow(
     clippy::unnecessary_wraps,
@@ -115,7 +121,7 @@ pub(crate) fn set_frame_write_budget(n: Option<u32>) {
 /// Public fault-injection hooks for downstream integration tests.
 #[cfg(feature = "failpoints")]
 pub mod failpoints {
-    use super::{set_frame_write_budget, set_site_full, Site};
+    use super::{Site, set_frame_write_budget, set_site_full};
 
     /// Let `n` more frame writes succeed, then fail every one with a
     /// storage-full error. `None` disarms the failpoint.

@@ -94,8 +94,9 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
     );
     let csp = SetResponseHeaderLayer::overriding(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_str(&csp_value)
-            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("default-src 'self'; frame-ancestors 'none';")),
+        axum::http::HeaderValue::from_str(&csp_value).unwrap_or_else(|_| {
+            axum::http::HeaderValue::from_static("default-src 'self'; frame-ancestors 'none';")
+        }),
     );
 
     // Additional security headers

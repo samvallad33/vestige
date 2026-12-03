@@ -351,6 +351,10 @@ extern "C" fn on_signal(_signal: libc::c_int) {
 /// in its own process group, so the run that is waiting for it sees the
 /// flag, kills that group and returns; the cleanup then runs as usual.
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX signal(2) FFI registers an async-signal-safe interrupt flag"
+)]
 pub(super) fn watch_signals() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.

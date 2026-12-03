@@ -14,8 +14,8 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use strata_kernel::canonical::to_q32_32;
 use strata_kernel::event::{ReviewEvent, StrataEvent};
 use strata_kernel::fsrs::{
-    fold_v1, fold_v2, fold_v3, fold_v4, CardPhase, CardState, ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4,
-    D_MAX, D_MIN, S_MAX, S_MIN,
+    ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, CardPhase, CardState, D_MAX, D_MIN, S_MAX, S_MIN, fold_v1,
+    fold_v2, fold_v3, fold_v4,
 };
 use strata_kernel::kernel::{KernelTableEntry, VersionedFold};
 use strata_kernel::state::State;

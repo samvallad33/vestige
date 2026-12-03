@@ -157,7 +157,10 @@ pub fn merge_policy_schema() -> Value {
 // ============================================================================
 
 /// Route a merge/supersede tool call by tool name.
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     tool: &str,
@@ -177,7 +180,8 @@ pub async fn execute(
 }
 
 fn obj(args: Option<&Value>) -> serde_json::Map<String, Value> {
-    args.and_then(|v| v.as_object().cloned()).unwrap_or_default()
+    args.and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
 }
 
 // ============================================================================
@@ -256,7 +260,10 @@ fn merge_undo(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, Str
         if crate::strata_memory::is_strata_backend(storage.as_ref()) {
             // An undo changes which version of a memory reads return and
             // cannot itself be undone, so it applies only when confirmed.
-            let confirm = a.get("confirm").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let confirm = a
+                .get("confirm")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             if !confirm {
                 return Err(format!(
                     "Undoing {op_id} changes which version of {} reads return, and an undo cannot itself be undone. Nothing was changed. Re-run with confirm=true to apply it.",
@@ -333,7 +340,10 @@ fn protect(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or("id is required")?;
-    let protected = a.get("protected").and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let protected = a
+        .get("protected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     storage
         .set_protected(id, protected)
         .map_err(|e| e.to_string())?;
@@ -352,7 +362,10 @@ fn protect(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String
 // merge_policy (get when no args, set otherwise)
 // ============================================================================
 
-#[allow(clippy::cast_possible_truncation, reason = "policy similarity thresholds are bounded f32-precision parameters")]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "policy similarity thresholds are bounded f32-precision parameters"
+)]
 fn f64_to_f32(v: f64) -> f32 {
     v as f32
 }

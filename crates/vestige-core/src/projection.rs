@@ -200,7 +200,11 @@ pub fn render(format: ProjectionFormat, scope: &str, items: &[ProjectedItem]) ->
         .replace('>', "&gt;")
         .replace('`', "&#96;");
     let mut out = String::new();
-    let _ = writeln!(out, "{BEGIN_MARKER} scope={scope} format={} -->", format.label());
+    let _ = writeln!(
+        out,
+        "{BEGIN_MARKER} scope={scope} format={} -->",
+        format.label()
+    );
     match format {
         ProjectionFormat::ClaudeMd => {
             out.push_str("## Vestige memory (projected)\n\n");
@@ -370,7 +374,11 @@ pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
     for row in (0..rows).rev() {
         for col in (0..cols_count).rev() {
             let val = if old_lines.get(row) == new_lines.get(col) {
-                table.get((row + 1) * stride + col + 1).copied().unwrap_or(0) + 1
+                table
+                    .get((row + 1) * stride + col + 1)
+                    .copied()
+                    .unwrap_or(0)
+                    + 1
             } else {
                 let down = table.get((row + 1) * stride + col).copied().unwrap_or(0);
                 let right = table.get(row * stride + col + 1).copied().unwrap_or(0);
@@ -413,14 +421,26 @@ pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
             col += 1;
         }
     }
-    out.extend(old_lines.get(row..).unwrap_or(&[]).iter().map(|l| DiffLine {
-        kind: '-',
-        text: l.to_string(),
-    }));
-    out.extend(new_lines.get(col..).unwrap_or(&[]).iter().map(|l| DiffLine {
-        kind: '+',
-        text: l.to_string(),
-    }));
+    out.extend(
+        old_lines
+            .get(row..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| DiffLine {
+                kind: '-',
+                text: l.to_string(),
+            }),
+    );
+    out.extend(
+        new_lines
+            .get(col..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| DiffLine {
+                kind: '+',
+                text: l.to_string(),
+            }),
+    );
     out
 }
 

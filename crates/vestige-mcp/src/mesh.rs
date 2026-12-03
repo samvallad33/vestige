@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use vestige_core::Storage;
 
 /// Dispatch a mesh command. `action` is `status`, `sync`, `pair`, `join`,
@@ -67,8 +67,8 @@ mod enabled {
     use crate::strata_memory::with_store;
 
     use strata_mesh::{
-        accept_response, apply_export, load_peers, offer_ticket, pack_export, peer_addr,
-        respond_ticket, serve, unpair, IrohSession, RelaySetting,
+        IrohSession, RelaySetting, accept_response, apply_export, load_peers, offer_ticket,
+        pack_export, peer_addr, respond_ticket, serve, unpair,
     };
     use strata_store::mesh_grant_context;
 
@@ -84,7 +84,10 @@ mod enabled {
             "sync" | "pull" => {
                 let listen = args.get("listen").and_then(Value::as_bool).unwrap_or(false);
                 let once = args.get("once").and_then(Value::as_bool).unwrap_or(listen);
-                let handle = args.get("handle").and_then(Value::as_str).map(str::to_string);
+                let handle = args
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 sync_peers(storage, listen, once, handle).await
             }
             "pair" => {
@@ -94,7 +97,9 @@ mod enabled {
                     args.get("bind").and_then(Value::as_str),
                     path_arg(args, "ticket_file")?,
                     path_arg(args, "wait_file")?,
-                    args.get("confirm").and_then(Value::as_bool).unwrap_or(false),
+                    args.get("confirm")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 )
                 .await
             }
@@ -105,8 +110,12 @@ mod enabled {
                     args.get("bind").and_then(Value::as_str),
                     path_arg(args, "ticket_file")?,
                     path_arg(args, "response_file")?,
-                    args.get("ticket").and_then(Value::as_str).map(str::to_string),
-                    args.get("confirm").and_then(Value::as_bool).unwrap_or(false),
+                    args.get("ticket")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    args.get("confirm")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 )
                 .await
             }
@@ -116,7 +125,9 @@ mod enabled {
             "import" => import_chain(
                 storage,
                 PathBuf::from(required(args, "dir")?),
-                args.get("confirm").and_then(Value::as_bool).unwrap_or(false),
+                args.get("confirm")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             ),
             other => Err(format!("unknown mesh action {other}")),
         }
@@ -229,7 +240,13 @@ mod enabled {
         if let Some(handle) = handle {
             status["pull"] = json!(handle);
         }
-        status["bound"] = json!(session.bound.iter().map(|addr| addr.to_string()).collect::<Vec<_>>());
+        status["bound"] = json!(
+            session
+                .bound
+                .iter()
+                .map(|addr| addr.to_string())
+                .collect::<Vec<_>>()
+        );
         status["relay"] = json!(session.relay().as_str());
         Ok(status)
     }
@@ -297,7 +314,14 @@ mod enabled {
         let session = open_session(&dir, bind_addr(bind)?).await?;
         let addresses = addresses_of(&session);
         let reply = with_store(storage.as_ref(), |store| {
-            respond_ticket(store, &ticket, code, confirm, &session.endpoint_id(), &addresses)
+            respond_ticket(
+                store,
+                &ticket,
+                code,
+                confirm,
+                &session.endpoint_id(),
+                &addresses,
+            )
         })?
         .map_err(|err| err.to_string())?;
         if let Some(path) = response_file {
@@ -353,7 +377,9 @@ mod enabled {
             } else {
                 strata_store::AdmissionContext::default()
             };
-            let report = store.import_chain(&dir, &ctx).map_err(|err| err.to_string())?;
+            let report = store
+                .import_chain(&dir, &ctx)
+                .map_err(|err| err.to_string())?;
             Ok(json!({
                 "mesh_digest": hex(&report.mesh_digest),
                 "receipt_seq": report.receipt_seq,
@@ -386,7 +412,9 @@ mod enabled {
     async fn open_session(dir: &Path, bind: Option<SocketAddrV4>) -> Result<IrohSession, String> {
         let secret = load_secret(dir)?;
         let saved = saved_bind(dir)?;
-        let addr = bind.or(saved).unwrap_or(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
+        let addr = bind
+            .or(saved)
+            .unwrap_or(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0));
         let session = IrohSession::bind(relay_setting(), Some(addr), secret)
             .await
             .map_err(|err| err.to_string())?;

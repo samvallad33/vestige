@@ -11,11 +11,11 @@
 //!    divergence by diminishing marginal return on repeated bursty mentions:
 //!      `dfr_ae_q16 = (c_q8 << 16) / (c_q8 + 256)`
 
-use crate::retrieval::lexical::dph::{log2_q16, Q16};
+use crate::retrieval::lexical::dph::{Q16, log2_q16};
 use crate::retrieval::lexical::qld::{QldBagInput, QldTermInput};
 
-const K1_Q8: u64 = 307;    // 1.20 * 256
-const B_Q8: u64 = 166;     // 0.65 * 256
+const K1_Q8: u64 = 307; // 1.20 * 256
+const B_Q8: u64 = 166; // 0.65 * 256
 const DELTA_Q8: u64 = 128; // 0.50 * 256
 
 /// Compute combined BM25L + Amati DFR `InL2` term score in Q16.16.
@@ -76,7 +76,8 @@ pub(in crate::retrieval) fn bm25l_dfr_score_q16(bag: &QldBagInput, terms: &[QldT
             best_f_q16 = best_f_q16.max(w);
         }
         if best_f_q16 > 0 {
-            total_q16 = total_q16.saturating_add(((best_f_q16 as u128 * t.w_q8 as u128) >> 8) as u64);
+            total_q16 =
+                total_q16.saturating_add(((best_f_q16 as u128 * t.w_q8 as u128) >> 8) as u64);
         }
     }
     total_q16

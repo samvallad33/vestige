@@ -74,7 +74,11 @@ def check_version(version, root=ROOT):
     for name in CARGO_MANIFESTS:
         text = (root / name).read_text()
         found = re.search(r'^version = "([^"]+)"$', text, re.MULTILINE)
-        if not found or found[1] != version:
+        inherits_workspace = (
+            name != "Cargo.toml"
+            and re.search(r"^version\.workspace\s*=\s*true$", text, re.MULTILINE) is not None
+        )
+        if not inherits_workspace and (not found or found[1] != version):
             raise ValueError(f"{name}: product version does not match {version}")
     core_dependency = re.search(
         r'vestige-core = \{ version = "([^"]+)"',

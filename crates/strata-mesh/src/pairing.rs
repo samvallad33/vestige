@@ -5,12 +5,12 @@
 //! and a human confirms it before either device writes a grant. The test hook
 //! `VESTIGE_MESH_TEST_CONFIRM=1` confirms without a terminal.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use strata_store::{mesh_grant_context, StrataStore};
+use strata_store::{StrataStore, mesh_grant_context};
 
 use crate::protocol::MeshError;
 
@@ -80,7 +80,8 @@ pub fn offer_ticket(
     };
     let ticket = format!(
         "{TICKET_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
+        URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
     );
     let qr = render_qr(&ticket);
     Ok((
@@ -212,9 +213,8 @@ fn signed_ticket(
     };
     Ok(format!(
         "{TICKET_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?
-        )
+        URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&body).map_err(|err| MeshError::Export(err.to_string()))?)
     ))
 }
 
@@ -295,7 +295,8 @@ pub fn save_peers(dir: &std::path::Path, peers: &[PeerRecord]) -> Result<(), Mes
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(peers).map_err(|err| MeshError::Export(err.to_string()))?;
+    let bytes =
+        serde_json::to_vec_pretty(peers).map_err(|err| MeshError::Export(err.to_string()))?;
     std::fs::write(path, bytes)?;
     Ok(())
 }
@@ -401,7 +402,8 @@ mod tests {
     fn confirmed_code_grants_both_sides_and_a_bare_join_does_not() {
         let mut alice = StrataStore::open(dir("alice")).unwrap();
         let mut bob = StrataStore::open(dir("bob")).unwrap();
-        let (offer, state) = offer_ticket(&alice, "desk", "endpoint-a", &["127.0.0.1:1".into()]).unwrap();
+        let (offer, state) =
+            offer_ticket(&alice, "desk", "endpoint-a", &["127.0.0.1:1".into()]).unwrap();
         assert!(offer.ticket.starts_with("vm1."));
         assert!(!offer.qr.is_empty());
         let refused = respond_ticket(
@@ -430,7 +432,12 @@ mod tests {
         assert_eq!(alice.mesh_grants(), vec![bob.writer_did()]);
         assert_eq!(bob.mesh_grants(), vec![alice.writer_did()]);
         assert!(std::fs::read(alice.data_dir().join("log/strata.key")).is_ok());
-        assert!(!bob.data_dir().join("mesh/chains").join("strata.key").exists());
+        assert!(
+            !bob.data_dir()
+                .join("mesh/chains")
+                .join("strata.key")
+                .exists()
+        );
     }
 
     #[test]

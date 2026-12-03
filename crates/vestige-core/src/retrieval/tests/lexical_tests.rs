@@ -2,15 +2,30 @@
 
 use super::*;
 
-
 #[test]
 fn framing_words_dont_crush_domain_facts() {
     let req = RankRequest {
         sessions: vec![
-            Session { id: "gold".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "I grew up with 3 sisters in a loud house.")] },
-            Session { id: "noise".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "The total number of items on our order list is unknown.")] },
+            Session {
+                id: "gold".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn("user", "I grew up with 3 sisters in a loud house.")],
+            },
+            Session {
+                id: "noise".into(),
+                date: String::new(),
+                timestamp: 0,
+                turns: vec![turn(
+                    "user",
+                    "The total number of items on our order list is unknown.",
+                )],
+            },
         ],
-        queries: vec![Query { text: "What is the total number of siblings I have?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "What is the total number of siblings I have?".into(),
+            date: String::new(),
+        }],
         top_k: 2,
         params: Params::default(),
     };
@@ -84,16 +99,28 @@ fn novel_assertion_protected_from_qecho_penalty_even_with_trailing_question() {
 
 #[test]
 fn panini_karaka_wh_person_prefers_named_declarative_answer_ignoring_mid_turn_i() {
-    assert_eq!(count_slot_entities_mode("Can you check? I went to the clinic.", true), 0);
-    assert_eq!(count_slot_entities_mode("I visited Elena Alvarez at the clinic.", true), 2);
+    assert_eq!(
+        count_slot_entities_mode("Can you check? I went to the clinic.", true),
+        0
+    );
+    assert_eq!(
+        count_slot_entities_mode("I visited Elena Alvarez at the clinic.", true),
+        2
+    );
     let req = RankRequest {
         sessions: vec![Session {
             id: "mentor".into(),
             date: String::new(),
             timestamp: 1,
             turns: vec![
-                turn("user", "Did you say we could work on the design project at the studio tomorrow?"),
-                turn("user", "I planned to work on the design project with Elena Morales at the studio."),
+                turn(
+                    "user",
+                    "Did you say we could work on the design project at the studio tomorrow?",
+                ),
+                turn(
+                    "user",
+                    "I planned to work on the design project with Elena Morales at the studio.",
+                ),
             ],
         }],
         queries: vec![Query {
@@ -115,8 +142,14 @@ fn adj_partner_diversity_factor_demotes_adjacent_assistant_mirror() {
             date: String::new(),
             timestamp: 1,
             turns: vec![
-                turn("user", "My ceramic mug collection started in Kyoto last autumn."),
-                turn("assistant", "Kyoto is known for hand-glazed ceramic mugs and pottery kilns."),
+                turn(
+                    "user",
+                    "My ceramic mug collection started in Kyoto last autumn.",
+                ),
+                turn(
+                    "assistant",
+                    "Kyoto is known for hand-glazed ceramic mugs and pottery kilns.",
+                ),
             ],
         }],
         queries: vec![Query {
@@ -143,16 +176,26 @@ fn backchannel_reaction_does_not_outrank_the_fact_turn() {
             date: String::new(),
             timestamp: 1,
             turns: vec![
-                turn("nora", "I stained the cedar pergola beams with tung oil yesterday."),
+                turn(
+                    "nora",
+                    "I stained the cedar pergola beams with tung oil yesterday.",
+                ),
                 turn("theo", "Wow, awesome!"),
             ],
         }],
-        queries: vec![Query { text: "What oil did Nora use on the cedar pergola?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "What oil did Nora use on the cedar pergola?".into(),
+            date: String::new(),
+        }],
         top_k: 2,
         params: Params::default(),
     };
     let ranked = rank(&req);
-    assert!(ranked.results[0].turns[0].id.ends_with("#0"), "{:?}", ranked.results[0].turns);
+    assert!(
+        ranked.results[0].turns[0].id.ends_with("#0"),
+        "{:?}",
+        ranked.results[0].turns
+    );
 }
 
 #[test]
@@ -177,26 +220,81 @@ fn uncarried_scene_pooling_prevents_reaction_and_vocative_rank1_steal() {
                 },
             ],
         }],
-        queries: vec![Query { text: "What dog did Caroline adopt?".into(), date: String::new() }],
+        queries: vec![Query {
+            text: "What dog did Caroline adopt?".into(),
+            date: String::new(),
+        }],
         top_k: 2,
         params: Params::default(),
     };
     let ranked = rank(&req);
     let top = ranked.results[0].turns.first().map(|t| t.id.as_str());
-    assert_eq!(top, Some("D1:1"), "vocative follow-up stole rank 1: {:?}", ranked.results[0].turns);
+    assert_eq!(
+        top,
+        Some("D1:1"),
+        "vocative follow-up stole rank 1: {:?}",
+        ranked.results[0].turns
+    );
 }
 
 #[test]
 fn query_direct_header_title_match_boosts_canonical_subject_doc() {
     let bury = "coastal conservatory rostrum downbeat catalog notes";
     let mut sessions = vec![
-        Session { id: "scott".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Scott Derrickson\nAmerican director based in Denver.")] },
-        Session { id: "wolf".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Wolf Alice\nEnglish band formed in London.")] },
-        Session { id: "ambroise".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Ambroise Thomas\nFrench composer who taught in Paris.")] },
-        Session { id: "vcu".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Virginia Commonwealth University\nPublic campus in Richmond.")] },
-        Session { id: "hayden".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Hayden (musician)\nCanadian singer from Thornhill.")] },
-        Session { id: "time_doc".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Time\nWeekly magazine based in New York.")] },
-        Session { id: "music_doc".into(), date: String::new(), timestamp: 0, turns: vec![turn("user", "Music\nTheory of scales and intervals.")] },
+        Session {
+            id: "scott".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn(
+                "user",
+                "Scott Derrickson\nAmerican director based in Denver.",
+            )],
+        },
+        Session {
+            id: "wolf".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn("user", "Wolf Alice\nEnglish band formed in London.")],
+        },
+        Session {
+            id: "ambroise".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn(
+                "user",
+                "Ambroise Thomas\nFrench composer who taught in Paris.",
+            )],
+        },
+        Session {
+            id: "vcu".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn(
+                "user",
+                "Virginia Commonwealth University\nPublic campus in Richmond.",
+            )],
+        },
+        Session {
+            id: "hayden".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn(
+                "user",
+                "Hayden (musician)\nCanadian singer from Thornhill.",
+            )],
+        },
+        Session {
+            id: "time_doc".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn("user", "Time\nWeekly magazine based in New York.")],
+        },
+        Session {
+            id: "music_doc".into(),
+            date: String::new(),
+            timestamp: 0,
+            turns: vec![turn("user", "Music\nTheory of scales and intervals.")],
+        },
     ];
     for i in 0..3 {
         sessions.push(Session {
@@ -211,7 +309,10 @@ fn query_direct_header_title_match_boosts_canonical_subject_doc() {
             id: format!("rehearse{i}"),
             date: String::new(),
             timestamp: 0,
-            turns: vec![turn("user", &format!("The rehearsal schedule lists the ensemble downbeat rostrum {i}"))],
+            turns: vec![turn(
+                "user",
+                &format!("The rehearsal schedule lists the ensemble downbeat rostrum {i}"),
+            )],
         });
     }
     for i in 0..6 {
@@ -219,7 +320,10 @@ fn query_direct_header_title_match_boosts_canonical_subject_doc() {
             id: format!("dilute{i}"),
             date: String::new(),
             timestamp: 0,
-            turns: vec![turn("user", "padding mentions time and music without a title line")],
+            turns: vec![turn(
+                "user",
+                "padding mentions time and music without a title line",
+            )],
         });
     }
     let req = RankRequest {
@@ -238,13 +342,30 @@ fn query_direct_header_title_match_boosts_canonical_subject_doc() {
         params: Params::default(),
     };
     let ranked = rank(&req);
-    let titles: Vec<String> = ranked.results[0].sessions.iter().map(|s| s.id.clone()).collect();
+    let titles: Vec<String> = ranked.results[0]
+        .sessions
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
     for id in ["scott", "wolf", "ambroise", "vcu", "hayden"] {
-        assert!(titles.contains(&id.to_string()), "canonical title missed: {id} in {titles:?}");
+        assert!(
+            titles.contains(&id.to_string()),
+            "canonical title missed: {id} in {titles:?}"
+        );
     }
-    let common: Vec<String> = ranked.results[1].sessions.iter().map(|s| s.id.clone()).collect();
-    assert!(!common.contains(&"time_doc".to_string()), "lowercase time bridged: {common:?}");
-    assert!(!common.contains(&"music_doc".to_string()), "lowercase music bridged: {common:?}");
+    let common: Vec<String> = ranked.results[1]
+        .sessions
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(
+        !common.contains(&"time_doc".to_string()),
+        "lowercase time bridged: {common:?}"
+    );
+    assert!(
+        !common.contains(&"music_doc".to_string()),
+        "lowercase music bridged: {common:?}"
+    );
 }
 #[test]
 fn step7_proper_surfaces_skip_sentence_start() {
@@ -326,8 +447,16 @@ fn step13_khipu_bridge_transfers_across_sessions_bounded() {
         &t_exact_mask,
         &mut t_scene,
     );
-    assert!(t_scene[1] > 2.0, "expected cross-session ZappoRoast bridge boost, got {}", t_scene[1]);
-    assert!(t_scene[1] <= 8.0, "expected bounded cap <= 0.80 * 10.0, got {}", t_scene[1]);
+    assert!(
+        t_scene[1] > 2.0,
+        "expected cross-session ZappoRoast bridge boost, got {}",
+        t_scene[1]
+    );
+    assert!(
+        t_scene[1] <= 8.0,
+        "expected bounded cap <= 0.80 * 10.0, got {}",
+        t_scene[1]
+    );
 }
 
 #[test]
@@ -335,8 +464,14 @@ fn step14_role_frame_extraction_and_bipartite_boost() {
     let (objs, attrs) = step14_extract_role_frames(
         "Besides great views, I also like hotels with unique features. Do you know any?",
     );
-    assert!(objs.is_empty(), "role frames are not cut by a phrase list: {objs:?}");
-    assert!(attrs.is_empty(), "role frames are not cut by a phrase list: {attrs:?}");
+    assert!(
+        objs.is_empty(),
+        "role frames are not cut by a phrase list: {objs:?}"
+    );
+    assert!(
+        attrs.is_empty(),
+        "role frames are not cut by a phrase list: {attrs:?}"
+    );
 
     let sessions = vec![Session {
         id: "s0".to_string(),
@@ -346,21 +481,25 @@ fn step14_role_frame_extraction_and_bipartite_boost() {
             Turn {
                 id: "t0".to_string(),
                 role: "user".to_string(),
-                content: "I'm planning a trip to Seattle and need a hotel. Any recommendations?".to_string(),
+                content: "I'm planning a trip to Seattle and need a hotel. Any recommendations?"
+                    .to_string(),
                 links: Vec::new(),
                 stability: 0.0,
             },
             Turn {
                 id: "t1".to_string(),
                 role: "assistant".to_string(),
-                content: "Seattle has several great downtown hotels near the waterfront.".to_string(),
+                content: "Seattle has several great downtown hotels near the waterfront."
+                    .to_string(),
                 links: Vec::new(),
                 stability: 0.0,
             },
             Turn {
                 id: "t2".to_string(),
                 role: "user".to_string(),
-                content: "Besides great views, I also like hotels with a rooftop pool. Do you know any?".to_string(),
+                content:
+                    "Besides great views, I also like hotels with a rooftop pool. Do you know any?"
+                        .to_string(),
                 links: Vec::new(),
                 stability: 0.0,
             },
@@ -396,11 +535,25 @@ fn step14_role_frame_extraction_and_bipartite_boost() {
         &t_own,
         &mut t_scene,
     );
-    assert!((t_scene[2] - 9.5).abs() < 0.01, "role-object boost is gone: {:?}", t_scene);
-    assert!(t_scene[1] < 11.0, "assistant field is still damped when preference is on: {:?}", t_scene);
-    assert!(step14_is_factual_wh_query("How often did I initially aim to visit the gym per week?"));
-    assert!(step14_is_factual_wh_query("What time do I usually go to the gym?"));
-    assert!(!step14_is_factual_wh_query("What hotels would you recommend?"));
+    assert!(
+        (t_scene[2] - 9.5).abs() < 0.01,
+        "role-object boost is gone: {:?}",
+        t_scene
+    );
+    assert!(
+        t_scene[1] < 11.0,
+        "assistant field is still damped when preference is on: {:?}",
+        t_scene
+    );
+    assert!(step14_is_factual_wh_query(
+        "How often did I initially aim to visit the gym per week?"
+    ));
+    assert!(step14_is_factual_wh_query(
+        "What time do I usually go to the gym?"
+    ));
+    assert!(!step14_is_factual_wh_query(
+        "What hotels would you recommend?"
+    ));
 }
 
 #[test]
@@ -413,19 +566,28 @@ fn step15_comparative_dual_slot_splits_and_balances() {
         "Which device did I set up first, the smart thermostat or the mesh network system?",
     )
     .expect("or split");
-    assert!(a1.contains("smart thermostat") && b1.contains("mesh network"), "a={a1} b={b1}");
+    assert!(
+        a1.contains("smart thermostat") && b1.contains("mesh network"),
+        "a={a1} b={b1}"
+    );
 
     let (a2, b2) = step15_split_comparative_clauses(
         "How many days passed between the day I sold baked goods at Farmers Market and the day I joined Spring Fling?",
     )
     .expect("between-and split");
-    assert!(a2.contains("sold baked goods") && b2.contains("joined spring fling"), "a={a2} b={b2}");
+    assert!(
+        a2.contains("sold baked goods") && b2.contains("joined spring fling"),
+        "a={a2} b={b2}"
+    );
 
     let (a3, b3) = step15_split_comparative_clauses(
         "How many days before I bought the iPhone 13 Pro did I attend the Holiday Market?",
     )
     .expect("before inversion split");
-    assert!(a3.contains("iphone 13 pro") && b3.contains("holiday market"), "a={a3} b={b3}");
+    assert!(
+        a3.contains("iphone 13 pro") && b3.contains("holiday market"),
+        "a={a3} b={b3}"
+    );
 
     let sessions = vec![
         Session {
@@ -460,7 +622,10 @@ fn step15_comparative_dual_slot_splits_and_balances() {
     };
     let plan = plan_query(&ix, &q, &Params::default());
     let masks = step15_comparative_event_masks(&ix, &q.text, &plan, &plan.intent);
-    assert!(masks.is_none(), "event-sequence dates do not open the comparative mask");
+    assert!(
+        masks.is_none(),
+        "event-sequence dates do not open the comparative mask"
+    );
 }
 
 #[test]
@@ -548,6 +713,14 @@ fn step17_isnad_three_session_chain_decays_per_hop() {
         &t_exact_mask,
         &mut t_scene,
     );
-    assert!(t_scene[2] > 4.0, "expected 3-session Isnad lift on t2, got {}", t_scene[2]);
-    assert!(t_scene[2] <= 0.88 * 0.82 * 10.0 + 1e-4, "hop3 must decay below hop2 & hop1: {}", t_scene[2]);
+    assert!(
+        t_scene[2] > 4.0,
+        "expected 3-session Isnad lift on t2, got {}",
+        t_scene[2]
+    );
+    assert!(
+        t_scene[2] <= 0.88 * 0.82 * 10.0 + 1e-4,
+        "hop3 must decay below hop2 & hop1: {}",
+        t_scene[2]
+    );
 }

@@ -47,13 +47,13 @@ pub use policy::{
     ANY_KIND, Policy, Rule, Veto, WILDCARD_PREFIX, evaluate, evaluate_detailed, evaluate_for,
     gate_verdict, policy_hash,
 };
-pub use record::{
-    ActionKindCode, AlertRecord, CanaryRecord, DutyKind, EffectRecord, GapDetail, GapRecord,
-    GateError, GateEvent, GateRecord, LessonAlarmRecord, Propose, RecordKind, Verdict, action_kind,
-};
 pub use provenance::{
     BirthCertificate, CausalAnchor, ClockSpoofAttempt, MissingProvenanceReceipt, ProvenanceInput,
     ProvenanceOutcome, check_monotonic_ts, verify_or_autobind,
+};
+pub use record::{
+    ActionKindCode, AlertRecord, CanaryRecord, DutyKind, EffectRecord, GapDetail, GapRecord,
+    GateError, GateEvent, GateRecord, LessonAlarmRecord, Propose, RecordKind, Verdict, action_kind,
 };
 pub use rederive::{RederiveError, rederive_verdicts};
 pub use runtime::GateRuntime;

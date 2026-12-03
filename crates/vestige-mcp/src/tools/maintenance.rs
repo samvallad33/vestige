@@ -540,7 +540,10 @@ pub async fn execute_system_status(
                     .contains("embedding")
             });
         }
-        if let Some(diagnostics) = response.get_mut("diagnostics").and_then(Value::as_array_mut) {
+        if let Some(diagnostics) = response
+            .get_mut("diagnostics")
+            .and_then(Value::as_array_mut)
+        {
             diagnostics.retain(|row| {
                 !row.get("code")
                     .and_then(Value::as_str)
@@ -681,13 +684,12 @@ fn path_size(path: &std::path::Path) -> u64 {
     if !meta.is_dir() {
         return meta.len();
     }
-    std::fs::read_dir(path)
-        .map_or(0, |entries| {
-            entries
-                .flatten()
-                .map(|entry| path_size(&entry.path()))
-                .sum()
-        })
+    std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| path_size(&entry.path()))
+            .sum()
+    })
 }
 
 #[allow(
@@ -791,8 +793,7 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
         let archive = storage
             .export_portable_archive_to_path(&export_path)
             .map_err(|e| e.to_string())?;
-        let file_size = std::fs::metadata(&export_path)
-            .map_or(0, |m| m.len());
+        let file_size = std::fs::metadata(&export_path).map_or(0, |m| m.len());
 
         return Ok(serde_json::json!({
             "tool": "export",
@@ -912,8 +913,7 @@ pub async fn execute_export(storage: &Arc<Storage>, args: Option<Value>) -> Resu
     }
     writer.flush().map_err(|e| e.to_string())?;
 
-    let file_size = std::fs::metadata(&export_path)
-        .map_or(0, |m| m.len());
+    let file_size = std::fs::metadata(&export_path).map_or(0, |m| m.len());
 
     Ok(serde_json::json!({
         "tool": "export",

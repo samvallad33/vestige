@@ -18,12 +18,13 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 use crate::error::StrataError;
 use crate::format::{
-    self, frame_hash, payload_blake3, Frame, FrameRecord, SegmentHeader, SegmentTrailer,
-    GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE, SEGMENT_MAGIC, SEGMENT_VERSION,
-    TRAILER_WIRE_SIZE,
+    self, Frame, FrameRecord, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE, SEGMENT_MAGIC,
+    SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_WIRE_SIZE, frame_hash, payload_blake3,
 };
 use crate::lockfile::DirLock;
-use crate::log::{self, list_segments, parse_header, scan_frames, write_head_state, SeqAck, TailStop};
+use crate::log::{
+    self, SeqAck, TailStop, list_segments, parse_header, scan_frames, write_head_state,
+};
 use crate::sync::{self, SyncPurpose};
 
 const WRITER_PUB: &str = "writer.pub";
@@ -99,8 +100,7 @@ impl ReplicaLog {
                 let bytes = fs::read(path)?;
                 if !matches!(stop_of(&bytes), TailStop::Trailer { .. }) {
                     return Err(StrataError::Corrupt(
-                        "replica cannot open a new segment before the active one is sealed"
-                            .into(),
+                        "replica cannot open a new segment before the active one is sealed".into(),
                     ));
                 }
                 format::hash_slice(&bytes)
@@ -343,16 +343,19 @@ impl ReplicaLog {
                 let old_header = parse_header(&old).ok_or_else(|| {
                     StrataError::Corrupt("replica tail header does not decode".into())
                 })?;
-                scan_frames(&old, format::header_hash(&old_header)).1.frame_count
+                scan_frames(&old, format::header_hash(&old_header))
+                    .1
+                    .frame_count
             }
             None => 0,
         };
         let mut off = HEADER_WIRE_SIZE;
         let mut index = 0u64;
         while off < state.end_offset {
-            let (frame, used) = format::parse_frame(incoming.get(off..).unwrap_or(&[])).map_err(|err| {
-                StrataError::Corrupt(format!("replica extension frame does not decode: {err}"))
-            })?;
+            let (frame, used) =
+                format::parse_frame(incoming.get(off..).unwrap_or(&[])).map_err(|err| {
+                    StrataError::Corrupt(format!("replica extension frame does not decode: {err}"))
+                })?;
             if index >= have {
                 self.append_frame(&frame)?;
             }
@@ -370,7 +373,11 @@ impl ReplicaLog {
     /// Each appended frame is durable before this returns its seq. A kill
     /// after the returned ack leaves that frame on disk and leaves every
     /// later frame unwritten. A trailer is written only after its frames.
-    pub fn sync_frames(&mut self, src: &Path, max_new_frames: u64) -> Result<ReplicaStep, StrataError> {
+    pub fn sync_frames(
+        &mut self,
+        src: &Path,
+        max_new_frames: u64,
+    ) -> Result<ReplicaStep, StrataError> {
         if max_new_frames == 0 {
             return Ok(ReplicaStep {
                 frames_added: 0,
@@ -407,7 +414,9 @@ impl ReplicaLog {
                 }
                 None if index == locals.len() => {
                     let header = parse_header(&incoming).ok_or_else(|| {
-                        StrataError::Corrupt("replica refused a segment whose header does not decode".into())
+                        StrataError::Corrupt(
+                            "replica refused a segment whose header does not decode".into(),
+                        )
                     })?;
                     self.begin_segment(&header)?;
                 }
@@ -438,11 +447,7 @@ impl ReplicaLog {
         })
     }
 
-    fn extend_budget(
-        &mut self,
-        incoming: &[u8],
-        budget: u64,
-    ) -> Result<ExtendStep, StrataError> {
+    fn extend_budget(&mut self, incoming: &[u8], budget: u64) -> Result<ExtendStep, StrataError> {
         let header = parse_header(incoming).ok_or_else(|| {
             StrataError::Corrupt("replica extension header does not decode".into())
         })?;
@@ -459,7 +464,9 @@ impl ReplicaLog {
                 let old_header = parse_header(&old).ok_or_else(|| {
                     StrataError::Corrupt("replica tail header does not decode".into())
                 })?;
-                scan_frames(&old, format::header_hash(&old_header)).1.frame_count
+                scan_frames(&old, format::header_hash(&old_header))
+                    .1
+                    .frame_count
             }
             None => 0,
         };
@@ -468,9 +475,10 @@ impl ReplicaLog {
         let mut added = 0u64;
         let mut last = None;
         while off < state.end_offset {
-            let (frame, used) = format::parse_frame(incoming.get(off..).unwrap_or(&[])).map_err(|err| {
-                StrataError::Corrupt(format!("replica extension frame does not decode: {err}"))
-            })?;
+            let (frame, used) =
+                format::parse_frame(incoming.get(off..).unwrap_or(&[])).map_err(|err| {
+                    StrataError::Corrupt(format!("replica extension frame does not decode: {err}"))
+                })?;
             if index >= have {
                 if added >= budget {
                     return Ok((added, last, false));
@@ -507,7 +515,6 @@ impl ReplicaLog {
         }
         Ok(true)
     }
-
 }
 
 /// One paced replica step.
@@ -576,8 +583,8 @@ fn check_trailer(
         &header.prev_segment_hash,
         &trailer.merkle_root,
     );
-    let signature = Signature::from_slice(&trailer.signature)
-        .map_err(|_| "malformed signature".to_string())?;
+    let signature =
+        Signature::from_slice(&trailer.signature).map_err(|_| "malformed signature".to_string())?;
     key.verify(&msg, &signature)
         .map_err(|_| "signature invalid".to_string())
 }
@@ -587,18 +594,15 @@ fn frames_on_disk(dir: &Path, key: &VerifyingKey) -> Result<u64, StrataError> {
     let mut total = 0u64;
     for (_, path) in segs {
         let bytes = fs::read(path)?;
-        let header = parse_header(&bytes).ok_or_else(|| {
-            StrataError::Corrupt("replica segment header does not decode".into())
-        })?;
+        let header = parse_header(&bytes)
+            .ok_or_else(|| StrataError::Corrupt("replica segment header does not decode".into()))?;
         let (stop, state) = scan_frames(&bytes, format::header_hash(&header));
         if let TailStop::Trailer { trailer, .. } = &stop {
             check_trailer(trailer, &state, &header, key)
                 .map_err(|reason| StrataError::Corrupt(format!("replica trailer: {reason}")))?;
         }
         if matches!(stop, TailStop::Torn { .. }) {
-            return Err(StrataError::Corrupt(
-                "replica segment is damaged".into(),
-            ));
+            return Err(StrataError::Corrupt("replica segment is damaged".into()));
         }
         total += state.frame_count;
     }
@@ -617,9 +621,8 @@ fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, St
     let mut prev_file_hash = GENESIS_PREV_SEGMENT_HASH;
     for (idx, (_, path)) in segs.iter().enumerate() {
         let bytes = fs::read(path)?;
-        let header = parse_header(&bytes).ok_or_else(|| {
-            StrataError::Corrupt("replica segment header does not decode".into())
-        })?;
+        let header = parse_header(&bytes)
+            .ok_or_else(|| StrataError::Corrupt("replica segment header does not decode".into()))?;
         if header.prev_segment_hash != prev_file_hash {
             return Err(StrataError::Corrupt(
                 "replica segment prev_segment_hash does not match the previous file".into(),
@@ -630,9 +633,7 @@ fn read_frames_in(dir: &Path, key: &VerifyingKey) -> Result<Vec<FrameRecord>, St
         match &stop {
             TailStop::Trailer { trailer, .. } => {
                 if let Err(reason) = check_trailer(trailer, &state, &header, key) {
-                    return Err(StrataError::Corrupt(format!(
-                        "replica trailer: {reason}"
-                    )));
+                    return Err(StrataError::Corrupt(format!("replica trailer: {reason}")));
                 }
             }
             TailStop::Clean if last => {}
@@ -730,10 +731,7 @@ fn segment_filename(no: u32, id: &[u8; 16]) -> String {
 }
 
 fn durable_create(path: &Path, dir: &Path, bytes: &[u8]) -> Result<(), StrataError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     sync::sync_file(&file, SyncPurpose::Segment)?;
     sync::sync_dir(dir)?;
@@ -781,8 +779,8 @@ fn truncate_to(path: &Path, len: u64) -> Result<(), StrataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{payload_blake3, SegmentTrailer};
     use crate::StrataLog;
+    use crate::format::{SegmentTrailer, payload_blake3};
     use ed25519_dalek::SigningKey;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -862,8 +860,7 @@ mod tests {
         assert!(err.to_string().contains("prev_frame_hash"), "{err}");
         assert_eq!(fs::metadata(&seg).unwrap().len(), len_after_good);
 
-        let (mut bad_hash, _) =
-            format::parse_frame(&bytes[HEADER_WIRE_SIZE + consumed..]).unwrap();
+        let (mut bad_hash, _) = format::parse_frame(&bytes[HEADER_WIRE_SIZE + consumed..]).unwrap();
         bad_hash.payload_blake3 = payload_blake3(bad_hash.kind, b"nope");
         let err = replica.append_frame(&bad_hash).unwrap_err();
         assert!(err.to_string().contains("payload_blake3"), "{err}");
@@ -887,7 +884,12 @@ mod tests {
         flipped[sig_at] ^= 0xff;
         assert!(fresh.ingest_segment(&flipped).is_err());
         assert!(fs::read_dir(&empty).unwrap().all(|entry| {
-            entry.unwrap().path().extension().and_then(|ext| ext.to_str()) != Some("seg")
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                != Some("seg")
         }));
         assert!(!empty.join(KEY_FILE).exists());
 

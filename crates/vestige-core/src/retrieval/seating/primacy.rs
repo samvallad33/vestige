@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Closed-class same-session state revision detector:
 /// Returns true when the later user turn (`field == 0`) explicitly revises an earlier
 /// statement in the same session (via closed-class correction/update markers or a
@@ -64,17 +63,24 @@ pub(in crate::retrieval) fn boundary_primacy_with_plan(
         return false;
     }
     let sess = ix.turns[top].session;
-    let Some(&opener) = ix.session_turns[sess].first() else { return false };
+    let Some(&opener) = ix.session_turns[sess].first() else {
+        return false;
+    };
     let window = list.len().min(PRIMACY_WINDOW);
-    let Some(at) = list[1..window].iter().position(|&t| t == opener).map(|i| i + 1) else { return false };
+    let Some(at) = list[1..window]
+        .iter()
+        .position(|&t| t == opener)
+        .map(|i| i + 1)
+    else {
+        return false;
+    };
     if !covers_cues(&turn_query_cues(ix, q_cues, opener), &top_cues) {
         return false;
     }
     if !recall_cue_promotion_allowed(ix, guard, top, opener) {
         return false;
     }
-    if guard.is_some_and(|g| g.it.current_state)
-        && has_same_session_state_revision(ix, opener, top)
+    if guard.is_some_and(|g| g.it.current_state) && has_same_session_state_revision(ix, opener, top)
     {
         return false;
     }
@@ -124,7 +130,9 @@ pub(in crate::retrieval) fn given_new_with_plan(
                 continue;
             }
             let window = list.len().min(GIVEN_NEW_WINDOW);
-            let Some(at) = list[1..window].iter().position(|&t| t == z).map(|i| i + 1) else { return false };
+            let Some(at) = list[1..window].iter().position(|&t| t == z).map(|i| i + 1) else {
+                return false;
+            };
             list.remove(at);
             list.insert(0, z);
             return true;

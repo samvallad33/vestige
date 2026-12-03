@@ -48,7 +48,10 @@ pub struct Checkpoint {
 /// more event to one card is an incremental append of one subhash — this is
 /// the "per-card subhash = incremental apply" property. The root of an empty
 /// state is `blake3("")`.
-#[allow(clippy::expect_used, reason = "borsh serialization of fixed State and Checkpoint structs to Vec<u8> is infallible")]
+#[allow(
+    clippy::expect_used,
+    reason = "borsh serialization of fixed State and Checkpoint structs to Vec<u8> is infallible"
+)]
 pub fn state_root(state: &State) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     let mut entry = Vec::with_capacity(64);
@@ -74,7 +77,10 @@ pub fn state_root(state: &State) -> [u8; 32] {
 }
 
 /// Hash of a checkpoint: `blake3(borsh(checkpoint))`.
-#[allow(clippy::expect_used, reason = "borsh serialization of Checkpoint to Vec<u8> is infallible")]
+#[allow(
+    clippy::expect_used,
+    reason = "borsh serialization of Checkpoint to Vec<u8> is infallible"
+)]
 pub fn checkpoint_hash(checkpoint: &Checkpoint) -> [u8; 32] {
     let bytes = borsh::to_vec(checkpoint).expect("borsh serialize of Checkpoint is infallible");
     *blake3::hash(&bytes).as_bytes()
@@ -115,7 +121,7 @@ impl Checkpoint {
 mod tests {
     use super::*;
     use crate::event::{ReviewEvent, StrataEvent};
-    use crate::fsrs::{fold_v1, V1_WEIGHTS_MILLI};
+    use crate::fsrs::{V1_WEIGHTS_MILLI, fold_v1};
     use crate::state::State;
 
     #[test]

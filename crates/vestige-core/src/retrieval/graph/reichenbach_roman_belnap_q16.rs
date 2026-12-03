@@ -116,7 +116,9 @@ pub(in crate::retrieval) fn roman_canon_allows_supersession(
     if classify_diplomatic_act(lat) == DiplomaticAct::Vidimus {
         return false;
     }
-    if is_shanahan_temporary_clip(&lat.body_for_headers) && !is_shanahan_temporary_clip(&ear.body_for_headers) {
+    if is_shanahan_temporary_clip(&lat.body_for_headers)
+        && !is_shanahan_temporary_clip(&ear.body_for_headers)
+    {
         return false;
     }
     if ear.is_standing_policy && !lat.is_standing_policy {
@@ -280,9 +282,7 @@ pub(in crate::retrieval) fn harris_allen_stratigraphic_order(
     }
     // Cycle fallback if inconsistent flashback annotations existed:
     if ordered.len() < m {
-        let mut rem: Vec<usize> = (0..m)
-            .filter(|&u| !ordered.contains(&cands[u]))
-            .collect();
+        let mut rem: Vec<usize> = (0..m).filter(|&u| !ordered.contains(&cands[u])).collect();
         rem.sort_by_key(|&u| (pot_q16[u], cands[u]));
         for u in rem {
             ordered.push(cands[u]);
@@ -376,7 +376,8 @@ mod tests {
                 turns: vec![Turn {
                     id: "t0".into(),
                     role: "user".into(),
-                    content: "When writing SQL migrations, always use explicit transaction blocks.".into(),
+                    content: "When writing SQL migrations, always use explicit transaction blocks."
+                        .into(),
                     ..Default::default()
                 }],
             },
@@ -401,7 +402,10 @@ mod tests {
             },
         ];
         let ix = build_index(&sessions, &Params::default());
-        assert_eq!(classify_diplomatic_act(&ix.turns[1]), DiplomaticAct::Vidimus);
+        assert_eq!(
+            classify_diplomatic_act(&ix.turns[1]),
+            DiplomaticAct::Vidimus
+        );
         assert!(!roman_canon_allows_supersession(&ix, 0, 1));
         assert!(!roman_canon_allows_supersession(&ix, 0, 2));
     }

@@ -16,12 +16,14 @@ pub fn dot_i32_scalar(weights: &[i32], tf_norms: &[i32]) -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(unsafe_code, reason = "AVX2 target_feature intrinsics require unsafe pointer loads/stores")]
+#[allow(
+    unsafe_code,
+    reason = "AVX2 target_feature intrinsics require unsafe pointer loads/stores"
+)]
 unsafe fn dot_i32_avx2(weights: &[i32], tf_norms: &[i32]) -> i64 {
     use core::arch::x86_64::{
-        _mm256_add_epi64, _mm256_castsi256_si128, _mm256_cvtepi32_epi64,
-        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_mul_epi32, _mm256_setzero_si256,
-        _mm256_storeu_si256,
+        _mm256_add_epi64, _mm256_castsi256_si128, _mm256_cvtepi32_epi64, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_mul_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
     };
     let n = weights.len().min(tf_norms.len());
     let mut i = 0usize;
@@ -67,7 +69,9 @@ unsafe fn dot_i32_avx2(weights: &[i32], tf_norms: &[i32]) -> i64 {
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code, reason = "ARM NEON SIMD intrinsics require unsafe blocks")]
 unsafe fn dot_i32_neon(weights: &[i32], tf_norms: &[i32]) -> i64 {
-    use core::arch::aarch64::{vaddvq_s64, vdupq_n_s64, vget_low_s32, vld1q_s32, vmlal_high_s32, vmlal_s32};
+    use core::arch::aarch64::{
+        vaddvq_s64, vdupq_n_s64, vget_low_s32, vld1q_s32, vmlal_high_s32, vmlal_s32,
+    };
     let n = weights.len().min(tf_norms.len());
     let mut i = 0usize;
     // SAFETY: `vdupq_n_s64(0)` is a pure register splat with no memory preconditions.
@@ -109,18 +113,23 @@ pub fn dot_i32_postings(weights: &[i32], tf_norms: &[i32]) -> i64 {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: Runtime CPU feature detection confirmed AVX2 support on this host.
-            #[allow(unsafe_code, reason = "dispatches to AVX2 SIMD kernel guarded by is_x86_feature_detected!")]
-            return unsafe { dot_i32_avx2(weights, tf_norms) };
+            #[allow(
+                unsafe_code,
+                reason = "dispatches to AVX2 SIMD kernel guarded by is_x86_feature_detected!"
+            )]
+            {
+                // SAFETY: Runtime CPU feature detection confirmed AVX2 support on this host.
+                return unsafe { dot_i32_avx2(weights, tf_norms) };
+            }
         }
         dot_i32_scalar(weights, tf_norms)
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: ARMv8-A `aarch64` unconditionally guarantees NEON support.
         #[allow(unsafe_code, reason = "dispatches to baseline ARMv8 NEON SIMD kernel")]
-        unsafe {
-            dot_i32_neon(weights, tf_norms)
+        {
+            // SAFETY: ARMv8-A `aarch64` unconditionally guarantees NEON support.
+            unsafe { dot_i32_neon(weights, tf_norms) }
         }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -149,7 +158,10 @@ pub fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
 
 /// SIMD-accelerated batch BLAKE3 hashing (delegating to BLAKE3's native AVX-512 / AVX2 / NEON backend).
 pub fn batch_blake3_digests(payloads: &[&[u8]]) -> Vec<[u8; 32]> {
-    payloads.iter().map(|p| *blake3::hash(p).as_bytes()).collect()
+    payloads
+        .iter()
+        .map(|p| *blake3::hash(p).as_bytes())
+        .collect()
 }
 
 /// Reports active SIMD backend detected on the current CPU.

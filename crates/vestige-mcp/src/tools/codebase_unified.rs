@@ -3,9 +3,9 @@
 //! Merges remember_pattern, remember_decision, and get_codebase_context into a single
 //! `codebase` tool with action-based dispatch.
 
-use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -624,8 +624,7 @@ fn empty_answer_note(
     all_scopes: bool,
     codebase: Option<&str>,
 ) -> Option<String> {
-    let of_codebase = codebase
-        .map_or_default(|c| format!(" for codebase '{c}'"));
+    let of_codebase = codebase.map_or_default(|c| format!(" for codebase '{c}'"));
     if rows.is_empty() {
         return Some(format!("No code memories{of_codebase} in any scope."));
     }
@@ -938,7 +937,10 @@ async fn execute_verify(storage: &Arc<Storage>, args: &CodebaseArgs) -> Result<V
     let now = chrono::Utc::now();
 
     for node in &nodes {
-        #[allow(clippy::cast_precision_loss, reason = "age in seconds fits within f64 52-bit mantissa")]
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "age in seconds fits within f64 52-bit mantissa"
+        )]
         let age_days = (now - node.created_at).num_seconds() as f64 / 86400.0;
         match verified.get(&node.id) {
             Some((status, verdicts)) if status.is_stale() => {

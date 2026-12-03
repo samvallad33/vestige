@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// SessionOpenerLift window: the session opener must already sit inside the top 5 the kernel
 /// selected. Fixed at 5 before any run; the top-5 membership never changes.
 pub(in crate::retrieval) const SESSION_OPENER_LIFT_WINDOW: usize = 5;
@@ -90,7 +89,10 @@ pub(in crate::retrieval) fn hearsay_with_plan(
             if sc_top > 2.0 * sc_cand {
                 continue;
             }
-            if !g.it.is_event_sequence && turn_is_superseded(ix, cand) && !turn_is_superseded(ix, top) {
+            if !g.it.is_event_sequence
+                && turn_is_superseded(ix, cand)
+                && !turn_is_superseded(ix, top)
+            {
                 continue;
             }
         }

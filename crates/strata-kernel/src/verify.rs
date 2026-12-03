@@ -26,8 +26,8 @@
 
 use core::fmt;
 
-use crate::checkpoint::{checkpoint_hash, state_root, Checkpoint, MAGIC};
-use crate::kernel::{kernel_for, VersionedFold};
+use crate::checkpoint::{Checkpoint, MAGIC, checkpoint_hash, state_root};
+use crate::kernel::{VersionedFold, kernel_for};
 use crate::state::State;
 
 /// Why a replay failed. Every variant names the offending seq (or the
@@ -131,13 +131,22 @@ impl fmt::Display for VerifyError {
                 log_seq,
                 prev_log_seq,
             } => {
-                write!(f, "checkpoint[{index}]: log_seq {log_seq} not greater than previous {prev_log_seq}")
+                write!(
+                    f,
+                    "checkpoint[{index}]: log_seq {log_seq} not greater than previous {prev_log_seq}"
+                )
             }
             VerifyError::ChainBreak { index, log_seq } => {
-                write!(f, "checkpoint[{index}] (log_seq {log_seq}): prev_checkpoint does not match recomputed hash of predecessor")
+                write!(
+                    f,
+                    "checkpoint[{index}] (log_seq {log_seq}): prev_checkpoint does not match recomputed hash of predecessor"
+                )
             }
             VerifyError::CheckpointHashMismatch { index, log_seq } => {
-                write!(f, "checkpoint[{index}] (head, log_seq {log_seq}): recomputed hash differs from anchored head hash")
+                write!(
+                    f,
+                    "checkpoint[{index}] (head, log_seq {log_seq}): recomputed hash differs from anchored head hash"
+                )
             }
             VerifyError::EventSeqMismatch { seq } => {
                 write!(f, "event seq {seq}: record seq disagrees with event.seq()")
@@ -228,11 +237,12 @@ pub fn verify_with_head<E: VersionedFold>(
             });
         }
         // Fail fast on unknown versions before touching the event stream.
-        let apply = kernel_for::<E>(cp.algo_version).map_err(|e| VerifyError::UnknownAlgoVersion {
-            version: e.0,
-            index,
-            log_seq: cp.log_seq,
-        })?;
+        let apply =
+            kernel_for::<E>(cp.algo_version).map_err(|e| VerifyError::UnknownAlgoVersion {
+                version: e.0,
+                index,
+                log_seq: cp.log_seq,
+            })?;
 
         // Fold every event belonging to this checkpoint's segment.
         loop {
@@ -259,7 +269,10 @@ pub fn verify_with_head<E: VersionedFold>(
                     applied_seq: applied,
                 });
             }
-            #[allow(clippy::expect_used, reason = "borsh serialization of StrataEvent to Vec<u8> is infallible")]
+            #[allow(
+                clippy::expect_used,
+                reason = "borsh serialization of StrataEvent to Vec<u8> is infallible"
+            )]
             let bytes =
                 borsh::to_vec(&event).expect("borsh serialize of StrataEvent is infallible");
             let computed: [u8; 32] = *blake3::hash(&bytes).as_bytes();

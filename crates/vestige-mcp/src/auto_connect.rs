@@ -635,11 +635,8 @@ fn plan_edges(
             }
         }
     }
-    let carrying = |tag: &Identity| -> &[usize] {
-        open_carriers
-            .get(tag)
-            .map_or_default(Vec::as_slice)
-    };
+    let carrying =
+        |tag: &Identity| -> &[usize] { open_carriers.get(tag).map_or_default(Vec::as_slice) };
 
     let mut skipped: Vec<SkippedTag> = Vec::new();
     // In play: every reference, and each tag that is neither a hub nor wider

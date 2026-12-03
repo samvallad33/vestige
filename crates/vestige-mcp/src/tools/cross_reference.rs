@@ -40,7 +40,10 @@ pub fn schema() -> Value {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code, reason = "serde wire schema fields preserved for argument deserialization")]
+#[allow(
+    dead_code,
+    reason = "serde wire schema fields preserved for argument deserialization"
+)]
 struct DeepRefArgs {
     query: String,
     depth: Option<i32>,
@@ -254,7 +257,10 @@ pub(crate) fn appears_contradictory(a: &str, b: &str) -> bool {
 
 const TENSION_KINDS: &[&str] = &["corrects", "supersedes", "contradicts", "closed_by"];
 
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(
     storage: &Arc<Storage>,
     _cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -327,7 +333,9 @@ pub async fn execute(
             if !cross_scope && !storage.node_is_in_scope(&n.id, scope).unwrap_or(false) {
                 return false;
             }
-            if n.valid_from.is_some_and(|t| t > check_ts) || n.valid_until.is_some_and(|t| t <= check_ts) {
+            if n.valid_from.is_some_and(|t| t > check_ts)
+                || n.valid_until.is_some_and(|t| t <= check_ts)
+            {
                 return false;
             }
             if n.retention_strength < min_ret {
@@ -368,11 +376,19 @@ pub async fn execute(
                 continue;
             }
             let role = if idx == 0 { "primary" } else { "supporting" };
-            let trust = compute_trust(seed.retention_strength, seed.stability, seed.reps, seed.lapses);
+            let trust = compute_trust(
+                seed.retention_strength,
+                seed.stability,
+                seed.reps,
+                seed.lapses,
+            );
             evidence_nodes.push((seed, role, trust));
         }
 
-        let seed_ids: Vec<String> = evidence_nodes.iter().map(|(n, _, _)| n.id.clone()).collect();
+        let seed_ids: Vec<String> = evidence_nodes
+            .iter()
+            .map(|(n, _, _)| n.id.clone())
+            .collect();
         for sid in &seed_ids {
             if let Ok(conns) = storage.get_connections_for_memory(sid) {
                 for edge in conns {
@@ -400,8 +416,17 @@ pub async fn execute(
                         }));
                     }
                     if seen.insert(other.id.clone()) {
-                        let role = if is_tension { "contradicting" } else { "supporting" };
-                        let trust = compute_trust(other.retention_strength, other.stability, other.reps, other.lapses);
+                        let role = if is_tension {
+                            "contradicting"
+                        } else {
+                            "supporting"
+                        };
+                        let trust = compute_trust(
+                            other.retention_strength,
+                            other.stability,
+                            other.reps,
+                            other.lapses,
+                        );
                         evidence_nodes.push((other, role, trust));
                     }
                 }
@@ -412,9 +437,15 @@ pub async fn execute(
         if let Ok(receipts) = storage.salience_receipts() {
             let undone: std::collections::HashSet<String> = receipts
                 .iter()
-                .filter_map(|r| r.get("undo_of").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+                .filter_map(|r| {
+                    r.get("undo_of")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .collect();
-            let seed_set: std::collections::HashSet<&str> = seed_ids.iter().map(String::as_str).collect();
+            let seed_set: std::collections::HashSet<&str> =
+                seed_ids.iter().map(String::as_str).collect();
             for row in receipts {
                 if evidence_nodes.len() >= depth {
                     break;
@@ -422,7 +453,11 @@ pub async fn execute(
                 if row.get("undo_of").is_some_and(|v| !v.is_null()) {
                     continue;
                 }
-                if row.get("receipt_id").and_then(Value::as_str).is_some_and(|rid| undone.contains(rid)) {
+                if row
+                    .get("receipt_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|rid| undone.contains(rid))
+                {
                     continue;
                 }
                 let mem = row.get("memory_id").and_then(Value::as_str).unwrap_or("");
@@ -441,7 +476,12 @@ pub async fn execute(
                     && node_allowed(&other)
                     && seen.insert(other.id.clone())
                 {
-                    let trust = compute_trust(other.retention_strength, other.stability, other.reps, other.lapses);
+                    let trust = compute_trust(
+                        other.retention_strength,
+                        other.stability,
+                        other.reps,
+                        other.lapses,
+                    );
                     evidence_nodes.push((other, "supporting", trust));
                 }
             }

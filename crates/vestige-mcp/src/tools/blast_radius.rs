@@ -90,7 +90,10 @@ fn default_true() -> bool {
 
 const RETIRE_NOTICE: &str = "Retire suppresses through the review-gated path (Memory PRs, not deletions): held ids stay live until their PR is approved with `forget`, kept with `promote`, or held suppressed with `quarantine`. Fast mode executes directly, matching `suppress`.";
 
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: Args = match args {
         Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
@@ -196,17 +199,15 @@ fn retire(storage: &Arc<Storage>, args: &Args) -> Result<Value, String> {
     let mut to_execute = Vec::new();
     let mut held_ids = Vec::new();
 
-    for id in ids
-        .iter()
-        .map(|id| id.trim().to_string())
-    {
+    for id in ids.iter().map(|id| id.trim().to_string()) {
         let gate_args = Some(json!({"id": id, "reason": reason}));
         match crate::trace_recorder::gate_pending_memory_mutation(
             storage, None, run_id, "suppress", &gate_args, mode,
         ) {
             Ok(None) => to_execute.push(id),
             Ok(Some(held)) => {
-                let pr_id = held.get("memoryPrsOpened")
+                let pr_id = held
+                    .get("memoryPrsOpened")
                     .and_then(|v| v.get(0))
                     .and_then(|v| v.get("id"))
                     .and_then(Value::as_str)

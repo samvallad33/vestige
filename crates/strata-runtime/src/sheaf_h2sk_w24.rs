@@ -77,7 +77,12 @@ pub struct H2skDiagnostic {
     pub ltc_activation: f64,
 }
 
-pub fn evaluate_h2sk_kernel(point: &[f64], origin: &[f64], sheaf_res: f64, ltc_val: f64) -> H2skDiagnostic {
+pub fn evaluate_h2sk_kernel(
+    point: &[f64],
+    origin: &[f64],
+    sheaf_res: f64,
+    ltc_val: f64,
+) -> H2skDiagnostic {
     H2skDiagnostic {
         hyperbolic_depth: poincare_distance(origin, point),
         sheaf_residual: sheaf_res,
@@ -126,7 +131,11 @@ pub enum EpistemicModality {
 
 pub fn classify_epistemic_modality(text: &str, has_exec_receipt: bool) -> EpistemicModality {
     let low = text.to_ascii_lowercase();
-    if !has_exec_receipt || low.contains("what if") || low.contains("could try") || low.contains("might") {
+    if !has_exec_receipt
+        || low.contains("what if")
+        || low.contains("could try")
+        || low.contains("might")
+    {
         EpistemicModality::HypotheticalProposal
     } else {
         EpistemicModality::ExecutedFact

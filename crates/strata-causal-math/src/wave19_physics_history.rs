@@ -63,8 +63,8 @@ pub fn dort_dominant_cause_focus(g_matrix: &[Vec<f64>], iters: usize) -> Vec<f64
 /// #741: Feinberg-Horn-Jackson deficiency-zero audit `delta = n - l - s`.
 pub fn feinberg_deficiency(
     num_species: usize,
-    complexes: &[Vec<f64>],            // `n` complexes, each of length `num_species`
-    reactions: &[(usize, usize)],      // directed edges between complex indices `0..n`
+    complexes: &[Vec<f64>], // `n` complexes, each of length `num_species`
+    reactions: &[(usize, usize)], // directed edges between complex indices `0..n`
 ) -> usize {
     let n = complexes.len();
     if n == 0 {
@@ -108,8 +108,16 @@ pub fn feinberg_deficiency(
         .map(|&(u, v)| {
             (0..num_species)
                 .map(|sp| {
-                    let cv = complexes.get(v).and_then(|r| r.get(sp)).copied().unwrap_or(0.0);
-                    let cu = complexes.get(u).and_then(|r| r.get(sp)).copied().unwrap_or(0.0);
+                    let cv = complexes
+                        .get(v)
+                        .and_then(|r| r.get(sp))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let cu = complexes
+                        .get(u)
+                        .and_then(|r| r.get(sp))
+                        .copied()
+                        .unwrap_or(0.0);
                     cv - cu
                 })
                 .collect()
@@ -125,7 +133,11 @@ pub fn feinberg_deficiency(
         });
         if let Some(piv) = piv {
             mat.swap(rank, piv);
-            let pv = mat.get(rank).and_then(|r| r.get(col)).copied().unwrap_or(1.0);
+            let pv = mat
+                .get(rank)
+                .and_then(|r| r.get(col))
+                .copied()
+                .unwrap_or(1.0);
             if let Some(piv_slice) = mat.get_mut(rank).and_then(|r| r.get_mut(col..num_species)) {
                 for val in piv_slice {
                     *val /= pv;
@@ -140,10 +152,14 @@ pub fn feinberg_deficiency(
                 let factor = if r == rank {
                     0.0
                 } else {
-                    mat.get(r).and_then(|row| row.get(col)).copied().unwrap_or(0.0)
+                    mat.get(r)
+                        .and_then(|row| row.get(col))
+                        .copied()
+                        .unwrap_or(0.0)
                 };
                 if factor.abs() > 1e-9
-                    && let Some(row_slice) = mat.get_mut(r).and_then(|row| row.get_mut(col..num_species))
+                    && let Some(row_slice) =
+                        mat.get_mut(r).and_then(|row| row.get_mut(col..num_species))
                 {
                     for (dst, &pv_elem) in row_slice.iter_mut().zip(piv_row.iter()) {
                         *dst -= factor * pv_elem;
@@ -160,8 +176,8 @@ pub fn feinberg_deficiency(
 /// #742: Hodge 1-Laplacian action `Delta_1 f = (B1^T B1 + B2 B2^T) f` on edge 1-cochains.
 pub fn hodge_1_laplacian_apply(
     num_vertices: usize,
-    edges: &[(usize, usize)],              // `m` oriented edges `(tail, head)`
-    triangles: &[(usize, usize, usize)],   // oriented 2-simplices `(e0, e1, e2)` with `e0 + e1 - e2` boundary
+    edges: &[(usize, usize)],            // `m` oriented edges `(tail, head)`
+    triangles: &[(usize, usize, usize)], // oriented 2-simplices `(e0, e1, e2)` with `e0 + e1 - e2` boundary
     edge_flow: &[f64],
 ) -> Vec<f64> {
     let m = edges.len();
@@ -218,7 +234,11 @@ pub fn renormalize_haystack_pyramid(
     let captured: Vec<usize> = synaptic_tags
         .iter()
         .copied()
-        .filter(|&idx| fine_scores.get(idx).is_some_and(|&s| s >= tag_capture_thresh))
+        .filter(|&idx| {
+            fine_scores
+                .get(idx)
+                .is_some_and(|&s| s >= tag_capture_thresh)
+        })
         .collect();
     (coarse, captured)
 }
@@ -236,7 +256,8 @@ impl TorrensPacioliRegister {
         // Double-entry weight conservation: +1 live title debit, +1 retired/minted credit
         self.debits_cents += 100;
         self.credits_cents += 100;
-        self.live_titles.insert(slot.to_string(), new_deed_id.to_string())
+        self.live_titles
+            .insert(slot.to_string(), new_deed_id.to_string())
     }
 
     pub fn current_deed(&self, slot: &str) -> Option<&str> {
@@ -260,12 +281,7 @@ pub fn encode_khipu_rollup(pendant_counts: Vec<u64>) -> KhipuCluster {
     let top_cord_rollup: u64 = pendant_counts.iter().sum();
     let base10_knots = pendant_counts
         .iter()
-        .map(|&n| {
-            n.to_string()
-                .bytes()
-                .map(|b| b - b'0')
-                .collect::<Vec<u8>>()
-        })
+        .map(|&n| n.to_string().bytes().map(|b| b - b'0').collect::<Vec<u8>>())
         .collect();
     KhipuCluster {
         pendant_counts,

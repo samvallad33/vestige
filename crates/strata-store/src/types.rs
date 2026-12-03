@@ -340,7 +340,7 @@ pub fn looks_like_failure(_content: &str, tags: &[String]) -> bool {
     tags.iter().any(|t| {
         let t = t.trim();
         t.eq_ignore_ascii_case("failure")
-            || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("failure:"))
+            || t.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("failure:"))
     })
 }
-

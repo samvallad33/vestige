@@ -44,7 +44,10 @@ fn place_tokens(name: &str) -> Vec<String> {
         if raw.len() >= 3 {
             let w = raw.to_ascii_lowercase();
             // hardcode-scan: closed-class (geographical prepositions/articles inside multiword place names)
-            if matches!(w.as_str(), "the" | "and" | "for" | "del" | "las" | "los" | "san" | "new" | "old") {
+            if matches!(
+                w.as_str(),
+                "the" | "and" | "for" | "del" | "las" | "los" | "san" | "new" | "old"
+            ) {
                 continue;
             }
             if !out.contains(&w) {
@@ -297,7 +300,11 @@ mod tests {
 
     #[test]
     fn geonames_resolves_states_countries_and_containment() {
-        assert!(geo_class_instances("state").iter().any(|s| s == "california"));
+        assert!(
+            geo_class_instances("state")
+                .iter()
+                .any(|s| s == "california")
+        );
         assert!(geo_class_instances("country").iter().any(|s| s == "sweden"));
         let austin = geo_neighbors("austin");
         assert!(

@@ -19,13 +19,20 @@ pub struct AuditEventRecord {
 }
 
 /// EU AI Act Article 12 automatic record-keeping export (#403).
-#[allow(clippy::expect_used, reason = "AuditEventRecord derives Serialize over primitive String and u64 fields; JSON serialization is infallible")]
+#[allow(
+    clippy::expect_used,
+    reason = "AuditEventRecord derives Serialize over primitive String and u64 fields; JSON serialization is infallible"
+)]
 pub fn export_eu_ai_act_article12(system_id: &str, events: &[AuditEventRecord]) -> Value {
     let start_ms = events.iter().map(|e| e.timestamp_ms).min().unwrap_or(0);
     let end_ms = events.iter().map(|e| e.timestamp_ms).max().unwrap_or(0);
-    let digest = blake3::hash(serde_json::to_vec(events).expect("AuditEventRecord serializes").as_slice())
-        .to_hex()
-        .to_string();
+    let digest = blake3::hash(
+        serde_json::to_vec(events)
+            .expect("AuditEventRecord serializes")
+            .as_slice(),
+    )
+    .to_hex()
+    .to_string();
     json!({
         "standard": "EU-AI-Act-Article-12",
         "system_id": system_id,
@@ -38,11 +45,22 @@ pub fn export_eu_ai_act_article12(system_id: &str, events: &[AuditEventRecord]) 
 }
 
 /// FINRA Rule 4511 / SEC 17a-4 WORM books-and-records retention export (#422).
-#[allow(clippy::expect_used, reason = "AuditEventRecord derives Serialize over primitive String and u64 fields; JSON serialization is infallible")]
-pub fn export_finra_4511_worm(firm_id: &str, retention_years: u32, events: &[AuditEventRecord]) -> Value {
-    let digest = blake3::hash(serde_json::to_vec(events).expect("AuditEventRecord serializes").as_slice())
-        .to_hex()
-        .to_string();
+#[allow(
+    clippy::expect_used,
+    reason = "AuditEventRecord derives Serialize over primitive String and u64 fields; JSON serialization is infallible"
+)]
+pub fn export_finra_4511_worm(
+    firm_id: &str,
+    retention_years: u32,
+    events: &[AuditEventRecord],
+) -> Value {
+    let digest = blake3::hash(
+        serde_json::to_vec(events)
+            .expect("AuditEventRecord serializes")
+            .as_slice(),
+    )
+    .to_hex()
+    .to_string();
     json!({
         "standard": "FINRA-4511-SEC-17a-4-WORM",
         "firm_id": firm_id,

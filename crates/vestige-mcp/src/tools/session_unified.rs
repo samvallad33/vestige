@@ -77,10 +77,7 @@ pub fn schema() -> Value {
     // rules/projection route. The compact catalog retains these root fields.
     let context_schema = tools::session_context::schema();
     let status_schema = tools::memory_status::schema();
-    if let Some(props) = schema
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         if let Some(ctx_props) = context_schema.get("properties").and_then(Value::as_object) {
             for (name, value) in ctx_props {
                 props.insert(name.clone(), value.clone());

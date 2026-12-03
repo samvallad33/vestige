@@ -11,7 +11,7 @@ use crate::store::mesh::{
     canonical_handle, check_peer_range, fingerprint, mesh_grant_context, writer_did,
 };
 use crate::store::{
-    default_policy, effect_receipt_id, handle_of, permissive_policy, AdmissionContext, EffectAction,
+    AdmissionContext, EffectAction, default_policy, effect_receipt_id, handle_of, permissive_policy,
 };
 use crate::types::{ConnectionRecord, IngestInput};
 use crate::{StoreError, StrataStore};
@@ -19,10 +19,7 @@ use crate::{StoreError, StrataStore};
 fn temp_dir(name: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "strata-mesh-{}-{n}-{name}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("strata-mesh-{}-{n}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -48,8 +45,11 @@ fn exchange(left: &mut StrataStore, right: &mut StrataStore) {
     right.export_chain(&right_dir).unwrap();
     assert!(!left_dir.join("strata.key").exists());
     assert!(!right_dir.join("strata.key").exists());
-    left.import_chain(&right_dir, &mesh_grant_context()).unwrap();
-    right.import_chain(&left_dir, &mesh_grant_context()).unwrap();
+    left.import_chain(&right_dir, &mesh_grant_context())
+        .unwrap();
+    right
+        .import_chain(&left_dir, &mesh_grant_context())
+        .unwrap();
     let _ = std::fs::remove_dir_all(&left_dir);
     let _ = std::fs::remove_dir_all(&right_dir);
 }
@@ -69,8 +69,10 @@ fn offline_writers_fold_to_one_mesh_digest() {
     let b_same = b.ingest(input("the shared sentence")).unwrap();
     a.review(&a_same, 4).unwrap();
     b.review(&b_same, 2).unwrap();
-    a.assert_claim("slot", "color", b"red", 0, i64::MAX).unwrap();
-    b.assert_claim("slot", "color", b"blue", 0, i64::MAX).unwrap();
+    a.assert_claim("slot", "color", b"red", 0, i64::MAX)
+        .unwrap();
+    b.assert_claim("slot", "color", b"blue", 0, i64::MAX)
+        .unwrap();
 
     assert_ne!(
         a.canonical_handle(&a_own),
@@ -118,12 +120,20 @@ fn offline_writers_fold_to_one_mesh_digest() {
     let shared = projection
         .nodes
         .keys()
-        .filter(|id| projection.nodes.get(*id) == projection.nodes.get(&projection.reinforcements[0].kept))
+        .filter(|id| {
+            projection.nodes.get(*id) == projection.nodes.get(&projection.reinforcements[0].kept)
+        })
         .count();
     assert!(shared >= 1);
     let kept = projection.reinforcements[0].kept.clone();
-    let reviews = *projection.review_counts.get(&handle_of(&kept)).unwrap_or(&0);
-    assert!(reviews >= 4, "both ingests and both reviews land on the kept card, got {reviews}");
+    let reviews = *projection
+        .review_counts
+        .get(&handle_of(&kept))
+        .unwrap_or(&0);
+    assert!(
+        reviews >= 4,
+        "both ingests and both reviews land on the kept card, got {reviews}"
+    );
 
     let again = a.import_chain(&export_b, &mesh_grant_context()).unwrap();
     assert!(again.receipt_only);
@@ -132,7 +142,8 @@ fn offline_writers_fold_to_one_mesh_digest() {
 
     assert_eq!(a.resolve_bare_id(&a_own).unwrap(), a_own);
     assert_eq!(
-        a.resolve_bare_id(&effect_receipt_id(proof_a.effect_seq)).unwrap(),
+        a.resolve_bare_id(&effect_receipt_id(proof_a.effect_seq))
+            .unwrap(),
         effect_receipt_id(proof_a.effect_seq)
     );
 
@@ -145,7 +156,12 @@ fn ungranted_chain_does_not_fold_and_mcp_cannot_grant() {
     let mut store = StrataStore::open(&dir).unwrap();
     let before = store.mesh_digest();
     let err = store
-        .grant_writer([7u8; 32], Vec::new(), Vec::new(), &AdmissionContext::default())
+        .grant_writer(
+            [7u8; 32],
+            Vec::new(),
+            Vec::new(),
+            &AdmissionContext::default(),
+        )
         .unwrap_err();
     assert!(matches!(err, StoreError::Held { .. }));
     assert!(store.mesh_grants().is_empty());
@@ -178,7 +194,10 @@ fn policy_mismatch_is_a_receipt_and_does_not_fold() {
     assert!(report.policy_mismatch);
     assert_eq!(local.mesh_policy_mismatches().len(), 1);
     assert_eq!(local.mesh_digest(), before);
-    let proof = local.effect_by_seq(report.receipt_seq.unwrap()).unwrap().unwrap();
+    let proof = local
+        .effect_by_seq(report.receipt_seq.unwrap())
+        .unwrap()
+        .unwrap();
     assert_eq!(proof.action, EffectAction::PolicyMismatch);
 }
 
@@ -199,13 +218,17 @@ fn equivocating_writer_is_quarantined_with_both_heads() {
     std::fs::copy(dir_a.join("log/strata.key"), log_dir.join("strata.key")).unwrap();
     let mut fork = StrataStore::open(&fork_parent).unwrap();
     assert_eq!(fork.writer_did(), a.writer_did());
-    fork.ingest(input("a different history under the same key")).unwrap();
+    fork.ingest(input("a different history under the same key"))
+        .unwrap();
     let fork_export = temp_dir("equiv-fork-export");
     fork.export_chain(&fork_export).unwrap();
     let report = b.import_chain(&fork_export, &mesh_grant_context()).unwrap();
     assert!(report.equivocation);
     assert!(b.mesh_quarantined(&a.writer_did()));
-    let proof = b.effect_by_seq(report.receipt_seq.unwrap()).unwrap().unwrap();
+    let proof = b
+        .effect_by_seq(report.receipt_seq.unwrap())
+        .unwrap()
+        .unwrap();
     assert_eq!(proof.action, EffectAction::Equivocation);
 }
 
@@ -251,8 +274,14 @@ fn ambiguous_bare_id_lists_qualified_candidates() {
     let err = c.resolve_bare_id(&id_a).unwrap_err();
     let message = err.to_string();
     assert!(message.contains("ambiguous"), "{message}");
-    assert!(message.contains(&canonical_handle(&a.writer_did(), &id_a)), "{message}");
-    assert!(message.contains(&canonical_handle(&b.writer_did(), &id_b)), "{message}");
+    assert!(
+        message.contains(&canonical_handle(&a.writer_did(), &id_a)),
+        "{message}"
+    );
+    assert!(
+        message.contains(&canonical_handle(&b.writer_did(), &id_b)),
+        "{message}"
+    );
     assert_eq!(a.resolve_bare_id(&id_a).unwrap(), id_a);
 }
 
@@ -264,8 +293,10 @@ fn conflict_stays_open_until_a_recorded_corrects() {
     let mut b = StrataStore::open(&dir_b).unwrap();
     let id = a.ingest(input("subject carrier")).unwrap();
     b.ingest(input("other carrier")).unwrap();
-    a.assert_claim("slot", "color", b"red", 0, i64::MAX).unwrap();
-    b.assert_claim("slot", "color", b"blue", 0, i64::MAX).unwrap();
+    a.assert_claim("slot", "color", b"red", 0, i64::MAX)
+        .unwrap();
+    b.assert_claim("slot", "color", b"blue", 0, i64::MAX)
+        .unwrap();
     exchange(&mut a, &mut b);
     assert_eq!(a.mesh_projection().conflicts.len(), 1);
     a.save_connection(&ConnectionRecord {
@@ -355,7 +386,14 @@ fn fork_identity_starts_a_new_chain_at_the_fork_point() {
     assert_eq!(forks.len(), 1);
     assert_eq!(forks[0].0, old);
     assert!(reopened.mesh_grants().contains(&old));
-    assert!(!dir.join("mesh/chains").join(fingerprint(&reopened.pinned_writer(&old).unwrap().verifying_key)).join("strata.key").exists());
+    assert!(
+        !dir.join("mesh/chains")
+            .join(fingerprint(
+                &reopened.pinned_writer(&old).unwrap().verifying_key
+            ))
+            .join("strata.key")
+            .exists()
+    );
 }
 
 #[test]
@@ -372,18 +410,25 @@ fn range_gap_is_denied_as_a_whole() {
             payload: vec![4],
         },
     ];
-    let failures = check_peer_range::<std::collections::hash_map::RandomState>(&events, &default_policy(), "did:key:ztest", &Default::default());
+    let failures = check_peer_range::<std::collections::hash_map::RandomState>(
+        &events,
+        &default_policy(),
+        "did:key:ztest",
+        &Default::default(),
+    );
     assert!(!failures.is_empty());
     let dir = temp_dir("deny");
     let mut store = StrataStore::open(&dir).unwrap();
     let before = store.mesh_digest();
-    let seq = store
-        .deny_range("did:key:ztest", failures.clone())
-        .unwrap();
+    let seq = store.deny_range("did:key:ztest", failures.clone()).unwrap();
     let proof = store.effect_by_seq(seq).unwrap().unwrap();
     assert_eq!(proof.action, EffectAction::DenyRange);
     assert_eq!(store.mesh_denials()[0].1, failures);
-    assert_eq!(store.mesh_digest(), before, "a denial does not fold the range");
+    assert_eq!(
+        store.mesh_digest(),
+        before,
+        "a denial does not fold the range"
+    );
     let _ = FrameFail {
         writer_did: "did:key:ztest".into(),
         seq: 2,
@@ -425,7 +470,9 @@ fn replica_refuses_a_source_that_contains_a_signing_seed() {
     std::fs::write(export.join("strata.key"), [3u8; 32]).unwrap();
     let peer_dir = temp_dir("seed-peer");
     let mut peer = StrataStore::open(&peer_dir).unwrap();
-    let err = peer.import_chain(&export, &mesh_grant_context()).unwrap_err();
+    let err = peer
+        .import_chain(&export, &mesh_grant_context())
+        .unwrap_err();
     assert!(err.to_string().contains("strata.key"), "{err}");
     assert_eq!(std::fs::read(export.join("strata.key")).unwrap(), [3u8; 32]);
 }

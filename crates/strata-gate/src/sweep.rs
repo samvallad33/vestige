@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use crate::admit::{Rejected, admission_check};
 use crate::inputs::{GateInputs, PrefixTracker};
 use crate::log::EventLog;
-use crate::record::{ActionKindCode, DutyKind, GapDetail, GapRecord, GateRecord, Propose, RecordKind, Verdict};
+use crate::record::{
+    ActionKindCode, DutyKind, GapDetail, GapRecord, GateRecord, Propose, RecordKind, Verdict,
+};
 
 /// Sweep the log for structural violations in a single streaming O(E) pass:
 ///

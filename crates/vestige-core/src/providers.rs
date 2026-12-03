@@ -478,7 +478,10 @@ mod tests {
 
     #[test]
     fn authority_and_decision_wire_strings_match_serde() {
-        assert_eq!(GuardAuthority::UntrustedExternal.as_str(), "untrusted_external");
+        assert_eq!(
+            GuardAuthority::UntrustedExternal.as_str(),
+            "untrusted_external"
+        );
         assert_eq!(GuardDecision::Deny.as_str(), "deny");
         let json = serde_json::to_string(&GuardAuthority::Subagent).unwrap();
         assert_eq!(json, "\"subagent\"");

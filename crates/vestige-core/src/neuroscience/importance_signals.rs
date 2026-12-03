@@ -649,9 +649,8 @@ impl ArousalSignal {
 
     fn compute_keyword_intensity(&self, content: &str) -> f64 {
         let content_lower = content.to_lowercase();
-        let word_count = f64::from(
-            u32::try_from(content.split_whitespace().count().max(1)).unwrap_or(u32::MAX),
-        );
+        let word_count =
+            f64::from(u32::try_from(content.split_whitespace().count().max(1)).unwrap_or(u32::MAX));
 
         let keyword_count = f64::from(
             u32::try_from(
@@ -668,9 +667,8 @@ impl ArousalSignal {
     }
 
     fn compute_punctuation_intensity(content: &str) -> f64 {
-        let char_count = f64::from(
-            u32::try_from(content.chars().count().max(1)).unwrap_or(u32::MAX),
-        );
+        let char_count =
+            f64::from(u32::try_from(content.chars().count().max(1)).unwrap_or(u32::MAX));
 
         let exclamation_count =
             f64::from(u32::try_from(content.matches('!').count()).unwrap_or(u32::MAX));
@@ -678,9 +676,9 @@ impl ArousalSignal {
             f64::from(u32::try_from(content.matches('?').count()).unwrap_or(u32::MAX));
 
         // Multiple consecutive punctuation is more intense
-        let multi_punct = f64::from(u32::try_from(content.matches("!!").count()).unwrap_or(u32::MAX))
-            * 2.0
-            + f64::from(u32::try_from(content.matches("??").count()).unwrap_or(u32::MAX)) * 2.0;
+        let multi_punct =
+            f64::from(u32::try_from(content.matches("!!").count()).unwrap_or(u32::MAX)) * 2.0
+                + f64::from(u32::try_from(content.matches("??").count()).unwrap_or(u32::MAX)) * 2.0;
 
         ((exclamation_count + question_count + multi_punct) / char_count * 20.0).min(1.0)
     }
@@ -1367,21 +1365,21 @@ impl AttentionSignal {
 
     /// Check if user is in learning mode
     pub fn is_learning_mode(&self) -> bool {
-        self.learning_mode_active
-            .read()
-            .is_ok_and(|m| *m)
+        self.learning_mode_active.read().is_ok_and(|m| *m)
     }
 
     /// Detect learning mode from a session
     pub fn detect_learning_mode(&self, session: &Session) -> bool {
         // High query frequency suggests active exploration
-        let high_query_rate = f64::from(session.query_count) / session.duration_minutes.max(1.0) > 2.0;
+        let high_query_rate =
+            f64::from(session.query_count) / session.duration_minutes.max(1.0) > 2.0;
 
         // Diverse access patterns suggest learning
         let diverse_access = session.unique_memories_accessed > 5;
 
         // Low edit ratio (more reading than writing) suggests learning
-        let reading_mode = (f64::from(session.edit_count) / f64::from(session.query_count.max(1))) < 0.3;
+        let reading_mode =
+            (f64::from(session.edit_count) / f64::from(session.query_count.max(1))) < 0.3;
 
         // Long session duration suggests engagement
         let sustained = session.duration_minutes > 15.0;
@@ -1590,7 +1588,8 @@ impl FocusDetector {
             .collect();
 
         let query_diversity =
-            (f64::from(u32::try_from(unique_query_words.len()).unwrap_or(u32::MAX)) / 20.0).min(1.0);
+            (f64::from(u32::try_from(unique_query_words.len()).unwrap_or(u32::MAX)) / 20.0)
+                .min(1.0);
 
         FocusMetrics {
             access_frequency,
@@ -2082,11 +2081,23 @@ mod tests {
         assert!(!markers.is_empty(), "Should detect emotional markers");
 
         // No built-in keyword lexicon: markers come from punctuation shape.
-        assert!(markers.iter().any(|m| m.marker_type == MarkerType::PunctuationEmphasis));
-        assert!(!markers.iter().any(|m| m.marker_type == MarkerType::IntensityKeyword));
+        assert!(
+            markers
+                .iter()
+                .any(|m| m.marker_type == MarkerType::PunctuationEmphasis)
+        );
+        assert!(
+            !markers
+                .iter()
+                .any(|m| m.marker_type == MarkerType::IntensityKeyword)
+        );
         let custom = ArousalSignal::new().with_keywords(["urgent"]);
         let markers = custom.detect_emotional_markers("URGENT: Critical failure!!!");
-        assert!(markers.iter().any(|m| m.marker_type == MarkerType::IntensityKeyword));
+        assert!(
+            markers
+                .iter()
+                .any(|m| m.marker_type == MarkerType::IntensityKeyword)
+        );
     }
 
     #[test]
@@ -2201,7 +2212,11 @@ mod tests {
         let analyzer = SentimentAnalyzer::new();
 
         // No built-in sentiment lexicon ships: every text is neutral.
-        for text in ["This is amazing and wonderful!", "This is terrible and broken.", "This is not bad at all."] {
+        for text in [
+            "This is amazing and wonderful!",
+            "This is terrible and broken.",
+            "This is not bad at all.",
+        ] {
             let r = analyzer.analyze(text);
             assert_eq!(r.polarity, 0.0, "{text}");
             assert!(r.contributing_words.is_empty(), "{text}");

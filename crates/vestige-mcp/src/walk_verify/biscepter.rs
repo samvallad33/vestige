@@ -205,7 +205,10 @@ mod tests {
         for target in 0..weights.len() {
             let p1 = simulate_weighted_probes(&weights, target);
             let p2 = simulate_weighted_probes(&weights, target);
-            assert_eq!(p1, p2, "probe count must be deterministic for target={target}");
+            assert_eq!(
+                p1, p2,
+                "probe count must be deterministic for target={target}"
+            );
             assert!(p1 <= weights.len(), "bisection must always converge");
         }
     }

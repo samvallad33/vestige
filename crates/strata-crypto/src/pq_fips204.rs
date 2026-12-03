@@ -90,7 +90,11 @@ impl Fips204HybridKeypair {
     }
 
     /// Sign `payload` under domain `context` with BOTH Ed25519 and ML-DSA-65.
-    pub fn sign(&self, context: &str, payload: &[u8]) -> Result<Fips204HybridSignature, HybridPqError> {
+    pub fn sign(
+        &self,
+        context: &str,
+        payload: &[u8],
+    ) -> Result<Fips204HybridSignature, HybridPqError> {
         let digest = domain_digest(context, payload);
         let ed_sig = self.ed_sk.sign(&digest);
         let ctx_bytes = context.as_bytes();

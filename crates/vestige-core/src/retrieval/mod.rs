@@ -51,7 +51,7 @@ pub use self::query::*;
 use self::rank::*;
 use self::seating::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 // Deterministic fixed-seed FxHasher (2 cycles per u32 vs SipHash ~30 cycles; zero external deps).
@@ -374,7 +374,6 @@ pub struct RankResponse {
 
 pub const ENGINE: &str = "stara-total-recall/2 (bm25f+idf^p+coverage+proximity+stem+hypernym+pref-axis+carry+deictic+window+scene+sniper+ppr+submodular+funnel+dyad+recency)";
 
-
 // =========================================================================
 // REPLAY DUMP (off unless VESTIGE_REPLAY_DUMP is set; never changes ranking)
 // =========================================================================
@@ -541,7 +540,11 @@ fn dump_edge_ids(ix: &Index, targets: impl IntoIterator<Item = usize>) -> Vec<St
 
 /// Dump-only copy of `pool_structural_degree` with an optional antecedent arm.
 /// Not wired into ranking. `include_rsb_antecedent = false` is `degree_none`.
-fn dump_pool_structural_degree(ix: &Index, pool: &[usize], include_rsb_antecedent: bool) -> Vec<i64> {
+fn dump_pool_structural_degree(
+    ix: &Index,
+    pool: &[usize],
+    include_rsb_antecedent: bool,
+) -> Vec<i64> {
     let mut at = vec![None; ix.turns.len()];
     for (i, &ti) in pool.iter().enumerate() {
         if let Some(slot) = at.get_mut(ti) {
@@ -576,7 +579,11 @@ fn dump_pool_structural_degree(ix: &Index, pool: &[usize], include_rsb_anteceden
     degree
 }
 
-fn write_one_replay_dump(ix: &Index, snap: &ReplaySnap, file: &mut std::io::BufWriter<std::fs::File>) {
+fn write_one_replay_dump(
+    ix: &Index,
+    snap: &ReplaySnap,
+    file: &mut std::io::BufWriter<std::fs::File>,
+) {
     let n_docs = ix.turns.len();
     let turn_ts: Vec<i64> = ix.turns.iter().map(|t| ix.session_ts[t.session]).collect();
     let mut pre_pool: Vec<usize> = Vec::with_capacity(50);
@@ -589,7 +596,8 @@ fn write_one_replay_dump(ix: &Index, snap: &ReplaySnap, file: &mut std::io::BufW
         }
         pre_pool.push(ti);
     }
-    let mut pre_rank: DetHashMap<usize, usize> = DetHashMap::with_capacity_and_hasher(pre_pool.len(), Default::default());
+    let mut pre_rank: DetHashMap<usize, usize> =
+        DetHashMap::with_capacity_and_hasher(pre_pool.len(), Default::default());
     for (i, &ti) in pre_pool.iter().enumerate() {
         pre_rank.insert(ti, i);
     }
@@ -684,7 +692,9 @@ fn write_one_replay_dump(ix: &Index, snap: &ReplaySnap, file: &mut std::io::BufW
         }
         let sess = t.session;
         let session_order = turn_pos(ix, ti).unwrap_or(0);
-        let parent_id = t.answers.and_then(|p| ix.turns.get(p).map(|x| x.id.clone()));
+        let parent_id = t
+            .answers
+            .and_then(|p| ix.turns.get(p).map(|x| x.id.clone()));
         json!({
             "id": t.id,
             "idx": ti,
@@ -839,7 +849,6 @@ fn write_one_replay_dump(ix: &Index, snap: &ReplaySnap, file: &mut std::io::BufW
     let _ = writeln!(file, "{rec}");
 }
 
-
 /// Reusable indexed instance of the full Stara Total-Recall/2 retrieval engine
 /// so live lifecycle hooks build the index once per store revision and rank
 /// every prompt in sub-milliseconds.
@@ -864,9 +873,12 @@ impl RetrievalEngine {
 }
 
 pub fn rank(req: &RankRequest) -> RankResponse {
-
     let ix = build_index(&req.sessions, &req.params);
-    let results = req.queries.iter().map(|q| rank_one(&ix, q, &req.params, req.top_k)).collect();
+    let results = req
+        .queries
+        .iter()
+        .map(|q| rank_one(&ix, q, &req.params, req.top_k))
+        .collect();
     flush_replay_dumps(&ix);
     RankResponse {
         engine: ENGINE,

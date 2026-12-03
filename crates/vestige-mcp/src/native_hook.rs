@@ -79,14 +79,8 @@ impl CanonicalEvent {
             | "pre_user_prompt"
             | "preinvocation"
             | "prompt" => Self::UserPromptSubmit,
-            "posttooluse"
-            | "aftertool"
-            | "post_run_command"
-            | "post_write_code"
-            | "post_mcp_tool_use"
-            | "postfilesave"
-            | "postinvocation"
-            | "tool" => Self::PostToolUse,
+            "posttooluse" | "aftertool" | "post_run_command" | "post_write_code"
+            | "post_mcp_tool_use" | "postfilesave" | "postinvocation" | "tool" => Self::PostToolUse,
             "posttoolusefailure" | "erroroccurred" => Self::PostToolUseFailure,
             "precompact" | "precompress" | "compact" => Self::PreCompact,
             "stop"
@@ -220,7 +214,9 @@ pub fn extract_deletion_targets(prompt: &str, cwd: &Path) -> Vec<String> {
         // Track explicit repo paths or existing directories/files named after a delete/consolidate verb.
         let looks_like_path = cleaned.contains('/')
             || cleaned.contains('.')
-            || raw_tok.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '(' | ')')).ends_with('/')
+            || raw_tok
+                .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '(' | ')'))
+                .ends_with('/')
             || (cleaned.len() >= 3 && cwd.join(cleaned).is_dir());
         if !looks_like_path {
             continue;
@@ -235,7 +231,9 @@ pub fn extract_deletion_targets(prompt: &str, cwd: &Path) -> Vec<String> {
 
 fn prompt_requires_net_loc_shrink(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
-    (lower.contains("consolidat") || lower.contains("mega consolidation") || lower.contains("shrink"))
+    (lower.contains("consolidat")
+        || lower.contains("mega consolidation")
+        || lower.contains("shrink"))
         && (lower.contains("delete")
             || lower.contains("remove")
             || lower.contains("strip")
@@ -399,7 +397,10 @@ pub fn format_host_response(
                 exit_code: 0,
             };
         }
-        if matches!(rt.as_str(), "cline" | "windsurf" | "kiro" | "amazon-q" | "goose" | "crush") {
+        if matches!(
+            rt.as_str(),
+            "cline" | "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
+        ) {
             return HookDispatchResult {
                 stdout_json: json!({}),
                 stderr_message: Some(format!("Vestige mission ({rule}): {reason}")),
@@ -572,15 +573,14 @@ pub fn dispatch_native_hook(
                 .or_else(|| parsed.get("lastUserInput"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let ctx = capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt).map(
-                |m| {
+            let ctx =
+                capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt).map(|m| {
                     format!(
                         "Vestige Mission Contract captured ({} target(s) to remove): {}",
                         m.required_deleted_paths.len(),
                         m.required_deleted_paths.join(", ")
                     )
-                },
-            );
+                });
             format_host_response(runtime, event, None, ctx.as_deref())
         }
         CanonicalEvent::PreToolUse => {
@@ -613,7 +613,8 @@ pub fn dispatch_native_hook(
                 .or_else(|| parsed.get("continuationActive"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if let Some(reason) = verify_mission_on_stop(&missions_dir(), session_id, stop_hook_active)
+            if let Some(reason) =
+                verify_mission_on_stop(&missions_dir(), session_id, stop_hook_active)
             {
                 let verdict = GuardEvalVerdict::deny(
                     "vestige-mission-contract",
@@ -639,20 +640,39 @@ mod tests {
 
     #[test]
     fn canonical_event_normalizes_all_major_dialects() {
-        assert_eq!(CanonicalEvent::parse("beforeSubmitPrompt"), CanonicalEvent::UserPromptSubmit);
-        assert_eq!(CanonicalEvent::parse("PreInvocation"), CanonicalEvent::UserPromptSubmit);
-        assert_eq!(CanonicalEvent::parse("pre_run_command"), CanonicalEvent::PreToolUse);
-        assert_eq!(CanonicalEvent::parse("tool.execute.before"), CanonicalEvent::PreToolUse);
-        assert_eq!(CanonicalEvent::parse("afterAgentResponse"), CanonicalEvent::Stop);
+        assert_eq!(
+            CanonicalEvent::parse("beforeSubmitPrompt"),
+            CanonicalEvent::UserPromptSubmit
+        );
+        assert_eq!(
+            CanonicalEvent::parse("PreInvocation"),
+            CanonicalEvent::UserPromptSubmit
+        );
+        assert_eq!(
+            CanonicalEvent::parse("pre_run_command"),
+            CanonicalEvent::PreToolUse
+        );
+        assert_eq!(
+            CanonicalEvent::parse("tool.execute.before"),
+            CanonicalEvent::PreToolUse
+        );
+        assert_eq!(
+            CanonicalEvent::parse("afterAgentResponse"),
+            CanonicalEvent::Stop
+        );
     }
 
     #[test]
     fn dispatch_blocks_destructive_tool_in_every_host_dialect() {
-        let payload = r#"{"tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}"#;
+        let payload =
+            r#"{"tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}"#;
 
         let claude = dispatch_native_hook("claude", "PreToolUse", payload, false);
         assert_eq!(claude.exit_code, 0);
-        assert_eq!(claude.stdout_json["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            claude.stdout_json["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
 
         let cursor = dispatch_native_hook("cursor", "preToolUse", payload, false);
         assert_eq!(cursor.exit_code, 0);
@@ -669,7 +689,8 @@ mod tests {
 
     #[test]
     fn dispatch_allows_readonly_command_cleanly() {
-        let payload = r#"{"tool_name":"run_command","tool_input":{"command":"Get-ChildItem crates -Name"}}"#;
+        let payload =
+            r#"{"tool_name":"run_command","tool_input":{"command":"Get-ChildItem crates -Name"}}"#;
         let agy = dispatch_native_hook("antigravity", "PreToolUse", payload, false);
         assert_eq!(agy.exit_code, 0);
         assert_eq!(agy.stdout_json, json!({}));
@@ -685,7 +706,8 @@ mod tests {
         fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
         fs::write(&legacy_file, "# legacy\n").unwrap();
 
-        let prompt = "Execute mega consolidation: delete operator-lite/ and hooks/save-gate.py right now";
+        let prompt =
+            "Execute mega consolidation: delete operator-lite/ and hooks/save-gate.py right now";
         let captured = capture_mission_from_prompt(
             missions.path(),
             "sess-mission-1",
@@ -695,12 +717,18 @@ mod tests {
         .expect("should capture mission targets");
         assert_eq!(
             captured.required_deleted_paths,
-            vec!["operator-lite".to_string(), "hooks/save-gate.py".to_string()]
+            vec![
+                "operator-lite".to_string(),
+                "hooks/save-gate.py".to_string()
+            ]
         );
 
         // Before deletion: Stop MUST block!
         let blocked = verify_mission_on_stop(missions.path(), "sess-mission-1", false);
-        assert!(blocked.is_some(), "Stop must block while targets still exist");
+        assert!(
+            blocked.is_some(),
+            "Stop must block while targets still exist"
+        );
         let reason = blocked.unwrap();
         assert!(reason.contains("operator-lite"), "{reason}");
         assert!(reason.contains("hooks/save-gate.py"), "{reason}");

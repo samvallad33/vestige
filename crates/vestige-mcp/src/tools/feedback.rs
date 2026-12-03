@@ -72,7 +72,10 @@ struct FeedbackArgs {
 }
 
 /// Promote a memory (thumbs up) - it led to a good outcome
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_promote(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -169,14 +172,23 @@ pub async fn execute_promote(
     if let Some(outcome) = &endorsement
         && let Some(obj) = response.as_object_mut()
     {
-        obj.insert("actor".to_string(), crate::actor_surface::actor_block(&outcome.endorsement));
-        obj.insert("endorsement".to_string(), crate::actor_surface::endorsement_block(outcome));
+        obj.insert(
+            "actor".to_string(),
+            crate::actor_surface::actor_block(&outcome.endorsement),
+        );
+        obj.insert(
+            "endorsement".to_string(),
+            crate::actor_surface::endorsement_block(outcome),
+        );
     }
     Ok(response)
 }
 
 /// Demote a memory (thumbs down) - it led to a bad outcome
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute_demote(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -268,8 +280,14 @@ pub async fn execute_demote(
     if let Some(outcome) = &endorsement
         && let Some(obj) = response.as_object_mut()
     {
-        obj.insert("actor".to_string(), crate::actor_surface::actor_block(&outcome.endorsement));
-        obj.insert("endorsement".to_string(), crate::actor_surface::endorsement_block(outcome));
+        obj.insert(
+            "actor".to_string(),
+            crate::actor_surface::actor_block(&outcome.endorsement),
+        );
+        obj.insert(
+            "endorsement".to_string(),
+            crate::actor_surface::endorsement_block(outcome),
+        );
     }
     Ok(response)
 }

@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> QueryPlan {
     let mut intent = classify(&q.text);
     let mut terms = Vec::new();
@@ -51,16 +50,25 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     // boundary so excluded items never receive positive exact/focal credit.
     // hardcode-scan: closed-class (exclusion prepositions and clause/auxiliary boundaries)
     let mut excluded_words: DetHashSet<String> = DetHashSet::default();
-    let q_is_wh_excl = wh_slots(plan_text) != 0 || q_low_plan.starts_with("other than ") || q_low_plan.starts_with("apart from ") || q_low_plan.starts_with("except ");
-    for pat in ["other than ", "apart from ", "except for ", "besides ", "except "] {
+    let q_is_wh_excl = wh_slots(plan_text) != 0
+        || q_low_plan.starts_with("other than ")
+        || q_low_plan.starts_with("apart from ")
+        || q_low_plan.starts_with("except ");
+    for pat in [
+        "other than ",
+        "apart from ",
+        "except for ",
+        "besides ",
+        "except ",
+    ] {
         if pat == "besides " && (!q_is_wh_excl || q_low_plan.contains(" also")) {
             continue;
         }
         let mut search_from = 0usize;
         while let Some(rel) = q_low_plan[search_from..].find(pat) {
             let start = search_from + rel;
-            let word_boundary_ok = start == 0
-                || !q_low_plan.as_bytes()[start - 1].is_ascii_alphanumeric();
+            let word_boundary_ok =
+                start == 0 || !q_low_plan.as_bytes()[start - 1].is_ascii_alphanumeric();
             let after = start + pat.len();
             search_from = after;
             if !word_boundary_ok || after >= plan_text.len() {
@@ -74,16 +82,60 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             for tok in raw_tokens(tail_clause) {
                 if matches!(
                     tok.as_str(),
-                    "did" | "does" | "do" | "is" | "are" | "was" | "were"
-                        | "has" | "have" | "had" | "would" | "could" | "can"
-                        | "should" | "will" | "might" | "may"
-                        | "what" | "which" | "who" | "where" | "when" | "why" | "how"
-                        | "that" | "in" | "on" | "at" | "during" | "for" | "with"
-                        | "from" | "to" | "by" | "about" | "before" | "after" | "while"
+                    "did"
+                        | "does"
+                        | "do"
+                        | "is"
+                        | "are"
+                        | "was"
+                        | "were"
+                        | "has"
+                        | "have"
+                        | "had"
+                        | "would"
+                        | "could"
+                        | "can"
+                        | "should"
+                        | "will"
+                        | "might"
+                        | "may"
+                        | "what"
+                        | "which"
+                        | "who"
+                        | "where"
+                        | "when"
+                        | "why"
+                        | "how"
+                        | "that"
+                        | "in"
+                        | "on"
+                        | "at"
+                        | "during"
+                        | "for"
+                        | "with"
+                        | "from"
+                        | "to"
+                        | "by"
+                        | "about"
+                        | "before"
+                        | "after"
+                        | "while"
                 ) {
                     break;
                 }
-                if matches!(tok.as_str(), "a" | "an" | "the" | "his" | "her" | "their" | "my" | "your" | "our" | "and" | "or") {
+                if matches!(
+                    tok.as_str(),
+                    "a" | "an"
+                        | "the"
+                        | "his"
+                        | "her"
+                        | "their"
+                        | "my"
+                        | "your"
+                        | "our"
+                        | "and"
+                        | "or"
+                ) {
                     continue;
                 }
                 if is_content(&tok) {
@@ -103,17 +155,27 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             }
         }
     }
-    let episodic_past_recall = wh_slots(&q.text) != 0
-        || intent.sniper_how_many
-        || intent.multi_hop
-        || intent.temporal;
+    let episodic_past_recall =
+        wh_slots(&q.text) != 0 || intent.sniper_how_many || intent.multi_hop || intent.temporal;
     if !episodic_past_recall
-        && raw_q.iter().any(|w| ix.vocab.get(w).is_some_and(|id| ix.constraint_terms.contains(&id)))
+        && raw_q.iter().any(|w| {
+            ix.vocab
+                .get(w)
+                .is_some_and(|id| ix.constraint_terms.contains(&id))
+        })
     {
         intent.preference = true;
     }
-    let inline_dates = if p.enable_deictic { inline_date_tokens(&q.text) } else { Vec::new() };
-    let q_ts = if p.enable_deictic { parse_date(&q.date) } else { 0 };
+    let inline_dates = if p.enable_deictic {
+        inline_date_tokens(&q.text)
+    } else {
+        Vec::new()
+    };
+    let q_ts = if p.enable_deictic {
+        parse_date(&q.date)
+    } else {
+        0
+    };
     let deictic_items = if p.enable_deictic && q_ts != 0 {
         deictic_weighted_tokens(&raw_q, q_ts)
     } else {
@@ -142,7 +204,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         .filter(|&(idx, w)| {
             is_content(w)
                 && !frame_token(w)
-                && !(rel_prior_active && rel_spec.scaffold_positions.get(idx).copied().unwrap_or(false))
+                && !(rel_prior_active
+                    && rel_spec
+                        .scaffold_positions
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(false))
         })
         .map(|(_, w)| w)
         .collect::<DetHashSet<_>>()
@@ -153,13 +220,15 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     let nick_bind = ix.nicks.bindings_in(&q.text);
     let mut routing_addr_toks: DetHashSet<String> = DetHashSet::default();
     for raw_span in q.text.split_whitespace() {
-        let trimmed = raw_span.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | ')' | ']' | '"' | '\''));
+        let trimmed = raw_span
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.' | ')' | ']' | '"' | '\''));
         let is_email = trimmed.contains('@')
             && trimmed
                 .split_once('@')
                 .is_some_and(|(u, d)| !u.is_empty() && d.contains('.'));
         let digit_cnt = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
-        let is_phone = digit_cnt >= 7 && (trimmed.starts_with('+') || trimmed.starts_with('(') || trimmed.contains('-'));
+        let is_phone = digit_cnt >= 7
+            && (trimmed.starts_with('+') || trimmed.starts_with('(') || trimmed.contains('-'));
         if is_email || is_phone {
             for rt in raw_tokens(trimmed) {
                 routing_addr_toks.insert(rt);
@@ -183,37 +252,57 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     // (or `[<prep>, "what"|"which", <head>, <closed_aux_or_prep>, ...]`) denotes the queried category
     // rather than the instance value in the document. Pure closed-class syntax, zero open-class lists.
     // hardcode-scan: closed-class (WH-determiner + auxiliary/preposition syntactic slot)
-    let wh_det_pos: Option<usize> = if matches!(raw_q.first().map(String::as_str), Some("what" | "which")) {
-        Some(0)
-    } else if raw_q.len() >= 4
-        && matches!(
-            raw_q[0].as_str(),
-            "in" | "at" | "on" | "from" | "to" | "for" | "by" | "of" | "into" | "under"
-        )
-        && matches!(raw_q[1].as_str(), "what" | "which")
-    {
-        Some(1)
-    } else {
-        None
-    };
+    let wh_det_pos: Option<usize> =
+        if matches!(raw_q.first().map(String::as_str), Some("what" | "which")) {
+            Some(0)
+        } else if raw_q.len() >= 4
+            && matches!(
+                raw_q[0].as_str(),
+                "in" | "at" | "on" | "from" | "to" | "for" | "by" | "of" | "into" | "under"
+            )
+            && matches!(raw_q[1].as_str(), "what" | "which")
+        {
+            Some(1)
+        } else {
+            None
+        };
     // Support both 1-word (`["what"|"which", <head>, <aux_or_verb>]`) and 2-word
     // (`["what"|"which", <mod>, <head>, <aux>]`, e.g. "What personality traits might...")
     // WH-determined genus heads, plus epistemic hypothetical modal framing discount.
-    let has_later_cap_entity = q
-        .text
-        .split_whitespace()
-        .skip(2)
-        .any(|orig| {
-            let clean = orig.trim_matches(|c: char| !c.is_alphanumeric());
-            clean.len() >= 2 && clean.chars().next().is_some_and(char::is_uppercase)
-        });
+    let has_later_cap_entity = q.text.split_whitespace().skip(2).any(|orig| {
+        let clean = orig.trim_matches(|c: char| !c.is_alphanumeric());
+        clean.len() >= 2 && clean.chars().next().is_some_and(char::is_uppercase)
+    });
     // hardcode-scan: closed-class (WH-determiner auxiliary/preposition syntactic slot)
     let is_closed_post_head = |tok: &str| -> bool {
         matches!(
             tok,
-            "is" | "are" | "was" | "were" | "did" | "does" | "do" | "has" | "have" | "had"
-                | "can" | "could" | "would" | "should" | "will" | "might" | "may"
-                | "of" | "in" | "from" | "with" | "that" | "for" | "to" | "on" | "at" | "by"
+            "is" | "are"
+                | "was"
+                | "were"
+                | "did"
+                | "does"
+                | "do"
+                | "has"
+                | "have"
+                | "had"
+                | "can"
+                | "could"
+                | "would"
+                | "should"
+                | "will"
+                | "might"
+                | "may"
+                | "of"
+                | "in"
+                | "from"
+                | "with"
+                | "that"
+                | "for"
+                | "to"
+                | "on"
+                | "at"
+                | "by"
         )
     };
     // Closed-class epistemic/hypothetical modal query framing (`"Would X likely..."`, `"What might X..."`):
@@ -224,7 +313,9 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 && matches!(p[1].as_str(), "might" | "would" | "could"))
                 || matches!(p[1].as_str(), "likely" | "potentially")
         })
-        || raw_q.iter().any(|w| matches!(w.as_str(), "likely" | "potentially"));
+        || raw_q
+            .iter()
+            .any(|w| matches!(w.as_str(), "likely" | "potentially"));
     let is_discountable_genus_word = |cand: &str| -> bool {
         if token_is_temporal_word(cand) || !is_content(cand) {
             return false;
@@ -272,7 +363,13 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     {
         let h1 = &raw_q[wi + 1];
         let w2 = &raw_q[wi + 2];
-        if w2 == "of" && (wi + 1) < 64 && matches!(h1.as_str(), "kind" | "kinds" | "type" | "types" | "sort" | "sorts") {
+        if w2 == "of"
+            && (wi + 1) < 64
+            && matches!(
+                h1.as_str(),
+                "kind" | "kinds" | "type" | "types" | "sort" | "sorts"
+            )
+        {
             // hardcode-scan: closed-class (taxonomic WH classifier nouns in "what kind/type/sort of")
             taxonomic_drop_mask |= 1u64 << (wi + 1);
         } else if (is_closed_post_head(w2) || has_later_cap_entity)
@@ -305,7 +402,13 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         if idx < 64 && (taxonomic_drop_mask & (1u64 << idx)) != 0 {
             continue;
         }
-        if zero_rel_scaffolding && rel_spec.scaffold_positions.get(idx).copied().unwrap_or(false) {
+        if zero_rel_scaffolding
+            && rel_spec
+                .scaffold_positions
+                .get(idx)
+                .copied()
+                .unwrap_or(false)
+        {
             continue;
         }
         if !seen_toks.insert(w.clone()) {
@@ -318,24 +421,44 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                     && matches!(w.as_str(), "might" | "consider" | "considered" | "future")));
         if (idx < 64 && (porphyry_genus_mask & (1u64 << idx)) != 0) || is_hyp_scaffold {
             if let Some(id) = ix.vocab.get(w) {
-                terms.push(QTerm { id, weight: 0.08, group: None, exact_hit: false });
+                terms.push(QTerm {
+                    id,
+                    weight: 0.08,
+                    group: None,
+                    exact_hit: false,
+                });
             }
             if p.enable_stemming {
                 let st = stem(w);
                 if let Some(id) = ix.vocab.get(&stem_term(&st)) {
-                    terms.push(QTerm { id, weight: 0.05, group: None, exact_hit: false });
+                    terms.push(QTerm {
+                        id,
+                        weight: 0.05,
+                        group: None,
+                        exact_hit: false,
+                    });
                 }
             }
             continue;
         }
         if demote_routing_addrs && routing_addr_toks.contains(w) {
             if let Some(id) = ix.vocab.get(w) {
-                terms.push(QTerm { id, weight: 0.125, group: None, exact_hit: false });
+                terms.push(QTerm {
+                    id,
+                    weight: 0.125,
+                    group: None,
+                    exact_hit: false,
+                });
             }
             if p.enable_stemming {
                 let st = stem(w);
                 if let Some(id) = ix.vocab.get(&stem_term(&st)) {
-                    terms.push(QTerm { id, weight: 0.08, group: None, exact_hit: false });
+                    terms.push(QTerm {
+                        id,
+                        weight: 0.08,
+                        group: None,
+                        exact_hit: false,
+                    });
                 }
             }
             continue;
@@ -375,12 +498,22 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         if is_frame {
             let fw = if is_meta_task_framing { 0.12 } else { 0.30 };
             if let Some(id) = ix.vocab.get(w) {
-                terms.push(QTerm { id, weight: fw, group: None, exact_hit: false });
+                terms.push(QTerm {
+                    id,
+                    weight: fw,
+                    group: None,
+                    exact_hit: false,
+                });
             }
             if p.enable_stemming {
                 let st = stem(w);
                 if let Some(id) = ix.vocab.get(&stem_term(&st)) {
-                    terms.push(QTerm { id, weight: fw * 0.7, group: None, exact_hit: false });
+                    terms.push(QTerm {
+                        id,
+                        weight: fw * 0.7,
+                        group: None,
+                        exact_hit: false,
+                    });
                 }
             }
             continue;
@@ -398,12 +531,20 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         if let Some(id) = ix.vocab.get(w) {
             // Full name owns the person group. A vocative nick ("Mel") that also
             // expands to "melanie" must not score 1.0 on top of that expansion.
-            let weight = if nick_bind.get(w).is_some_and(|full| ix.vocab.get(full).is_some()) {
+            let weight = if nick_bind
+                .get(w)
+                .is_some_and(|full| ix.vocab.get(full).is_some())
+            {
                 0.35
             } else {
                 1.0
             };
-            terms.push(QTerm { id, weight, group: Some(g), exact_hit: true });
+            terms.push(QTerm {
+                id,
+                weight,
+                group: Some(g),
+                exact_hit: true,
+            });
             group_of.insert(id, g);
             focal_ids.insert(id);
         }
@@ -449,7 +590,8 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                             focal_ids.insert(did);
                         }
                     }
-                    if p.enable_stemming && dst.len() >= 4
+                    if p.enable_stemming
+                        && dst.len() >= 4
                         && let Some(sid) = ix.vocab.get(&stem_term(&dst))
                         && corpus_df(sid) > 0
                     {
@@ -478,8 +620,18 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                         && let (Some(lid), Some(rid)) = (ix.vocab.get(left), ix.vocab.get(right))
                     {
                         if corpus_df(lid) > 0 && corpus_df(rid) > 0 {
-                            terms.push(QTerm { id: lid, weight: 0.72, group: Some(g), exact_hit: true });
-                            terms.push(QTerm { id: rid, weight: 0.72, group: Some(g), exact_hit: true });
+                            terms.push(QTerm {
+                                id: lid,
+                                weight: 0.72,
+                                group: Some(g),
+                                exact_hit: true,
+                            });
+                            terms.push(QTerm {
+                                id: rid,
+                                weight: 0.72,
+                                group: Some(g),
+                                exact_hit: true,
+                            });
                             group_of.entry(lid).or_insert(g);
                             group_of.entry(rid).or_insert(g);
                             break;
@@ -500,20 +652,35 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
             if let Some(jid) = ix.vocab.get(&joined)
                 && corpus_df(jid) > 0
             {
-                terms.push(QTerm { id: jid, weight: 0.78, group: Some(g), exact_hit: true });
+                terms.push(QTerm {
+                    id: jid,
+                    weight: 0.78,
+                    group: Some(g),
+                    exact_hit: true,
+                });
                 group_of.entry(jid).or_insert(g);
             }
         }
         if let Some(full) = nick_bind.get(w) {
             if let Some(id) = ix.vocab.get(full) {
-                terms.push(QTerm { id, weight: 1.0, group: Some(g), exact_hit: true });
+                terms.push(QTerm {
+                    id,
+                    weight: 1.0,
+                    group: Some(g),
+                    exact_hit: true,
+                });
                 group_of.insert(id, g);
                 focal_ids.insert(id);
             }
             if p.enable_stemming {
                 let fst = stem(full);
                 if let Some(id) = ix.vocab.get(&stem_term(&fst)) {
-                    terms.push(QTerm { id, weight: p.stem_weight, group: Some(g), exact_hit: true });
+                    terms.push(QTerm {
+                        id,
+                        weight: p.stem_weight,
+                        group: Some(g),
+                        exact_hit: true,
+                    });
                     group_of.insert(id, g);
                     focal_ids.insert(id);
                 }
@@ -531,13 +698,22 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 } else {
                     p.stem_weight
                 };
-                terms.push(QTerm { id, weight: sw, group: Some(g), exact_hit: true });
+                terms.push(QTerm {
+                    id,
+                    weight: sw,
+                    group: Some(g),
+                    exact_hit: true,
+                });
                 group_of.insert(id, g);
                 focal_ids.insert(id);
             }
         }
         if asks_nickname && w.len() >= 5 {
-            let is_sp = ix.turns.iter().take(64).any(|t| t.speaker.eq_ignore_ascii_case(w));
+            let is_sp = ix
+                .turns
+                .iter()
+                .take(64)
+                .any(|t| t.speaker.eq_ignore_ascii_case(w));
             if is_sp {
                 let nick_df_max = ((ix.t_own_stats.n as u32) / 3).max(24);
                 const NICK_PREFIX_WEIGHT_Q16: u64 = 104_858; // 1.60 in Q16.16 so dedicated nickname group drives rank.
@@ -569,7 +745,13 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         }
         step9_push_typo_fallback(
             ix,
-            (w, &st, nick_bind.get(w).is_some(), cap_words_in_q.contains(w), g),
+            (
+                w,
+                &st,
+                nick_bind.get(w).is_some(),
+                cap_words_in_q.contains(w),
+                g,
+            ),
             &mut groups,
             &mut terms,
             &mut group_of,
@@ -587,7 +769,10 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     let has_domain_groups = terms.iter().any(|t| t.group.is_some());
     let gate_open = if has_domain_groups {
         crate::zero_overlap::ounis_zero_overlap_gate(
-            terms.iter().filter(|t| t.group.is_some()).map(|t| corpus_df(t.id)),
+            terms
+                .iter()
+                .filter(|t| t.group.is_some())
+                .map(|t| corpus_df(t.id)),
         )
     } else {
         crate::zero_overlap::ounis_zero_overlap_gate(terms.iter().map(|t| corpus_df(t.id)))
@@ -617,7 +802,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                     };
                     for id in [surface, stemmed].into_iter().flatten() {
                         if corpus_df(id) > 0 && hyp_added.insert(id) {
-                            terms.push(QTerm { id, weight: p.hypernym_weight, group: Some(*g), exact_hit: false });
+                            terms.push(QTerm {
+                                id,
+                                weight: p.hypernym_weight,
+                                group: Some(*g),
+                                exact_hit: false,
+                            });
                             group_of.insert(id, *g);
                         }
                     }
@@ -631,7 +821,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                     };
                     for id in [surface, stemmed].into_iter().flatten() {
                         if corpus_df(id) > 0 && hyp_added.insert(id) {
-                            terms.push(QTerm { id, weight: p.hypernym_weight * 0.85, group: Some(*g), exact_hit: false });
+                            terms.push(QTerm {
+                                id,
+                                weight: p.hypernym_weight * 0.85,
+                                group: Some(*g),
+                                exact_hit: false,
+                            });
                             group_of.insert(id, *g);
                         }
                     }
@@ -659,13 +854,36 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 for nxt in q_raw_words.iter().skip(idx + 1).take(3) {
                     if matches!(
                         nxt.as_str(),
-                        "did" | "does" | "do" | "is" | "are" | "was" | "were" | "would" | "could"
-                            | "might" | "may" | "should" | "has" | "have" | "had" | "kind" | "type"
-                            | "sort" | "of" | "a" | "an" | "the"
+                        "did"
+                            | "does"
+                            | "do"
+                            | "is"
+                            | "are"
+                            | "was"
+                            | "were"
+                            | "would"
+                            | "could"
+                            | "might"
+                            | "may"
+                            | "should"
+                            | "has"
+                            | "have"
+                            | "had"
+                            | "kind"
+                            | "type"
+                            | "sort"
+                            | "of"
+                            | "a"
+                            | "an"
+                            | "the"
                     ) {
                         continue;
                     }
-                    let is_sp = ix.turns.iter().take(64).any(|t| t.speaker.eq_ignore_ascii_case(nxt));
+                    let is_sp = ix
+                        .turns
+                        .iter()
+                        .take(64)
+                        .any(|t| t.speaker.eq_ignore_ascii_case(nxt));
                     if !is_sp && is_content(nxt) {
                         wh_class_words.push(nxt.clone());
                     }
@@ -675,7 +893,11 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
 
         let rare_df_cap = (ns_u32 / 3).clamp(3, 18);
         for (w, g) in &expandable {
-            let is_sp = ix.turns.iter().take(64).any(|t| t.speaker.eq_ignore_ascii_case(w))
+            let is_sp = ix
+                .turns
+                .iter()
+                .take(64)
+                .any(|t| t.speaker.eq_ignore_ascii_case(w))
                 || nick_bind.contains_key(w);
             if is_sp {
                 continue;
@@ -728,7 +950,11 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 let mut inst_cands: Vec<(u64, u32)> = Vec::new();
                 for inst in crate::wordnet::class_to_instances(w, 2)
                     .into_iter()
-                    .chain(crate::geonames::geo_class_instances(w).iter().map(String::as_str))
+                    .chain(
+                        crate::geonames::geo_class_instances(w)
+                            .iter()
+                            .map(String::as_str),
+                    )
                     .chain(crate::wikidata::direct_instances_of(w, 16))
                 {
                     for part in inst.split_ascii_whitespace() {
@@ -752,8 +978,14 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                     }
                     if hyp_added.insert(id) {
                         let ic_ratio = ((ic as f32) / (max_ic_q16 as f32)).clamp(0.25, 1.0);
-                        let w_eff = (p.hypernym_weight * inst_scale * ic_ratio).clamp(0.08, p.hypernym_weight);
-                        terms.push(QTerm { id, weight: w_eff, group: inst_grp, exact_hit: false });
+                        let w_eff = (p.hypernym_weight * inst_scale * ic_ratio)
+                            .clamp(0.08, p.hypernym_weight);
+                        terms.push(QTerm {
+                            id,
+                            weight: w_eff,
+                            group: inst_grp,
+                            exact_hit: false,
+                        });
                         if let Some(gr) = inst_grp {
                             group_of.insert(id, gr);
                         }
@@ -769,7 +1001,8 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
 
             // (b) Unified OOV Human-Knowledge Expansion: WordNet 3.1 (4-POS + derived `+` + instance_surnames
             // + edit-dist-1 typo rescue) + Roget's 1911 Thesaurus + GeoNames + Wikidata CC0 + ConceptNet 5.7, IC-weighted.
-            let mut best_by_id: std::collections::BTreeMap<u32, (u64, u16)> = std::collections::BTreeMap::new();
+            let mut best_by_id: std::collections::BTreeMap<u32, (u64, u16)> =
+                std::collections::BTreeMap::new();
             let mut consider_lemma = |lemma: &str, rel_w: u16| {
                 let surface = ix.vocab.get(lemma);
                 let stemmed = if p.enable_stemming {
@@ -825,10 +1058,17 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 }
                 if hyp_added.insert(id) {
                     let df = ix.s_stats.df.get(&id).copied().unwrap_or(1);
-                    let ic_ratio = ((aspect_ic_q16(df, ns_u32) as f32) / (max_ic_q16 as f32)).clamp(0.22, 1.0);
+                    let ic_ratio =
+                        ((aspect_ic_q16(df, ns_u32) as f32) / (max_ic_q16 as f32)).clamp(0.22, 1.0);
                     let rel_ratio = (f32::from(rel_w) / 100.0).clamp(0.42, 1.0);
-                    let w_eff = (p.hypernym_weight * 0.85 * ic_ratio * rel_ratio).clamp(0.10, p.hypernym_weight);
-                    terms.push(QTerm { id, weight: w_eff, group: Some(*g), exact_hit: false });
+                    let w_eff = (p.hypernym_weight * 0.85 * ic_ratio * rel_ratio)
+                        .clamp(0.10, p.hypernym_weight);
+                    terms.push(QTerm {
+                        id,
+                        weight: w_eff,
+                        group: Some(*g),
+                        exact_hit: false,
+                    });
                     group_of.insert(id, *g);
                     added_cnt += 1;
                 }
@@ -856,7 +1096,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 if is_hyphen_compound && idx_aux == 0 && (1..=compound_df_cap).contains(&df) {
                     let is_ultra_rare = (1..=2).contains(&s_df) && ns_plan >= 10;
                     let w_comp = if is_ultra_rare { 2.65 } else { 0.95 };
-                    terms.push(QTerm { id, weight: w_comp, group: None, exact_hit: true });
+                    terms.push(QTerm {
+                        id,
+                        weight: w_comp,
+                        group: None,
+                        exact_hit: true,
+                    });
                     if df <= 2 || is_ultra_rare {
                         focal_ids.insert(id);
                     }
@@ -864,7 +1109,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                         rare_entity_ids.push(id);
                     }
                 } else {
-                    terms.push(QTerm { id, weight: 0.55, group: None, exact_hit: false });
+                    terms.push(QTerm {
+                        id,
+                        weight: 0.55,
+                        group: None,
+                        exact_hit: false,
+                    });
                 }
             }
         }
@@ -892,7 +1142,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 let g = groups.len();
                 groups.push(ent);
                 let w_ent = if is_ultra_rare { 2.65 } else { 1.65 };
-                terms.push(QTerm { id, weight: w_ent, group: Some(g), exact_hit: true });
+                terms.push(QTerm {
+                    id,
+                    weight: w_ent,
+                    group: Some(g),
+                    exact_hit: true,
+                });
                 group_of.insert(id, g);
                 if is_ultra_rare {
                     focal_ids.insert(id);
@@ -902,7 +1157,12 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 }
             } else {
                 let w_ent = if is_ultra_rare { 2.25 } else { 0.75 };
-                terms.push(QTerm { id, weight: w_ent, group: None, exact_hit: is_ultra_rare });
+                terms.push(QTerm {
+                    id,
+                    weight: w_ent,
+                    group: None,
+                    exact_hit: is_ultra_rare,
+                });
                 if is_ultra_rare {
                     focal_ids.insert(id);
                     if !rare_entity_ids.contains(&id) {
@@ -916,13 +1176,19 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
     // Exact technical handles in the query (`Url`, `Email`, `CommitSha`, `IssueRef`, `Version`, `FilePath`).
     for h_str in extract_exact_technical_handles(&q.text) {
         if let Some(id) = ix.vocab.get(&h_str) {
-            terms.push(QTerm { id, weight: 1.5, group: None, exact_hit: true });
+            terms.push(QTerm {
+                id,
+                weight: 1.5,
+                group: None,
+                exact_hit: true,
+            });
             focal_ids.insert(id);
         }
     }
 
     if p.enable_deictic {
-        let mut date_weights: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+        let mut date_weights: std::collections::BTreeMap<String, f32> =
+            std::collections::BTreeMap::new();
         for d in inline_dates {
             let w = if d.starts_with("__DATE__") {
                 2.0
@@ -953,7 +1219,10 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
                 1.1
             } else if d.starts_with("__YM__") || d.starts_with("__MONTH__") {
                 0.85
-            } else if d.starts_with("__YEAR__") || d.starts_with("__SEASON__") || d.starts_with("__SY__") {
+            } else if d.starts_with("__YEAR__")
+                || d.starts_with("__SEASON__")
+                || d.starts_with("__SY__")
+            {
                 0.55
             } else {
                 p.date_weight
@@ -964,12 +1233,25 @@ pub(in crate::retrieval) fn plan_query(ix: &Index, q: &Query, p: &Params) -> Que
         }
         for (d, w) in date_weights {
             if let Some(id) = ix.vocab.get(&d) {
-                terms.push(QTerm { id, weight: w, group: None, exact_hit: false });
+                terms.push(QTerm {
+                    id,
+                    weight: w,
+                    group: None,
+                    exact_hit: false,
+                });
             }
         }
     }
 
-    QueryPlan { intent, terms, groups, group_of, focal_ids, excluded_ids, rare_entity_ids }
+    QueryPlan {
+        intent,
+        terms,
+        groups,
+        group_of,
+        focal_ids,
+        excluded_ids,
+        rare_entity_ids,
+    }
 }
 
 pub(in crate::retrieval) fn matched_words(plan: &QueryPlan, mask: u64) -> Vec<String> {
@@ -1111,7 +1393,10 @@ pub(in crate::retrieval) fn step9_push_typo_fallback(
         let mut sp_cands: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for t in ix.turns.iter().take(128) {
             let sp = t.speaker.trim();
-            if sp.len() >= 4 && !sp.eq_ignore_ascii_case("user") && !sp.eq_ignore_ascii_case("assistant") {
+            if sp.len() >= 4
+                && !sp.eq_ignore_ascii_case("user")
+                && !sp.eq_ignore_ascii_case("assistant")
+            {
                 let sp_low = sp.to_ascii_lowercase();
                 if sp_low.is_ascii() && damerau_lev_1(wb, sp_low.as_bytes()) {
                     sp_cands.insert(sp_low);
@@ -1125,11 +1410,21 @@ pub(in crate::retrieval) fn step9_push_typo_fallback(
             if let Some(slot) = groups.get_mut(g) {
                 *slot = sp_low.clone();
             }
-            terms.push(QTerm { id: sp_id, weight: 0.90, group: Some(g), exact_hit: true });
+            terms.push(QTerm {
+                id: sp_id,
+                weight: 0.90,
+                group: Some(g),
+                exact_hit: true,
+            });
             group_of.insert(sp_id, g);
             focal_ids.insert(sp_id);
             if let Some(cs_id) = ix.vocab.get(&stem_term(&stem(&sp_low))) {
-                terms.push(QTerm { id: cs_id, weight: 0.72, group: Some(g), exact_hit: true });
+                terms.push(QTerm {
+                    id: cs_id,
+                    weight: 0.72,
+                    group: Some(g),
+                    exact_hit: true,
+                });
                 group_of.insert(cs_id, g);
             }
             return;
@@ -1173,12 +1468,22 @@ pub(in crate::retrieval) fn step9_push_typo_fallback(
     let Some(typo_id) = typo_opt else {
         return;
     };
-    terms.push(QTerm { id: typo_id, weight: 0.85, group: Some(g), exact_hit: true });
+    terms.push(QTerm {
+        id: typo_id,
+        weight: 0.85,
+        group: Some(g),
+        exact_hit: true,
+    });
     group_of.insert(typo_id, g);
     focal_ids.insert(typo_id);
     if let Some(cand_str) = ix.vocab.names.get(typo_id as usize) {
         if let Some(cs_id) = ix.vocab.get(&stem_term(&stem(cand_str))) {
-            terms.push(QTerm { id: cs_id, weight: 0.72, group: Some(g), exact_hit: true });
+            terms.push(QTerm {
+                id: cs_id,
+                weight: 0.72,
+                group: Some(g),
+                exact_hit: true,
+            });
             group_of.insert(cs_id, g);
         }
     }
@@ -1223,10 +1528,17 @@ mod tests {
         ];
         let p = Params::default();
         let ix = build_index(&sessions, &p);
-        let q = Query { text: "How did we configure Flask-Login?".into(), date: String::new() };
+        let q = Query {
+            text: "How did we configure Flask-Login?".into(),
+            date: String::new(),
+        };
         let plan = plan_query(&ix, &q, &p);
         let compound_id = ix.vocab.get("flasklogin").expect("flasklogin indexed");
         assert!(plan.focal_ids.contains(&compound_id));
-        assert!(plan.terms.iter().any(|t| t.id == compound_id && t.exact_hit && t.weight >= 0.9));
+        assert!(
+            plan.terms
+                .iter()
+                .any(|t| t.id == compound_id && t.exact_hit && t.weight >= 0.9)
+        );
     }
 }

@@ -1174,8 +1174,9 @@ impl AccessibilityCalculator {
         let recency_boost = recency_factor * self.recency_weight;
 
         // Frequency boost: logarithmic saturation
-        let frequency_factor = f64::from(lifecycle.access_count.min(self.frequency_saturation_count))
-            / f64::from(self.frequency_saturation_count);
+        let frequency_factor =
+            f64::from(lifecycle.access_count.min(self.frequency_saturation_count))
+                / f64::from(self.frequency_saturation_count);
         let frequency_boost = frequency_factor * self.frequency_weight;
 
         // Combine: base * state_multiplier + boosts

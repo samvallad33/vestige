@@ -1328,16 +1328,13 @@ impl SynapticTaggingSystem {
 
     /// Get clusters containing a memory
     pub fn get_clusters_for_memory(&self, memory_id: &str) -> Vec<ImportanceCluster> {
-        self.clusters
-            .read()
-            .ok()
-            .map_or_else(Vec::new, |clusters| {
-                clusters
-                    .iter()
-                    .filter(|c| c.contains(memory_id))
-                    .cloned()
-                    .collect()
-            })
+        self.clusters.read().ok().map_or_else(Vec::new, |clusters| {
+            clusters
+                .iter()
+                .filter(|c| c.contains(memory_id))
+                .cloned()
+                .collect()
+        })
     }
 
     /// Get all clusters
@@ -1381,14 +1378,14 @@ impl SynapticTaggingSystem {
                         && tag.created_at >= start
                         && tag.created_at <= end
                         && tag.is_active(
-                                self.config.capture_window.decay_function,
-                                self.config.tag_lifetime_hours,
-                                self.config.min_tag_strength,
-                            )
-                    })
-                    .map(|tag| tag.memory_id.clone())
-                    .collect()
-            })
+                            self.config.capture_window.decay_function,
+                            self.config.tag_lifetime_hours,
+                            self.config.min_tag_strength,
+                        )
+                })
+                .map(|tag| tag.memory_id.clone())
+                .collect()
+        })
     }
 
     /// Bulk tag multiple memories

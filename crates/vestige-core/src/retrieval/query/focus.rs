@@ -6,9 +6,9 @@
 //! their active pre-turn antecedent entities when a query targets an entity
 //! held in focus.
 
+use crate::retrieval::QueryPlan;
 use crate::retrieval::index::Index;
 use crate::retrieval::is_technical_handle;
-use crate::retrieval::QueryPlan;
 
 pub(in crate::retrieval) const Q16: u64 = 1 << 16;
 

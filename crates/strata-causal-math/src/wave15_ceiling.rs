@@ -115,7 +115,9 @@ pub fn verify_post_generation(
         }
     }
     let claims_unknown = draft_answer.to_ascii_lowercase().contains("i don't know")
-        || draft_answer.to_ascii_lowercase().contains("insufficient information");
+        || draft_answer
+            .to_ascii_lowercase()
+            .contains("insufficient information");
     if premises_all_covered && claims_unknown {
         return ReflexPostVerdict::FalseAbstentionRejected;
     }
@@ -152,7 +154,8 @@ pub fn score_unified_benchmark(
     }
     let qn = f64::from(u32::try_from(retrieval_queries.len().max(1)).unwrap_or(u32::MAX));
     let sec_ok = unauthorized_attempts_blocked.iter().filter(|&&b| b).count();
-    let sn = f64::from(u32::try_from(unauthorized_attempts_blocked.len().max(1)).unwrap_or(u32::MAX));
+    let sn =
+        f64::from(u32::try_from(unauthorized_attempts_blocked.len().max(1)).unwrap_or(u32::MAX));
     OfficialEvalSummary {
         any_at_5: f64::from(u32::try_from(any_hits).unwrap_or(u32::MAX)) / qn,
         all_at_5: f64::from(u32::try_from(all_hits).unwrap_or(u32::MAX)) / qn,

@@ -103,9 +103,9 @@ fn parse_pid(bytes: &[u8]) -> Option<u64> {
 mod contention_tests {
     use super::*;
     #[cfg(unix)]
-    use std::sync::atomic::{AtomicBool, Ordering};
-    #[cfg(unix)]
     use std::sync::Arc;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The refusal names this process as the holder. On Windows a second
     /// handle cannot read a locked file, so the pid may be unknown (0).

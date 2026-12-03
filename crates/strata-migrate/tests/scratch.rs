@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use strata_migrate::{migrate_with_options, MigrateOptions};
+use strata_migrate::{MigrateOptions, migrate_with_options};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

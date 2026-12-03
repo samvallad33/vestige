@@ -19,24 +19,24 @@ use std::path::{Path, PathBuf};
 use borsh::{BorshDeserialize, BorshSerialize};
 use ed25519_dalek::VerifyingKey;
 use strata::{
-    consistency_proof, merkle_root, verify_consistency, verify_head, FrameRecord, ReplicaLog,
-    SignedHead,
+    FrameRecord, ReplicaLog, SignedHead, consistency_proof, merkle_root, verify_consistency,
+    verify_head,
 };
 use strata_gate::log::EventLog;
 use strata_gate::record::{GateEvent, GateRecord, RecordKind, Verdict};
-use strata_gate::{rederive_verdicts, sweep, Policy};
+use strata_gate::{Policy, rederive_verdicts, sweep};
 use strata_kernel::event::ReviewEvent;
 use strata_kernel::fsrs::ALGO_V2;
 use strata_kernel::kernel::Kernel;
 use strata_kernel::state::State;
 
 use super::{
-    classify_write_payload, handle_of, hash32, mesh_grant_params, AdmissionContext, StoreError,
-    StrataStore, WritePayload, INGEST_RATING,
+    AdmissionContext, INGEST_RATING, StoreError, StrataStore, WritePayload, classify_write_payload,
+    handle_of, hash32, mesh_grant_params,
 };
 use crate::canonical::canonical_hash;
 use crate::card::CardEvent;
-use crate::op::{is_mesh_receipt, ClaimRef, FrameFail, StoreOp};
+use crate::op::{ClaimRef, FrameFail, StoreOp, is_mesh_receipt};
 
 const MANIFEST: &str = "chain.manifest";
 const KEY_FILE: &str = "strata.key";
@@ -500,9 +500,8 @@ impl StrataStore {
         if !dir.exists() {
             return Ok(None);
         }
-        let key = VerifyingKey::from_bytes(&verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         let frames = strata::read_replica_frames(&dir, &key)?;
         Ok(frames.last().map(|frame| (frame.seq, frame.frame_hash)))
     }
@@ -758,9 +757,8 @@ impl StrataStore {
                 "replica refused a source that contains strata.key".into(),
             ));
         }
-        let key = VerifyingKey::from_bytes(&verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         let mut replica = ReplicaLog::open(self.chain_dir(&fingerprint(&verifying_key)), key)?;
         replica.sync_from_dir(src)?;
         Ok(replica.last_acked_seq()?)
@@ -777,9 +775,8 @@ impl StrataStore {
                 "replica refused a source that contains strata.key".into(),
             ));
         }
-        let key = VerifyingKey::from_bytes(&verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         let mut replica = ReplicaLog::open(self.chain_dir(&fingerprint(&verifying_key)), key)?;
         for _ in 0..8 {
             let step = replica.sync_frames(src, 1)?;
@@ -844,7 +841,11 @@ impl StrataStore {
     /// Verify `src` and fold it. A chain with no admitted grant is not folded
     /// unless `ctx` is the human-confirmed grant path, which admits the grant
     /// first. `src/strata.key` is refused before the file is opened.
-    pub fn import_chain(&mut self, src: &Path, ctx: &AdmissionContext) -> Result<ImportReport, StoreError> {
+    pub fn import_chain(
+        &mut self,
+        src: &Path,
+        ctx: &AdmissionContext,
+    ) -> Result<ImportReport, StoreError> {
         if src.join(KEY_FILE).exists() {
             return Err(StoreError::InvalidInput(
                 "import refused: source contains strata.key, which a replica never reads".into(),
@@ -928,7 +929,10 @@ impl StrataStore {
             return Ok(self.report(None, true, false, false, false));
         }
         let effects = admitted_effects(&manifest.writer_did, &frames);
-        let fresh: Vec<&EffectIn> = effects.iter().filter(|effect| effect.data_seq > previous).collect();
+        let fresh: Vec<&EffectIn> = effects
+            .iter()
+            .filter(|effect| effect.data_seq > previous)
+            .collect();
         if fresh.iter().all(|effect| is_mesh_receipt(&effect.op)) {
             return Ok(self.report(None, true, false, false, false));
         }
@@ -947,18 +951,15 @@ impl StrataStore {
         }
         let proof_hash = hash_nodes(&proof);
         let rederive_hash = hash32(
-            &rederive_verdicts(
-                &ReadLog { events: &events },
-                &self.policy,
-            )
-            .map_err(|err| StoreError::Gate(err.to_string()))?
-            .iter()
-            .flat_map(|(seq, verdict)| {
-                let mut bytes = seq.to_le_bytes().to_vec();
-                bytes.push(verdict_byte(*verdict));
-                bytes
-            })
-            .collect::<Vec<_>>(),
+            &rederive_verdicts(&ReadLog { events: &events }, &self.policy)
+                .map_err(|err| StoreError::Gate(err.to_string()))?
+                .iter()
+                .flat_map(|(seq, verdict)| {
+                    let mut bytes = seq.to_le_bytes().to_vec();
+                    bytes.push(verdict_byte(*verdict));
+                    bytes
+                })
+                .collect::<Vec<_>>(),
         );
         let projected = self.project_with(Some(&(manifest.writer_did.clone(), head)));
         let conflicts: Vec<ClaimRef> = projected
@@ -1028,7 +1029,11 @@ impl StrataStore {
     }
 
     /// Record that a peer range failed re-derivation. The range is not folded.
-    pub fn deny_range(&mut self, writer_did: &str, failures: Vec<FrameFail>) -> Result<u64, StoreError> {
+    pub fn deny_range(
+        &mut self,
+        writer_did: &str,
+        failures: Vec<FrameFail>,
+    ) -> Result<u64, StoreError> {
         self.admit_mesh(
             StoreOp::DenyRange {
                 writer_did: writer_did.to_string(),
@@ -1121,7 +1126,11 @@ impl StrataStore {
         }
     }
 
-    fn record_equivocation(&mut self, manifest: &ChainManifest, _why: &str) -> Result<u64, StoreError> {
+    fn record_equivocation(
+        &mut self,
+        manifest: &ChainManifest,
+        _why: &str,
+    ) -> Result<u64, StoreError> {
         let previous = self
             .mesh
             .merges
@@ -1141,18 +1150,21 @@ impl StrataStore {
         Ok(seq)
     }
 
-    fn verify_signed_head(manifest: &ChainManifest, frames: &[FrameRecord]) -> Result<(), StoreError> {
-        let wire = HeadWire::try_from_slice(&manifest.signed_head)
-            .map_err(|err| StoreError::InvalidInput(format!("signed head does not decode: {err}")))?;
+    fn verify_signed_head(
+        manifest: &ChainManifest,
+        frames: &[FrameRecord],
+    ) -> Result<(), StoreError> {
+        let wire = HeadWire::try_from_slice(&manifest.signed_head).map_err(|err| {
+            StoreError::InvalidInput(format!("signed head does not decode: {err}"))
+        })?;
         let head = SignedHead {
             seq: wire.seq,
             frame_hash: wire.frame_hash,
             merkle_root: wire.merkle_root,
             signature: wire.signature,
         };
-        let key = VerifyingKey::from_bytes(&manifest.verifying_key).map_err(|_| {
-            StoreError::InvalidInput("verifying key is not ed25519".into())
-        })?;
+        let key = VerifyingKey::from_bytes(&manifest.verifying_key)
+            .map_err(|_| StoreError::InvalidInput("verifying key is not ed25519".into()))?;
         if !verify_head(&key, &head) {
             return Err(StoreError::InvalidInput(
                 "signed head does not verify under the pinned key".into(),
@@ -1438,14 +1450,17 @@ fn admitted_effects(writer: &str, frames: &[FrameRecord]) -> Vec<EffectIn> {
                     }
                 }
                 RecordKind::Effect => {
-                    if let Ok(effect) = strata_gate::record::EffectRecord::try_from_slice(&frame.payload)
+                    if let Ok(effect) =
+                        strata_gate::record::EffectRecord::try_from_slice(&frame.payload)
                     {
                         let covering = propose_at
                             .get(&effect.propose_seq)
                             .is_some_and(|propose| propose.action_hash == effect.action_hash);
                         let admitting = gates_for.get(&effect.propose_seq).is_some_and(|gates| {
                             gates.iter().any(|(seq, gate)| {
-                                *seq == effect.gate_seq && gate.verdict == Verdict::Allow && *seq < gseq
+                                *seq == effect.gate_seq
+                                    && gate.verdict == Verdict::Allow
+                                    && *seq < gseq
                             })
                         });
                         if covering && admitting {
@@ -1462,7 +1477,11 @@ fn admitted_effects(writer: &str, frames: &[FrameRecord]) -> Vec<EffectIn> {
             && let WritePayload::StoreOp(op) = classify_write_payload(&frame.payload)
         {
             let digest = hash32(&frame.payload);
-            if pending.get_mut(&digest).and_then(VecDeque::pop_front).is_some() {
+            if pending
+                .get_mut(&digest)
+                .and_then(VecDeque::pop_front)
+                .is_some()
+            {
                 out.push(EffectIn {
                     writer: writer.to_string(),
                     op,
@@ -1485,7 +1504,11 @@ fn owned_included(chain: &ChainIn) -> Vec<EffectIn> {
             .iter()
             .filter(|effect| effect.data_seq > chain.admitted_to)
             .all(|effect| is_mesh_receipt(&effect.op));
-        if suffix_is_receipts { head } else { chain.admitted_to }
+        if suffix_is_receipts {
+            head
+        } else {
+            chain.admitted_to
+        }
     };
     effects
         .into_iter()
@@ -1618,7 +1641,10 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
                         (record.scope.clone(), canonical_hash(&record.content)),
                         (qualified.clone(), effect.frame_hash),
                     );
-                    cards.insert((effect.writer.clone(), handle_of(&record.id)), qualified.clone());
+                    cards.insert(
+                        (effect.writer.clone(), handle_of(&record.id)),
+                        qualified.clone(),
+                    );
                     fold_mesh_review(
                         &mut fsrs,
                         &mut review_counts,
@@ -1645,7 +1671,12 @@ fn fold_chains(chains: &[ChainIn]) -> MeshProjection {
                 let source = qualify(&effect.writer, &edge.source_id, &cards);
                 let target = qualify(&effect.writer, &edge.target_id, &cards);
                 edges.push((source, target, edge.link_type.clone()));
-                edge_items.push((*index, edge.link_type.clone(), edge.source_id.clone(), edge.target_id.clone()));
+                edge_items.push((
+                    *index,
+                    edge.link_type.clone(),
+                    edge.source_id.clone(),
+                    edge.target_id.clone(),
+                ));
             }
             StoreOp::SaveEdges { edges: batch } => {
                 for edge in batch {
@@ -1978,7 +2009,8 @@ fn linearize(effects: &[EffectIn]) -> Vec<usize> {
                 *slot = true;
             }
         }
-        order.extend((0..effects.len()).filter(|&index| !seen.get(index).copied().unwrap_or(false)));
+        order
+            .extend((0..effects.len()).filter(|&index| !seen.get(index).copied().unwrap_or(false)));
     }
     order
 }

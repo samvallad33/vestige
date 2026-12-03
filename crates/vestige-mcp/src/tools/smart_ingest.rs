@@ -2485,7 +2485,10 @@ fn run_post_ingest_with_snapshot(
     content: &str,
     node_type: &str,
     importance_composite: f64,
-    #[allow(clippy::needless_pass_by_value, reason = "snapshot struct passed from pre-ingest pipeline")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "snapshot struct passed from pre-ingest pipeline"
+    )]
     importance_snapshot: SynapticSignalSnapshot,
 ) -> Option<Value> {
     let project = project_name_for_node(storage.as_ref(), node_id);
@@ -2497,7 +2500,12 @@ fn run_post_ingest_with_snapshot(
         cog.synaptic_tagging
             .tag_memory_with_context(node_id, node_type);
         let threshold = cog.synaptic_tagging.config().prp_threshold;
-        if should_trigger_prp(node_type, importance_composite, &importance_snapshot, threshold) {
+        if should_trigger_prp(
+            node_type,
+            importance_composite,
+            &importance_snapshot,
+            threshold,
+        ) {
             let event = capture_event(
                 node_id,
                 node_type,
@@ -2518,8 +2526,7 @@ fn run_post_ingest_with_snapshot(
     };
 
     if !tagged {
-        return strata_backend(storage)
-            .then(crate::tools::unavailable::synaptic_capture_on_strata);
+        return strata_backend(storage).then(crate::tools::unavailable::synaptic_capture_on_strata);
     }
 
     let mut report = serde_json::json!({
@@ -2549,11 +2556,7 @@ fn strata_backend(storage: &Arc<Storage>) -> bool {
 }
 
 fn finite_or_zero(value: f64) -> f64 {
-    if value.is_finite() {
-        value
-    } else {
-        0.0
-    }
+    if value.is_finite() { value } else { 0.0 }
 }
 
 fn project_name_for_node(storage: &Storage, node_id: &str) -> String {

@@ -25,7 +25,10 @@ pub struct GateRuntime<L: EventLog> {
     pinned: Policy,
 }
 
-#[allow(clippy::expect_used, reason = "borsh serialization of fixed gate records to Vec<u8> is infallible")]
+#[allow(
+    clippy::expect_used,
+    reason = "borsh serialization of fixed gate records to Vec<u8> is infallible"
+)]
 fn to_vec<T: BorshSerialize>(value: &T) -> Vec<u8> {
     borsh::to_vec(value).expect("borsh serialization of gate records is infallible")
 }
@@ -59,7 +62,10 @@ impl<L: EventLog> GateRuntime<L> {
     /// runtime appends an ALERT per tripped canary (sorted by canary id)
     /// immediately after; later gates then see `canary_hits > 0` and
     /// Allow-verdicts are clamped to Hold ([`crate::policy::gate_verdict`]).
-    #[allow(clippy::needless_pass_by_value, reason = "public event-commit API takes ownership of Propose by value")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public event-commit API takes ownership of Propose by value"
+    )]
     pub fn commit_propose(&mut self, propose: Propose) -> SeqAck {
         let mut tripped: BTreeSet<u64> = BTreeSet::new();
         if !propose.context.is_empty() {
@@ -103,7 +109,10 @@ impl<L: EventLog> GateRuntime<L> {
 
     /// The ONLY append path for effects: [`admit`] first, append second. A
     /// write with no approving verdict before it in the log never lands.
-    #[allow(clippy::needless_pass_by_value, reason = "public event-commit API takes ownership of EffectRecord by value")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public event-commit API takes ownership of EffectRecord by value"
+    )]
     pub fn commit_effect(&mut self, effect: EffectRecord) -> Result<SeqAck, Rejected> {
         admit(&self.log, &effect, &self.pinned)?;
         Ok(self.log.append(RecordKind::Effect, to_vec(&effect)))
@@ -114,7 +123,10 @@ impl<L: EventLog> GateRuntime<L> {
         admit(&self.log, effect, &self.pinned)
     }
 
-    #[allow(clippy::needless_pass_by_value, reason = "public event-commit API takes ownership of LessonAlarmRecord by value")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public event-commit API takes ownership of LessonAlarmRecord by value"
+    )]
     pub fn commit_lesson_alarm(&mut self, alarm: LessonAlarmRecord) -> SeqAck {
         self.log.append(RecordKind::LessonAlarm, to_vec(&alarm))
     }
@@ -127,7 +139,10 @@ impl<L: EventLog> GateRuntime<L> {
     }
 
     /// Append a GAP record (sweep results land in the log via this path).
-    #[allow(clippy::needless_pass_by_value, reason = "public event-commit API takes ownership of GapRecord by value")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "public event-commit API takes ownership of GapRecord by value"
+    )]
     pub fn commit_gap(&mut self, gap: crate::record::GapRecord) -> SeqAck {
         self.log.append(RecordKind::Gap, to_vec(&gap))
     }

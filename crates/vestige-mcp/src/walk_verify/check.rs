@@ -376,7 +376,9 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
             }
             None if changes == Some(0) => write_stdout("the commit's changes were not searched"),
             Some(verdict) => {
-                write_stdout(&format!("the commit without it: recorded verdict {verdict}"));
+                write_stdout(&format!(
+                    "the commit without it: recorded verdict {verdict}"
+                ));
             }
             None => write_stdout("the commit without it: not tested"),
         }

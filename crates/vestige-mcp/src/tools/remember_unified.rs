@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use vestige_core::Storage;
 use vestige_core::intention_graph::{Command, Priority};
 use vestige_core::retrieval::{standing_policy_id, utterance_is_standing_policy};
-use vestige_core::Storage;
 
 use crate::cognitive::CognitiveEngine;
 use crate::tools;
@@ -68,7 +68,9 @@ pub fn schema() -> Value {
     if let Some(properties) = tools::smart_ingest::schema()
         .get("properties")
         .and_then(Value::as_object)
-        && let Some(target_props) = schema.pointer_mut("/properties").and_then(Value::as_object_mut)
+        && let Some(target_props) = schema
+            .pointer_mut("/properties")
+            .and_then(Value::as_object_mut)
     {
         for (name, value) in properties {
             target_props.insert(name.clone(), value.clone());
@@ -177,14 +179,14 @@ pub async fn execute(
         }
         if let Some((ref sha, ref receipt_id)) = head_lineage {
             let short_tag = format!("commit:{}", &sha[..sha.len().min(7)]);
-            let caller_has_commit_tag = obj
-                .get("tags")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .any(|t| t.starts_with("commit:"))
-                });
+            let caller_has_commit_tag =
+                obj.get("tags")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| t.starts_with("commit:"))
+                    });
             if !caller_has_commit_tag && !extra_tags.contains(&short_tag) {
                 extra_tags.push(short_tag);
             }
@@ -584,7 +586,13 @@ fn file_exists_in_repo(repo_dir: &str, rel_path: &str) -> bool {
     }
     // Deleted files that still exist in HEAD remain valid provenance anchors.
     std::process::Command::new("git")
-        .args(["-C", repo_dir, "cat-file", "-e", &format!("HEAD:{rel_path}")])
+        .args([
+            "-C",
+            repo_dir,
+            "cat-file",
+            "-e",
+            &format!("HEAD:{rel_path}"),
+        ])
         .output()
         .is_ok_and(|out| out.status.success())
 }
@@ -649,8 +657,8 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         let invalid_format: Vec<&str> = normalized_files
             .iter()
             .filter(|f| {
-                let is_abs = Path::new(f).is_absolute()
-                    || f.as_bytes().get(1).copied() == Some(b':');
+                let is_abs =
+                    Path::new(f).is_absolute() || f.as_bytes().get(1).copied() == Some(b':');
                 let has_structure = f.contains('/') || token_is_source_file(f);
                 is_abs || !has_structure
             })
@@ -780,7 +788,10 @@ fn extract_inline_file_anchors(content: &str) -> Vec<String> {
 
 /// Resolve `HEAD` SHA for `repo_dir` and look up its exact Strata commit receipt memory
 /// (`commit:<sha>` / `commit:<short7>`) for automatic `derived_from` lineage chaining.
-fn resolve_head_commit_lineage(storage: &Storage, repo_dir: &str) -> Option<(String, Option<String>)> {
+fn resolve_head_commit_lineage(
+    storage: &Storage,
+    repo_dir: &str,
+) -> Option<(String, Option<String>)> {
     let dir = Path::new(repo_dir);
     if !dir.exists() {
         return None;
@@ -792,7 +803,10 @@ fn resolve_head_commit_lineage(storage: &Storage, repo_dir: &str) -> Option<(Str
     if !output.status.success() {
         return None;
     }
-    let sha = String::from_utf8(output.stdout).ok()?.trim().to_ascii_lowercase();
+    let sha = String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
     if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -806,9 +820,9 @@ fn resolve_head_commit_lineage(storage: &Storage, repo_dir: &str) -> Option<(Str
         .iter()
         .find(|id| {
             storage.get_node(id).ok().flatten().is_some_and(|n| {
-                n.tags
-                    .iter()
-                    .any(|t| t == crate::commit_receipt::RECEIPT_TAG || t == crate::commit_receipt::AUTO_TAG)
+                n.tags.iter().any(|t| {
+                    t == crate::commit_receipt::RECEIPT_TAG || t == crate::commit_receipt::AUTO_TAG
+                })
             })
         })
         .cloned()
@@ -889,11 +903,7 @@ fn policy_utterances(raw: &Value) -> Vec<String> {
 
 fn policy_description(text: &str) -> String {
     const MAX_BYTES: usize = 8_192;
-    let mut desc: String = text
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let mut desc: String = text.trim().chars().filter(|c| !c.is_control()).collect();
     if desc.len() > MAX_BYTES {
         desc.truncate(MAX_BYTES);
         while !desc.is_char_boundary(desc.len()) {
@@ -955,7 +965,9 @@ mod tests {
         let id = standing_policy_id(text);
 
         let saved = remember(&storage, text).await;
-        let policies = saved["standing_policies"].as_array().expect("standing_policies");
+        let policies = saved["standing_policies"]
+            .as_array()
+            .expect("standing_policies");
         assert_eq!(policies.len(), 1, "{saved}");
         assert_eq!(policies[0]["id"], id);
         assert_eq!(policies[0]["lifecycle"], "active");
@@ -964,11 +976,13 @@ mod tests {
         let explained = storage
             .apply_intention_graph("user", Command::Explain { id: id.clone() }, Utc::now())
             .unwrap_or_else(|err| panic!("explain failed: {err}"));
-        assert_eq!(explained["result"]["plan"]["lifecycle"], "active", "{explained}");
+        assert_eq!(
+            explained["result"]["plan"]["lifecycle"], "active",
+            "{explained}"
+        );
         assert_eq!(explained["result"]["plan"]["id"], id);
         assert_eq!(
-            explained["result"]["current"]["description"],
-            text,
+            explained["result"]["current"]["description"], text,
             "{explained}"
         );
         assert_eq!(explained["result"]["current"]["priority"], "high");
@@ -976,7 +990,10 @@ mod tests {
         let again = remember(&storage, text).await;
         assert_eq!(again["standing_policies"][0]["id"], id);
         assert_eq!(again["standing_policies"][0]["lifecycle"], "active");
-        assert!(again["standing_policies"][0].get("error").is_none(), "{again}");
+        assert!(
+            again["standing_policies"][0].get("error").is_none(),
+            "{again}"
+        );
         let replay = storage.replay_intention_graph("user").unwrap();
         assert_eq!(replay["matched"], true, "{replay}");
         assert_eq!(replay["commands"], 1, "{replay}");
@@ -1050,7 +1067,11 @@ mod tests {
         .await
         .expect("remember save");
 
-        assert_eq!(saved["causal_lineage"]["auto_linked"], json!(true), "{saved}");
+        assert_eq!(
+            saved["causal_lineage"]["auto_linked"],
+            json!(true),
+            "{saved}"
+        );
         assert_eq!(
             saved["causal_lineage"]["head_commit"],
             json!(facts.sha),
@@ -1070,10 +1091,7 @@ mod tests {
         let saved_id = saved["nodeId"].as_str().unwrap().to_string();
         let node = storage.get_node(&saved_id).unwrap().unwrap();
         assert!(node.tags.contains(&"file:src/auth.rs".to_string()));
-        assert!(
-            node.tags
-                .contains(&format!("commit:{}", &facts.sha[..7]))
-        );
+        assert!(node.tags.contains(&format!("commit:{}", &facts.sha[..7])));
 
         // Verify causal_walk follows the auto-attached derived_from edge straight to the commit receipt!
         let walk = crate::tools::causal_walk::execute(

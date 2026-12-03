@@ -158,7 +158,10 @@ pub fn schema() -> Value {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code, reason = "serde wire schema fields preserved for query deserialization and tests")]
+#[allow(
+    dead_code,
+    reason = "serde wire schema fields preserved for query deserialization and tests"
+)]
 struct SearchArgs {
     query: String,
     #[serde(alias = "context_packet")]

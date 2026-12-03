@@ -143,7 +143,10 @@ pub fn detect_outbreak_alarm(
 ) -> Vec<String> {
     let mut by_sig: BTreeMap<&str, Vec<(&str, u64)>> = BTreeMap::new();
     for (agent, sig, ts) in events {
-        by_sig.entry(sig.as_str()).or_default().push((agent.as_str(), *ts));
+        by_sig
+            .entry(sig.as_str())
+            .or_default()
+            .push((agent.as_str(), *ts));
     }
     let mut alarms = Vec::new();
     for (sig, mut obs) in by_sig {

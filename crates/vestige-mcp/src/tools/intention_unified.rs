@@ -1173,10 +1173,7 @@ fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Va
 const NO_TRIGGER_NOTE: &str = "No trigger and no deadline were passed, so this intention never fires on its own; it stays in the list until it is completed or cancelled. The description is not parsed for a time or a condition: pass trigger (for example {\"type\":\"time\",\"in_minutes\":30}) or deadline.";
 
 /// Execute "check" action - find triggered intentions
-fn execute_check(
-    storage: &Arc<Storage>,
-    args: &UnifiedIntentionArgs,
-) -> Result<Value, String> {
+fn execute_check(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
     use std::collections::HashSet;
 
     let now = args
@@ -1261,9 +1258,7 @@ fn execute_check(
         .into_iter()
         .filter(|intention| in_requested_scope(intention, scope))
     {
-        let expired = intention
-            .snoozed_until
-            .is_none_or(|until| now >= until);
+        let expired = intention.snoozed_until.is_none_or(|until| now >= until);
         if (expired || args.include_snoozed.unwrap_or(false)) && !seen.contains(&intention.id) {
             intentions.push(intention);
         }
@@ -1276,9 +1271,7 @@ fn execute_check(
     for mut intention in intentions {
         let original = intention.clone();
         let mut changed = false;
-        let snooze_in_force = intention
-            .snoozed_until
-            .is_some_and(|until| now < until)
+        let snooze_in_force = intention.snoozed_until.is_some_and(|until| now < until)
             && intention.status == "snoozed";
         if intention.status == "snoozed" && !snooze_in_force {
             intention.status = "active".to_string();
@@ -1309,31 +1302,25 @@ fn execute_check(
                 }
             };
         let trigger_matched = !snooze_in_force
-            && prospective_trigger
-                .as_ref()
-                .is_some_and(|value| {
-                    value.is_triggered_at(&prospective_ctx, &prospective_ctx.recent_events, now)
-                });
+            && prospective_trigger.as_ref().is_some_and(|value| {
+                value.is_triggered_at(&prospective_ctx, &prospective_ctx.recent_events, now)
+            });
 
         // Snooze suppresses both trigger and overdue delivery until it expires.
-        let is_overdue = !snooze_in_force
-            && intention
-                .deadline
-                .is_some_and(|deadline| deadline < now);
+        let is_overdue =
+            !snooze_in_force && intention.deadline.is_some_and(|deadline| deadline < now);
         // Determine whether a recurring branch actually fired by advancing a
         // clone. Tree membership alone is insufficient: an `any_of` may match
         // its event branch while a sibling recurrence is still in the future.
         let mut advanced_trigger = prospective_trigger;
         let scheduled_recurrence = trigger_matched
-            && advanced_trigger
-                .as_mut()
-                .is_some_and(|value| {
-                    value.re_arm_triggered(&prospective_ctx, &prospective_ctx.recent_events, now)
-                });
+            && advanced_trigger.as_mut().is_some_and(|value| {
+                value.re_arm_triggered(&prospective_ctx, &prospective_ctx.recent_events, now)
+            });
         let within_one_shot_limits = intention.reminder_count < MAX_ONE_SHOT_REMINDERS
-            && intention
-                .last_reminded_at
-                .is_none_or(|last| now - last >= Duration::minutes(MIN_ONE_SHOT_REMINDER_INTERVAL_MINUTES));
+            && intention.last_reminded_at.is_none_or(|last| {
+                now - last >= Duration::minutes(MIN_ONE_SHOT_REMINDER_INTERVAL_MINUTES)
+            });
         let should_deliver =
             (trigger_matched || is_overdue) && (scheduled_recurrence || within_one_shot_limits);
 
@@ -1418,10 +1405,7 @@ fn execute_check(
 }
 
 /// Execute "update" action - complete, snooze, or cancel an intention
-fn execute_update(
-    storage: &Arc<Storage>,
-    args: &UnifiedIntentionArgs,
-) -> Result<Value, String> {
+fn execute_update(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
     let intention_id = args.id.as_ref().ok_or("Missing 'id' for update action")?;
 
     let status = args
@@ -1515,10 +1499,7 @@ fn execute_update(
 }
 
 /// Execute "list" action - list intentions with optional filtering
-fn execute_list(
-    storage: &Arc<Storage>,
-    args: &UnifiedIntentionArgs,
-) -> Result<Value, String> {
+fn execute_list(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Value, String> {
     let filter_status = args.filter_status.as_deref().unwrap_or("active");
 
     // Every group is put in one total order here, whatever order the store

@@ -2,8 +2,6 @@
 
 use crate::retrieval::*;
 
-
-
 /// Share of slot 1's scene score a subsequent-answer challenger must keep.
 pub(in crate::retrieval) const C2_SUBSEQUENT_RATIO: f32 = 0.5;
 
@@ -76,7 +74,6 @@ pub(in crate::retrieval) fn apply_c2_subsequent_answer_seat(
     true
 }
 
-
 /// True when the query cites a prior assistant utterance (collective chat,
 /// "remind me", "you recommended", …) rather than only asking for a new
 /// recommendation. The present-tense cue "you recommend" is excluded because
@@ -138,7 +135,6 @@ pub(in crate::retrieval) fn apply_c2_preference_source_seat(
     list.insert(0, prev);
     true
 }
-
 
 /// Next-user elaboration seat. A mid-session declarative user turn at
 /// slot 1 is often a list or scene overview; the next same-session user

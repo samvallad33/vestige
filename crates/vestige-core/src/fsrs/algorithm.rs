@@ -292,14 +292,20 @@ pub fn next_interval_with_decay(stability: f64, desired_retention: f64, w20: f64
         return 0;
     }
     if desired_retention <= 0.0 {
-        #[expect(clippy::cast_possible_truncation, reason = "MAX_STABILITY (36500.0) fits cleanly in i32")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MAX_STABILITY (36500.0) fits cleanly in i32"
+        )]
         return MAX_STABILITY as i32;
     }
 
     let factor = forgetting_factor(w20);
     let interval = stability / factor * (desired_retention.powf(-1.0 / w20) - 1.0);
 
-    #[expect(clippy::cast_possible_truncation, reason = "clamped interval (0..=i32::MAX) fits safely in i32")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped interval (0..=i32::MAX) fits safely in i32"
+    )]
     let days = interval.clamp(0.0, f64::from(i32::MAX)).round() as i32;
     days
 }
@@ -317,9 +323,13 @@ pub fn fuzz_interval(interval: i32, seed: u64) -> i32 {
     }
 
     // Use simple LCG for deterministic fuzzing
-    #[expect(clippy::cast_possible_truncation, reason = "fuzz_range <= 0.05 * i32::MAX fits cleanly in i32")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fuzz_range <= 0.05 * i32::MAX fits cleanly in i32"
+    )]
     let fuzz_range = (f64::from(interval) * 0.05).clamp(1.0, f64::from(i32::MAX)) as i32;
-    let random = i32::try_from((seed.wrapping_mul(1_103_515_245).wrapping_add(12_345)) % 32_768).unwrap_or(0);
+    let random = i32::try_from((seed.wrapping_mul(1_103_515_245).wrapping_add(12_345)) % 32_768)
+        .unwrap_or(0);
     let offset = (random % (2 * fuzz_range + 1)) - fuzz_range;
 
     (interval + offset).max(1)
@@ -376,7 +386,11 @@ pub fn modulate_stability_by_effort(base_stability: f64, rank_position: usize, h
     let clamped_rank = u8::try_from(rank_position.min(10)).unwrap_or(10);
     let rank_term = 0.08 * f64::from(clamped_rank);
     let hop_term = 0.12 * f64::from(hops.min(3));
-    clamp(s * (1.0 + rank_term + hop_term), MIN_STABILITY, MAX_STABILITY)
+    clamp(
+        s * (1.0 + rank_term + hop_term),
+        MIN_STABILITY,
+        MAX_STABILITY,
+    )
 }
 
 /// #416: Apply exposure-ledger retrieval dividend: strengthens memories cited via

@@ -151,7 +151,9 @@ fn run_child(mode: &str, cfg: &Path) -> i32 {
             CHILD_FAILED
         }
         Err(_) => {
-            write_stderr(&format!("vestige {CHILD_COMMAND} {mode} failed: it panicked"));
+            write_stderr(&format!(
+                "vestige {CHILD_COMMAND} {mode} failed: it panicked"
+            ));
             CHILD_FAILED
         }
     }

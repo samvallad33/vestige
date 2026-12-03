@@ -64,7 +64,10 @@ struct SuppressArgs {
     cascade_derived_from: bool,
 }
 
-#[allow(clippy::unused_async, reason = "MCP tool entrypoint keeps async signature for uniform dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "MCP tool entrypoint keeps async signature for uniform dispatch"
+)]
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     let args: SuppressArgs = match args {
         Some(v) => serde_json::from_value(v).map_err(|e| format!("Invalid arguments: {e}"))?,
@@ -134,7 +137,11 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         // Fast mode executes directly, Risk-Gated/Paranoid holds each behind
         // a pending Memory PR and suppresses nothing until approved.
         let cascade = if args.cascade_derived_from {
-            Some(derive_and_gate_cascade(storage, &args.id, args.reason.as_deref())?)
+            Some(derive_and_gate_cascade(
+                storage,
+                &args.id,
+                args.reason.as_deref(),
+            )?)
         } else {
             None
         };
@@ -183,7 +190,8 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         let estimated_cascade = edges.len().min(100);
 
         let reversible_until = node
-            .suppressed_at.map_or_else(chrono::Utc::now, |t| sys.reversible_until(t));
+            .suppressed_at
+            .map_or_else(chrono::Utc::now, |t| sys.reversible_until(t));
         let retrieval_penalty = sys.retrieval_penalty(node.suppression_count);
 
         tracing::info!(

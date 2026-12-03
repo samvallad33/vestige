@@ -408,7 +408,12 @@ pub(in crate::retrieval) fn compute_emgr_turn_scores(
 
         // Content entity score c_m (excluding speaker-name tokens and excluded query terms).
         let mut c_m: i64 = 0;
-        for &eid in tr.entities.iter().chain(tr.content.iter()).chain(tr.coref_entities.iter()) {
+        for &eid in tr
+            .entities
+            .iter()
+            .chain(tr.content.iter())
+            .chain(tr.coref_entities.iter())
+        {
             if all_speaker_term_ids.contains(&eid) || plan.excluded_ids.contains(&eid) {
                 continue;
             }
@@ -633,9 +638,7 @@ pub(in crate::retrieval) fn select_pm2_sainte_lague(
                 Some((_, b_q, b_sc, b_seats, b_sid)) => {
                     quotient > b_q
                         || (quotient == b_q && next_turn_score > b_sc)
-                        || (quotient == b_q
-                            && next_turn_score == b_sc
-                            && cl.seats < b_seats)
+                        || (quotient == b_q && next_turn_score == b_sc && cl.seats < b_seats)
                         || (quotient == b_q
                             && next_turn_score == b_sc
                             && cl.seats == b_seats
@@ -1053,7 +1056,8 @@ fn extract_quest_steiner_turns(
                     let c_uv = div_q16(inter, union).clamp(0, ONE);
                     let p_uv = flowreader_bridge_kernel_q16(c_uv);
                     if p_uv > 0 {
-                        let cost = (ONE - p_uv + STEINER_CHRONO_COST_Q16).max(STEINER_CHRONO_COST_Q16);
+                        let cost =
+                            (ONE - p_uv + STEINER_CHRONO_COST_Q16).max(STEINER_CHRONO_COST_Q16);
                         add_edge(u, v, cost);
                     }
                 }
@@ -1291,7 +1295,8 @@ fn build_turn_sparse_phi_q16(ix: &Index, ti: usize) -> Vec<(u64, i64)> {
     };
     raw.insert((2u64 << 32) | (tr.session as u64), sess_w);
 
-    let total_norm_sq = content_norm_sq.saturating_add((sess_w as u128).saturating_mul(sess_w as u128));
+    let total_norm_sq =
+        content_norm_sq.saturating_add((sess_w as u128).saturating_mul(sess_w as u128));
     let norm = (isqrt_u128(total_norm_sq) as i64).max(1);
 
     let mut phi: Vec<(u64, i64)> = Vec::with_capacity(raw.len());
@@ -1465,7 +1470,10 @@ pub(in crate::retrieval) fn select_cholesky_dpp(
         }
     }
 
-    selected_indices.into_iter().map(|idx| pool[idx].0).collect()
+    selected_indices
+        .into_iter()
+        .map(|idx| pool[idx].0)
+        .collect()
 }
 
 // =========================================================================
@@ -1586,7 +1594,8 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     let h0 = ctx.final_turn_indices[0];
     let h0_declarative = is_declarative_evidence(ctx.ix, h0, &ctx.q.text);
     let h0_full_cov = ctx.q_group_cnt > 0
-        && (ctx.t_exact_mask.get(h0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones() as usize
+        && (ctx.t_exact_mask.get(h0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones()
+            as usize
             >= ctx.q_group_cnt;
     let counting = is_counting_query(&ctx.q.text, &ctx.eff_it);
     let multi_hop = ctx.eff_it.multi_hop
@@ -1635,13 +1644,8 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     }
 
     let star_id = lowest_df_star_term(ctx.ix, &ctx.plan);
-    let mut emgr_scored = compute_emgr_turn_scores(
-        ctx.ix,
-        &ctx.q.text,
-        &ctx.plan,
-        &ctx.t_scene,
-        &cand_sessions,
-    );
+    let mut emgr_scored =
+        compute_emgr_turn_scores(ctx.ix, &ctx.q.text, &ctx.plan, &ctx.t_scene, &cand_sessions);
     emgr_scored.retain(|&(ti, sc)| {
         sc > 0
             && is_declarative_evidence(ctx.ix, ti, &ctx.q.text)
@@ -1681,8 +1685,13 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
         let sess_vec: Vec<(usize, Vec<(usize, i64)>)> = by_sess.into_iter().collect();
         select_pm2_sainte_lague(&sess_vec, top_n.saturating_mul(2))
     } else if !h0_full_cov {
-        let xquad_pool =
-            select_xquad_turns_q16(ctx.ix, &ctx.plan, &emgr_scored, top_n.saturating_mul(2), lock_slot0);
+        let xquad_pool = select_xquad_turns_q16(
+            ctx.ix,
+            &ctx.plan,
+            &emgr_scored,
+            top_n.saturating_mul(2),
+            lock_slot0,
+        );
         let score_lookup: DetHashMap<usize, i64> = emgr_scored.iter().copied().collect();
         let dpp_in: Vec<(usize, i64)> = xquad_pool
             .into_iter()
@@ -1774,13 +1783,10 @@ pub(in crate::retrieval) fn apply_emgr_steiner_dpp_fusion(ctx: &mut RankCtx<'_>)
     for &si in &top5_s {
         top4_s_cov |= ctx.s_exact_mask.get(si).copied().unwrap_or(0) & ctx.q_group_mask;
     }
-    let s4_unique_cov = ctx
-        .final_session_indices
-        .get(4)
-        .is_some_and(|&s4| {
-            let m = ctx.s_exact_mask.get(s4).copied().unwrap_or(0) & ctx.q_group_mask;
-            (m & !top4_s_cov) != 0
-        });
+    let s4_unique_cov = ctx.final_session_indices.get(4).is_some_and(|&s4| {
+        let m = ctx.s_exact_mask.get(s4).copied().unwrap_or(0) & ctx.q_group_mask;
+        (m & !top4_s_cov) != 0
+    });
     if !s4_unique_cov {
         for &ti in selected.iter().skip(4) {
             if top5_s.len() >= top_n {
@@ -1896,7 +1902,11 @@ mod tests {
     #[test]
     fn quest_dpbf_group_steiner_connects_two_hops_via_shared_bridge_entity() {
         let sessions = vec![
-            mk_session("s_hop1", 100, &[("user", "Elena founded Helios in Zurich.")]),
+            mk_session(
+                "s_hop1",
+                100,
+                &[("user", "Elena founded Helios in Zurich.")],
+            ),
             mk_session(
                 "s_hop2",
                 200,
@@ -1935,14 +1945,23 @@ mod tests {
                 "s0",
                 100,
                 &[
-                    ("user", "I visited Tokyo for the robotics conference and ate ramen."),
-                    ("user", "The Tokyo robotics conference ramen dinner was memorable."),
+                    (
+                        "user",
+                        "I visited Tokyo for the robotics conference and ate ramen.",
+                    ),
+                    (
+                        "user",
+                        "The Tokyo robotics conference ramen dinner was memorable.",
+                    ),
                 ],
             ),
             mk_session(
                 "s1",
                 200,
-                &[("user", "I attended a ceramics workshop in Lisbon in autumn.")],
+                &[(
+                    "user",
+                    "I attended a ceramics workshop in Lisbon in autumn.",
+                )],
             ),
         ];
         let p = Params::default();
@@ -2006,7 +2025,10 @@ mod tests {
             mk_session(
                 "s_utf8_1",
                 200,
-                &[("Zoë", "The 東京 exhibition featured ceramic sculptures and café art.")],
+                &[(
+                    "Zoë",
+                    "The 東京 exhibition featured ceramic sculptures and café art.",
+                )],
             ),
         ];
         let p = Params::default();

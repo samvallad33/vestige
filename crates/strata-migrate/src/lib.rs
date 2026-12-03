@@ -118,7 +118,7 @@ use std::time::Instant;
 #[cfg(feature = "sqlite-reader")]
 use strata::StrataLog;
 #[cfg(feature = "sqlite-reader")]
-use strata_kernel::checkpoint::{checkpoint_hash, Checkpoint};
+use strata_kernel::checkpoint::{Checkpoint, checkpoint_hash};
 #[cfg(any(feature = "sqlite-reader", test))]
 use strata_kernel::event::ReviewEvent;
 #[cfg(any(feature = "sqlite-reader", test))]
@@ -133,11 +133,11 @@ use vestige_core::storage::PortableArchive;
 use vestige_core::storage::PortableValue;
 
 pub use records::{
-    EdgeRecord, FsrsStateRecord, GenesisRecord, MigrationReceipt, NodeRecord, ParamsRecord,
-    ReceiptBody, SourceKey, SupersessionRecord, TombstoneRecord, KIND_FSRS_STATE,
-    KIND_MIGRATION_RECEIPT, RECEIPT_SIGNING_KEY_ID, RECORD_VERSION,
+    EdgeRecord, FsrsStateRecord, GenesisRecord, KIND_FSRS_STATE, KIND_MIGRATION_RECEIPT,
+    MigrationReceipt, NodeRecord, ParamsRecord, RECEIPT_SIGNING_KEY_ID, RECORD_VERSION,
+    ReceiptBody, SourceKey, SupersessionRecord, TombstoneRecord,
 };
-pub use snapshot::{read_snapshot, Snapshot};
+pub use snapshot::{Snapshot, read_snapshot};
 
 /// Parameter set implemented by this migrator. Written as the `PARAMS`
 /// frame on a fresh log. `v4-migrate/2` adds `FSRS_STATE` frames.
@@ -637,9 +637,7 @@ fn stage_import(
     let lock_path = staging_lock_path(&staging);
     loop {
         if destination_occupied(dest)? {
-            if allow_idempotent
-                && let Some(receipt) = receipt_matching(dest, source_blake3)
-            {
+            if allow_idempotent && let Some(receipt) = receipt_matching(dest, source_blake3) {
                 return Ok(idempotent_report(&snapshot, &receipt, started));
             }
             return Err(MigrationError::DestinationNotEmpty {
@@ -1551,7 +1549,7 @@ fn extract_fsrs_states(
     node_records: &[NodeRecord],
 ) -> Result<Vec<FsrsStateRecord>, MigrationError> {
     use strata_kernel::canonical::to_q32_32;
-    use strata_kernel::fsrs::{FsrsFold, D_MAX, D_MIN};
+    use strata_kernel::fsrs::{D_MAX, D_MIN, FsrsFold};
 
     let Some(table) = source::table(archive, "knowledge_nodes") else {
         return Ok(Vec::new());

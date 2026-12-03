@@ -265,9 +265,7 @@ pub(super) async fn on_event(
     };
     let (output_sha256, output_bytes) = output_digest(&inp.stdout, &inp.stderr, error);
     let printed = if failed {
-        inp.error_raw
-            .split_once('\n')
-            .map_or("", |(_, rest)| rest)
+        inp.error_raw.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
         inp.stdout.as_str()
     };

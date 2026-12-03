@@ -70,7 +70,13 @@ pub(in crate::retrieval) fn ochiai_divergence(a: &[u32], b: &[u32]) -> Option<f3
 /// Isolated 2-hop Meet-in-the-Middle WordNet + Haystack PPMI channel (`t_bridge`).
 /// Moved verbatim out of `rank_one`. Reads only `&Index`, the query, params and plan; it never
 /// sees `t_own`, `t_raw`, `t_scene` or `s_score`.
-pub(in crate::retrieval) fn score_bridge(ix: &Index, q: &Query, p: &Params, plan: &QueryPlan, nt: usize) -> (Vec<f32>, Vec<u8>) {
+pub(in crate::retrieval) fn score_bridge(
+    ix: &Index,
+    q: &Query,
+    p: &Params,
+    plan: &QueryPlan,
+    nt: usize,
+) -> (Vec<f32>, Vec<u8>) {
     let mut t_bridge = vec![0.0f32; nt];
     let mut t_bridge_hits = vec![0u8; nt];
     if p.enable_hypernyms {
@@ -83,7 +89,11 @@ pub(in crate::retrieval) fn score_bridge(ix: &Index, q: &Query, p: &Params, plan
             .into_iter()
             .filter(|w| is_content(w))
             .map(|w| {
-                let df = ix.vocab.get(&w).and_then(|id| ix.t_own_stats.df.get(&id).copied()).unwrap_or(0);
+                let df = ix
+                    .vocab
+                    .get(&w)
+                    .and_then(|id| ix.t_own_stats.df.get(&id).copied())
+                    .unwrap_or(0);
                 (df, w)
             })
             .filter(|(df, _)| crate::zero_overlap::term_rarity_gate(*df, max_seed_df))
@@ -175,7 +185,9 @@ pub(in crate::retrieval) fn score_bridge(ix: &Index, q: &Query, p: &Params, plan
             if let Some(list) = ix.t_postings.get(bid as usize) {
                 if !list.is_empty() && list.len() <= max_bridge_hub_df {
                     let damp = ghostlink_hub_damp(list.len() as u32, 1);
-                    let idf = ((ix.t_own_stats.n + 1.0) / (list.len() as f32 + 1.0)).ln().max(0.5);
+                    let idf = ((ix.t_own_stats.n + 1.0) / (list.len() as f32 + 1.0))
+                        .ln()
+                        .max(0.5);
                     for &doc in list {
                         let ti = doc as usize;
                         t_bridge[ti] += bw * idf * damp;
@@ -188,7 +200,9 @@ pub(in crate::retrieval) fn score_bridge(ix: &Index, q: &Query, p: &Params, plan
             if let Some(blist) = ix.turn_bridge_postings.get(bid as usize) {
                 if !blist.is_empty() && blist.len() <= max_genus_hub_df {
                     let damp = ghostlink_hub_damp(blist.len() as u32, 1);
-                    let idf = ((ix.t_own_stats.n + 1.0) / (blist.len() as f32 + 1.0)).ln().max(0.5);
+                    let idf = ((ix.t_own_stats.n + 1.0) / (blist.len() as f32 + 1.0))
+                        .ln()
+                        .max(0.5);
                     for &doc in blist {
                         let ti = doc as usize;
                         t_bridge[ti] += 0.90 * bw * idf * damp;
@@ -201,7 +215,9 @@ pub(in crate::retrieval) fn score_bridge(ix: &Index, q: &Query, p: &Params, plan
             if let Some(blist) = ix.turn_bridge_postings.get(bid as usize) {
                 if !blist.is_empty() && blist.len() <= max_bridge_hub_df {
                     let damp = ghostlink_hub_damp(blist.len() as u32, 1);
-                    let idf = ((ix.t_own_stats.n + 1.0) / (blist.len() as f32 + 1.0)).ln().max(0.5);
+                    let idf = ((ix.t_own_stats.n + 1.0) / (blist.len() as f32 + 1.0))
+                        .ln()
+                        .max(0.5);
                     for &doc in blist {
                         let ti = doc as usize;
                         t_bridge[ti] += 0.65 * bw * idf * damp;
@@ -248,7 +264,11 @@ pub(in crate::retrieval) fn admit_protected_tail(
             .max_by(|&a, &b| {
                 t_bridge_hits[a]
                     .cmp(&t_bridge_hits[b])
-                    .then(t_bridge[a].partial_cmp(&t_bridge[b]).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(
+                        t_bridge[a]
+                            .partial_cmp(&t_bridge[b])
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                    )
                     .then(b.cmp(&a))
             });
 

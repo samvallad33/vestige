@@ -2343,7 +2343,10 @@ impl<'de> Visitor<'de> for DuplicateCheckedVisitor {
     where
         E: de::Error,
     {
-        #[expect(clippy::cast_precision_loss, reason = "MAX_SAFE_CHAIN_SEQUENCE (2^53-1) is exact in f64")]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "MAX_SAFE_CHAIN_SEQUENCE (2^53-1) is exact in f64"
+        )]
         let max_safe = MAX_SAFE_CHAIN_SEQUENCE as f64;
         if value.abs() > max_safe {
             return Err(E::custom("number exceeds the I-JSON safe range"));
@@ -2450,7 +2453,10 @@ mod normalized_utc {
 mod decimal_u64 {
     use super::{Deserialize, Deserializer, de};
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde(with = decimal_u64) serialize signature requires &u64")]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde(with = decimal_u64) serialize signature requires &u64"
+    )]
     pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,

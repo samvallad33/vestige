@@ -823,8 +823,9 @@ impl Prover<'_> {
         args.extend([parent, first_bad]);
         let units = split_hunks(&git_bytes(&self.repo, &args)?);
         let total = units.len();
-        let pick =
-            |indexes: &[usize]| -> Vec<&Unit> { indexes.iter().filter_map(|&i| units.get(i)).collect() };
+        let pick = |indexes: &[usize]| -> Vec<&Unit> {
+            indexes.iter().filter_map(|&i| units.get(i)).collect()
+        };
 
         let budget = Cell::new(i64::from(max_line_runs));
         let mut cache: HashMap<Vec<usize>, bool> = HashMap::new();
@@ -1444,10 +1445,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         ));
     }
     if kept.len() > args.show {
-        write_stdout(&format!(
-            "  {d}... and {} more{o}",
-            kept.len() - args.show
-        ));
+        write_stdout(&format!("  {d}... and {} more{o}", kept.len() - args.show));
     }
 
     // Oldest to newest. Step 4 lines the leads up in this order, under git

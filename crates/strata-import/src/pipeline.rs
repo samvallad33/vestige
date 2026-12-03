@@ -125,8 +125,11 @@ impl ImportCheckpoint {
     }
 
     pub fn verify(&self) -> bool {
-        let expected =
-            Self::compute_hash(&self.collection, self.next_cursor.as_deref(), &self.staged_records);
+        let expected = Self::compute_hash(
+            &self.collection,
+            self.next_cursor.as_deref(),
+            &self.staged_records,
+        );
         expected == self.checkpoint_blake3
     }
 
@@ -220,7 +223,10 @@ fn strip_vectors_from_metadata(meta: &Value) -> (Value, Option<VectorAuditStub>)
             {
                 let mut h = blake3::Hasher::new();
                 for v in arr {
-                    #[allow(clippy::cast_possible_truncation, reason = "vector audit stub intentionally normalizes JSON f64 weights to IEEE-754 f32")]
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        reason = "vector audit stub intentionally normalizes JSON f64 weights to IEEE-754 f32"
+                    )]
                     let f = v.as_f64().unwrap_or(0.0) as f32;
                     h.update(&f.to_le_bytes());
                 }
@@ -400,9 +406,10 @@ pub fn run_import(
             continue;
         }
 
-        let mem_id = id_map.get(&rec.source_id).cloned().unwrap_or_else(|| {
-            deterministic_mem_id(connector.slug(), collection, &rec.source_id)
-        });
+        let mem_id = id_map
+            .get(&rec.source_id)
+            .cloned()
+            .unwrap_or_else(|| deterministic_mem_id(connector.slug(), collection, &rec.source_id));
         let (clean_meta, meta_vec_stub) = strip_vectors_from_metadata(&rec.metadata);
         let vec_stub = rec
             .embedding
@@ -554,7 +561,10 @@ pub fn run_import(
 
 /// Appends a reversible release frame freeing a previously quarantined record
 /// once an exact causal anchor arrives (#775 section 4).
-#[allow(clippy::needless_pass_by_value, reason = "public frame-release API accepts owned commit SHA")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "public frame-release API accepts owned commit SHA"
+)]
 pub fn release_quarantined_frame(
     frame: &ImportedFrame,
     verified_commit_sha: String,

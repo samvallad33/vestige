@@ -238,9 +238,10 @@ mod tests {
         let hex = canonical_hash_hex(input);
         assert_eq!(hex, GOLDEN_CANONICAL_HEX);
         assert_eq!(hex.len(), 64);
-        assert!(hex
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            hex.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
         // The same text via decomposed accents, a different zero-width char
         // and a whitespace run instead of the tab.
         assert_eq!(

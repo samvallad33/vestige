@@ -1,7 +1,7 @@
 //! Stage 01: Query plan initialization, role field weights, and session-level BM25F + window pooling.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run<'a>(
     ix: &'a Index,
@@ -60,24 +60,40 @@ pub(in crate::retrieval) fn run<'a>(
         && !it.task_under_rules
         && !summary_hold;
     let fl = if p.enable_roles && it.assistant_attribution {
-        Fields { w: [0.65, p.assistant_attribution_weight, 0.75], b: [p.b_user, p.b_assistant_attributed, 0.0] }
+        Fields {
+            w: [0.65, p.assistant_attribution_weight, 0.75],
+            b: [p.b_user, p.b_assistant_attributed, 0.0],
+        }
     } else if p.enable_roles && explicit_you_asst && !has_named_s1 && ix.turns.len() >= 4 {
         // Movement IV (Roberts Role-Target Binding): explicit 2nd-person advice-recall queries
         // ("How did you recommend...", "What approach did you suggest...") bind primarily to
         // assistant turns (`field 1`) while retaining user-turn topic context.
-        Fields { w: [0.80, p.assistant_attribution_weight, 0.75], b: [p.b_user, p.b_assistant_attributed, 0.0] }
+        Fields {
+            w: [0.80, p.assistant_attribution_weight, 0.75],
+            b: [p.b_user, p.b_assistant_attributed, 0.0],
+        }
     } else if p.enable_roles && eff_asst_attr {
-        Fields { w: [1.10, p.assistant_attribution_weight, 0.75], b: [p.b_user, p.b_assistant_attributed, 0.0] }
+        Fields {
+            w: [1.10, p.assistant_attribution_weight, 0.75],
+            b: [p.b_user, p.b_assistant_attributed, 0.0],
+        }
     } else if user_role {
-        Fields { w: [p.user_attribution_weight, 0.35, 0.75], b: [p.b_user, p.b_assistant, 0.0] }
+        Fields {
+            w: [p.user_attribution_weight, 0.35, 0.75],
+            b: [p.b_user, p.b_assistant, 0.0],
+        }
     } else if p.enable_roles && pref_on {
-        Fields { w: [1.45, 0.55, 0.75], b: [p.b_user, p.b_assistant, 0.0] }
+        Fields {
+            w: [1.45, 0.55, 0.75],
+            b: [p.b_user, p.b_assistant, 0.0],
+        }
     } else {
-        Fields { w: [1.0, 1.0, 0.75], b: [p.b_user, p.b_assistant, 0.0] }
+        Fields {
+            w: [1.0, 1.0, 0.75],
+            b: [p.b_user, p.b_assistant, 0.0],
+        }
     };
-    let is_when_participial = q_toks_s1
-        .first()
-        .is_some_and(|w| w == "when")
+    let is_when_participial = q_toks_s1.first().is_some_and(|w| w == "when")
         && q_toks_s1
             .get(1)
             .is_some_and(|w| w.len() >= 5 && w.ends_with("ing"));
@@ -100,7 +116,9 @@ pub(in crate::retrieval) fn run<'a>(
                 && !q_low_s1.starts_with("what was ")
                 && !q_low_s1.starts_with("how many ")
                 && !q_low_s1.starts_with("how long ")))
-        && !q_toks_s1.windows(2).any(|w| w[0] == "order" && (w[1] == "in" || w[1] == "of"));
+        && !q_toks_s1
+            .windows(2)
+            .any(|w| w[0] == "order" && (w[1] == "in" || w[1] == "of"));
     let live_policy_turns: DetHashSet<usize> = if policy_win_allowed {
         ix.standing_rules
             .iter()
@@ -132,13 +150,18 @@ pub(in crate::retrieval) fn run<'a>(
         let w_prep = prepare_plan(&plan, &ix.w_stats, p);
         for wi in collect_posting_candidates(&ix.w_postings, &plan, ix.windows.len()) {
             let (si, a, b) = ix.windows[wi];
-            let (mut sc, m, em) = bm25f_prepared(&ix.window_bags[wi], &plan, &w_prep, &ix.w_stats, p, &fl);
+            let (mut sc, m, em) =
+                bm25f_prepared(&ix.window_bags[wi], &plan, &w_prep, &ix.w_stats, p, &fl);
             if sc <= 0.0 {
                 continue;
             }
             let members = &ix.session_turns[si][a..=b];
             if p.enable_proximity
-                && proximity_hit(members.iter().flat_map(|&t| ix.turns[t].seq.iter()), &plan, p.proximity_span)
+                && proximity_hit(
+                    members.iter().flat_map(|&t| ix.turns[t].seq.iter()),
+                    &plan,
+                    p.proximity_span,
+                )
             {
                 sc *= 1.0 + p.proximity_bonus;
             }
@@ -153,7 +176,9 @@ pub(in crate::retrieval) fn run<'a>(
                     }
                 }
                 sc *= best_pref;
-            } else if persona_infer_on && members.iter().any(|&t| is_structural_personal_turn(ix, t)) {
+            } else if persona_infer_on
+                && members.iter().any(|&t| is_structural_personal_turn(ix, t))
+            {
                 sc *= 1.38;
             }
             if !live_policy_turns.is_empty()
@@ -170,7 +195,10 @@ pub(in crate::retrieval) fn run<'a>(
             let has_clean_focal = members.iter().any(|&t| {
                 !crate::retrieval::seating::habitus_energy_q16::is_discourse_closure_or_meta_echo(
                     ix, t, &q.text,
-                ) && ix.turns[t].content.iter().any(|id| plan.focal_ids.contains(id))
+                ) && ix.turns[t]
+                    .content
+                    .iter()
+                    .any(|id| plan.focal_ids.contains(id))
             });
             if has_echo_u && !has_clean_focal {
                 sc *= 0.25;
@@ -219,7 +247,12 @@ pub(in crate::retrieval) fn run<'a>(
         let ord = order(&s_score, &ix.session_ts);
         if let Some(&top) = ord.first() {
             let floor = s_score[top] * p.recency_band;
-            let band: Vec<usize> = ord.iter().take(p.recency_depth).copied().filter(|&i| s_score[i] > 0.0 && s_score[i] >= floor).collect();
+            let band: Vec<usize> = ord
+                .iter()
+                .take(p.recency_depth)
+                .copied()
+                .filter(|&i| s_score[i] > 0.0 && s_score[i] >= floor)
+                .collect();
             if band.len() > 1 {
                 if let Some(&newest) = band.iter().max_by_key(|&&i| ix.session_ts[i]) {
                     if ix.session_ts[newest] > 0 {
@@ -242,8 +275,17 @@ pub(in crate::retrieval) fn run<'a>(
             .any(|w| {
                 matches!(
                     w.to_ascii_lowercase().as_str(),
-                    "i" | "my" | "me" | "mine" | "i'm" | "i've" | "i'd" | "i'll"
-                        | "i\u{2019}m" | "i\u{2019}ve" | "i\u{2019}d" | "i\u{2019}ll"
+                    "i" | "my"
+                        | "me"
+                        | "mine"
+                        | "i'm"
+                        | "i've"
+                        | "i'd"
+                        | "i'll"
+                        | "i\u{2019}m"
+                        | "i\u{2019}ve"
+                        | "i\u{2019}d"
+                        | "i\u{2019}ll"
                 )
             });
     if q_has_first_person {
@@ -257,16 +299,34 @@ pub(in crate::retrieval) fn run<'a>(
                     && (tr.is_standing_policy
                         || tr.is_personal_constraint
                         || tr.content.len() <= 10
-                        || tr.body_for_headers
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}')
+                        || tr
+                            .body_for_headers
+                            .split(|c: char| {
+                                !c.is_ascii_alphanumeric() && c != '\'' && c != '\u{2019}'
+                            })
                             .any(|w| {
                                 // hardcode-scan: closed-class (1st-person pronouns)
                                 matches!(
                                     w.to_ascii_lowercase().as_str(),
-                                    "i" | "my" | "me" | "mine" | "we" | "our" | "ours" | "us"
-                                        | "i'm" | "i've" | "i'd" | "i'll" | "we're" | "we've"
-                                        | "i\u{2019}m" | "i\u{2019}ve" | "i\u{2019}d" | "i\u{2019}ll"
-                                        | "we\u{2019}re" | "we\u{2019}ve"
+                                    "i" | "my"
+                                        | "me"
+                                        | "mine"
+                                        | "we"
+                                        | "our"
+                                        | "ours"
+                                        | "us"
+                                        | "i'm"
+                                        | "i've"
+                                        | "i'd"
+                                        | "i'll"
+                                        | "we're"
+                                        | "we've"
+                                        | "i\u{2019}m"
+                                        | "i\u{2019}ve"
+                                        | "i\u{2019}d"
+                                        | "i\u{2019}ll"
+                                        | "we\u{2019}re"
+                                        | "we\u{2019}ve"
                                 )
                             }))
             });

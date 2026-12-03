@@ -355,7 +355,13 @@ fn ghostlink_is_the_advertised_composition_tool() {
     assert_eq!(curate["annotations"]["readOnlyHint"], json!(false));
     let actions = &curate["inputSchema"]["properties"]["action"]["enum"];
     for action in [
-        "promote", "demote", "edit", "link", "bridge", "connect_identities", "suppress",
+        "promote",
+        "demote",
+        "edit",
+        "link",
+        "bridge",
+        "connect_identities",
+        "suppress",
     ] {
         assert!(
             actions.as_array().unwrap().iter().any(|m| m == action),

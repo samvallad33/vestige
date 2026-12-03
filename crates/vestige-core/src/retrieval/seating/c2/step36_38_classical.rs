@@ -2,8 +2,6 @@
 
 use crate::retrieval::*;
 
-
-
 /// Content-token anchors of the query. Each anchor is the vocab ids of the
 /// surface token and, when it differs, its stem. Closed-class tokens are not
 /// anchors. A token the index never interned is not an anchor. No turn body
@@ -129,7 +127,6 @@ pub(in crate::retrieval) fn apply_c2_step36_antaranga(
     true
 }
 
-
 /// Kalevala parallelism (Step 37).
 ///
 /// Adjacent lines of one singer restate one another and count as a single
@@ -143,7 +140,11 @@ pub(in crate::retrieval) fn apply_c2_step36_antaranga(
 /// following variant may qualify, and it must already sit in the top 5.
 /// Top-5 membership does not change. `TurnIx.body` is never read. Does not
 /// touch `rsb_seat_behind`.
-pub(in crate::retrieval) fn apply_c2_step37_kalevala(ix: &Index, query: &str, list: &mut Vec<usize>) -> bool {
+pub(in crate::retrieval) fn apply_c2_step37_kalevala(
+    ix: &Index,
+    query: &str,
+    list: &mut Vec<usize>,
+) -> bool {
     if list.len() < 2 {
         return false;
     }
@@ -216,7 +217,10 @@ pub(in crate::retrieval) fn step37_one_line(ix: &Index, a: usize, b: usize) -> b
 
 /// The shorter line is mostly the words the two lines share. Equal content
 /// is the same line twice, not a variant.
-pub(in crate::retrieval) fn step37_short_restatement(a: &DetHashSet<u32>, b: &DetHashSet<u32>) -> bool {
+pub(in crate::retrieval) fn step37_short_restatement(
+    a: &DetHashSet<u32>,
+    b: &DetHashSet<u32>,
+) -> bool {
     if a.is_empty() || b.is_empty() || a == b {
         return false;
     }
@@ -224,7 +228,6 @@ pub(in crate::retrieval) fn step37_short_restatement(a: &DetHashSet<u32>, b: &De
     let short = a.len().min(b.len());
     inter * 2 > short
 }
-
 
 /// Hermeneutic circle (Step 38). A part is read by the whole it sits in.
 ///
@@ -287,15 +290,17 @@ pub(in crate::retrieval) fn apply_c2_step38_hermeneutic(
         if !same_part {
             continue;
         }
-        let rest_ok = anchors.iter().enumerate().all(|(a, ids)| {
-            head_hit[a] || session_posts(turn.session, ids)
-        });
+        let rest_ok = anchors
+            .iter()
+            .enumerate()
+            .all(|(a, ids)| head_hit[a] || session_posts(turn.session, ids));
         if !rest_ok {
             continue;
         }
-        let head_whole = anchors.iter().enumerate().all(|(a, ids)| {
-            head_hit[a] || session_posts(head_sess, ids)
-        });
+        let head_whole = anchors
+            .iter()
+            .enumerate()
+            .all(|(a, ids)| head_hit[a] || session_posts(head_sess, ids));
         if head_whole {
             continue;
         }

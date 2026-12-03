@@ -7,7 +7,10 @@ use std::sync::Arc;
 use vestige_core::Storage;
 
 /// Read a memory:// resource
-#[allow(clippy::unused_async, reason = "async resource handler signature expected by server dispatch")]
+#[allow(
+    clippy::unused_async,
+    reason = "async resource handler signature expected by server dispatch"
+)]
 pub async fn read(storage: &Arc<Storage>, uri: &str) -> Result<String, String> {
     let path = uri.strip_prefix("memory://").unwrap_or("");
 

@@ -32,7 +32,9 @@ fn format_etag(hash: &[u8; 32]) -> String {
 /// Serve the SvelteKit dashboard index.
 pub async fn serve_dashboard_spa() -> impl IntoResponse {
     match DashboardAssets::get("index.html") {
-        Some(file) => Html(String::from_utf8_lossy(file.data.as_ref()).into_owned()).into_response(),
+        Some(file) => {
+            Html(String::from_utf8_lossy(file.data.as_ref()).into_owned()).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             "Dashboard not built. Run: cd apps/dashboard && pnpm build",

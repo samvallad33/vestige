@@ -45,12 +45,61 @@ fn round_clamped_i64(val: f64, lo: f64, hi: f64) -> i64 {
 fn is_stopword(tok: &str) -> bool {
     matches!(
         tok,
-        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "what" | "when" | "where"
-            | "which" | "who" | "how" | "why" | "are" | "was" | "were" | "have" | "has" | "had"
-            | "been" | "will" | "would" | "could" | "should" | "can" | "did" | "does" | "not"
-            | "but" | "into" | "about" | "over" | "under" | "after" | "before" | "between"
-            | "our" | "your" | "their" | "its" | "all" | "any" | "some" | "each" | "more"
-            | "most" | "other" | "than" | "then" | "also" | "just" | "only" | "very" | "now"
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "how"
+            | "why"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "been"
+            | "will"
+            | "would"
+            | "could"
+            | "should"
+            | "can"
+            | "did"
+            | "does"
+            | "not"
+            | "but"
+            | "into"
+            | "about"
+            | "over"
+            | "under"
+            | "after"
+            | "before"
+            | "between"
+            | "our"
+            | "your"
+            | "their"
+            | "its"
+            | "all"
+            | "any"
+            | "some"
+            | "each"
+            | "more"
+            | "most"
+            | "other"
+            | "than"
+            | "then"
+            | "also"
+            | "just"
+            | "only"
+            | "very"
+            | "now"
             | "here"
     )
 }
@@ -199,7 +248,9 @@ pub fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':') {
-        let tok = raw.trim_matches(|c: char| c == '-' || c == ':').to_ascii_lowercase();
+        let tok = raw
+            .trim_matches(|c: char| c == '-' || c == ':')
+            .to_ascii_lowercase();
         if tok.len() < 2 || is_stopword(&tok) {
             continue;
         }
@@ -212,9 +263,14 @@ pub fn tokenize_query_terms(text: &str) -> Vec<String> {
 
 fn tokenize_counts(node: &KnowledgeNode) -> HashMap<String, i32> {
     let mut counts: HashMap<String, i32> = HashMap::new();
-    for segment in std::iter::once(node.content.as_str()).chain(node.tags.iter().map(String::as_str)) {
-        for raw in segment.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':') {
-            let tok = raw.trim_matches(|c: char| c == '-' || c == ':').to_ascii_lowercase();
+    for segment in
+        std::iter::once(node.content.as_str()).chain(node.tags.iter().map(String::as_str))
+    {
+        for raw in segment.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':')
+        {
+            let tok = raw
+                .trim_matches(|c: char| c == '-' || c == ':')
+                .to_ascii_lowercase();
             if tok.len() < 2 || is_stopword(&tok) {
                 continue;
             }
@@ -298,7 +354,9 @@ fn sync_cache<'a>(
         if let Some(sc) = scope
             && !cache.scope_ids.contains_key(sc)
         {
-            cache.scope_ids.insert(sc.to_string(), scope_ids_fast(storage, sc));
+            cache
+                .scope_ids
+                .insert(sc.to_string(), scope_ids_fast(storage, sc));
         }
         return cache;
     }
@@ -323,7 +381,9 @@ fn sync_cache<'a>(
         if let Some(sc) = scope
             && !cache.scope_ids.contains_key(sc)
         {
-            cache.scope_ids.insert(sc.to_string(), scope_ids_fast(storage, sc));
+            cache
+                .scope_ids
+                .insert(sc.to_string(), scope_ids_fast(storage, sc));
         }
         return cache;
     }
@@ -382,7 +442,11 @@ fn sync_cache<'a>(
     }
 
     let mut sorted_nodes = all_nodes;
-    sorted_nodes.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    sorted_nodes.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut tag_groups: HashMap<String, Vec<u32>> = HashMap::new();
     for (i, node) in sorted_nodes.into_iter().enumerate() {
@@ -545,7 +609,9 @@ fn sync_cache<'a>(
     cache.last_delta_seq = cache.delta_seq;
     cache.receipts = receipts;
     if let Some(sc) = scope {
-        cache.scope_ids.insert(sc.to_string(), scope_ids_fast(storage, sc));
+        cache
+            .scope_ids
+            .insert(sc.to_string(), scope_ids_fast(storage, sc));
     }
     cache
 }
@@ -554,7 +620,9 @@ fn sync_cache<'a>(
 pub fn prewarm(storage: &Storage, scope: &str) {
     let dir = storage.data_dir().to_path_buf();
     let empty_labile = HashSet::new();
-    let mut reg = cache_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = cache_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = reg.entry(dir).or_default();
     let _ = sync_cache(cache, storage, &empty_labile, Some(scope));
 }
@@ -591,7 +659,9 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     }
 
     let dir = storage.data_dir().to_path_buf();
-    let mut reg = cache_registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = cache_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = reg.entry(dir).or_default();
     let cache = sync_cache(cache, storage, req.labile_ids, req.scope);
     let n = cache.nodes.len();
@@ -651,9 +721,8 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         if let Some(list) = cache.postings.get(t) {
             let df = f64::from(u32::try_from(list.len().max(1)).unwrap_or(u32::MAX));
             let idf = (((n_f64 + 1.0) / df).ln() + 1.0) * 1024.0;
-            idf_weights.push(
-                i32::try_from(round_clamped_i64(idf, 256.0, 16_384.0)).unwrap_or(16_384),
-            );
+            idf_weights
+                .push(i32::try_from(round_clamped_i64(idf, 256.0, 16_384.0)).unwrap_or(16_384));
             term_postings.push(list.as_slice());
             if list
                 .iter()
@@ -734,7 +803,8 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
                 )
             })
             .collect();
-        let cand_cmp = |a: &(usize, i64), b: &(usize, i64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        let cand_cmp =
+            |a: &(usize, i64), b: &(usize, i64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
         if ranked_cands.len() > 96 {
             ranked_cands.select_nth_unstable_by(96, cand_cmp);
             if let Some(head) = ranked_cands.get_mut(..96) {
@@ -844,7 +914,11 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
     for _sweep in 0..10 {
         for i in 0..n {
             let mut num = source_current.get(i).copied().unwrap_or(0);
-            let mut diag = sink_admittance.get(i).copied().unwrap_or(0).max(Q16_ONE / 16);
+            let mut diag = sink_admittance
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .max(Q16_ONE / 16);
             let mut best_edge_flow = 0i64;
             let mut best_edge: Option<(u32, usize)> = None;
 

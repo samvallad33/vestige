@@ -13,22 +13,22 @@ use rapidhash::HashMapExt;
 use rapidhash::fast::RapidHashMap as HashMap;
 use strata::StrataLog;
 use strata_gate::policy::{ANY_KIND, WILDCARD_PREFIX};
-use strata_gate::record::{action_kind, EffectRecord, GateRecord, Propose, RecordKind, Verdict};
+use strata_gate::record::{EffectRecord, GateRecord, Propose, RecordKind, Verdict, action_kind};
 use strata_gate::{GateRuntime, Policy, Rule, SeqAck};
-use strata_kernel::checkpoint::{checkpoint_hash, Checkpoint};
+use strata_kernel::checkpoint::{Checkpoint, checkpoint_hash};
 use strata_kernel::event::{ReviewEvent, StrataEvent};
-use strata_kernel::fsrs::{FsrsFold, ALGO_V2};
+use strata_kernel::fsrs::{ALGO_V2, FsrsFold};
 use strata_kernel::kernel::Kernel;
 use strata_kernel::state::State;
 use strata_kernel::verify::verify_with_head;
 
 use crate::anchor::AnchorIndex;
-use crate::backfill::{bounded_stability, records_entity, BackfillAdjustment, BackfillReceipt};
-use crate::canonical::{canonical_hash, DUPLICATE_SOURCE};
+use crate::backfill::{BackfillAdjustment, BackfillReceipt, bounded_stability, records_entity};
+use crate::canonical::{DUPLICATE_SOURCE, canonical_hash};
 use crate::card::{CardEvent, ImportedCard};
 use crate::error::StoreError;
 use crate::gate_log::StrataEventLog;
-use crate::op::{StoreOp, KIND_STORE_CHECKPOINT, KIND_STORE_WRITE};
+use crate::op::{KIND_STORE_CHECKPOINT, KIND_STORE_WRITE, StoreOp};
 use crate::types::{
     AnchorRecord, ConnectionRecord, EdgeDirection, EdgeKind, IngestInput, IntentionRecord,
     NodeRecord, VALID_FOREVER_MS,
@@ -940,7 +940,9 @@ fn effect_proofs_for_op(
         StoreOp::Equivocation { writer_did, .. } => {
             single(writer_did.clone(), EffectAction::Equivocation, None, None)
         }
-        StoreOp::PolicyMismatch { .. } => single(String::new(), EffectAction::PolicyMismatch, None, None),
+        StoreOp::PolicyMismatch { .. } => {
+            single(String::new(), EffectAction::PolicyMismatch, None, None)
+        }
         StoreOp::IndexMismatch { handle, .. } => {
             single(handle.clone(), EffectAction::IndexMismatch, None, None)
         }
@@ -1294,7 +1296,6 @@ impl StrataStore {
     // ------------------------------------------------------------------
 
     fn replay_frames(&mut self, frames: Vec<strata::FrameRecord>) -> Result<(), StoreError> {
-
         // Gate-space structures (gate frames only, dense 0-based seqs).
         let mut propose_at: HashMap<u64, Propose> = HashMap::new();
         let mut gates_for: HashMap<u64, Vec<(u64, GateRecord)>> = HashMap::new();
@@ -1422,10 +1423,10 @@ impl StrataStore {
                 self.update_tag_index_for_upsert(prev_record.as_ref(), record);
                 if record.created_at_ms > self.head_clock_ms_cache {
                     self.head_clock_ms_cache = record.created_at_ms;
-                } else if prev_record
-                    .as_ref()
-                    .is_some_and(|old| old.created_at_ms == self.head_clock_ms_cache && record.created_at_ms < old.created_at_ms)
-                {
+                } else if prev_record.as_ref().is_some_and(|old| {
+                    old.created_at_ms == self.head_clock_ms_cache
+                        && record.created_at_ms < old.created_at_ms
+                }) {
                     self.recompute_head_clock_ms();
                 }
                 if is_new {
@@ -1916,10 +1917,9 @@ impl StrataStore {
 
         // The data frame lands only after an admitted effect cites its digest.
         let data_acks = self.log.append_batch(vec![(KIND_STORE_WRITE, op_bytes)])?;
-        let data_seq = data_acks
-            .first()
-            .map(|ack| ack.seq)
-            .ok_or_else(|| StoreError::Verify("append_batch returned no ack for the data frame".into()))?;
+        let data_seq = data_acks.first().map(|ack| ack.seq).ok_or_else(|| {
+            StoreError::Verify("append_batch returned no ack for the data frame".into())
+        })?;
 
         self.apply_op(&op, effect_ack.seq, data_seq)?;
         let rule = self.retire_rules.get(&effect_ack.seq).copied();
@@ -2103,17 +2103,14 @@ impl StrataStore {
         };
         let log_len = append_intent_record(&self.dir, self.intent_log_len, &record)?;
         self.intent_log_len = log_len;
-        self.intent_index
-            .entry(record.scope)
-            .or_default()
-            .insert(
-                record.intent_id,
-                IntentIndexEntry {
-                    node_id: record.node_id,
-                    effect_seq: record.effect_seq,
-                    response_digest: record.response_digest,
-                },
-            );
+        self.intent_index.entry(record.scope).or_default().insert(
+            record.intent_id,
+            IntentIndexEntry {
+                node_id: record.node_id,
+                effect_seq: record.effect_seq,
+                response_digest: record.response_digest,
+            },
+        );
         Ok(())
     }
 
@@ -3381,7 +3378,9 @@ impl StrataStore {
             head_log_seq: cp.log_seq,
         };
         let bytes = borsh_vec(&meta)?;
-        let tmp = self.dir.join(format!("{META_NAME}.{}.tmp", std::process::id()));
+        let tmp = self
+            .dir
+            .join(format!("{META_NAME}.{}.tmp", std::process::id()));
         {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
@@ -3553,7 +3552,8 @@ impl StrataStore {
             checkpoints: self.checkpoints.iter().map(checkpoint_hash).collect(),
             orphan_writes: self.orphan_writes,
             reviewed_at: {
-                let mut v: Vec<(u64, i64)> = self.reviewed_at.iter().map(|(k, v)| (*k, *v)).collect();
+                let mut v: Vec<(u64, i64)> =
+                    self.reviewed_at.iter().map(|(k, v)| (*k, *v)).collect();
                 v.sort_unstable_by_key(|&(k, _)| k);
                 v
             },
@@ -3745,7 +3745,10 @@ impl StrataStore {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (id, record) in self.nodes.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded)) {
+        for (id, record) in self.nodes.range::<str, _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        )) {
             if !id.starts_with(prefix) {
                 break;
             }
@@ -4325,10 +4328,7 @@ mod o1_index_tests {
             reopened.live_node_ids_with_tag("pinned"),
             full_scan_live_tag(&reopened, "pinned")
         );
-        assert_eq!(
-            reopened.live_node_ids_with_tag("beta"),
-            vec![b_next]
-        );
+        assert_eq!(reopened.live_node_ids_with_tag("beta"), vec![b_next]);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }

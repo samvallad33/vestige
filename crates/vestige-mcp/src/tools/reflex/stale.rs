@@ -295,7 +295,10 @@ mod tests {
             "curate",
             &json!({"action": "edit", "nodeId": b, "supersedes": a, "receiptId": "eff-3"}),
         );
-        assert_eq!((cur_edit[0].old.as_str(), cur_edit[0].new.as_deref()), (a, Some(b)));
+        assert_eq!(
+            (cur_edit[0].old.as_str(), cur_edit[0].new.as_deref()),
+            (a, Some(b))
+        );
         assert_eq!(
             retirements_of("curate", &json!({"action": "demote", "id": a})).len(),
             1

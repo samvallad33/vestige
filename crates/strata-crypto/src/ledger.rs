@@ -27,7 +27,10 @@ pub fn merge_writer_chains(batches: &[Vec<WriterFrame>]) -> (Vec<WriterFrame>, [
     let mut dedup: BTreeMap<(u64, String, u64), WriterFrame> = BTreeMap::new();
     for batch in batches {
         for f in batch {
-            dedup.insert((f.causal_lamport, f.writer_id.clone(), f.writer_seq), f.clone());
+            dedup.insert(
+                (f.causal_lamport, f.writer_id.clone(), f.writer_seq),
+                f.clone(),
+            );
         }
     }
     let ordered: Vec<WriterFrame> = dedup.into_values().collect();
@@ -88,7 +91,10 @@ impl ExactHandleIndex {
             ExactNamespaceHandle::Run(r) => ("run".to_string(), r),
             ExactNamespaceHandle::Commit(c) => ("commit".to_string(), c),
         };
-        self.entries.entry((ns, key)).or_default().insert(memory_id.into());
+        self.entries
+            .entry((ns, key))
+            .or_default()
+            .insert(memory_id.into());
         Ok(())
     }
 
@@ -173,7 +179,10 @@ pub enum TimeTravelCutoff {
     CommitSha(String),
 }
 
-pub fn recall_as_of<'a>(frames: &'a [WriterFrame], cutoff: &TimeTravelCutoff) -> Vec<&'a WriterFrame> {
+pub fn recall_as_of<'a>(
+    frames: &'a [WriterFrame],
+    cutoff: &TimeTravelCutoff,
+) -> Vec<&'a WriterFrame> {
     let slice: &[WriterFrame] = match cutoff {
         TimeTravelCutoff::LogSeq(seq) => frames.get(..(*seq).min(frames.len())).unwrap_or(&[]),
         TimeTravelCutoff::ValidTimeMs(_) => frames,
@@ -212,10 +221,22 @@ pub fn recall_as_of<'a>(frames: &'a [WriterFrame], cutoff: &TimeTravelCutoff) ->
 /// Never truncates the append-only log!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TxLogEntry {
-    Begin { tx_name: String },
-    Write { step: u32, key: String, value: String },
-    Compensate { target_step: u32, key: String, restored_value: Option<String> },
-    Commit { tx_name: String },
+    Begin {
+        tx_name: String,
+    },
+    Write {
+        step: u32,
+        key: String,
+        value: String,
+    },
+    Compensate {
+        target_step: u32,
+        key: String,
+        restored_value: Option<String>,
+    },
+    Commit {
+        tx_name: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -227,7 +248,9 @@ pub struct CompensatingTxLog {
 
 impl CompensatingTxLog {
     pub fn begin(&mut self, tx_name: impl Into<String>) {
-        self.entries.push(TxLogEntry::Begin { tx_name: tx_name.into() });
+        self.entries.push(TxLogEntry::Begin {
+            tx_name: tx_name.into(),
+        });
         self.snapshots.clear();
     }
 
@@ -236,7 +259,11 @@ impl CompensatingTxLog {
         let v = value.into();
         let prev = self.state.insert(k.clone(), v.clone());
         self.snapshots.push((step, k.clone(), prev));
-        self.entries.push(TxLogEntry::Write { step, key: k, value: v });
+        self.entries.push(TxLogEntry::Write {
+            step,
+            key: k,
+            value: v,
+        });
     }
 
     /// Roll back to `step` by appending compensating records in reverse order (#411).
@@ -266,7 +293,9 @@ impl CompensatingTxLog {
 
     pub fn commit(&mut self, tx_name: impl Into<String>) {
         self.snapshots.clear();
-        self.entries.push(TxLogEntry::Commit { tx_name: tx_name.into() });
+        self.entries.push(TxLogEntry::Commit {
+            tx_name: tx_name.into(),
+        });
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -307,9 +336,14 @@ pub fn trigger_matches(trigger: &IntentionTrigger, signal: &SystemSignal) -> boo
             .any(|tp| tp.replace('\\', "/").starts_with(pref)),
         (
             IntentionTrigger::CiStatusFailed { workflow },
-            SystemSignal::CiCompleted { workflow: wf, passed },
+            SystemSignal::CiCompleted {
+                workflow: wf,
+                passed,
+            },
         ) => workflow == wf && !*passed,
-        (IntentionTrigger::AtOrAfterMs(deadline), SystemSignal::ClockTickMs(now)) => now >= deadline,
+        (IntentionTrigger::AtOrAfterMs(deadline), SystemSignal::ClockTickMs(now)) => {
+            now >= deadline
+        }
         _ => false,
     }
 }
@@ -418,7 +452,10 @@ pub struct CausalPackBundle {
 }
 
 impl CausalPackBundle {
-    #[allow(clippy::expect_used, reason = "WriterFrame derives Serialize over primitive strings/Vec; JSON serialization is infallible")]
+    #[allow(
+        clippy::expect_used,
+        reason = "WriterFrame derives Serialize over primitive strings/Vec; JSON serialization is infallible"
+    )]
     pub fn pack(
         signing_key: &[u8; 32],
         pack_name: impl Into<String>,

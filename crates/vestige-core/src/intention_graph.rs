@@ -1650,7 +1650,10 @@ impl IntentionGraph {
                         RequirementState::Missing,
                         "source was observed without a value",
                     ),
-                    (EvidenceCondition::Equals { .. } | EvidenceCondition::NotEquals { .. }, None) => (
+                    (
+                        EvidenceCondition::Equals { .. } | EvidenceCondition::NotEquals { .. },
+                        None,
+                    ) => (
                         RequirementState::Missing,
                         "source was observed without a comparable value",
                     ),

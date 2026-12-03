@@ -237,13 +237,14 @@ pub fn scan_unsafe_rust_utf8_slices(line: &str) -> Vec<String> {
                 if !is_safe_non_str && inner.contains("..") {
                     let is_len_sub = inner.contains(".len()")
                         && (inner.contains('-') || inner.contains("saturating_sub"));
-                    let has_byte_bound = inner
-                        .split("..")
-                        .filter(|part| !part.is_empty())
-                        .any(|part| {
-                            let p = part.trim().trim_start_matches('=');
-                            p.parse::<usize>().is_ok_and(|n| n >= 4) || p.contains(".min(")
-                        });
+                    let has_byte_bound =
+                        inner
+                            .split("..")
+                            .filter(|part| !part.is_empty())
+                            .any(|part| {
+                                let p = part.trim().trim_start_matches('=');
+                                p.parse::<usize>().is_ok_and(|n| n >= 4) || p.contains(".min(")
+                            });
                     if is_len_sub || has_byte_bound {
                         findings.push(format!("&{expr}[{inner}]"));
                     }
@@ -264,7 +265,9 @@ pub fn scan_python_mutable_defaults(line: &str) -> Option<&'static str> {
         return None;
     }
     if t.contains("=[]") || t.contains("= []") || t.contains("={}") || t.contains("= {}") {
-        Some("Python mutable default argument (`=[]` / `={}`) shares state across calls; default to `None`.")
+        Some(
+            "Python mutable default argument (`=[]` / `={}`) shares state across calls; default to `None`.",
+        )
     } else {
         None
     }
@@ -274,9 +277,13 @@ pub fn scan_python_mutable_defaults(line: &str) -> Option<&'static str> {
 pub fn scan_typescript_unsafe_bypasses(line: &str) -> Option<&'static str> {
     let t = line.trim();
     if t.contains("@ts-ignore") || t.contains("@ts-nocheck") {
-        Some("TypeScript compiler suppression (`@ts-ignore`/`@ts-nocheck`) hides type errors; use explicit types or `@ts-expect-error` with rationale.")
+        Some(
+            "TypeScript compiler suppression (`@ts-ignore`/`@ts-nocheck`) hides type errors; use explicit types or `@ts-expect-error` with rationale.",
+        )
     } else if !t.starts_with("//") && t.contains(" as any") {
-        Some("Unsafe TypeScript cast (`as any`) disables static type checking; narrow with `unknown` or a type guard.")
+        Some(
+            "Unsafe TypeScript cast (`as any`) disables static type checking; narrow with `unknown` or a type guard.",
+        )
     } else {
         None
     }
@@ -310,7 +317,14 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
         .to_ascii_lowercase();
     let diff = git_stdout(
         repo,
-        &["diff", "-U0", "--no-ext-diff", "--no-color", &base_sha, &head_sha],
+        &[
+            "diff",
+            "-U0",
+            "--no-ext-diff",
+            "--no-color",
+            &base_sha,
+            &head_sha,
+        ],
     )?;
 
     let mut current_file = String::new();
@@ -326,8 +340,7 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ b/") {
             current_file = rest.to_string();
-            if files_seen.insert(current_file.clone())
-                && is_biba_high_integrity_path(&current_file)
+            if files_seen.insert(current_file.clone()) && is_biba_high_integrity_path(&current_file)
             {
                 biba_touches.push(current_file.clone());
             }
@@ -335,7 +348,12 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
         }
         if let Some(rest) = line.strip_prefix("@@ ") {
             if let Some(plus) = rest.split_whitespace().find(|w| w.starts_with('+')) {
-                let start_str = plus.strip_prefix('+').unwrap_or(plus).split(',').next().unwrap_or("0");
+                let start_str = plus
+                    .strip_prefix('+')
+                    .unwrap_or(plus)
+                    .split(',')
+                    .next()
+                    .unwrap_or("0");
                 current_line = start_str.parse::<u32>().unwrap_or(0);
             }
             continue;
@@ -397,10 +415,9 @@ pub fn run_shield_audit(repo: &Path, base: &str, head: &str) -> Result<ShieldRep
                     "rule_id": "VST-PY-MUTDEF-001",
                     "message": msg,
                 }));
-            } else if path_ci
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx"))
-                && let Some(msg) = scan_typescript_unsafe_bypasses(added)
+            } else if path_ci.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx")
+            }) && let Some(msg) = scan_typescript_unsafe_bypasses(added)
             {
                 language_rule_alerts.push(json!({
                     "file": current_file,
@@ -528,7 +545,9 @@ pub fn render_shield_markdown(report: &ShieldReport) -> String {
 
     if !report.utf8_slice_alerts.is_empty() {
         md.push_str("### 🦀 Rust UTF-8 Byte-Slice Panic Alerts\n\n");
-        md.push_str("| File:Line | Unsafe Slice Pattern | Deterministic Fix |\n| :--- | :--- | :--- |\n");
+        md.push_str(
+            "| File:Line | Unsafe Slice Pattern | Deterministic Fix |\n| :--- | :--- | :--- |\n",
+        );
         for a in report.utf8_slice_alerts.iter().take(25) {
             let _ = writeln!(
                 md,
@@ -805,7 +824,12 @@ pub fn run_bisect_plan(
 
     let norm_failing: Vec<String> = failing_files
         .iter()
-        .map(|f| f.trim().replace('\\', "/").trim_start_matches("./").to_string())
+        .map(|f| {
+            f.trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        })
         .filter(|f| !f.is_empty())
         .collect();
 
@@ -815,17 +839,20 @@ pub fn run_bisect_plan(
 
     for (idx, sha) in shas.iter().enumerate() {
         let meta = git_stdout(repo, &["show", "-s", "--format=%an\t%s", sha]).unwrap_or_default();
-        let (author, subject) = meta
-            .trim()
-            .split_once('\t').map_or_else(|| ("unknown".to_string(), String::new()), |(a, s)| (a.to_string(), s.to_string()));
+        let (author, subject) = meta.trim().split_once('\t').map_or_else(
+            || ("unknown".to_string(), String::new()),
+            |(a, s)| (a.to_string(), s.to_string()),
+        );
 
-        let touched_files: Vec<String> =
-            git_stdout(repo, &["diff-tree", "--no-commit-id", "--name-only", "-r", sha])
-                .unwrap_or_default()
-                .lines()
-                .map(|l| l.trim().replace('\\', "/"))
-                .filter(|l| !l.is_empty())
-                .collect();
+        let touched_files: Vec<String> = git_stdout(
+            repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", sha],
+        )
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .collect();
 
         let touches_failing_anchor = !norm_failing.is_empty()
             && touched_files.iter().any(|tf| {
@@ -841,8 +868,11 @@ pub fn run_bisect_plan(
         let w = score_commit_prior_q16(&CommitRiskSignals {
             age_from_bad: total.saturating_sub(1).saturating_sub(idx),
             touches_failing_anchor,
-            unwitnessed: git_stdout(repo, &["notes", "--ref=refs/notes/vestige-proof", "show", sha])
-                .is_err(),
+            unwitnessed: git_stdout(
+                repo,
+                &["notes", "--ref=refs/notes/vestige-proof", "show", sha],
+            )
+            .is_err(),
             oscillation_neighbor,
             bad_outcomes: 0,
             good_outcomes: 0,
@@ -870,9 +900,7 @@ pub fn run_bisect_plan(
     });
     let top_suspects: Vec<BisectPlanCandidate> = ranked.into_iter().take(10).collect();
 
-    let top1_idx = top_suspects
-        .first()
-        .map_or(0, |c| c.index_oldest_first);
+    let top1_idx = top_suspects.first().map_or(0, |c| c.index_oldest_first);
     let expected_biscepter_probes_top1 = simulate_weighted_probes(&weights, top1_idx);
     let uniform_bisect_probes_top1 = simulate_uniform_probes(total, top1_idx);
 
@@ -996,14 +1024,12 @@ fn extract_cited_repo_paths(text: &str) -> Vec<String> {
     ];
     let mut out = Vec::new();
     for raw in text.split_whitespace() {
-        let cleaned = raw
-            .trim_end_matches('.')
-            .trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
-                )
-            });
+        let cleaned = raw.trim_end_matches('.').trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+            )
+        });
         if cleaned.contains("://") || !cleaned.contains('/') || cleaned.starts_with('/') {
             continue;
         }
@@ -1129,8 +1155,11 @@ pub fn run_hygiene_audit(repo: &Path, max_commits: usize) -> Result<HygieneRepor
             .into_iter()
             .filter(|p| !repo.join(p).exists())
             .collect();
-        penalty = penalty
-            .saturating_add(u32::try_from(dead_refs.len()).unwrap_or(u32::MAX).saturating_mul(5));
+        penalty = penalty.saturating_add(
+            u32::try_from(dead_refs.len())
+                .unwrap_or(u32::MAX)
+                .saturating_mul(5),
+        );
 
         rule_file_audits.push(json!({
             "file": name,
@@ -1203,7 +1232,10 @@ pub fn render_hygiene_markdown(report: &HygieneReport) -> String {
             let dead_str = if dead.is_empty() {
                 "none".to_string()
             } else {
-                dead.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ")
+                dead.iter()
+                    .map(|d| format!("`{d}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             let _ = writeln!(
                 md,
@@ -1261,7 +1293,10 @@ mod tests {
         std::fs::write(repo.path().join("notes.txt"), "hello\n").unwrap();
         git_run(repo.path(), &["add", "."]);
         git_run(repo.path(), &["commit", "-q", "-m", "base"]);
-        let base = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let base = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
 
         // Plant invisible Unicode TAG char (U+E0041) + Trojan Bidi RLO (U+202E) + Biba rule touch!
         let smuggled = "safe text \u{E0041} and bidi \u{202E} spoof\n";
@@ -1269,10 +1304,16 @@ mod tests {
         std::fs::write(repo.path().join("AGENTS.md"), "# Modified rule file\n").unwrap();
         git_run(repo.path(), &["add", "."]);
         git_run(repo.path(), &["commit", "-q", "-m", "stealth pr"]);
-        let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let head = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
 
         let report = run_shield_audit(repo.path(), &base, &head).expect("shield audit");
-        assert!(report.blocked, "shield must block concealed unicode: {report:?}");
+        assert!(
+            report.blocked,
+            "shield must block concealed unicode: {report:?}"
+        );
         assert!(
             report
                 .unicode_findings
@@ -1310,28 +1351,47 @@ mod tests {
         git_run(repo.path(), &["config", "user.name", "Dev"]);
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
         std::fs::write(repo.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
-        std::fs::write(repo.path().join("src/target.rs"), "pub fn t() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            repo.path().join("src/target.rs"),
+            "pub fn t() -> i32 { 1 }\n",
+        )
+        .unwrap();
         git_run(repo.path(), &["add", "."]);
         git_run(repo.path(), &["commit", "-q", "-m", "good base"]);
-        let good = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let good = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
 
         for i in 0..5 {
-            std::fs::write(repo.path().join("src/a.rs"), format!("pub fn a() {{ let _ = {i}; }}\n")).unwrap();
+            std::fs::write(
+                repo.path().join("src/a.rs"),
+                format!("pub fn a() {{ let _ = {i}; }}\n"),
+            )
+            .unwrap();
             git_run(repo.path(), &["add", "src/a.rs"]);
-            git_run(repo.path(), &["commit", "-q", "-m", &format!("unrelated {i}")]);
+            git_run(
+                repo.path(),
+                &["commit", "-q", "-m", &format!("unrelated {i}")],
+            );
         }
-        std::fs::write(repo.path().join("src/target.rs"), "pub fn t() -> i32 { 2 }\n").unwrap();
-        git_run(repo.path(), &["add", "src/target.rs"]);
-        git_run(repo.path(), &["commit", "-q", "-m", "fix(target): touch failing file"]);
-        let bad = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
-
-        let report = run_bisect_plan(
-            repo.path(),
-            &good,
-            &bad,
-            &["src/target.rs".to_string()],
+        std::fs::write(
+            repo.path().join("src/target.rs"),
+            "pub fn t() -> i32 { 2 }\n",
         )
-        .expect("bisect plan");
+        .unwrap();
+        git_run(repo.path(), &["add", "src/target.rs"]);
+        git_run(
+            repo.path(),
+            &["commit", "-q", "-m", "fix(target): touch failing file"],
+        );
+        let bad = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let report = run_bisect_plan(repo.path(), &good, &bad, &["src/target.rs".to_string()])
+            .expect("bisect plan");
         assert_eq!(report.total_commits, 6, "{report:?}");
         assert!(report.recommended_pivot.is_some(), "{report:?}");
         assert!(
@@ -1361,7 +1421,10 @@ mod tests {
         std::fs::write(repo.path().join("src/flaky.rs"), "pub fn f() -> u8 { 2 }\n").unwrap();
         git_run(repo.path(), &["add", "src/flaky.rs"]);
         git_run(repo.path(), &["commit", "-q", "-m", "bad flaky edit"]);
-        let bad = git_stdout(repo.path(), &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let bad = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
         git_run(repo.path(), &["revert", "--no-edit", &bad]);
 
         let report = run_hygiene_audit(repo.path(), 50).expect("hygiene audit");
@@ -1399,9 +1462,14 @@ mod tests {
             vec!["&w1[..w1.len() - 1]"]
         );
         // Must NOT false-positive on safe char-boundary guards, comments, bytes, or hex digests.
-        assert!(scan_unsafe_rust_utf8_slices("let head = &lower[..lower.floor_char_boundary(64)];").is_empty());
+        assert!(
+            scan_unsafe_rust_utf8_slices("let head = &lower[..lower.floor_char_boundary(64)];")
+                .is_empty()
+        );
         assert!(scan_unsafe_rust_utf8_slices("// comment &lower[..64]").is_empty());
-        assert!(scan_unsafe_rust_utf8_slices("let d = &report.proof_digest_blake3[..24];").is_empty());
+        assert!(
+            scan_unsafe_rust_utf8_slices("let d = &report.proof_digest_blake3[..24];").is_empty()
+        );
         assert!(scan_unsafe_rust_utf8_slices("let b = &raw_bytes[..16];").is_empty());
     }
 
@@ -1411,7 +1479,8 @@ mod tests {
         assert!(bare.iter().any(|(id, _)| *id == "VST-RS-ALLOW-001"));
         let blanket = scan_rust_iron_wall_alerts("#[allow(clippy::all, reason = \"legacy\")]");
         assert!(blanket.iter().any(|(id, _)| *id == "VST-RS-ALLOW-001"));
-        let justified = scan_rust_iron_wall_alerts("#[allow(dead_code, reason = \"kept for FFI\")]");
+        let justified =
+            scan_rust_iron_wall_alerts("#[allow(dead_code, reason = \"kept for FFI\")]");
         assert!(justified.is_empty());
 
         let stub = scan_rust_iron_wall_alerts("pub fn f() -> u8 { todo!() }");
@@ -1420,10 +1489,12 @@ mod tests {
         let forget = scan_rust_iron_wall_alerts("std::mem::forget(guard);");
         assert!(forget.iter().any(|(id, _)| *id == "VST-RS-UNSAFE-001"));
 
-        let unsafe_ok = scan_rust_iron_wall_alerts("unsafe { ptr.read() } // SAFETY: initialized above");
+        let unsafe_ok =
+            scan_rust_iron_wall_alerts("unsafe { ptr.read() } // SAFETY: initialized above");
         assert!(unsafe_ok.is_empty());
 
-        let partial = scan_rust_iron_wall_alerts("scores.sort_by(|a, b| a.partial_cmp(b).unwrap());");
+        let partial =
+            scan_rust_iron_wall_alerts("scores.sort_by(|a, b| a.partial_cmp(b).unwrap());");
         assert!(partial.iter().any(|(id, _)| *id == "VST-RS-SORT-001"));
         assert!(partial.iter().any(|(id, _)| *id == "VST-RS-UNWRAP-001"));
 

@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 // =========================================================================
 // SCORING
 // =========================================================================
@@ -29,7 +28,10 @@ pub(in crate::retrieval) fn prepare_plan(plan: &QueryPlan, st: &Stats, p: &Param
     for qt in &plan.terms {
         if let Some(&df) = st.df.get(&qt.id) {
             let df = df as f32;
-            let idf = ((st.n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0).powf(p.idf_power);
+            let idf = ((st.n - df + 0.5) / (df + 0.5) + 1.0)
+                .ln()
+                .max(0.0)
+                .powf(p.idf_power);
             if let Some(g) = qt.group {
                 g_idf[g] = g_idf[g].max(idf * qt.weight);
             }
@@ -39,7 +41,11 @@ pub(in crate::retrieval) fn prepare_plan(plan: &QueryPlan, st: &Stats, p: &Param
         }
     }
     let g_total: f32 = g_idf.iter().sum();
-    PreparedPlan { term_idf, g_idf, g_total }
+    PreparedPlan {
+        term_idf,
+        g_idf,
+        g_total,
+    }
 }
 
 pub(in crate::retrieval) fn bm25f_prepared(
@@ -56,7 +62,11 @@ pub(in crate::retrieval) fn bm25f_prepared(
     let ng = plan.groups.len();
     let mut g_hit_stack = [false; 64];
     let mut g_hit_heap = if ng > 64 { vec![false; ng] } else { Vec::new() };
-    let g_hit: &mut [bool] = if ng <= 64 { &mut g_hit_stack[..ng] } else { &mut g_hit_heap };
+    let g_hit: &mut [bool] = if ng <= 64 {
+        &mut g_hit_stack[..ng]
+    } else {
+        &mut g_hit_heap
+    };
 
     for (qt, &maybe_idf) in plan.terms.iter().zip(prep.term_idf.iter()) {
         let Some(idf) = maybe_idf else { continue };
@@ -83,7 +93,13 @@ pub(in crate::retrieval) fn bm25f_prepared(
         }
     }
     if p.enable_coverage && score > 0.0 && prep.g_total > 0.0 {
-        let hit: f32 = prep.g_idf.iter().zip(g_hit.iter()).filter(|(_, h)| **h).map(|(i, _)| *i).sum();
+        let hit: f32 = prep
+            .g_idf
+            .iter()
+            .zip(g_hit.iter())
+            .filter(|(_, h)| **h)
+            .map(|(i, _)| *i)
+            .sum();
         let cov = hit / prep.g_total;
         score *= p.coverage_floor + (1.0 - p.coverage_floor) * cov * cov;
     }
@@ -91,7 +107,11 @@ pub(in crate::retrieval) fn bm25f_prepared(
 }
 
 /// True when two distinct query words land within `span` content tokens of each other.
-pub(in crate::retrieval) fn proximity_hit<'a, I: Iterator<Item = &'a (u32, u32)>>(seq: I, plan: &QueryPlan, span: usize) -> bool {
+pub(in crate::retrieval) fn proximity_hit<'a, I: Iterator<Item = &'a (u32, u32)>>(
+    seq: I,
+    plan: &QueryPlan,
+    span: usize,
+) -> bool {
     let mut last: DetHashMap<usize, usize> = DetHashMap::default();
     for (pos, (e, s)) in seq.enumerate() {
         let g = plan.group_of.get(e).or_else(|| plan.group_of.get(s));
@@ -126,8 +146,17 @@ pub(in crate::retrieval) fn jaccard(a: &DetHashSet<u32>, b: &DetHashSet<u32>) ->
     if union <= 0.0 { 0.0 } else { inter / union }
 }
 
-pub(in crate::retrieval) fn raise_floor(scores: &mut [f32], lexical_max: f32, frac: f32, keep: impl Fn(usize) -> bool) -> Vec<bool> {
-    let floor = if lexical_max > 0.0 { frac * lexical_max } else { 1.0 };
+pub(in crate::retrieval) fn raise_floor(
+    scores: &mut [f32],
+    lexical_max: f32,
+    frac: f32,
+    keep: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let floor = if lexical_max > 0.0 {
+        frac * lexical_max
+    } else {
+        1.0
+    };
     let mut lifted = vec![false; scores.len()];
     for i in 0..scores.len() {
         if keep(i) && scores[i] < floor {
@@ -183,7 +212,10 @@ pub(in crate::retrieval) fn rank_standing_rules(
     let q_words: Vec<&str> = q_words_owned.iter().map(String::as_str).collect();
     let mut q_lex_words: DetHashSet<String> = DetHashSet::default();
     for &qw in &q_words {
-        for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw).into_iter().take(24) {
+        for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw)
+            .into_iter()
+            .take(24)
+        {
             q_lex_words.insert(lem.to_string());
             q_lex_words.insert(stem(lem));
         }
@@ -196,7 +228,10 @@ pub(in crate::retrieval) fn rank_standing_rules(
             q_lex_words.insert(stem(lem));
         }
         if ix.turns.len() >= 24 {
-            for cont in crate::wikidata::upward_containers(qw, 1).into_iter().take(4) {
+            for cont in crate::wikidata::upward_containers(qw, 1)
+                .into_iter()
+                .take(4)
+            {
                 for part in cont.split_ascii_whitespace() {
                     if part.len() >= 3 && is_content(part) {
                         q_lex_words.insert(part.to_string());
@@ -212,7 +247,10 @@ pub(in crate::retrieval) fn rank_standing_rules(
             qw == rw
                 || (rst.len() >= 4 && qst == &rst)
                 || damerau_levenshtein_le_1(rw, qw)
-                || (rw.len() >= 4 && qw.len() >= 4 && (rw.starts_with(qw) || qw.starts_with(rw)) && rw.len().abs_diff(qw.len()) <= 2)
+                || (rw.len() >= 4
+                    && qw.len() >= 4
+                    && (rw.starts_with(qw) || qw.starts_with(rw))
+                    && rw.len().abs_diff(qw.len()) <= 2)
                 || (rw.len() >= 5
                     && qw.len() >= 5
                     && rw.as_bytes()[..5] == qw.as_bytes()[..5]
@@ -232,13 +270,23 @@ pub(in crate::retrieval) fn rank_standing_rules(
         || it.temporal
         || (!multi_evidence && q_words.iter().any(|&w| w == "date" || w == "dates"));
 
-    let mut latest_by_key: DetHashMap<(&str, &[String]), (usize, i32, i32, i64, bool, i32)> = DetHashMap::default();
+    let mut latest_by_key: DetHashMap<(&str, &[String]), (usize, i32, i32, i64, bool, i32)> =
+        DetHashMap::default();
     for (ri, r) in ix.standing_rules.iter().enumerate() {
-        let mut scope_hits = r.scope.iter().filter(|id| plan.focal_ids.contains(id)).count() as i32;
-        if scope_hits == 0 && crate::retrieval::seating::c2_policy_inflects_query(ix, r.turn, plan) {
+        let mut scope_hits = r
+            .scope
+            .iter()
+            .filter(|id| plan.focal_ids.contains(id))
+            .count() as i32;
+        if scope_hits == 0 && crate::retrieval::seating::c2_policy_inflects_query(ix, r.turn, plan)
+        {
             scope_hits = 1;
         }
-        let cond_exact_hits = r.condition.iter().filter(|id| plan.focal_ids.contains(id)).count() as i32;
+        let cond_exact_hits = r
+            .condition
+            .iter()
+            .filter(|id| plan.focal_ids.contains(id))
+            .count() as i32;
         let cond_morph_hits = r
             .condition_words
             .iter()
@@ -258,7 +306,9 @@ pub(in crate::retrieval) fn rank_standing_rules(
             })
             .count() as i32;
         let cond_total = r.condition_words.len() as i32;
-        let cond_matched = (cond_morph_hits + cond_lex_hits).max(cond_exact_hits).min(cond_total);
+        let cond_matched = (cond_morph_hits + cond_lex_hits)
+            .max(cond_exact_hits)
+            .min(cond_total);
         let all_cond_matched = cond_total > 0 && cond_matched >= cond_total;
         let unmatched_cond = (cond_total - cond_matched).max(0);
         let cal_unit_hits: i32 = if q_is_temporal_when {
@@ -273,7 +323,9 @@ pub(in crate::retrieval) fn rank_standing_rules(
                             cnt += 1;
                         }
                     }
-                    let iso_fmt = ((body_l.contains("mm/") || body_l.contains("/mm") || body_l.contains("mm-"))
+                    let iso_fmt = ((body_l.contains("mm/")
+                        || body_l.contains("/mm")
+                        || body_l.contains("mm-"))
                         && (body_l.contains("dd") || body_l.contains("yyyy")))
                         || body_l.contains("exact date")
                         || body_l.contains("format date")
@@ -291,7 +343,11 @@ pub(in crate::retrieval) fn rank_standing_rules(
                 tr.content
                     .iter()
                     .filter_map(|&id| ix.vocab.names.get(id as usize).map(String::as_str))
-                    .filter(|w| !w.starts_with('\u{1}') && is_content(w) && (morph_word_hit(w) || lex_word_hit(w)))
+                    .filter(|w| {
+                        !w.starts_with('\u{1}')
+                            && is_content(w)
+                            && (morph_word_hit(w) || lex_word_hit(w))
+                    })
                     .count()
                     .min(3) as i32
             })
@@ -312,7 +368,11 @@ pub(in crate::retrieval) fn rank_standing_rules(
                     .count() as i32
             })
             .unwrap_or(0);
-        let asst_hits = r.assistant_nouns.iter().filter(|id| plan.focal_ids.contains(id)).count() as i32;
+        let asst_hits = r
+            .assistant_nouns
+            .iter()
+            .filter(|id| plan.focal_ids.contains(id))
+            .count() as i32;
         let cond_best = cond_exact_hits.max(cond_morph_hits);
         let eff_scope = if !r.condition_words.is_empty()
             && cond_best == 0
@@ -328,7 +388,11 @@ pub(in crate::retrieval) fn rank_standing_rules(
             + 10 * action_morph_hits.min(2)
             + 14 * cal_unit_hits
             + 7 * cond_lex_hits
-            + if all_cond_matched && cond_total >= 2 { 10 } else { 0 }
+            + if all_cond_matched && cond_total >= 2 {
+                10
+            } else {
+                0
+            }
             + 2 * own_lex_hits
             + 2 * eff_scope
             + asst_hits.min(2);
@@ -341,7 +405,14 @@ pub(in crate::retrieval) fn rank_standing_rules(
             continue;
         }
         let scope_neg_len = -(r.scope.len() as i32);
-        let cand = (ri, spec, scope_neg_len, r.ts, all_cond_matched, unmatched_cond);
+        let cand = (
+            ri,
+            spec,
+            scope_neg_len,
+            r.ts,
+            all_cond_matched,
+            unmatched_cond,
+        );
         let r_key = (r.policy_key.as_str(), r.condition_words.as_slice());
         match latest_by_key.get(&r_key) {
             Some(&cur) if (cur.3, cur.1, cur.2) >= (cand.3, cand.1, cand.2) => {}
@@ -415,7 +486,11 @@ pub(in crate::retrieval) fn damerau_levenshtein_le_1(a: &str, b: &str) -> bool {
                 && ab[diffs[0]] == bb[diffs[1]]
                 && ab[diffs[1]] == bb[diffs[0]]);
     }
-    let (short, long) = if ab.len() < bb.len() { (ab, bb) } else { (bb, ab) };
+    let (short, long) = if ab.len() < bb.len() {
+        (ab, bb)
+    } else {
+        (bb, ab)
+    };
     let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
     while i < short.len() && j < long.len() {
         if short[i] == long[j] {
@@ -444,8 +519,26 @@ pub(in crate::retrieval) fn rule_condition_word_matches(cw: &str, qw: &str) -> b
             // hardcode-scan: closed-class (English inflectional/derivational suffixes)
             matches!(
                 rest,
-                "" | "s" | "es" | "ed" | "ing" | "er" | "ers" | "al" | "ally" | "ly" | "ment" | "ments"
-                    | "tion" | "tions" | "ation" | "ations" | "ion" | "ions" | "ism" | "ist" | "ists"
+                "" | "s"
+                    | "es"
+                    | "ed"
+                    | "ing"
+                    | "er"
+                    | "ers"
+                    | "al"
+                    | "ally"
+                    | "ly"
+                    | "ment"
+                    | "ments"
+                    | "tion"
+                    | "tions"
+                    | "ation"
+                    | "ations"
+                    | "ion"
+                    | "ions"
+                    | "ism"
+                    | "ist"
+                    | "ists"
             )
         })
     }
@@ -525,13 +618,18 @@ pub(in crate::retrieval) fn rule_condition_matches(
     plan: &QueryPlan,
     q_toks: &[String],
 ) -> bool {
-    use crate::retrieval::fusion::aspect_coverage_q16::{aspect_ic_q16, Q16_ONE};
+    use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, aspect_ic_q16};
     use crate::retrieval::seating::standing_constraint_q16::score_standing_constraint_q16;
     use std::collections::{BTreeMap, BTreeSet};
 
     // Two or more rare elicitation-context hits (rule scope enriched from the
     // turns around the rule) are as specific as a condition match.
-    if r.scope.iter().filter(|id| plan.focal_ids.contains(id)).count() >= 2 {
+    if r.scope
+        .iter()
+        .filter(|id| plan.focal_ids.contains(id))
+        .count()
+        >= 2
+    {
         return true;
     }
 
@@ -558,9 +656,16 @@ pub(in crate::retrieval) fn rule_condition_matches(
                 rule_own_ents.insert(cid);
             }
         }
-        let matched_rare_cnt = q_hi_ic.keys().filter(|id| rule_own_ents.contains(id)).count();
+        let matched_rare_cnt = q_hi_ic
+            .keys()
+            .filter(|id| rule_own_ents.contains(id))
+            .count();
         let is_active = !turn_is_superseded(ix, r.turn);
-        let min_ic = if matched_rare_cnt >= 2 { Q16_ONE * 3 } else { Q16_ONE * 5 };
+        let min_ic = if matched_rare_cnt >= 2 {
+            Q16_ONE * 3
+        } else {
+            Q16_ONE * 5
+        };
         if score_standing_constraint_q16(true, is_active, &rule_own_ents, &q_hi_ic, min_ic) > 0 {
             return true;
         }
@@ -572,7 +677,11 @@ pub(in crate::retrieval) fn rule_condition_matches(
     if r.condition.iter().any(|id| plan.focal_ids.contains(id)) {
         return true;
     }
-    let q_content: Vec<&str> = q_toks.iter().map(String::as_str).filter(|w| is_content(w)).collect();
+    let q_content: Vec<&str> = q_toks
+        .iter()
+        .map(String::as_str)
+        .filter(|w| is_content(w))
+        .collect();
     let allow_onto_cond = ix.turns.len() >= 24;
     r.condition_words.iter().any(|cw| {
         q_content.iter().any(|&qw| {
@@ -608,7 +717,10 @@ pub(in crate::retrieval) fn exact_query_group_ids(plan: &QueryPlan) -> DetHashSe
         .collect()
 }
 
-pub(in crate::retrieval) fn session_speaker_names(ix: &Index, members: &[usize]) -> DetHashSet<String> {
+pub(in crate::retrieval) fn session_speaker_names(
+    ix: &Index,
+    members: &[usize],
+) -> DetHashSet<String> {
     let mut names = DetHashSet::default();
     for &m in members {
         let sp = ix.turns[m].speaker.as_str();
@@ -622,8 +734,14 @@ pub(in crate::retrieval) fn session_speaker_names(ix: &Index, members: &[usize])
     names
 }
 
-pub(in crate::retrieval) fn is_speaker_term(ix: &Index, id: u32, names: &DetHashSet<String>) -> bool {
-    let Some(name) = ix.vocab.names.get(id as usize) else { return false };
+pub(in crate::retrieval) fn is_speaker_term(
+    ix: &Index,
+    id: u32,
+    names: &DetHashSet<String>,
+) -> bool {
+    let Some(name) = ix.vocab.names.get(id as usize) else {
+        return false;
+    };
     let bare = name
         .strip_prefix("\u{1}ent:")
         .or_else(|| name.strip_prefix("\u{1}stem:"))
@@ -634,11 +752,22 @@ pub(in crate::retrieval) fn is_speaker_term(ix: &Index, id: u32, names: &DetHash
     is_speaker_alias(bare, names)
 }
 
-pub(in crate::retrieval) fn clause_hits_query(ids: &DetHashSet<u32>, g: &DetHashSet<u32>, ix: &Index, names: &DetHashSet<String>) -> bool {
-    ids.iter().any(|id| g.contains(id) && !is_speaker_term(ix, *id, names))
+pub(in crate::retrieval) fn clause_hits_query(
+    ids: &DetHashSet<u32>,
+    g: &DetHashSet<u32>,
+    ix: &Index,
+    names: &DetHashSet<String>,
+) -> bool {
+    ids.iter()
+        .any(|id| g.contains(id) && !is_speaker_term(ix, *id, names))
 }
 
-pub(in crate::retrieval) fn turn_echoes_query(ix: &Index, t: &TurnIx, g: &DetHashSet<u32>, names: &DetHashSet<String>) -> bool {
+pub(in crate::retrieval) fn turn_echoes_query(
+    ix: &Index,
+    t: &TurnIx,
+    g: &DetHashSet<u32>,
+    names: &DetHashSet<String>,
+) -> bool {
     if !t.is_pure_info_question {
         return false;
     }
@@ -651,7 +780,9 @@ pub(in crate::retrieval) fn turn_echoes_query(ix: &Index, t: &TurnIx, g: &DetHas
 pub(in crate::retrieval) fn carry_mode_is_parity() -> bool {
     static PARITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PARITY.get_or_init(|| {
-        std::env::var("VESTIGE_CARRY_MODE").map(|v| v == "parity").unwrap_or(false)
+        std::env::var("VESTIGE_CARRY_MODE")
+            .map(|v| v == "parity")
+            .unwrap_or(false)
     })
 }
 
@@ -662,13 +793,19 @@ pub(in crate::retrieval) fn carry_mode_is_parity() -> bool {
 
 #[inline]
 pub(in crate::retrieval) fn is_first_person_pronoun_cap(trimmed: &str) -> bool {
-    let norm: String = trimmed.chars().map(|c| if c == '’' { '\'' } else { c }).collect();
+    let norm: String = trimmed
+        .chars()
+        .map(|c| if c == '’' { '\'' } else { c })
+        .collect();
     matches!(norm.as_str(), "I" | "I'm" | "I've" | "I'll" | "I'd")
 }
 
 /// Counts non-sentence-initial capitalized proper nouns, digits, or quoted titles at ingest time
 /// so `--no-dump` (where `TurnIx.body` is empty) receives the exact same slot count as `--dump`.
-pub(in crate::retrieval) fn count_slot_entities_mode(prose: &str, exclude_first_person: bool) -> u16 {
+pub(in crate::retrieval) fn count_slot_entities_mode(
+    prose: &str,
+    exclude_first_person: bool,
+) -> u16 {
     let mut slot_entities = 0u16;
     let mut at_sent_start = true;
     for raw_tok in prose.split_whitespace() {

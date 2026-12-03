@@ -245,25 +245,36 @@ impl ImportanceTracker {
         if let Ok(mut scores) = self.scores.write() {
             for score in scores.values_mut() {
                 // Calculate days since last access
-                let days_inactive = score.last_accessed.map_or(
-                    self.config.grace_period_days + 1,
-                    |last| u32::try_from((now - last).num_days().max(0)).unwrap_or(u32::MAX),
-                );
+                let days_inactive = score
+                    .last_accessed
+                    .map_or(self.config.grace_period_days + 1, |last| {
+                        u32::try_from((now - last).num_days().max(0)).unwrap_or(u32::MAX)
+                    });
 
                 // Apply decay if past grace period
                 if days_inactive > self.config.grace_period_days {
                     let decay_days = days_inactive - self.config.grace_period_days;
-                    let decay_factor = self.config.decay_rate.powi(decay_days.min(i32::MAX as u32).cast_signed());
+                    let decay_factor = self
+                        .config
+                        .decay_rate
+                        .powi(decay_days.min(i32::MAX as u32).cast_signed());
 
                     score.usage_importance =
                         (score.usage_importance * decay_factor).max(self.config.min_importance);
                 }
 
                 // Apply recency decay
-                let recency_days = score.last_accessed.map_or(
-                    self.config.recency_half_life_days * 2.0,
-                    |last| f64::from(i32::try_from((now - last).num_days().clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX)),
-                );
+                let recency_days =
+                    score
+                        .last_accessed
+                        .map_or(self.config.recency_half_life_days * 2.0, |last| {
+                            f64::from(
+                                i32::try_from(
+                                    (now - last).num_days().clamp(0, i64::from(i32::MAX)),
+                                )
+                                .unwrap_or(i32::MAX),
+                            )
+                        });
 
                 score.recency_importance =
                     0.5_f64.powf(recency_days / self.config.recency_half_life_days);

@@ -285,15 +285,15 @@ fn run_open_circuit_bridge_peeling(
             }
             let bridge_capped = bridge_q16.min(Q16_ONE.saturating_mul(2));
 
-            let spine_bonus = if spine_set.contains(&ti)
-                || inp.ghostcurrent.frontier_turn_idx == Some(ti)
-            {
-                Q16_ONE
-            } else {
-                0
-            };
+            let spine_bonus =
+                if spine_set.contains(&ti) || inp.ghostcurrent.frontier_turn_idx == Some(ti) {
+                    Q16_ONE
+                } else {
+                    0
+                };
 
-            let base_rel = ((inp.t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 16_384.0) as i64)
+            let base_rel = ((inp.t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 16_384.0)
+                as i64)
                 .min(Q16_ONE);
 
             let sess_delta = if is_new_sess { Q16_ONE >> 1 } else { 0 };
@@ -432,7 +432,9 @@ fn run_multi_session_instance_cover(
             break;
         }
         let tr = &inp.ix.turns[ti];
-        if used_sessions.contains(&tr.session) || tr.is_backchannel || turn_is_superseded(inp.ix, ti)
+        if used_sessions.contains(&tr.session)
+            || tr.is_backchannel
+            || turn_is_superseded(inp.ix, ti)
         {
             continue;
         }
@@ -480,11 +482,11 @@ fn run_chronological_stratified_spine(
         .filter(|&si| {
             let sc = inp.s_score.get(si).copied().unwrap_or(0.0);
             sc > 0.0
-                || inp
-                    .ix
-                    .session_turns
-                    .get(si)
-                    .is_some_and(|ts| ts.iter().any(|&ti| (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0))
+                || inp.ix.session_turns.get(si).is_some_and(|ts| {
+                    ts.iter().any(|&ti| {
+                        (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask) != 0
+                    })
+                })
         })
         .map(|si| (si, inp.s_score.get(si).copied().unwrap_or(0.0)))
         .collect();
@@ -577,8 +579,8 @@ fn best_substantive_turn_in_session(inp: &SubmodularCoverInput<'_>, si: usize) -
         {
             continue;
         }
-        let cov = (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask).count_ones()
-            as i64;
+        let cov =
+            (inp.t_exact_mask.get(ti).copied().unwrap_or(0) & inp.q_group_mask).count_ones() as i64;
         let rel = (inp.t_scene.get(ti).copied().unwrap_or(0.0).max(0.0) * 16_384.0) as i64;
         let is_substantive_user = tr.field == 0 && tr.content.len() >= 10;
         let user_bonus = if prefer_user && tr.field == 0 {
@@ -709,9 +711,7 @@ pub(in crate::retrieval) fn apply_submodular_residual_cover(
             .iter()
             .take(5)
             .any(|&ti| ctx.ix.turns[ti].session == s0);
-        if !s0_represented
-            && let Some(best_s0_ti) = best_substantive_turn_in_session(&inp, s0)
-        {
+        if !s0_represented && let Some(best_s0_ti) = best_substantive_turn_in_session(&inp, s0) {
             let orig_len = ctx.final_turn_indices.len();
             if let Some(pos) = ctx.final_turn_indices.iter().position(|&t| t == best_s0_ti) {
                 ctx.final_turn_indices.remove(pos);
@@ -769,7 +769,10 @@ mod tests {
             make_session(
                 "s_hop2",
                 200,
-                &[("user", "Helios Labs acquired the Quantum Turbine patent in Geneva.")],
+                &[(
+                    "user",
+                    "Helios Labs acquired the Quantum Turbine patent in Geneva.",
+                )],
             ),
             make_session(
                 "s_noise",
@@ -809,7 +812,10 @@ mod tests {
             turns[1], 2,
             "Hop-2 bridge + residual facet turn 2 must beat Session-1 clone turn 1 at Slot 1, got {turns:?}"
         );
-        assert_eq!(sess[1], 1, "Hop-2 session 1 must sync into Slot 1, got {sess:?}");
+        assert_eq!(
+            sess[1], 1,
+            "Hop-2 session 1 must sync into Slot 1, got {sess:?}"
+        );
     }
 
     #[test]
@@ -867,11 +873,31 @@ mod tests {
     #[test]
     fn chronological_stratifier_spreads_five_milestones_across_timeline_without_session_clumping() {
         let sessions = vec![
-            make_session("s0", 100, &[("user", "Started building the prototype rocket.")]),
-            make_session("s1", 200, &[("user", "Tested the prototype rocket nozzle.")]),
-            make_session("s2", 300, &[("user", "Fixed the prototype rocket telemetry.")]),
-            make_session("s3", 400, &[("user", "Completed static fire of prototype rocket.")]),
-            make_session("s4", 500, &[("user", "Launched the prototype rocket successfully.")]),
+            make_session(
+                "s0",
+                100,
+                &[("user", "Started building the prototype rocket.")],
+            ),
+            make_session(
+                "s1",
+                200,
+                &[("user", "Tested the prototype rocket nozzle.")],
+            ),
+            make_session(
+                "s2",
+                300,
+                &[("user", "Fixed the prototype rocket telemetry.")],
+            ),
+            make_session(
+                "s3",
+                400,
+                &[("user", "Completed static fire of prototype rocket.")],
+            ),
+            make_session(
+                "s4",
+                500,
+                &[("user", "Launched the prototype rocket successfully.")],
+            ),
         ];
         let p = Params::default();
         let ix = build_index(&sessions, &p);
@@ -895,7 +921,11 @@ mod tests {
         let regime = apply_submodular_residual_cover_slices(&inp, &mut turns, &mut sess);
 
         assert_eq!(regime, ResidualCoverRegime::ChronologicalStratifiedSpine);
-        assert_eq!(turns, vec![0, 1, 2, 3, 4], "Chronological spine must order earliest genesis -> terminal");
+        assert_eq!(
+            turns,
+            vec![0, 1, 2, 3, 4],
+            "Chronological spine must order earliest genesis -> terminal"
+        );
         assert_eq!(sess, vec![0, 1, 2, 3, 4]);
     }
 

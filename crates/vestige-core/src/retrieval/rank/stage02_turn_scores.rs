@@ -1,7 +1,7 @@
 //! Stage 02: Turn-level BM25F (`t_own` and `t_raw`), bigram bonus, and Rung 1 slot specificity.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -39,7 +39,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let q_groups: Vec<usize> = raw_tokens(&q.text)
         .into_iter()
         .filter(|w| is_content(w))
-        .filter_map(|w| ix.vocab.get(&w).and_then(|id| plan.group_of.get(&id).copied()))
+        .filter_map(|w| {
+            ix.vocab
+                .get(&w)
+                .and_then(|id| plan.group_of.get(&id).copied())
+        })
         .collect();
     let mut q_bigrams: DetHashSet<(usize, usize)> = DetHashSet::default();
     for pair in q_groups.windows(2) {
@@ -47,14 +51,22 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             q_bigrams.insert((pair[0], pair[1]));
         }
     }
-    let g_surp = crate::retrieval::lexical::query_frame_ic::compute_query_surprisal_weights(ix, plan);
+    let g_surp =
+        crate::retrieval::lexical::query_frame_ic::compute_query_surprisal_weights(ix, plan);
     let slot_kind = crate::retrieval::lexical::query_frame_ic::query_slot_witness_kind(&q.text);
     let has_surp_contrast = g_surp.iter().any(|&w| (w - 1.0).abs() > 0.02);
     let t_own_prep = prepare_plan(&plan, &ix.t_own_stats, p);
     let t_prep = prepare_plan(&plan, &ix.t_stats, p);
     for ti in collect_posting_candidates(&ix.t_postings, &plan, nt) {
         let t = &ix.turns[ti];
-        let (mut sc_own, _, em_own) = bm25f_prepared(&ix.turn_own_bags[ti], &plan, &t_own_prep, &ix.t_own_stats, p, &fl);
+        let (mut sc_own, _, em_own) = bm25f_prepared(
+            &ix.turn_own_bags[ti],
+            &plan,
+            &t_own_prep,
+            &ix.t_own_stats,
+            p,
+            &fl,
+        );
         let (mut sc, m, _) = bm25f_prepared(&ix.turn_bags[ti], &plan, &t_prep, &ix.t_stats, p, &fl);
         if sc <= 0.0 && sc_own <= 0.0 {
             continue;
@@ -76,8 +88,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
         // #10 Syntactic Slot-Witness Presence Bonus:
-        if slot_kind != crate::retrieval::lexical::query_frame_ic::SlotWitnessKind::None && sc_own > 0.0 {
-            let sw_q16 = crate::retrieval::lexical::query_frame_ic::slot_witness_bonus_q16(ix, ti, slot_kind);
+        if slot_kind != crate::retrieval::lexical::query_frame_ic::SlotWitnessKind::None
+            && sc_own > 0.0
+        {
+            let sw_q16 = crate::retrieval::lexical::query_frame_ic::slot_witness_bonus_q16(
+                ix, ti, slot_kind,
+            );
             if sw_q16 > 65_536 {
                 let sw_mult = (sw_q16 as f32) / 65_536.0;
                 sc_own *= sw_mult;
@@ -101,8 +117,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 sc *= p.preference_boost;
                 sc_own *= p.preference_boost;
             }
-        } else if persona_infer_on && (is_structural_personal_turn(ix, ti) || (t.is_habitual && !t.is_question)) {
-            let mult = if is_structural_personal_turn(ix, ti) { 1.40 } else { 1.22 };
+        } else if persona_infer_on
+            && (is_structural_personal_turn(ix, ti) || (t.is_habitual && !t.is_question))
+        {
+            let mult = if is_structural_personal_turn(ix, ti) {
+                1.40
+            } else {
+                1.22
+            };
             sc *= mult;
             sc_own *= mult;
         }
@@ -118,7 +140,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
                 let tdf = ix.t_own_stats.df.get(&qt.id).copied().unwrap_or(0);
                 if (1..=3).contains(&tdf) {
-                    let f_q16 = crate::retrieval::graph::actr::actr_fan_strength_q16(tdf, nt as u32);
+                    let f_q16 =
+                        crate::retrieval::graph::actr::actr_fan_strength_q16(tdf, nt as u32);
                     if f_q16 > best_fan_q16 {
                         best_fan_q16 = f_q16;
                     }
@@ -133,9 +156,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
         if sc_own > 0.0 {
-            let dph_bonus = (crate::retrieval::lexical::dph::dph_bag_q16(&ix.turn_own_bags[ti], &plan, &ix.t_own_stats) as f32) / 65536.0;
+            let dph_bonus = (crate::retrieval::lexical::dph::dph_bag_q16(
+                &ix.turn_own_bags[ti],
+                &plan,
+                &ix.t_own_stats,
+            ) as f32)
+                / 65536.0;
             // Pillar 7b: Clinchant-Gaussier Log-Logistic Information-Based (`LGD`) sharpening on short turns.
-            let lgd_bonus = (crate::retrieval::lexical::lgd_q16::lgd_bag_q16(&ix.turn_own_bags[ti], &plan, &ix.t_own_stats) as f32) / 65536.0;
+            let lgd_bonus = (crate::retrieval::lexical::lgd_q16::lgd_bag_q16(
+                &ix.turn_own_bags[ti],
+                &plan,
+                &ix.t_own_stats,
+            ) as f32)
+                / 65536.0;
             let add = 0.02 * dph_bonus + 0.018 * lgd_bonus;
             sc_own += add;
             sc += add;
@@ -219,9 +252,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     plan.group_of.get(&eb).or_else(|| plan.group_of.get(&sb)),
                 ) {
                     if q_bigrams.contains(&(ga, gb)) && matched_bi.insert((ga, gb)) {
-                        bigram_bonus += 0.28 * fl.w[t.field.min(2)] * (g_idf_own[ga] + g_idf_own[gb]);
+                        bigram_bonus +=
+                            0.28 * fl.w[t.field.min(2)] * (g_idf_own[ga] + g_idf_own[gb]);
                         // Order-2 PPM surprisal bonus when contiguous tokens form a rare collocation.
-                        let surp_q16 = crate::retrieval::lexical::ppm_surprisal::ppm_collocation_surprise_q16(ix, ea, eb);
+                        let surp_q16 =
+                            crate::retrieval::lexical::ppm_surprisal::ppm_collocation_surprise_q16(
+                                ix, ea, eb,
+                            );
                         if surp_q16 > (4 * 65_536) {
                             ppm_bonus += 0.06 * ((surp_q16 as f32) / 65_536.0);
                         }
@@ -311,7 +348,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
         if !plan.excluded_ids.is_empty()
             && t_exact_mask[ti] == 0
-            && ix.turns[ti].content.iter().any(|id| plan.excluded_ids.contains(id))
+            && ix.turns[ti]
+                .content
+                .iter()
+                .any(|id| plan.excluded_ids.contains(id))
         {
             t_own[ti] *= 0.25;
             t_raw[ti] *= 0.25;

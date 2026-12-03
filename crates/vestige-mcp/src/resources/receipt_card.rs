@@ -107,7 +107,11 @@ fn render_html(receipt: &Receipt) -> String {
         body.push_str("<p class=\"empty\">No memories informed this answer.</p>");
     } else {
         body.push_str("<h2>Retrieved");
-        let _ = write!(body, " <span class=\"count\">{}</span>", receipt.retrieved.len());
+        let _ = write!(
+            body,
+            " <span class=\"count\">{}</span>",
+            receipt.retrieved.len()
+        );
         body.push_str("</h2><ol class=\"ids\">");
         for id in &receipt.retrieved {
             let _ = write!(body, "<li><code>{}</code></li>", escape(id));
@@ -117,7 +121,11 @@ fn render_html(receipt: &Receipt) -> String {
 
     // Suppressed — what the agent chose NOT to use, and why.
     body.push_str("<h2>Suppressed");
-    let _ = write!(body, " <span class=\"count\">{}</span>", receipt.suppressed.len());
+    let _ = write!(
+        body,
+        " <span class=\"count\">{}</span>",
+        receipt.suppressed.len()
+    );
     body.push_str("</h2>");
     if receipt.suppressed.is_empty() {
         body.push_str("<p class=\"empty\">Nothing was withheld.</p>");

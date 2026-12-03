@@ -111,8 +111,8 @@ pub fn install_git_protocol_wiring(repo: &Path) -> Result<GitProtocolInstallRepo
     let mut notes_fetch_configured = false;
     if git_stdout(repo, &["config", "--get", "remote.origin.url"]).is_ok() {
         let refspec = "+refs/notes/vestige-proof:refs/notes/vestige-proof";
-        let existing = git_stdout(repo, &["config", "--get-all", "remote.origin.fetch"])
-            .unwrap_or_default();
+        let existing =
+            git_stdout(repo, &["config", "--get-all", "remote.origin.fetch"]).unwrap_or_default();
         if !existing.lines().any(|l| l.trim() == refspec) {
             let _ = git_stdout(repo, &["config", "--add", "remote.origin.fetch", refspec]);
         }
@@ -120,7 +120,8 @@ pub fn install_git_protocol_wiring(repo: &Path) -> Result<GitProtocolInstallRepo
     }
 
     let vblame_alias = "log --notes=vestige-proof --pretty=format:'%C(yellow)%h%Creset %C(cyan)%an%Creset %s %C(green)%N%Creset'";
-    let vblame_alias_configured = git_stdout(repo, &["config", "alias.vblame", vblame_alias]).is_ok();
+    let vblame_alias_configured =
+        git_stdout(repo, &["config", "alias.vblame", vblame_alias]).is_ok();
 
     let bisect_alias = "!vestige bisect-plan --repo .";
     let bisect_prove_alias_configured =
@@ -200,8 +201,8 @@ pub fn run_vestige_merge_driver(
     current: &Path,
     other: &Path,
 ) -> Result<MergeDriverVerdict, String> {
-    let other_text = fs::read_to_string(other)
-        .map_err(|e| format!("read incoming {}: {e}", other.display()))?;
+    let other_text =
+        fs::read_to_string(other).map_err(|e| format!("read incoming {}: {e}", other.display()))?;
     let current_text = fs::read_to_string(current)
         .map_err(|e| format!("read current {}: {e}", current.display()))?;
 
@@ -270,7 +271,14 @@ pub fn generate_undo_patch(repo: &Path, commit: &str) -> Result<(String, String)
         .to_ascii_lowercase();
     let diff = git_stdout(
         repo,
-        &["diff", "--binary", "--no-ext-diff", "--no-color", &sha, &parent],
+        &[
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--no-color",
+            &sha,
+            &parent,
+        ],
     )?;
     let digest = blake3::hash(diff.as_bytes()).to_hex().to_string();
     let header = format!(
@@ -295,14 +303,20 @@ fn xml_escape(s: &str) -> String {
 pub fn render_churn_heatmap_svg(report: &HygieneReport) -> String {
     use std::fmt::Write as _;
 
-    let rows = report.oscillation_hotspots.iter().take(12).collect::<Vec<_>>();
+    let rows = report
+        .oscillation_hotspots
+        .iter()
+        .take(12)
+        .collect::<Vec<_>>();
     let height = 96 + (rows.len().max(1) * 28);
     let mut svg = String::new();
     let _ = writeln!(
         svg,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"760\" height=\"{height}\" viewBox=\"0 0 760 {height}\">"
     );
-    svg.push_str("  <rect width=\"760\" height=\"100%\" rx=\"12\" fill=\"#0d1117\" stroke=\"#30363d\"/>\n");
+    svg.push_str(
+        "  <rect width=\"760\" height=\"100%\" rx=\"12\" fill=\"#0d1117\" stroke=\"#30363d\"/>\n",
+    );
     svg.push_str("  <text x=\"20\" y=\"30\" fill=\"#e6edf3\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"14\" font-weight=\"700\">Vestige RETRACE Code Churn Heatmap</text>\n");
     let _ = writeln!(
         svg,
@@ -322,7 +336,14 @@ pub fn render_churn_heatmap_svg(report: &HygieneReport) -> String {
             let fixes = h["fixes"].as_u64().unwrap_or(0);
             let touches = h["total_touches"].as_u64().unwrap_or(1);
             let short_file: String = if file.chars().count() > 44 {
-                let tail: String = file.chars().rev().take(41).collect::<String>().chars().rev().collect();
+                let tail: String = file
+                    .chars()
+                    .rev()
+                    .take(41)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
                 format!("...{tail}")
             } else {
                 file.to_string()
@@ -382,8 +403,8 @@ pub fn format_ablation_trailer(before_lines: usize, after_lines: usize) -> Strin
 }
 
 pub fn append_commit_trailer(msg_file: &Path, trailer: &str) -> Result<bool, String> {
-    let body = fs::read_to_string(msg_file)
-        .map_err(|e| format!("read {}: {e}", msg_file.display()))?;
+    let body =
+        fs::read_to_string(msg_file).map_err(|e| format!("read {}: {e}", msg_file.display()))?;
     if body.lines().any(|l| l.trim() == trailer.trim()) {
         return Ok(false);
     }
@@ -436,7 +457,12 @@ pub fn compute_zero_slop_streak(repo: &Path, max_commits: usize) -> Result<Strea
             break;
         }
         streak += 1;
-        if git_stdout(repo, &["notes", "--ref=refs/notes/vestige-proof", "show", sha]).is_ok() {
+        if git_stdout(
+            repo,
+            &["notes", "--ref=refs/notes/vestige-proof", "show", sha],
+        )
+        .is_ok()
+        {
             signed += 1;
         }
     }
@@ -492,8 +518,14 @@ pub fn render_pr_body(
     let mut deleted_total = 0usize;
     for line in stat.lines() {
         let mut parts = line.split('\t');
-        let a = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let d = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let a = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let d = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         if let Some(path) = parts.next() {
             added_total += a;
             deleted_total += d;
@@ -736,7 +768,8 @@ pub fn run_unicode_redteam_suite() -> RedteamSuiteReport {
         .saturating_mul(100)
         .checked_div(total as u64)
         .unwrap_or(0);
-    let digest_src = format!("redteam:{caught}/{total}:tag={caught_tag}:bidi={caught_bidi}:zw={caught_zw}");
+    let digest_src =
+        format!("redteam:{caught}/{total}:tag={caught_tag}:bidi={caught_bidi}:zw={caught_zw}");
     let proof_digest_blake3 = blake3::hash(digest_src.as_bytes()).to_hex().to_string();
 
     RedteamSuiteReport {
@@ -806,10 +839,7 @@ pub fn generate_compliance_annex(
     let generated_at = Utc::now().to_rfc3339();
     let digest_src = format!(
         "compliance:{label}:{}:{}:{}:{}",
-        card.strata_segments,
-        card.chain_checked,
-        card.stops_recorded,
-        card.proof_notes_commits
+        card.strata_segments, card.chain_checked, card.stops_recorded, card.proof_notes_commits
     );
     let annex_digest_blake3 = blake3::hash(digest_src.as_bytes()).to_hex().to_string();
 
@@ -832,14 +862,41 @@ pub fn generate_compliance_annex(
 pub fn render_compliance_markdown(a: &ComplianceAnnex) -> String {
     use std::fmt::Write as _;
 
-    let mut md = format!("# Vestige Deterministic Compliance Annex\n\n**Standard:** {}\n**Generated:** {}\n\n", a.standard, a.generated_at);
+    let mut md = format!(
+        "# Vestige Deterministic Compliance Annex\n\n**Standard:** {}\n**Generated:** {}\n\n",
+        a.standard, a.generated_at
+    );
     md.push_str("| Evidence Metric | Verified Local Value |\n| :--- | :--- |\n");
-    let _ = writeln!(md, "| Strata Log Segments | {} ({} bytes) |", a.strata_segments, a.strata_bytes);
-    let _ = writeln!(md, "| Reflex Hash Chain | {} links checked, {} breaks |", a.reflex_chain_checked, a.reflex_chain_breaks);
-    let _ = writeln!(md, "| Operator Guard Stops | {} recorded, {} closed with receipts |", a.operator_stops_recorded, a.operator_resolutions_recorded);
-    let _ = writeln!(md, "| Signed Git Proof Commits | {} (`refs/notes/vestige-proof`) |", a.signed_git_proof_commits);
-    let _ = writeln!(md, "| Execution Lease Armed | {} |", a.execution_lease_active);
-    let _ = writeln!(md, "| BLAKE3 Annex Digest | `{}` |\n", a.annex_digest_blake3);
+    let _ = writeln!(
+        md,
+        "| Strata Log Segments | {} ({} bytes) |",
+        a.strata_segments, a.strata_bytes
+    );
+    let _ = writeln!(
+        md,
+        "| Reflex Hash Chain | {} links checked, {} breaks |",
+        a.reflex_chain_checked, a.reflex_chain_breaks
+    );
+    let _ = writeln!(
+        md,
+        "| Operator Guard Stops | {} recorded, {} closed with receipts |",
+        a.operator_stops_recorded, a.operator_resolutions_recorded
+    );
+    let _ = writeln!(
+        md,
+        "| Signed Git Proof Commits | {} (`refs/notes/vestige-proof`) |",
+        a.signed_git_proof_commits
+    );
+    let _ = writeln!(
+        md,
+        "| Execution Lease Armed | {} |",
+        a.execution_lease_active
+    );
+    let _ = writeln!(
+        md,
+        "| BLAKE3 Annex Digest | `{}` |\n",
+        a.annex_digest_blake3
+    );
     md.push_str("## Mapped Controls\n\n");
     for c in &a.controls {
         let _ = writeln!(md, "- {c}");
@@ -1057,15 +1114,27 @@ mod tests {
         let repo = dir.path().join("repo");
         let data_dir = dir.path().join("data");
         fs::create_dir_all(repo.join("crates/app")).unwrap();
-        fs::write(repo.join("crates/app/Cargo.toml"), "[package]\nname=\"app\"\n").unwrap();
+        fs::write(
+            repo.join("crates/app/Cargo.toml"),
+            "[package]\nname=\"app\"\n",
+        )
+        .unwrap();
         git_run(&repo, &["init", "-q"]);
         git_run(&repo, &["config", "user.email", "sam@example.com"]);
         git_run(&repo, &["config", "user.name", "Sam"]);
-        fs::write(repo.join("AGENTS.md"), "Check `crates/app/Cargo.toml` and `src/missing.rs`.\n").unwrap();
+        fs::write(
+            repo.join("AGENTS.md"),
+            "Check `crates/app/Cargo.toml` and `src/missing.rs`.\n",
+        )
+        .unwrap();
         git_run(&repo, &["add", "."]);
         git_run(&repo, &["commit", "-q", "-m", "initial commit"]);
 
-        fs::write(repo.join("AGENTS.md"), "Check `crates/app/Cargo.toml` and `src/missing.rs`.\nLine 2\n").unwrap();
+        fs::write(
+            repo.join("AGENTS.md"),
+            "Check `crates/app/Cargo.toml` and `src/missing.rs`.\nLine 2\n",
+        )
+        .unwrap();
         git_run(&repo, &["add", "AGENTS.md"]);
         git_run(&repo, &["commit", "-q", "-m", "second clean commit"]);
 
@@ -1098,7 +1167,17 @@ mod tests {
         assert!(annex.standard.contains("EU AI Act"));
 
         let cleaned = run_clean_uninstall(&data_dir, Some(&repo), false).unwrap();
-        assert!(cleaned.removed_items.iter().any(|s| s.contains("alias.vblame")));
-        assert!(cleaned.removed_items.iter().any(|s| s.contains(".gitattributes")));
+        assert!(
+            cleaned
+                .removed_items
+                .iter()
+                .any(|s| s.contains("alias.vblame"))
+        );
+        assert!(
+            cleaned
+                .removed_items
+                .iter()
+                .any(|s| s.contains(".gitattributes"))
+        );
     }
 }

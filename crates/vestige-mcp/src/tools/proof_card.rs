@@ -100,8 +100,8 @@ pub fn collect_proof_card(data_dir: &Path, repo: Option<&Path>, since: &str) -> 
     let firings = u64_at(&rep, &["firings"]);
     let chain_checked = u64_at(&rep, &["chain", "checked"]);
     let chain_breaks = u64_at(&rep, &["chain", "breaks"]);
-    let stops_recorded = u64_at(&rep, &["stopsRecorded"])
-        .max(u64_at(&rep, &["receipts", "stopsRecorded"]));
+    let stops_recorded =
+        u64_at(&rep, &["stopsRecorded"]).max(u64_at(&rep, &["receipts", "stopsRecorded"]));
     let resolutions_recorded = u64_at(&rep, &["resolutionsRecorded"]);
     let folds = u64_at(&rep, &["context", "folds"]);
     let chars_saved = u64_at(&rep, &["context", "charsSaved"]);
@@ -199,7 +199,11 @@ fn fold_efficiency_pct(saved: u64, told: u64) -> u64 {
 fn pad_row(content: &str, inner_width: usize) -> String {
     let char_len = content.chars().count();
     let trimmed: String = if char_len > inner_width {
-        content.chars().take(inner_width.saturating_sub(1)).collect::<String>() + "…"
+        content
+            .chars()
+            .take(inner_width.saturating_sub(1))
+            .collect::<String>()
+            + "…"
     } else {
         content.to_string()
     };
@@ -217,7 +221,10 @@ pub fn render_proof_card_ascii(m: &ProofCardMetrics) -> String {
     let chain_status = if m.chain_breaks == 0 {
         format!("VERIFIED ({} links, 0 breaks)", m.chain_checked)
     } else {
-        format!("ALERT ({} breaks / {} links)", m.chain_breaks, m.chain_checked)
+        format!(
+            "ALERT ({} breaks / {} links)",
+            m.chain_breaks, m.chain_checked
+        )
     };
     let fold_pct = fold_efficiency_pct(m.chars_saved, m.chars_told);
     let est_tokens = m.chars_saved / 4;
@@ -273,7 +280,11 @@ pub fn render_proof_card_ascii(m: &ProofCardMetrics) -> String {
             INNER,
         ),
         pad_row(
-            &format!("Fold Bar       : [{}] {:>3}% kept out", ascii_bar(fold_pct, 20), fold_pct),
+            &format!(
+                "Fold Bar       : [{}] {:>3}% kept out",
+                ascii_bar(fold_pct, 20),
+                fold_pct
+            ),
             INNER,
         ),
         pad_row(
@@ -304,7 +315,10 @@ pub fn render_proof_card_markdown(m: &ProofCardMetrics) -> String {
     let chain = if m.chain_breaks == 0 {
         format!("🟢 VERIFIED (`{}` links, `0` breaks)", m.chain_checked)
     } else {
-        format!("🔴 `{}` breaks across `{}` links", m.chain_breaks, m.chain_checked)
+        format!(
+            "🔴 `{}` breaks across `{}` links",
+            m.chain_breaks, m.chain_checked
+        )
     };
     let lease = if m.lease_halted {
         "🛑 HALTED".to_string()

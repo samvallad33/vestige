@@ -84,7 +84,10 @@ impl EventLog for MemLog {
     }
 
     fn append(&mut self, kind: RecordKind, payload: Vec<u8>) -> SeqAck {
-        #[allow(clippy::expect_used, reason = "in-memory log length cannot exhaust u64::MAX")]
+        #[allow(
+            clippy::expect_used,
+            reason = "in-memory log length cannot exhaust u64::MAX"
+        )]
         let seq = u64::try_from(self.events.len()).expect("seq space exhausted");
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[kind.to_u8()]);

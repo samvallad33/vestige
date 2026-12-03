@@ -664,7 +664,11 @@ fn assemble_walk_candidates(
             continue;
         }
         let age_secs = (failure_created - origin.created_at).num_seconds();
-        let age = f64::from(i32::try_from(age_secs).unwrap_or(if age_secs < 0 { i32::MIN } else { i32::MAX })) / 86_400.0;
+        let age = f64::from(i32::try_from(age_secs).unwrap_or(if age_secs < 0 {
+            i32::MIN
+        } else {
+            i32::MAX
+        })) / 86_400.0;
         let mut entities = vestige_core::advanced::retroactive_backfill::extract_entities(
             &current.content,
             &current.tags,

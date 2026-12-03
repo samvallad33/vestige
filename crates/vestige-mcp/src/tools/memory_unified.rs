@@ -220,8 +220,20 @@ pub async fn execute(
             .await
         }
         "state" => execute_state(storage, &id),
-        "promote" => execute_promote(storage, cognitive, &id, args.reason.as_deref(), args.role.as_deref()),
-        "demote" => execute_demote(storage, cognitive, &id, args.reason.as_deref(), args.role.as_deref()),
+        "promote" => execute_promote(
+            storage,
+            cognitive,
+            &id,
+            args.reason.as_deref(),
+            args.role.as_deref(),
+        ),
+        "demote" => execute_demote(
+            storage,
+            cognitive,
+            &id,
+            args.reason.as_deref(),
+            args.role.as_deref(),
+        ),
         "edit" => execute_edit(storage, &id, args.content),
         _ => Err(format!(
             "Invalid action '{}'. Must be one of: get, get_batch, delete, purge, state, promote, demote, edit",
@@ -316,7 +328,8 @@ fn execute_get_batch(storage: &Arc<Storage>, ids: &[String]) -> Value {
 
 fn absent_message(storage: &Arc<Storage>, id: &str) -> &'static str {
     if storage
-        .superseded_node_ids().is_ok_and(|ids| ids.contains(id))
+        .superseded_node_ids()
+        .is_ok_and(|ids| ids.contains(id))
     {
         "retired, can't be retrieved"
     } else {

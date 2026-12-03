@@ -1354,10 +1354,7 @@ impl IntentionParser {
             let start = search_from + relative;
             let number_start = start + "every ".len();
             let tail = &lower[number_start..];
-            let digit_count = tail
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
+            let digit_count = tail.bytes().take_while(u8::is_ascii_digit).count();
             if digit_count == 0 {
                 search_from = number_start;
                 continue;

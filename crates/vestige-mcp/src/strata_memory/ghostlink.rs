@@ -8,8 +8,8 @@
 //! previews ride along as reading material only. Every write goes through
 //! the store's PROPOSE -> GATE -> EFFECT path and reports its receipt.
 
-use std::fmt::Write as _;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -131,7 +131,8 @@ fn preview(content: &str) -> String {
 
 fn node_type_of(store: &StrataStore, id: &str) -> String {
     store
-        .get_node(id).map_or_else(|| "artifact".to_string(), |record| record.node_type)
+        .get_node(id)
+        .map_or_else(|| "artifact".to_string(), |record| record.node_type)
 }
 
 fn path_json(path: &[PathStep]) -> Vec<Value> {
@@ -253,7 +254,9 @@ fn rank_bridges(
             let trust = composition_trust(member(first), member(second));
             let novelty =
                 composition_novelty(snapshot.weave_degree(first), snapshot.weave_degree(second));
-            let adjustment = if outcomes.get(first).is_none_or(Vec::is_empty) && outcomes.get(second).is_none_or(Vec::is_empty) {
+            let adjustment = if outcomes.get(first).is_none_or(Vec::is_empty)
+                && outcomes.get(second).is_none_or(Vec::is_empty)
+            {
                 0.0
             } else {
                 outcome_score_adjustment(&snapshot.prior_outcomes(first, second))
@@ -345,18 +348,10 @@ pub(super) fn bridge_trait_candidates(
                 shared_terms: Vec::new(),
                 outcome_signal: outcome_signal(&item.prior_outcomes),
                 prior_outcomes: item.prior_outcomes,
-                first_node_type: first
-                    .as_ref()
-                    .map_or_default(|r| r.node_type.clone()),
-                second_node_type: second
-                    .as_ref()
-                    .map_or_default(|r| r.node_type.clone()),
-                first_preview: first
-                    .as_ref()
-                    .map_or_default(|r| preview(&r.content)),
-                second_preview: second
-                    .as_ref()
-                    .map_or_default(|r| preview(&r.content)),
+                first_node_type: first.as_ref().map_or_default(|r| r.node_type.clone()),
+                second_node_type: second.as_ref().map_or_default(|r| r.node_type.clone()),
+                first_preview: first.as_ref().map_or_default(|r| preview(&r.content)),
+                second_preview: second.as_ref().map_or_default(|r| preview(&r.content)),
                 reason: bridge_reason(item.candidate.hops),
                 composition_question: bridge_question(&store, &item.candidate),
             }
@@ -686,7 +681,10 @@ pub fn reflex_line(storage: &Storage, event: &str) -> Option<String> {
     type ReflexLineCacheMap = HashMap<(PathBuf, String), (u64, Option<String>)>;
     static REFLEX_LINE_CACHE: OnceLock<Mutex<ReflexLineCacheMap>> = OnceLock::new();
     live_memory(storage)?;
-    if !matches!(event, "UserPromptSubmit" | "SessionStart" | "Stop" | "SubagentStop") {
+    if !matches!(
+        event,
+        "UserPromptSubmit" | "SessionStart" | "Stop" | "SubagentStop"
+    ) {
         return None;
     }
     let dir = storage.data_dir().to_path_buf();
@@ -835,7 +833,10 @@ fn commitment_hash(
                 let _ = writeln!(
                     body,
                     "{}\t{}\t{}\t{}",
-                    step.from, step.kind, step.to, u8::from(step.reversed)
+                    step.from,
+                    step.kind,
+                    step.to,
+                    u8::from(step.reversed)
                 );
             }
         }
@@ -928,8 +929,10 @@ pub fn open(
     let path = snapshot.admitting_path(a, b);
     let hash = commitment_hash(a, b, &card, path.as_deref());
     let commit_tag = format!("commit:{hash}");
-    let scope = store
-        .get_node(a).map_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string(), |record| record.scope);
+    let scope = store.get_node(a).map_or_else(
+        || vestige_core::DEFAULT_MEMORY_SCOPE.to_string(),
+        |record| record.scope,
+    );
     if let Some(existing) = store
         .get_all_nodes_in_scope(&scope)
         .into_iter()
@@ -1295,8 +1298,10 @@ pub fn weave_with(
             ));
         }
     }
-    let scope = store
-        .get_node(a).map_or_else(|| vestige_core::DEFAULT_MEMORY_SCOPE.to_string(), |record| record.scope);
+    let scope = store.get_node(a).map_or_else(
+        || vestige_core::DEFAULT_MEMORY_SCOPE.to_string(),
+        |record| record.scope,
+    );
     let hypothesis_id = hypothesis_id.map(str::trim).filter(|id| !id.is_empty());
     if let Some(id) = hypothesis_id {
         let record = store
@@ -1657,7 +1662,11 @@ pub fn bounty(storage: &Storage, request: &ProposeRequest) -> Result<Value, Stri
             ..request.clone()
         },
     );
-    let never_lanes = never.get("candidates").and_then(Value::as_array).cloned().unwrap_or_default();
+    let never_lanes = never
+        .get("candidates")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let top: Vec<Value> = never_lanes.iter().take(3).cloned().collect();
     let (already, closed, duplicate, needs_poc) = lanes;
     Ok(json!({

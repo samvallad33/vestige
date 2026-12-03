@@ -421,7 +421,12 @@ pub fn unfold_arguments(tool: &str, args: &mut Value) {
 /// call deeper. The parity guard test in `server.rs` fails the build if this
 /// registry and the catalog ever disagree on a name.
 pub fn full_schema(name: &str) -> Option<Value> {
-    use super::{session_unified, remember_unified, curate_unified, recall, receipt, memory_unified, codebase_unified, project, intention_graph, smart_ingest, memory_status, maintain, dedup, ghostlink, session_context, suppress, backfill, causal_walk, selftest, forgotten_lesson, precedent, gather};
+    use super::{
+        backfill, causal_walk, codebase_unified, curate_unified, dedup, forgotten_lesson, gather,
+        ghostlink, intention_graph, maintain, memory_status, memory_unified, precedent, project,
+        recall, receipt, remember_unified, selftest, session_context, session_unified,
+        smart_ingest, suppress,
+    };
     Some(match name {
         "session" => session_unified::schema(),
         "remember" => remember_unified::schema(),
@@ -434,7 +439,7 @@ pub fn full_schema(name: &str) -> Option<Value> {
         "intention" => intention_graph::schema(),
         "smart_ingest" => smart_ingest::schema(),
         #[cfg(feature = "connectors")]
-        "source_sync" => source_sync::schema(),
+        "source_sync" => super::source_sync::schema(),
         "memory_status" => memory_status::schema(),
         "maintain" => maintain::schema(),
         "dedup" => dedup::unified_schema(),

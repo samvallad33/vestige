@@ -50,6 +50,11 @@
 //! `scripts/check-linux-glibc.sh` keeps the ceiling honest in CI, and the
 //! release job then starts each binary on Ubuntu 22.04 and Debian 12.
 
+#![allow(
+    unsafe_code,
+    reason = "Linux glibc 2.35 and CXXABI compatibility shims require extern C FFI and no_mangle"
+)]
+
 use std::os::raw::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 
 unsafe extern "C" {
@@ -71,6 +76,7 @@ pub unsafe extern "C" fn __isoc23_strtol(
     endptr: *mut *mut c_char,
     base: c_int,
 ) -> c_long {
+    // SAFETY: Caller upholds the `strtol(3)` pointer contract documented above.
     unsafe { strtol(nptr, endptr, base) }
 }
 
@@ -85,6 +91,7 @@ pub unsafe extern "C" fn __isoc23_strtoll(
     endptr: *mut *mut c_char,
     base: c_int,
 ) -> c_longlong {
+    // SAFETY: Caller upholds the `strtoll(3)` pointer contract documented above.
     unsafe { strtoll(nptr, endptr, base) }
 }
 
@@ -99,6 +106,7 @@ pub unsafe extern "C" fn __isoc23_strtoul(
     endptr: *mut *mut c_char,
     base: c_int,
 ) -> c_ulong {
+    // SAFETY: Caller upholds the `strtoul(3)` pointer contract documented above.
     unsafe { strtoul(nptr, endptr, base) }
 }
 
@@ -113,6 +121,7 @@ pub unsafe extern "C" fn __isoc23_strtoull(
     endptr: *mut *mut c_char,
     base: c_int,
 ) -> c_ulonglong {
+    // SAFETY: Caller upholds the `strtoull(3)` pointer contract documented above.
     unsafe { strtoull(nptr, endptr, base) }
 }
 

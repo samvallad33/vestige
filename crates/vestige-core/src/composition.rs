@@ -271,7 +271,10 @@ mod tests {
 
     #[test]
     fn outcome_conductance_q16_is_exact_clamped_and_order_independent() {
-        assert_eq!(outcome_conductance_multiplier_q16::<&str>(&[]), CONDUCTANCE_Q16_ONE);
+        assert_eq!(
+            outcome_conductance_multiplier_q16::<&str>(&[]),
+            CONDUCTANCE_Q16_ONE
+        );
         assert_eq!(
             outcome_conductance_multiplier_q16(&["unknown_tag"]),
             CONDUCTANCE_Q16_ONE

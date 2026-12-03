@@ -80,11 +80,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             let uptime = heartbeat_state.start_time.elapsed().as_secs();
 
             // Get live stats
-            let (memory_count, avg_retention) = heartbeat_state
-                .storage
-                .get_stats()
-                .map_or((0, 0.0), |s| {
-                    (usize::try_from(s.total_nodes).unwrap_or(0), s.average_retention)
+            let (memory_count, avg_retention) =
+                heartbeat_state.storage.get_stats().map_or((0, 0.0), |s| {
+                    (
+                        usize::try_from(s.total_nodes).unwrap_or(0),
+                        s.average_retention,
+                    )
                 });
 
             // v2.0.5: live count of memories being actively forgotten

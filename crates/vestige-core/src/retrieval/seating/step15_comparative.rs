@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 // ---- moved verbatim from former `src/steps11_20.rs` (was `include!()`d into retrieval.rs) ----
 
 /// Closed-class check: returns `true` when `q_text` asks a comparative event-ordering,
@@ -21,7 +20,9 @@ pub(in crate::retrieval) fn step15_is_comparative_query(q_text: &str, it: &Query
 
 /// Split a comparative event query along closed-class coordinators (`before or after`, `or`,
 /// `between ... and`, or interval `before/after ... did I`) into two raw event clauses.
-pub(in crate::retrieval) fn step15_split_comparative_clauses(q_text: &str) -> Option<(String, String)> {
+pub(in crate::retrieval) fn step15_split_comparative_clauses(
+    q_text: &str,
+) -> Option<(String, String)> {
     let ql = q_text.to_ascii_lowercase();
     let trim_clause = |s: &str| -> String {
         s.trim_matches(|c: char| !c.is_ascii_alphanumeric())
@@ -64,9 +65,7 @@ pub(in crate::retrieval) fn step15_split_comparative_clauses(q_text: &str) -> Op
             left_full
         };
         let right_full = &ql[pos + 4..];
-        let right_end = right_full
-            .find(['?', '.', '!'])
-            .unwrap_or(right_full.len());
+        let right_end = right_full.find(['?', '.', '!']).unwrap_or(right_full.len());
         let right = right_full[..right_end]
             .rfind(',')
             .filter(|&c| {
@@ -113,7 +112,13 @@ pub(in crate::retrieval) fn step15_split_comparative_clauses(q_text: &str) -> Op
                     continue;
                 }
                 const INV_AUX: &[&str] = &[
-                    " did i ", " did we ", " do i ", " does ", " was i ", " were we ", " have i ",
+                    " did i ",
+                    " did we ",
+                    " do i ",
+                    " does ",
+                    " was i ",
+                    " were we ",
+                    " have i ",
                     " had i ",
                 ];
                 let mut inv_hit: Option<(usize, usize)> = None;
@@ -157,16 +162,11 @@ pub(in crate::retrieval) fn step15_comparative_event_masks(
     let clause_to_mask = |clause: &str| -> u64 {
         let mut mask = 0u64;
         for w in raw_tokens(clause) {
-            if let Some(g) = plan
-                .groups
-                .iter()
-                .position(|grp| grp == &w)
-                .or_else(|| {
-                    ix.vocab
-                        .get(&w)
-                        .and_then(|id| plan.group_of.get(&id).copied())
-                })
-            {
+            if let Some(g) = plan.groups.iter().position(|grp| grp == &w).or_else(|| {
+                ix.vocab
+                    .get(&w)
+                    .and_then(|id| plan.group_of.get(&id).copied())
+            }) {
                 if g < 64 {
                     mask |= 1u64 << g;
                 }
@@ -420,10 +420,9 @@ pub(in crate::retrieval) fn apply_step15_comparative_dual_slot_seat(
             .iter()
             .filter(|&&t| ix.turns[t].session == vs)
             .count();
-        let present_elsewhere = final_turn_indices[..5]
-            .iter()
-            .enumerate()
-            .any(|(idx, &t)| idx != slot && (t_exact_mask[t] & present_mask).count_ones() >= req_present);
+        let present_elsewhere = final_turn_indices[..5].iter().enumerate().any(|(idx, &t)| {
+            idx != slot && (t_exact_mask[t] & present_mask).count_ones() >= req_present
+        });
         sess_cnt >= 2 && present_elsewhere
     });
     let Some(slot) = victim_slot else {

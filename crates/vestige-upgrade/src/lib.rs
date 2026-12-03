@@ -533,8 +533,7 @@ fn matching_backup(db_path: &Path) -> io::Result<Option<PathBuf>> {
             };
             let copy = parent.join(format!("{name}.v3-backup-{stamp}"));
             match (src.exists(), copy.exists()) {
-                (false, false) | (true, true)
-                    if !src.exists() || same_bytes(&src, &copy)? => {}
+                (false, false) | (true, true) if !src.exists() || same_bytes(&src, &copy)? => {}
                 _ => continue 'candidate,
             }
         }
@@ -586,6 +585,10 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "POSIX statvfs(2) FFI queries available filesystem bytes before upgrade"
+)]
 fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -600,9 +603,15 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     // The field widths differ by platform: macOS has a u32 `f_bavail` and a
     // u64 `f_frsize`, Linux has both as u64. Widen both so one expression
     // compiles everywhere; on Linux the conversions are no-ops.
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "statvfs::f_frsize width varies across Unix targets"
+    )]
     let frsize = u64::from(stat.f_frsize);
-    #[allow(clippy::useless_conversion)]
+    #[allow(
+        clippy::useless_conversion,
+        reason = "statvfs::f_bavail is u32 on macOS and u64 on Linux"
+    )]
     let avail = u64::from(stat.f_bavail);
     if frsize == 0 {
         return None;

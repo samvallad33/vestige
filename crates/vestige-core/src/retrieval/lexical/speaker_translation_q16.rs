@@ -72,7 +72,10 @@ pub(in crate::retrieval) fn is_open_domain_inferential_shape(tokens: &[&str]) ->
     if matches!(first.as_str(), "may") {
         return true;
     }
-    let is_copula_head = matches!(first.as_str(), "is" | "are" | "was" | "were" | "does" | "do");
+    let is_copula_head = matches!(
+        first.as_str(),
+        "is" | "are" | "was" | "were" | "does" | "do"
+    );
     if is_copula_head
         && !tokens.iter().any(|w| {
             matches!(
@@ -142,7 +145,8 @@ pub(in crate::retrieval) fn score_speaker_translation_lift_q16(
                     // Direct translation channel (BM25-saturated TF + length-smoothed P(w|d))
                     // blended with speaker-profile reinforcement.
                     let tf_sat = (((w_tf as u128) << 16)
-                        / (w_tf.saturating_add(Q16_ONE * 2) as u128)) as u64;
+                        / (w_tf.saturating_add(Q16_ONE * 2) as u128))
+                        as u64;
                     let p_w_d = (((w_tf as u128) << 16) / (denom as u128)) as u64;
                     let prof_w = profile_acc.get(&wid).copied().unwrap_or(0);
                     let p_prof = (((prof_w as u128) << 16) / (profile_norm as u128)) as u64;
@@ -190,18 +194,51 @@ mod tests {
 
     #[test]
     fn closed_class_gate_fires_on_open_domain_and_skips_factual_single_hop() {
-        assert!(is_open_domain_inferential_shape(&["What", "would", "Alice", "enjoy"]));
-        assert!(is_open_domain_inferential_shape(&["Would", "Alice", "enjoy", "hiking"]));
-        assert!(is_open_domain_inferential_shape(&["What", "pets", "wouldn't", "bother", "Alice"]));
-        assert!(is_open_domain_inferential_shape(&["May", "Alice", "prefer", "tea"]));
-        assert!(is_open_domain_inferential_shape(&["What", "should", "Alice", "try"]));
-        assert!(is_open_domain_inferential_shape(&["Is", "Bob", "an", "extrovert"]));
-        assert!(is_open_domain_inferential_shape(&["Does", "Bob", "live", "near", "water"]));
-        assert!(is_strict_epistemic_inferential(&["What", "pets", "wouldn't", "bother", "Alice"]));
-        assert!(!is_strict_epistemic_inferential(&["Is", "Bob", "an", "extrovert"]));
-        assert!(!is_open_domain_inferential_shape(&["When", "did", "Alice", "move"]));
-        assert!(!is_open_domain_inferential_shape(&["Where", "did", "Bob", "buy", "coffee"]));
-        assert!(!is_open_domain_inferential_shape(&["Was", "Alice", "home", "yesterday"]));
+        assert!(is_open_domain_inferential_shape(&[
+            "What", "would", "Alice", "enjoy"
+        ]));
+        assert!(is_open_domain_inferential_shape(&[
+            "Would", "Alice", "enjoy", "hiking"
+        ]));
+        assert!(is_open_domain_inferential_shape(&[
+            "What", "pets", "wouldn't", "bother", "Alice"
+        ]));
+        assert!(is_open_domain_inferential_shape(&[
+            "May", "Alice", "prefer", "tea"
+        ]));
+        assert!(is_open_domain_inferential_shape(&[
+            "What", "should", "Alice", "try"
+        ]));
+        assert!(is_open_domain_inferential_shape(&[
+            "Is",
+            "Bob",
+            "an",
+            "extrovert"
+        ]));
+        assert!(is_open_domain_inferential_shape(&[
+            "Does", "Bob", "live", "near", "water"
+        ]));
+        assert!(is_strict_epistemic_inferential(&[
+            "What", "pets", "wouldn't", "bother", "Alice"
+        ]));
+        assert!(!is_strict_epistemic_inferential(&[
+            "Is",
+            "Bob",
+            "an",
+            "extrovert"
+        ]));
+        assert!(!is_open_domain_inferential_shape(&[
+            "When", "did", "Alice", "move"
+        ]));
+        assert!(!is_open_domain_inferential_shape(&[
+            "Where", "did", "Bob", "buy", "coffee"
+        ]));
+        assert!(!is_open_domain_inferential_shape(&[
+            "Was",
+            "Alice",
+            "home",
+            "yesterday"
+        ]));
     }
 
     #[test]

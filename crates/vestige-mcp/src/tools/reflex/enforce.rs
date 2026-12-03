@@ -454,8 +454,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         s.ledger.consecutive_same_fail = 1;
                     }
                     if s.ledger.spiral_fail_key == fail_key {
-                        s.ledger.spiral_fail_count =
-                            s.ledger.spiral_fail_count.saturating_add(1);
+                        s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
                     } else {
                         s.ledger.spiral_fail_key.clone_from(&fail_key);
                         s.ledger.spiral_fail_count = 1;
@@ -484,7 +483,8 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 if is_recall_or_walk(inp) && !mcp_has_error {
                     record_fenced_files(&mut s.ledger.fenced_files, inp);
                 }
-                if pairing::is_shell(&inp.tool) && is_cli_help_command(&inp.command)
+                if pairing::is_shell(&inp.tool)
+                    && is_cli_help_command(&inp.command)
                     && let Some(bin) = extract_cli_binary(&inp.command)
                 {
                     s.ledger.invalid_flag_locks.retain(|b| b != &bin);
@@ -561,8 +561,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     s.ledger.consecutive_same_fail = 1;
                 }
                 if s.ledger.spiral_fail_key == fail_key {
-                    s.ledger.spiral_fail_count =
-                        s.ledger.spiral_fail_count.saturating_add(1);
+                    s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
                 } else {
                     s.ledger.spiral_fail_key.clone_from(&fail_key);
                     s.ledger.spiral_fail_count = 1;
@@ -582,7 +581,8 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     s.ledger.invalid_flag_locks.push(bin);
                 }
                 let already_failed_once = s.ledger.spiral_fail_count >= 2;
-                let failed_after_investigation = s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
+                let failed_after_investigation =
+                    s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
                 if failed_after_investigation {
                     let (route_hint, needs_web) =
                         classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
@@ -639,10 +639,8 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
         "SubagentStart" => {
             lines.extend(subagent_lines(g));
             if !inp.agent.is_empty() {
-                let parent_held: Vec<String> = held_ids(g, &inp.session, "")
-                    .into_iter()
-                    .take(16)
-                    .collect();
+                let parent_held: Vec<String> =
+                    held_ids(g, &inp.session, "").into_iter().take(16).collect();
                 let (passport, branch) = crate::cognitive_kernel::issue_subagent_passport(
                     storage.as_ref(),
                     &inp.session,
@@ -1161,9 +1159,7 @@ fn note_success(g: &mut Global, inp: &Input) {
         s.ledger.spiral_escalated = false;
         s.ledger.spiral_requires_web = false;
     }
-    if is_edit_tool(&inp.tool)
-        && !inp.file.is_empty()
-    {
+    if is_edit_tool(&inp.tool) && !inp.file.is_empty() {
         let norm = normalize_repo_path(&inp.file, &inp.cwd);
         if !norm.is_empty() && !s.ledger.edited.iter().any(|f| f == &norm) {
             s.ledger.edited.push(norm);
@@ -1326,7 +1322,11 @@ fn note_failure(g: &mut Global, inp: &Input) {
 fn extract_failure_paths(text: &str) -> Vec<String> {
     let mut out = file_handles(text);
     for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ','
+            )
     }) {
         let trimmed = raw.trim_matches(|c: char| matches!(c, ':' | ';' | '.'));
         if trimmed.is_empty() || trimmed.len() > 260 || !trimmed.contains(['/', '\\']) {
@@ -1352,9 +1352,9 @@ fn extract_failure_paths(text: &str) -> Vec<String> {
         } else {
             norm
         };
-        let has_ext = base
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let has_ext = base.rsplit_once('.').is_some_and(|(_, ext)| {
+            !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
         if has_ext && !out.contains(&base) {
             out.push(base);
             if out.len() >= 12 {
@@ -1367,11 +1367,7 @@ fn extract_failure_paths(text: &str) -> Vec<String> {
 
 /// Invoke the real Strata `causal_walk` engine directly on `PostToolUseFailure`
 /// so the agent receives ranked recorded causes BEFORE its next turn.
-fn failure_causal_walk_lines(
-    g: &mut Global,
-    inp: &Input,
-    storage: &Arc<Storage>,
-) -> Vec<String> {
+fn failure_causal_walk_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let mut anchors: Vec<String> = Vec::new();
     let mut push_anchor = |raw: &str| {
         let norm = raw.trim().replace('\\', "/");
@@ -1409,7 +1405,12 @@ fn failure_causal_walk_lines(
         }
     }
     for path in &anchors {
-        for id in storage.resolve_handle(&format!("file:{path}")).ids.into_iter().take(4) {
+        for id in storage
+            .resolve_handle(&format!("file:{path}"))
+            .ids
+            .into_iter()
+            .take(4)
+        {
             if seen_ids.insert(id.clone()) && start_points.len() < 12 {
                 start_points.push(json!({"kind": "logged_write", "node_id": id}));
             }
@@ -1420,7 +1421,12 @@ fn failure_causal_walk_lines(
                 .map(|s| s.trim_start_matches('/'))
                 .filter(|s| !s.is_empty() && *s != path.as_str())
         {
-            for id in storage.resolve_handle(&format!("file:{rel}")).ids.into_iter().take(4) {
+            for id in storage
+                .resolve_handle(&format!("file:{rel}"))
+                .ids
+                .into_iter()
+                .take(4)
+            {
                 if seen_ids.insert(id.clone()) && start_points.len() < 12 {
                     start_points.push(json!({"kind": "logged_write", "node_id": id}));
                 }
@@ -1461,9 +1467,12 @@ fn failure_causal_walk_lines(
                 .or_else(|| cause.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("record");
-            g.session(&inp.session)
-                .context(&inp.agent)
-                .hold(id, turn, "reflex:auto-causal-walk", None);
+            g.session(&inp.session).context(&inp.agent).hold(
+                id,
+                turn,
+                "reflex:auto-causal-walk",
+                None,
+            );
             lines.push(format!(
                 "Vestige auto-causal_walk: {id} [{node_type}] {} — call causal_walk(from_handle='{id}') to expand.",
                 trim_chars(&snippet, 180)
@@ -1551,9 +1560,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             .get("scope")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let is_mutation = is_edit_tool(&inp.tool)
-            || is_memory_write(inp)
-            || pairing::is_shell(&inp.tool);
+        let is_mutation =
+            is_edit_tool(&inp.tool) || is_memory_write(inp) || pairing::is_shell(&inp.tool);
         if let Err(deny_reason) = crate::cognitive_kernel::verify_subagent_tool(
             storage.as_ref(),
             &inp.agent,
@@ -1583,15 +1591,12 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     // until `causal_walk` / `recall` has inspected them (zero passive warning bypasses).
     if !inp.no_enforce && is_edit_tool(&inp.tool) && !inp.file.is_empty() {
         let norm_file = normalize_repo_path(&inp.file, &inp.cwd);
-        let already_fenced = g
-            .sessions
-            .get(&inp.session)
-            .is_some_and(|s| {
-                s.ledger
-                    .fenced_files
-                    .iter()
-                    .any(|f| f == &norm_file || f == &inp.file)
-            });
+        let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
+            s.ledger
+                .fenced_files
+                .iter()
+                .any(|f| f == &norm_file || f == &inp.file)
+        });
         if !already_fenced {
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
             let report = crate::cognitive_kernel::simulate_edit_blast_radius(
@@ -1625,7 +1630,8 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         }
     }
     // Call Coach [CC-013]: block retrying a CLI binary that failed with an invalid `--flag` until `--help` runs.
-    if pairing::is_shell(&inp.tool) && !is_cli_help_command(&inp.command)
+    if pairing::is_shell(&inp.tool)
+        && !is_cli_help_command(&inp.command)
         && let Some(bin) = extract_cli_binary(&inp.command)
         && g.sessions
             .get(&inp.session)
@@ -1819,9 +1825,8 @@ fn coach_rewrite_detailed(
     let mut notes = Vec::new();
     let mut rules = Vec::new();
     let mut saved_chars = 0u64;
-    let has = |map: &serde_json::Map<String, Value>, k: &str| {
-        map.get(k).is_some_and(|v| !v.is_null())
-    };
+    let has =
+        |map: &serde_json::Map<String, Value>, k: &str| map.get(k).is_some_and(|v| !v.is_null());
 
     if matches!(leaf, "memory" | "curate" | "ghostlink" | "remember") && !has(&next, "memoryId") {
         if let Some(val) = next.remove("memory_id").filter(|v| !v.is_null()) {
@@ -2314,7 +2319,9 @@ fn citation_reasons(
     if !handles.is_empty() {
         let sup = SupersessionIndex::load(storage);
         for handle in handles {
-            reasons.extend(memory_reason_with_index(storage, retired, &handle, held, &sup));
+            reasons.extend(memory_reason_with_index(
+                storage, retired, &handle, held, &sup,
+            ));
             if reasons.len() >= 8 {
                 break;
             }
@@ -2574,16 +2581,14 @@ fn successor_of(storage: &Arc<Storage>, handle: &str, sup: &SupersessionIndex) -
 }
 
 fn unsaved(g: &Global, session: &str) -> Vec<String> {
-    g.sessions
-        .get(session)
-        .map_or_default(|s| {
-            s.ledger
-                .edited
-                .iter()
-                .filter(|p| !s.ledger.saved.iter().any(|x| x == *p))
-                .cloned()
-                .collect()
-        })
+    g.sessions.get(session).map_or_default(|s| {
+        s.ledger
+            .edited
+            .iter()
+            .filter(|p| !s.ledger.saved.iter().any(|x| x == *p))
+            .cloned()
+            .collect()
+    })
 }
 
 fn held_ids(g: &Global, session: &str, agent: &str) -> HashSet<String> {
@@ -2791,10 +2796,16 @@ fn extract_cli_binary(command: &str) -> Option<String> {
                 .trim_end_matches(".exe")
                 .to_ascii_lowercase();
             // Skip directory-change or echo preamble segments completely (`cd /repo && colab ...`).
-            if matches!(leaf.as_str(), "cd" | "set-location" | "pushd" | "echo" | "write-host") {
+            if matches!(
+                leaf.as_str(),
+                "cd" | "set-location" | "pushd" | "echo" | "write-host"
+            ) {
                 break;
             }
-            if matches!(leaf.as_str(), "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash") {
+            if matches!(
+                leaf.as_str(),
+                "env" | "cmd" | "powershell" | "pwsh" | "sh" | "bash"
+            ) {
                 continue;
             }
             chosen = Some(leaf);
@@ -2923,7 +2934,10 @@ fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
     if combined.trim().is_empty() {
         return None;
     }
-    SIGNATURES.iter().copied().find(|sig| combined.contains(sig))
+    SIGNATURES
+        .iter()
+        .copied()
+        .find(|sig| combined.contains(sig))
 }
 
 /// True when a `causal_walk` or `recall` tool response explicitly returned zero causes/nodes.
@@ -3007,11 +3021,7 @@ fn is_raw_fishing_tool(tool: &str) -> bool {
     )
 }
 
-fn anti_spiral_pre_tool_check(
-    g: &Global,
-    inp: &Input,
-    current_fail_key: &str,
-) -> Option<String> {
+fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -> Option<String> {
     let s = g.sessions.get(&inp.session)?;
     let is_edit = is_edit_tool(&inp.tool);
     let is_shell = pairing::is_shell(&inp.tool);
@@ -3153,7 +3163,10 @@ fn contains_phrase(hay: &str, needle: &str) -> bool {
         if window != n {
             continue;
         }
-        let before = i.checked_sub(1).and_then(|idx| h.get(idx)).is_none_or(|&b| !is_token_char(b));
+        let before = i
+            .checked_sub(1)
+            .and_then(|idx| h.get(idx))
+            .is_none_or(|&b| !is_token_char(b));
         let after = h.get(i + n.len()).is_none_or(|&b| !is_token_char(b));
         if before && after {
             return true;
@@ -3770,16 +3783,33 @@ mod tests {
         assert!(err.contains("CC-002") && err.contains("505"));
 
         // CC-006..CC-012 & offline replay
-        let (r6, n6) = coach_rewrite_input("mcp__vestige__recall", &json!({"id": "mem-0000000000000010"})).unwrap();
+        let (r6, n6) = coach_rewrite_input(
+            "mcp__vestige__recall",
+            &json!({"id": "mem-0000000000000010"}),
+        )
+        .unwrap();
         assert_eq!(r6["handle"], "mem-0000000000000010");
         assert!(n6.contains("CC-006"));
-        let (r7, _) = coach_rewrite_input("mcp__vestige__remember", &json!({"text": "saved note"})).unwrap();
+        let (r7, _) =
+            coach_rewrite_input("mcp__vestige__remember", &json!({"text": "saved note"})).unwrap();
         assert_eq!(r7["content"], "saved note");
-        let (r8, _) = coach_rewrite_input("mcp__vestige__causal_walk", &json!({"memoryId": "mem-0000000000000010", "scan_limit": 100})).unwrap();
+        let (r8, _) = coach_rewrite_input(
+            "mcp__vestige__causal_walk",
+            &json!({"memoryId": "mem-0000000000000010", "scan_limit": 100}),
+        )
+        .unwrap();
         assert_eq!(r8["from_handle"], "mem-0000000000000010");
-        let (r9, _) = coach_rewrite_input("mcp__vestige__precedent", &json!({"query": "receipt", "digest": "eff-0123456789abcdef"})).unwrap();
+        let (r9, _) = coach_rewrite_input(
+            "mcp__vestige__precedent",
+            &json!({"query": "receipt", "digest": "eff-0123456789abcdef"}),
+        )
+        .unwrap();
         assert_eq!(r9["receipt_id"], "eff-0123456789abcdef");
-        let (r12, _) = coach_rewrite_input("mcp__vestige__session", &json!({"view": "tools", "tool_name": "recall"})).unwrap();
+        let (r12, _) = coach_rewrite_input(
+            "mcp__vestige__session",
+            &json!({"view": "tools", "tool_name": "recall"}),
+        )
+        .unwrap();
         assert_eq!(r12["action"], "status");
         assert_eq!(r12["tool"], "recall");
 
@@ -3795,7 +3825,11 @@ mod tests {
             tool_input: json!({"content": "   "}),
             ..Input::default()
         };
-        assert!(coach_check_limits(&empty_inp).unwrap_err().contains("CC-011"));
+        assert!(
+            coach_check_limits(&empty_inp)
+                .unwrap_err()
+                .contains("CC-011")
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("calls.jsonl");
@@ -3811,16 +3845,30 @@ mod tests {
         let replay = coach_replay_jsonl(&[log_path]);
         assert_eq!(replay["total_calls"], 3);
         let rules = replay["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["rule"] == "CC-006" && r["prevented_failures"] == 1));
-        assert!(rules.iter().any(|r| r["rule"] == "CC-003" && r["saved_chars"].as_u64().unwrap() > 0));
-        assert!(rules.iter().any(|r| r["rule"] == "CC-010" && r["prevented_failures"] == 1));
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule"] == "CC-006" && r["prevented_failures"] == 1)
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule"] == "CC-003" && r["saved_chars"].as_u64().unwrap() > 0)
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["rule"] == "CC-010" && r["prevented_failures"] == 1)
+        );
     }
 
     #[test]
     fn git_commit_detector_checks_subcommand_not_flags() {
         assert!(is_git_commit("git commit -m fix"));
         assert!(is_git_commit("git -C /repo commit --amend"));
-        assert!(is_git_commit("cargo test && git -c user.name=a commit -m ok"));
+        assert!(is_git_commit(
+            "cargo test && git -c user.name=a commit -m ok"
+        ));
         assert!(!is_git_commit("git log --grep commit -n 5"));
         assert!(!is_git_commit("git show commit:deadbeef"));
     }
@@ -3873,9 +3921,21 @@ mod tests {
         };
         let lines = instruction_file_lines(&mut g, &inp, &store);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("mem-000000000000dead (missing)"), "{}", lines[0]);
-        assert!(lines[0].contains(&format!("{retired} (suppressed)")), "{}", lines[0]);
-        assert!(!lines[0].contains(&id), "live handle should pass: {}", lines[0]);
+        assert!(
+            lines[0].contains("mem-000000000000dead (missing)"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(&format!("{retired} (suppressed)")),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains(&id),
+            "live handle should pass: {}",
+            lines[0]
+        );
         // Second startup without compact/clear is idempotent
         assert!(instruction_file_lines(&mut g, &inp, &store).is_empty());
 
@@ -3888,7 +3948,9 @@ mod tests {
         };
         let reasons = citation_reasons(&store, &g.p.retired, &HashSet::new(), &stop_inp);
         assert!(
-            reasons.iter().any(|r| r.contains(&retired) && r.contains("is suppressed")),
+            reasons
+                .iter()
+                .any(|r| r.contains(&retired) && r.contains("is suppressed")),
             "{reasons:?}"
         );
     }
@@ -4177,7 +4239,9 @@ mod tests {
             ..Input::default()
         };
         assert_ne!(
-            decide(&mut g, &walk_pre, &store, "").permission_decision.as_deref(),
+            decide(&mut g, &walk_pre, &store, "")
+                .permission_decision
+                .as_deref(),
             Some("deny")
         );
         observe(
@@ -4192,7 +4256,11 @@ mod tests {
         );
 
         // Edit is now unlocked!
-        assert!(decide(&mut g, &edit_attempt, &store, "").permission_decision.is_none());
+        assert!(
+            decide(&mut g, &edit_attempt, &store, "")
+                .permission_decision
+                .is_none()
+        );
         observe(
             &mut g,
             &Input {
@@ -4208,7 +4276,9 @@ mod tests {
         // Command fails AGAIN after causal_walk -> escalates to Stage 2!
         let fail_lines = observe(&mut g, &fail_call, &store);
         assert!(
-            fail_lines.iter().any(|l| l.contains("Anti-Spiral [Stage 2]") && l.contains("search_web")),
+            fail_lines
+                .iter()
+                .any(|l| l.contains("Anti-Spiral [Stage 2]") && l.contains("search_web")),
             "{fail_lines:?}"
         );
 
@@ -4216,10 +4286,9 @@ mod tests {
         let d_stage2 = decide(&mut g, &edit_attempt, &store, "");
         assert_eq!(d_stage2.permission_decision.as_deref(), Some("deny"));
         assert!(
-            d_stage2
-                .permission_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("Anti-Spiral [Stage 2]") && r.contains("invoke_subagent")),
+            d_stage2.permission_reason.as_deref().is_some_and(|r| r
+                .contains("Anti-Spiral [Stage 2]")
+                && r.contains("invoke_subagent")),
             "{:?}",
             d_stage2.permission_reason
         );
@@ -4235,7 +4304,11 @@ mod tests {
             },
             &store,
         );
-        assert!(decide(&mut g, &edit_attempt, &store, "").permission_decision.is_none());
+        assert!(
+            decide(&mut g, &edit_attempt, &store, "")
+                .permission_decision
+                .is_none()
+        );
 
         // Clear all spiral state when passing command resolves the unpaired failure.
         let ok_call = Input {
@@ -4322,7 +4395,11 @@ mod tests {
             &store,
         );
 
-        assert!(decide(&mut g, &commit_pre, &store, "").permission_decision.is_none());
+        assert!(
+            decide(&mut g, &commit_pre, &store, "")
+                .permission_decision
+                .is_none()
+        );
         let d_stop2 = decide(
             &mut g,
             &Input {
@@ -4373,7 +4450,9 @@ mod tests {
         let root_cause = store
             .ingest_in_scope(
                 vestige_core::IngestInput {
-                    content: "Root cause: serialize reflex ahead of memory hook to prevent lock timeout.".into(),
+                    content:
+                        "Root cause: serialize reflex ahead of memory hook to prevent lock timeout."
+                            .into(),
                     node_type: "correction".into(),
                     tags: vec!["hooks".into(), "owner-directive".into()],
                     ..Default::default()
@@ -4397,7 +4476,10 @@ mod tests {
         crate::strata_memory::save_links(
             store.as_ref(),
             &anchor,
-            &[(crate::strata_memory::DeclaredLink::DerivedFrom, root_cause.clone())],
+            &[(
+                crate::strata_memory::DeclaredLink::DerivedFrom,
+                root_cause.clone(),
+            )],
         )
         .unwrap();
 
@@ -4627,7 +4709,8 @@ mod tests {
         assert!(
             d.permission_reason
                 .as_deref()
-                .is_some_and(|r| r.contains("Stage 2") && (r.contains("search_web") || r.contains("invoke_subagent"))),
+                .is_some_and(|r| r.contains("Stage 2")
+                    && (r.contains("search_web") || r.contains("invoke_subagent"))),
             "expected Stage 2 escalation, got: {:?}",
             d.permission_reason
         );
@@ -4665,7 +4748,11 @@ mod tests {
             &store,
             "",
         );
-        assert_eq!(d.permission_decision.as_deref(), Some("deny"), "exit-0 anomaly must trigger anti-spiral: {d:?}");
+        assert_eq!(
+            d.permission_decision.as_deref(),
+            Some("deny"),
+            "exit-0 anomaly must trigger anti-spiral: {d:?}"
+        );
     }
 
     #[test]
@@ -4689,7 +4776,9 @@ mod tests {
                 &store,
             );
             assert!(
-                !lines.iter().any(|l| l.contains("auto-saved owner directive")),
+                !lines
+                    .iter()
+                    .any(|l| l.contains("auto-saved owner directive")),
                 "noisy prompt was falsely pinned: {noisy} -> {lines:?}"
             );
         }
@@ -4744,9 +4833,16 @@ mod tests {
             &store,
             "",
         );
-        assert_eq!(d_block.permission_decision.as_deref(), Some("deny"), "{d_block:?}");
+        assert_eq!(
+            d_block.permission_decision.as_deref(),
+            Some("deny"),
+            "{d_block:?}"
+        );
         assert!(
-            d_block.permission_reason.as_deref().is_some_and(|r| r.contains("CC-013") && r.contains("colab")),
+            d_block
+                .permission_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CC-013") && r.contains("colab")),
             "{:?}",
             d_block.permission_reason
         );
@@ -4764,7 +4860,11 @@ mod tests {
             &store,
             "",
         );
-        assert_ne!(d_help.permission_decision.as_deref(), Some("deny"), "{d_help:?}");
+        assert_ne!(
+            d_help.permission_decision.as_deref(),
+            Some("deny"),
+            "{d_help:?}"
+        );
         observe(
             &mut g,
             &Input {
@@ -4789,7 +4889,11 @@ mod tests {
             &store,
             "",
         );
-        assert_ne!(d_retry.permission_decision.as_deref(), Some("deny"), "{d_retry:?}");
+        assert_ne!(
+            d_retry.permission_decision.as_deref(),
+            Some("deny"),
+            "{d_retry:?}"
+        );
     }
 
     #[test]
@@ -4817,7 +4921,12 @@ mod tests {
             "",
         );
         assert_eq!(d_research_web.permission_decision.as_deref(), Some("deny"));
-        assert!(d_research_web.permission_reason.as_deref().is_some_and(|r| r.contains("CC-014") && r.contains("browser")));
+        assert!(
+            d_research_web
+                .permission_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CC-014") && r.contains("browser"))
+        );
 
         // CC-015: `browser` subagent without Model auto-rewrites to Model="flash".
         let d_browser_rw = decide(
@@ -4838,7 +4947,11 @@ mod tests {
         );
         assert_eq!(d_browser_rw.permission_decision.as_deref(), Some("allow"));
         assert_eq!(
-            d_browser_rw.updated_input.as_ref().and_then(|v| v.get("Model")).and_then(Value::as_str),
+            d_browser_rw
+                .updated_input
+                .as_ref()
+                .and_then(|v| v.get("Model"))
+                .and_then(Value::as_str),
             Some("flash")
         );
 

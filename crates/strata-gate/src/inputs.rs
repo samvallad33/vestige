@@ -174,18 +174,17 @@ pub fn compute_inputs(log: &dyn EventLog, propose_seq: u64) -> Result<GateInputs
 
 /// blake3 over borsh of the id set (ids must already be sorted).
 fn digest_ids(ids: &[u64]) -> [u8; 32] {
-    #[allow(clippy::expect_used, reason = "borsh serialization of &[u64] to Vec<u8> is infallible")]
+    #[allow(
+        clippy::expect_used,
+        reason = "borsh serialization of &[u64] to Vec<u8> is infallible"
+    )]
     let bytes = borsh::to_vec(ids).expect("borsh Vec<u64> is infallible");
     hash32(&bytes)
 }
 
 /// Transitive closure of `seed` over the prefix proposals' context hyperedges
 /// using O(|closure|) indexed hyperedge BFS instead of O(tiers * |edges|).
-fn closure_over(
-    edges: &[Vec<u64>],
-    adj: &HashMap<u64, Vec<usize>>,
-    seed: &[u64],
-) -> (u32, u16) {
+fn closure_over(edges: &[Vec<u64>], adj: &HashMap<u64, Vec<usize>>, seed: &[u64]) -> (u32, u16) {
     let mut set: HashSet<u64> = seed.iter().copied().collect();
     if set.is_empty() {
         return (0, 0);

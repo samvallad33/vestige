@@ -16,6 +16,7 @@
 
 use super::bitemporal_heideltime::compile_ingest_timex_anchors;
 use super::supersession::turn_is_superseded;
+use crate::retrieval::DetHashSet;
 use crate::retrieval::context::RankCtx;
 use crate::retrieval::index::Index;
 use crate::retrieval::query::dates::{inline_date_tokens, parse_date};
@@ -23,7 +24,6 @@ use crate::retrieval::query::tokens::{is_content, raw_tokens};
 use crate::retrieval::rank::genesis_spine_q16::{
     TemporalQueryPolarity, detect_temporal_query_polarity,
 };
-use crate::retrieval::DetHashSet;
 
 /// Fixed-point unit `1.0` in signed `Q16.16`.
 pub(in crate::retrieval) const ONE: i64 = 65_536;
@@ -428,7 +428,9 @@ pub(in crate::retrieval) fn build_discourse_stack(ix: &Index) -> (Vec<DspFrame>,
                 if let Some(top) = stack.last_mut()
                     && top.state != GroundingState::GroundedClosed
                     && same_sess
-                    && (mask == 0 || (top.slot_mask & mask) != 0 || top.state == GroundingState::ActiveTask)
+                    && (mask == 0
+                        || (top.slot_mask & mask) != 0
+                        || top.state == GroundingState::ActiveTask)
                 {
                     top.presentation_turn = ti as u32;
                     top.last_active_turn = ti as u32;
@@ -563,8 +565,8 @@ fn power_decay_q16(t_elapsed_sec: u64, stability_sec: u64, factor_q16: i64, deca
         return ONE;
     }
     let s = stability_sec.max(1);
-    let ratio_q16 = (((u128::from(t_elapsed_sec) << 16) / u128::from(s))
-        .min((i64::MAX / 4) as u128)) as i64;
+    let ratio_q16 =
+        (((u128::from(t_elapsed_sec) << 16) / u128::from(s)).min((i64::MAX / 4) as u128)) as i64;
     let base_q16 = ONE.saturating_add(mul_q16(factor_q16, ratio_q16));
     let lg = log2_lut_q16(base_q16.max(ONE) as u64);
     let exp_arg = -mul_q16(lg, decay_q16);
@@ -615,7 +617,8 @@ pub(in crate::retrieval) fn dual_trace_activation_q16(
     bll_sum_q16: i64,
     is_wm_query: bool,
 ) -> i64 {
-    let (_r_fast, r_slow, wm_gate) = dual_trace_components_q16(t_elapsed_sec, s_fast_sec, s_slow_sec);
+    let (_r_fast, r_slow, wm_gate) =
+        dual_trace_components_q16(t_elapsed_sec, s_fast_sec, s_slow_sec);
     if is_wm_query {
         mul_q16(wm_gate, bll_sum_q16.max(0))
     } else {
@@ -632,7 +635,8 @@ fn actr_bll_q16(now_sec: i64, access_ts: &[i64]) -> i64 {
         }
         let dt_sec = (now_sec - tj).max(1) as u64;
         // Scale time in hours (Q16.16), floored at ~1 minute.
-        let dt_hr_q16 = (((u128::from(dt_sec) << 16) / 3_600).clamp(1_024, (i64::MAX / 4) as u128)) as i64;
+        let dt_hr_q16 =
+            (((u128::from(dt_sec) << 16) / 3_600).clamp(1_024, (i64::MAX / 4) as u128)) as i64;
         let inv_sqrt = div_q16(ONE, sqrt_q16(dt_hr_q16).max(1)).max(1) as u64;
         sum_q16 = sum_q16.saturating_add(inv_sqrt);
     }
@@ -792,8 +796,10 @@ fn extract_syntactic_slot_values(tokens: &[String]) -> Vec<(u64, u64)> {
     let n = tokens.len();
 
     let is_value_atom = |w: &str| -> bool {
-        matches!(w, "no" | "yes" | "not" | "none" | "true" | "false" | "off" | "on")
-            || w.bytes().any(|b| b.is_ascii_digit())
+        matches!(
+            w,
+            "no" | "yes" | "not" | "none" | "true" | "false" | "off" | "on"
+        ) || w.bytes().any(|b| b.is_ascii_digit())
             || is_content(w)
     };
 
@@ -825,8 +831,10 @@ fn extract_syntactic_slot_values(tokens: &[String]) -> Vec<(u64, u64)> {
         ) && i + 3 < n
         {
             let mut slot_pos = i + 1;
-            if matches!(tokens[slot_pos].as_str(), "the" | "my" | "our" | "their" | "its")
-                && slot_pos + 3 < n
+            if matches!(
+                tokens[slot_pos].as_str(),
+                "the" | "my" | "our" | "their" | "its"
+            ) && slot_pos + 3 < n
             {
                 slot_pos += 1;
             }
@@ -894,8 +902,10 @@ fn extract_syntactic_slot_values(tokens: &[String]) -> Vec<(u64, u64)> {
             let slot_tok = tokens[i - 1].as_str();
             if is_content(slot_tok) {
                 let mut val_idx = i + 1;
-                if matches!(tokens[val_idx].as_str(), "now" | "currently" | "still" | "a" | "an" | "the")
-                    && val_idx + 1 < n
+                if matches!(
+                    tokens[val_idx].as_str(),
+                    "now" | "currently" | "still" | "a" | "an" | "the"
+                ) && val_idx + 1 < n
                 {
                     val_idx += 1;
                 }
@@ -934,7 +944,10 @@ fn turn_value_signature_hash(tokens: &[String], exclude_slot_hash: u64) -> u64 {
     let mut any = false;
     for tok in tokens {
         let is_sig = tok.bytes().any(|b| b.is_ascii_digit())
-            || matches!(tok.as_str(), "no" | "yes" | "not" | "none" | "never" | "false" | "true")
+            || matches!(
+                tok.as_str(),
+                "no" | "yes" | "not" | "none" | "never" | "false" | "true"
+            )
             || is_content(tok);
         if !is_sig {
             continue;
@@ -947,7 +960,11 @@ fn turn_value_signature_hash(tokens: &[String], exclude_slot_hash: u64) -> u64 {
         acc = acc.wrapping_mul(0x0100_0000_01b3);
         any = true;
     }
-    if any { acc } else { exclude_slot_hash ^ 0x55aa_55aa }
+    if any {
+        acc
+    } else {
+        exclude_slot_hash ^ 0x55aa_55aa
+    }
 }
 
 /// Build the full dialog-wide RTEC inertial fluent interval log with AGM epistemic entrenchment.
@@ -998,7 +1015,8 @@ pub(in crate::retrieval) fn build_rtec_fluents(ix: &Index) -> Vec<FluentInterval
                 .or_else(|| turn_primary_slot.get(old_ti).copied().flatten());
 
             if let Some(sh) = shared_slot {
-                let vh = turn_value_signature_hash(&tokens, sh) ^ ((ti as u64).wrapping_mul(0x9e37));
+                let vh =
+                    turn_value_signature_hash(&tokens, sh) ^ ((ti as u64).wrapping_mul(0x9e37));
                 apply_rtec_update(
                     &mut intervals,
                     FluentInterval {
@@ -1061,8 +1079,11 @@ pub(in crate::retrieval) fn build_rtec_fluents(ix: &Index) -> Vec<FluentInterval
             if turn_primary_slot[ti].is_none() {
                 turn_primary_slot[ti] = Some(sh);
             }
-            let substantive =
-                has_rev || tr.has_numeric || tr.form_digit || tr.slot_entities_clean > 0 || tr.tool_has_mutation;
+            let substantive = has_rev
+                || tr.has_numeric
+                || tr.form_digit
+                || tr.slot_entities_clean > 0
+                || tr.tool_has_mutation;
             if substantive && !emitted_slots.contains(&sh) {
                 let vh = turn_value_signature_hash(&tokens, sh);
                 apply_rtec_update(
@@ -1156,13 +1177,7 @@ pub(in crate::retrieval) fn dbm_add_constraint_and_close(
 /// Check Allen ORD-Horn temporal consistency between event interval `[ev_l, ev_u]`
 /// and query interval `[q_l, q_u]` via a 5-node canonical DBM:
 /// `0 = x_0 (reference clock)`, `1 = start_ev`, `2 = end_ev`, `3 = start_q`, `4 = end_q`.
-fn dbm_check_turn_vs_query(
-    ev_l: i64,
-    ev_u: i64,
-    q_l: i64,
-    q_u: i64,
-    rel: AllenQueryRel,
-) -> bool {
+fn dbm_check_turn_vs_query(ev_l: i64, ev_u: i64, q_l: i64, q_u: i64, rel: AllenQueryRel) -> bool {
     let ev_hi = ev_u.max(ev_l);
     let q_hi = q_u.max(q_l);
     let mut d = dbm_init(5);
@@ -1245,7 +1260,11 @@ fn ymd_to_epoch_secs(year: i32, month: u32, day: u32) -> i64 {
 fn month_span_secs(year: i32, month: u32) -> (i64, i64) {
     let m = month.clamp(1, 12);
     let start = ymd_to_epoch_secs(year, m, 1);
-    let (ny, nm) = if m == 12 { (year + 1, 1) } else { (year, m + 1) };
+    let (ny, nm) = if m == 12 {
+        (year + 1, 1)
+    } else {
+        (year, m + 1)
+    };
     let end = ymd_to_epoch_secs(ny, nm, 1);
     (start, end)
 }
@@ -1327,7 +1346,8 @@ fn resolve_inline_calendar_interval(text: &str, default_year: i32) -> Option<(i6
         if let Some(ymd) = tok.strip_prefix("__DATE__") {
             let mut it = ymd.split('_');
             if let (Some(ys), Some(ms), Some(ds)) = (it.next(), it.next(), it.next())
-                && let (Ok(y), Ok(m), Ok(d)) = (ys.parse::<i32>(), ms.parse::<u32>(), ds.parse::<u32>())
+                && let (Ok(y), Ok(m), Ok(d)) =
+                    (ys.parse::<i32>(), ms.parse::<u32>(), ds.parse::<u32>())
             {
                 let s = ymd_to_epoch_secs(y, m, d);
                 return Some((s, s + SECS_PER_DAY));
@@ -1395,11 +1415,17 @@ fn extract_query_temporal_window(
 ) -> Option<(i64, i64, AllenQueryRel)> {
     let low = normalize_lower(q_text);
     let q_ts = max_corpus_ts(ix, q_date);
-    let default_year = if q_ts > 0 { epoch_secs_to_year(q_ts) } else { 2023 };
+    let default_year = if q_ts > 0 {
+        epoch_secs_to_year(q_ts)
+    } else {
+        2023
+    };
     let toks = raw_tokens(q_text);
     let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
 
-    let rel = if (low.contains(" before ") || low.contains(" prior to ") || low.contains(" earlier than "))
+    let rel = if (low.contains(" before ")
+        || low.contains(" prior to ")
+        || low.contains(" earlier than "))
         && !low.contains("before i switched")
         && !low.contains("before i changed")
     {
@@ -1414,7 +1440,9 @@ fn extract_query_temporal_window(
         return Some((s, e, AllenQueryRel::Overlap));
     }
     if q_ts > 0
-        && let Some((s, e)) = compile_ingest_timex_anchors(&tok_refs, q_ts).into_iter().next()
+        && let Some((s, e)) = compile_ingest_timex_anchors(&tok_refs, q_ts)
+            .into_iter()
+            .next()
     {
         return Some((s, e, rel));
     }
@@ -1433,7 +1461,11 @@ fn turn_event_intervals(ix: &Index, ti: usize) -> (Vec<(i64, i64)>, bool) {
         return (tr.resolved_timex.clone(), true);
     }
     let sts = ix.session_ts.get(tr.session).copied().unwrap_or(0);
-    let default_year = if sts > 0 { epoch_secs_to_year(sts) } else { 2023 };
+    let default_year = if sts > 0 {
+        epoch_secs_to_year(sts)
+    } else {
+        2023
+    };
     if let Some(iv) = resolve_inline_calendar_interval(&tr.body_for_headers, default_year) {
         return (vec![iv], true);
     }
@@ -1591,18 +1623,20 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
     let top0_has_exact_or_tool = top0_tr.has_tool_call
         || top0_tr.tool_has_mutation
         || (ctx.t_exact_mask.get(top0_ti).copied().unwrap_or(0) & ctx.q_group_mask) != 0;
-    let tool_receipt_top5_active = ctx.ix.has_tool_calls
-        && (top0_has_exact_or_tool
-            || ctx
-                .final_turn_indices
-                .iter()
-                .take(5)
-                .any(|&ti| ctx.ix.turns[ti].has_tool_call || ctx.ix.turns[ti].tool_has_mutation));
+    let tool_receipt_top5_active =
+        ctx.ix.has_tool_calls
+            && (top0_has_exact_or_tool
+                || ctx.final_turn_indices.iter().take(5).any(|&ti| {
+                    ctx.ix.turns[ti].has_tool_call || ctx.ix.turns[ti].tool_has_mutation
+                }));
     let discourse_gate = act != QueryGroundingAct::Standard
         && !tool_receipt_top5_active
         && (ctx.ix.has_tool_calls
             || ctx.plan.groups.len() <= 2
-            || matches!(act, QueryGroundingAct::ConfirmProceed | QueryGroundingAct::CloseDone));
+            || matches!(
+                act,
+                QueryGroundingAct::ConfirmProceed | QueryGroundingAct::CloseDone
+            ));
 
     let mut active_dsp_slot_mask = 0u64;
     if discourse_gate {
@@ -1613,7 +1647,10 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
 
         let mut cand_set: Vec<usize> = ctx.final_turn_indices.iter().copied().take(16).collect();
         for frame in stack.iter().rev().take(2) {
-            for idx in [frame.presentation_turn as usize, frame.last_active_turn as usize] {
+            for idx in [
+                frame.presentation_turn as usize,
+                frame.last_active_turn as usize,
+            ] {
                 if idx < ctx.ix.turns.len() && !cand_set.contains(&idx) {
                     cand_set.push(idx);
                 }
@@ -1630,7 +1667,8 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
         let mut scored: Vec<(i64, usize)> = cand_set
             .into_iter()
             .filter_map(|ti| {
-                let g_boost = grounding_stack_boost_q16(act, ti as u32, &stack, just_closed.as_ref());
+                let g_boost =
+                    grounding_stack_boost_q16(act, ti as u32, &stack, just_closed.as_ref());
                 if g_boost <= 0 {
                     return None;
                 }
@@ -1644,9 +1682,14 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
 
         // Protect calibrated tool-receipt & star_bit Slot 0..=1 heads (preserves STATE-Bench R@1).
         // Only co-seat unseated Discourse-Stack presentation/active turns into Slots 3..=4.
-        let protect_tool_head =
-            ctx.ix.has_tool_calls || top0_has_star_decl || top0_tr.has_tool_call || top0_tr.tool_has_mutation;
-        if matches!(act, QueryGroundingAct::ConfirmProceed | QueryGroundingAct::CloseDone) {
+        let protect_tool_head = ctx.ix.has_tool_calls
+            || top0_has_star_decl
+            || top0_tr.has_tool_call
+            || top0_tr.tool_has_mutation;
+        if matches!(
+            act,
+            QueryGroundingAct::ConfirmProceed | QueryGroundingAct::CloseDone
+        ) {
             let base_slot = if protect_tool_head { 3usize } else { 0usize };
             let mut seated_a = 0usize;
             for &(_, ti) in &scored {
@@ -1761,7 +1804,11 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
                     if let Some((_, old_ti, new_ti)) = best_pair
                         && !ctx.final_turn_indices.iter().take(5).any(|&t| t == old_ti)
                     {
-                        let slot_a = if ctx.final_turn_indices.len() >= 4 { 3 } else { 0 };
+                        let slot_a = if ctx.final_turn_indices.len() >= 4 {
+                            3
+                        } else {
+                            0
+                        };
                         seat_turn_at_slot(
                             &mut ctx.final_turn_indices,
                             Some(&mut ctx.final_session_indices),
@@ -1832,7 +1879,9 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
                         let verified_sup = open_tr.supersedes_turns.contains(&top0_ti);
                         let explicit_rev = !open_tr.supersedes_turns.is_empty()
                             || open_tr.tool_has_mutation
-                            || has_closed_class_revision_cue(&normalize_lower(&open_tr.body_for_headers));
+                            || has_closed_class_revision_cue(&normalize_lower(
+                                &open_tr.body_for_headers,
+                            ));
                         let _ = &clipped_turns;
                         if verified_sup {
                             seat_turn_at_slot(
@@ -1872,9 +1921,7 @@ pub(in crate::retrieval) fn apply_rtec_discourse_dbm(ctx: &mut RankCtx<'_>) {
         && act == QueryGroundingAct::Standard
         && (ctx.eff_it.temporal || ctx.eff_it.sniper_when || q_window.is_some());
 
-    if dbm_gate
-        && let Some((q_l, q_u, q_rel)) = q_window
-    {
+    if dbm_gate && let Some((q_l, q_u, q_rel)) = q_window {
         // Strictly restrict DBM reranking to Top-10 sessions so Session R@5 is untouched.
         let top10_sessions: DetHashSet<usize> =
             ctx.final_session_indices.iter().take(10).copied().collect();
@@ -2019,7 +2066,10 @@ mod tests {
             "2026-05-01",
             0,
             &[
-                ("user", "Please reserve economy flight FL-402 with insurance set to no."),
+                (
+                    "user",
+                    "Please reserve economy flight FL-402 with insurance set to no.",
+                ),
                 (
                     "assistant",
                     "I prepared flight FL-402 with insurance set to no. Would you like me to proceed and confirm the booking?",
@@ -2069,7 +2119,10 @@ mod tests {
         let (_rf_180d, rs_180d, gate_180d) =
             dual_trace_components_q16(180 * 86_400, s_fast, s_slow);
 
-        assert!(rf_now > rf_1d, "R_fast must decay quickly: {rf_now} > {rf_1d}");
+        assert!(
+            rf_now > rf_1d,
+            "R_fast must decay quickly: {rf_now} > {rf_1d}"
+        );
         assert!(
             gate_now > (ONE >> 1),
             "Active working-memory turn must have high wm_gate (>0.5): {gate_now}"
@@ -2189,7 +2242,10 @@ mod tests {
 
         let ok_april_in_june =
             dbm_check_turn_vs_query(apr_l, apr_u, jun_l, jun_u, AllenQueryRel::Overlap);
-        assert!(!ok_april_in_june, "April event must fail DBM consistency against June query");
+        assert!(
+            !ok_april_in_june,
+            "April event must fail DBM consistency against June query"
+        );
         assert_eq!(
             dbm_temporal_match_q16(apr_l, apr_u, jun_l, jun_u, ok_april_in_june),
             0
@@ -2225,10 +2281,34 @@ mod tests {
         let (jun_l, jun_u) = month_span_secs(2023, 6);
         let (jul_l, jul_u) = month_span_secs(2023, 7);
 
-        assert!(dbm_check_turn_vs_query(may_l, may_u, jun_l, jun_u, AllenQueryRel::Before));
-        assert!(!dbm_check_turn_vs_query(jul_l, jul_u, jun_l, jun_u, AllenQueryRel::Before));
-        assert!(dbm_check_turn_vs_query(jul_l, jul_u, jun_l, jun_u, AllenQueryRel::After));
-        assert!(!dbm_check_turn_vs_query(may_l, may_u, jun_l, jun_u, AllenQueryRel::After));
+        assert!(dbm_check_turn_vs_query(
+            may_l,
+            may_u,
+            jun_l,
+            jun_u,
+            AllenQueryRel::Before
+        ));
+        assert!(!dbm_check_turn_vs_query(
+            jul_l,
+            jul_u,
+            jun_l,
+            jun_u,
+            AllenQueryRel::Before
+        ));
+        assert!(dbm_check_turn_vs_query(
+            jul_l,
+            jul_u,
+            jun_l,
+            jun_u,
+            AllenQueryRel::After
+        ));
+        assert!(!dbm_check_turn_vs_query(
+            may_l,
+            may_u,
+            jun_l,
+            jun_u,
+            AllenQueryRel::After
+        ));
     }
 
     #[test]
@@ -2258,7 +2338,8 @@ mod tests {
             classify_query_grounding_act("Thanks — that’s all for my café résumé!"),
             QueryGroundingAct::CloseDone
         );
-        let win = extract_query_temporal_window(&ix, "What happened at the café in June?", "2026-06-20");
+        let win =
+            extract_query_temporal_window(&ix, "What happened at the café in June?", "2026-06-20");
         assert!(win.is_some());
     }
 }

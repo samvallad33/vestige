@@ -174,8 +174,7 @@ pub(crate) fn operator_home() -> PathBuf {
     if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(h).join(".operator");
     }
-    let mut p = directories::BaseDirs::new()
-        .map_or_default(|d| d.home_dir().to_path_buf());
+    let mut p = directories::BaseDirs::new().map_or_default(|d| d.home_dir().to_path_buf());
     p.push(".operator");
     p
 }
@@ -332,13 +331,15 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
             chain.anchor = "the start of the chain".into();
             Some("0".repeat(64))
         }
-        Some(p) => if let Some(d) = last_digest(p) {
-            chain.anchor = format!("the last line of {}", file_name(p));
-            Some(d)
-        } else {
-            chain.anchor = format!("unreadable: the last line of {}", file_name(p));
-            None
-        },
+        Some(p) => {
+            if let Some(d) = last_digest(p) {
+                chain.anchor = format!("the last line of {}", file_name(p));
+                Some(d)
+            } else {
+                chain.anchor = format!("unreadable: the last line of {}", file_name(p));
+                None
+            }
+        }
     };
     let mut out = Vec::new();
     let mut skipped = 0usize;
@@ -363,7 +364,9 @@ fn read_receipts(home: &Path, cutoff: i64) -> (Vec<(i64, usize, Value)>, usize, 
                 let linked = expected
                     .as_deref()
                     .is_none_or(|e| r.get("prev").and_then(Value::as_str) == Some(e));
-                let own = if let Some(g) = gate_digest(r) { g == *d } else {
+                let own = if let Some(g) = gate_digest(r) {
+                    g == *d
+                } else {
                     chain.not_recomputed += 1;
                     true
                 };

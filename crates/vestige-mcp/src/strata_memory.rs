@@ -113,7 +113,9 @@ pub fn open(dir: impl AsRef<Path>) -> Result<Arc<Storage>, StorageError> {
 static OPEN_LOGS: Mutex<Vec<(PathBuf, Weak<StrataMemory>)>> = Mutex::new(Vec::new());
 
 pub(crate) fn register_open(memory: &Arc<StrataMemory>) {
-    let mut open = OPEN_LOGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut open = OPEN_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     open.retain(|(_, weak)| weak.strong_count() > 0);
     open.push((memory.log_dir.clone(), Arc::downgrade(memory)));
 }
@@ -140,8 +142,8 @@ pub fn with_store<R>(
     storage: &Storage,
     f: impl FnOnce(&mut strata_store::StrataStore) -> R,
 ) -> Result<R, String> {
-    let memory = live_memory(storage)
-        .ok_or_else(|| "strata log is not open in this process".to_string())?;
+    let memory =
+        live_memory(storage).ok_or_else(|| "strata log is not open in this process".to_string())?;
     let mut guard = memory.lock();
     Ok(f(&mut guard))
 }
@@ -167,7 +169,9 @@ fn live_memory(storage: &Storage) -> Option<Arc<StrataMemory>> {
         return None;
     }
     let path = storage.db_path().to_path_buf();
-    let mut open = OPEN_LOGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut open = OPEN_LOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     open.retain(|(_, weak)| weak.strong_count() > 0);
     open.iter()
         .find(|(log_dir, _)| log_dir == &path)
@@ -681,7 +685,7 @@ impl StrataMemory {
 }
 
 fn map_store(err: strata_store::StoreError) -> StorageError {
-    use strata_store::StoreError::{Denied, Held, NotFound, InvalidInput, Io};
+    use strata_store::StoreError::{Denied, Held, InvalidInput, Io, NotFound};
     match err {
         Denied { propose_seq } => {
             StorageError::Init(format!("gate_denied: propose_seq {propose_seq}"))
@@ -2145,8 +2149,7 @@ impl MemoryStoreSend for StrataMemory {
         *self
             .actor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(did.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(did.to_string());
         Ok(())
     }
 
@@ -2175,8 +2178,7 @@ impl MemoryStoreSend for StrataMemory {
         *self
             .merge_policy
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(policy);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(policy);
         Ok(())
     }
 
@@ -2304,7 +2306,8 @@ impl MemoryStoreSend for StrataMemory {
         }
         let started = Instant::now();
         // Drop the lock before autofire: that path locks the store again.
-        let receipts_before = i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
+        let receipts_before =
+            i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
         let mut nodes = self.get_all_nodes(i32::MAX, 0)?;
         nodes.sort_by(|a, b| {
             a.created_at
@@ -2319,7 +2322,8 @@ impl MemoryStoreSend for StrataMemory {
                     .map_err(StorageError::Refused)?;
             }
         }
-        let receipts_after = i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
+        let receipts_after =
+            i64::try_from(self.lock().backfill_receipts().len()).unwrap_or(i64::MAX);
         Ok(ConsolidationResult {
             nodes_processed,
             activations_computed: receipts_after.saturating_sub(receipts_before),
@@ -2336,7 +2340,10 @@ impl MemoryStoreSend for StrataMemory {
             return Err(StorageError::Refused("invalid salience stability".into()));
         }
         let mut store = self.lock();
-        #[allow(clippy::cast_possible_truncation, reason = "Q32 fixed-point stability fits within i64")]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Q32 fixed-point stability fits within i64"
+        )]
         let expected = (change.old_stability * Q32_SCALE).round() as i64;
         if store
             .card_state(&change.memory_id)
@@ -2352,7 +2359,10 @@ impl MemoryStoreSend for StrataMemory {
                 trigger_id: change.trigger_id.clone(),
                 shared_entity: change.shared_entity.clone(),
                 reason: change.reason.clone(),
-                #[allow(clippy::cast_possible_truncation, reason = "Q32 fixed-point stability fits within i64")]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "Q32 fixed-point stability fits within i64"
+                )]
                 new_stability_q: (change.new_stability * Q32_SCALE).round() as i64,
                 timestamp_ms: Utc::now().timestamp_millis(),
             })
@@ -2812,10 +2822,15 @@ impl MemoryStoreSend for StrataMemory {
                 .unwrap_or(0.0);
             total += 1;
             sum += score;
-            oldest_ms = Some(oldest_ms.map_or(record.created_at_ms, |m| m.min(record.created_at_ms)));
-            newest_ms = Some(newest_ms.map_or(record.created_at_ms, |m| m.max(record.created_at_ms)));
+            oldest_ms =
+                Some(oldest_ms.map_or(record.created_at_ms, |m| m.min(record.created_at_ms)));
+            newest_ms =
+                Some(newest_ms.map_or(record.created_at_ms, |m| m.max(record.created_at_ms)));
         }
-        #[allow(clippy::cast_precision_loss, reason = "node count fits within f64 52-bit mantissa")]
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "node count fits within f64 52-bit mantissa"
+        )]
         let average = if total == 0 { 0.0 } else { sum / total as f64 };
         let mut stats = MemoryStats::default();
         stats.total_nodes = total;
@@ -3848,7 +3863,10 @@ impl MemoryStoreSend for StrataMemory {
             if retired.contains(&n.id) || n.created_at < cutoff {
                 continue;
             }
-            #[allow(clippy::cast_precision_loss, reason = "elapsed ms fits within f64 52-bit mantissa")]
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "elapsed ms fits within f64 52-bit mantissa"
+            )]
             let elapsed_hours =
                 ((now - n.created_at).num_milliseconds().max(0) as f64) / 3_600_000.0;
             let strength = decay_fn.apply(1.0, elapsed_hours, 9.0);
@@ -4253,7 +4271,10 @@ impl StrataMemory {
         })
     }
 
-    #[allow(clippy::unnecessary_wraps, reason = "matches Storage/StrataMemory fallible query contract")]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "matches Storage/StrataMemory fallible query contract"
+    )]
     fn page_nodes(
         &self,
         scope: Option<&str>,
@@ -4270,7 +4291,9 @@ impl StrataMemory {
         if offset >= records.len() || limit <= 0 {
             return Ok(Vec::new());
         }
-        let end = offset.saturating_add(usize::try_from(limit).unwrap_or(0)).min(records.len());
+        let end = offset
+            .saturating_add(usize::try_from(limit).unwrap_or(0))
+            .min(records.len());
         let cmp = |a: &&strata_store::NodeRecord, b: &&strata_store::NodeRecord| {
             b.created_at_ms.cmp(&a.created_at_ms).then(a.id.cmp(&b.id))
         };
@@ -4282,7 +4305,8 @@ impl StrataMemory {
         } else {
             records.sort_by(cmp);
         }
-        Ok(records.get(offset..end)
+        Ok(records
+            .get(offset..end)
             .unwrap_or_default()
             .iter()
             .map(|record| project_node(&store, record))
@@ -4331,7 +4355,9 @@ fn merge_policy_from_env() -> vestige_core::MergePolicy {
     };
     let auto_apply = std::env::var("VESTIGE_MERGE_AUTO_APPLY")
         .ok()
-        .map_or(default.auto_apply, |value| value == "1" || value.eq_ignore_ascii_case("true"));
+        .map_or(default.auto_apply, |value| {
+            value == "1" || value.eq_ignore_ascii_case("true")
+        });
     vestige_core::MergePolicy::new(
         env_f32("VESTIGE_MERGE_MATCH_THRESHOLD", default.match_threshold),
         env_f32(

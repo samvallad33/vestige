@@ -148,7 +148,10 @@ pub struct FSRSParameters {
 
 impl Default for FSRSParameters {
     fn default() -> Self {
-        #[expect(clippy::cast_possible_truncation, reason = "MAX_STABILITY (36500.0) fits cleanly in i32")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "MAX_STABILITY (36500.0) fits cleanly in i32"
+        )]
         let max_interval = MAX_STABILITY as i32;
         Self {
             weights: FSRS6_WEIGHTS,
@@ -365,7 +368,9 @@ impl FSRSScheduler {
     pub fn days_since_review(&self, last_review: &DateTime<Utc>) -> f64 {
         let now = Utc::now();
         let diff = now.signed_duration_since(*last_review);
-        let secs = f64::from(i32::try_from(diff.num_seconds().clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX));
+        let secs = f64::from(
+            i32::try_from(diff.num_seconds().clamp(0, i64::from(i32::MAX))).unwrap_or(i32::MAX),
+        );
         (secs / 86400.0).max(0.0)
     }
 

@@ -296,7 +296,8 @@ fn head_in(gitdir: &Path) -> Option<String> {
         Some(r) => {
             let r = r.trim();
             let common = std::fs::read_to_string(gitdir.join("commondir"))
-                .ok().map_or_else(|| gitdir.to_path_buf(), |c| gitdir.join(c.trim()));
+                .ok()
+                .map_or_else(|| gitdir.to_path_buf(), |c| gitdir.join(c.trim()));
             std::fs::read_to_string(gitdir.join(r))
                 .or_else(|_| std::fs::read_to_string(common.join(r)))
                 .map(|s| s.trim().to_string())
@@ -635,15 +636,15 @@ fn spawn_lessons(
         )
         .await
         .unwrap_or_default();
-        let causes: Vec<String> = walk
-            .get("causes")
-            .and_then(Value::as_array)
-            .map_or_default(|c| {
-                c.iter()
-                    .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_string))
-                    .take(5)
-                    .collect()
-            });
+        let causes: Vec<String> =
+            walk.get("causes")
+                .and_then(Value::as_array)
+                .map_or_default(|c| {
+                    c.iter()
+                        .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_string))
+                        .take(5)
+                        .collect()
+                });
         let lessons = super::super::forgotten_lesson::execute(
             &storage,
             Some(json!({"failure_id": failure, "scan_limit": 20})),

@@ -388,7 +388,11 @@ mod tests {
         ];
         let packed = pack(&nodes, &hits, 300, 8);
         let ids: Vec<_> = packed.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(ids, ["a", "c"], "oversized middle record is skipped so later fitting records still pack");
+        assert_eq!(
+            ids,
+            ["a", "c"],
+            "oversized middle record is skipped so later fitting records still pack"
+        );
         assert_eq!(packed[0].content.len(), 100, "the record is whole");
     }
 }

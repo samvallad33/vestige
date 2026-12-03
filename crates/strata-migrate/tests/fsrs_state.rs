@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, Utc};
 use strata::StrataLog;
 use strata_kernel::canonical::{from_q32_32, to_q32_32};
-use strata_kernel::fsrs::{CardPhase, CardState, FsrsFold, ALGO_V2};
-use strata_migrate::records::{decode_params, KIND_FSRS_STATE, KIND_PARAMS};
+use strata_kernel::fsrs::{ALGO_V2, CardPhase, CardState, FsrsFold};
+use strata_migrate::records::{KIND_FSRS_STATE, KIND_PARAMS, decode_params};
 use strata_migrate::{
-    migrate, migrate_with_options, read_snapshot, FsrsStateRecord, MigrateOptions, PARAMS_ID,
+    FsrsStateRecord, MigrateOptions, PARAMS_ID, migrate, migrate_with_options, read_snapshot,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -420,10 +420,12 @@ fn rows_without_scheduling_columns_import_v3_defaults() {
             vestige_core::retrievability_with_decay(1.0, days, vestige_core::fsrs::DEFAULT_DECAY);
         assert!((strata_retrievability(record, at) - v3).abs() < 1e-6);
     }
-    assert!(snapshot
-        .fsrs_states
-        .iter()
-        .all(|r| r.legacy_id != "11111111-1111-4111-8111-111111111111"));
+    assert!(
+        snapshot
+            .fsrs_states
+            .iter()
+            .all(|r| r.legacy_id != "11111111-1111-4111-8111-111111111111")
+    );
 }
 
 /// One node stamped far in the future must not move the fit clock of the

@@ -175,7 +175,10 @@ pub fn admit(
     pinned: &Policy,
 ) -> Result<SeqAck, Rejected> {
     admission_check(log, effect, u64::MAX, Some(pinned))?;
-    #[allow(clippy::expect_used, reason = "borsh serialization of EffectRecord to Vec<u8> is infallible")]
+    #[allow(
+        clippy::expect_used,
+        reason = "borsh serialization of EffectRecord to Vec<u8> is infallible"
+    )]
     let bytes = borsh::to_vec(effect).expect("borsh EffectRecord is infallible");
     Ok(SeqAck {
         seq: log.tip(),

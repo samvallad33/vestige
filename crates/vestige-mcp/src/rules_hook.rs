@@ -370,23 +370,24 @@ pub fn render_context(
     if by_id.is_empty() {
         return None;
     }
-    let mut keyed_rules: Vec<_> =
-        by_id
-            .into_values()
-            .map(|(node, matched)| {
-                let p = if matched
-                    .iter()
-                    .any(|t| t == "owner-directive" || t.starts_with("forbid:"))
-                {
-                    2
-                } else { i32::from(node.node_type == "correction") };
-                let ts = node
-                    .created_at
-                    .as_deref()
-                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
-                (p, ts, node, matched)
-            })
-            .collect();
+    let mut keyed_rules: Vec<_> = by_id
+        .into_values()
+        .map(|(node, matched)| {
+            let p = if matched
+                .iter()
+                .any(|t| t == "owner-directive" || t.starts_with("forbid:"))
+            {
+                2
+            } else {
+                i32::from(node.node_type == "correction")
+            };
+            let ts = node
+                .created_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+            (p, ts, node, matched)
+        })
+        .collect();
     keyed_rules.sort_by(|(pa, ta, a, _), (pb, tb, b, _)| {
         pb.cmp(pa)
             .then_with(|| tb.cmp(ta))

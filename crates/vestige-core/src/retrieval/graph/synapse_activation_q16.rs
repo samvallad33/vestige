@@ -74,11 +74,7 @@ pub(in crate::retrieval) fn synapse_activate_speaker_turns_q16(
         for i in 0..n {
             let deg = adj[i].len();
             // Lateral inhibition: suppress isolated/promiscuous hubs with high fanout or zero peers.
-            let self_keep = if deg > 6 {
-                (act[i] * 3) / 4
-            } else {
-                act[i]
-            };
+            let self_keep = if deg > 6 { (act[i] * 3) / 4 } else { act[i] };
             let mut in_flow: u64 = 0;
             let mut norm_sum: u64 = 0;
             for &(nbr, w) in &adj[i] {
@@ -147,7 +143,13 @@ mod tests {
         ];
         let ix = build_index(&sessions, &Params::default());
         // t2 starts equal to t0, but t0 is habitual and reinforced by t1 via shared bach/symphony.
-        let ranked = synapse_activate_speaker_turns_q16(&ix, &[(0, Q16_ONE), (1, Q16_ONE / 2), (2, Q16_ONE)]);
-        assert_eq!(ranked[0].0, 0, "SYNAPSE must elevate reinforced habitual turn t0 above isolated t2");
+        let ranked = synapse_activate_speaker_turns_q16(
+            &ix,
+            &[(0, Q16_ONE), (1, Q16_ONE / 2), (2, Q16_ONE)],
+        );
+        assert_eq!(
+            ranked[0].0, 0,
+            "SYNAPSE must elevate reinforced habitual turn t0 above isolated t2"
+        );
     }
 }

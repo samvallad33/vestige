@@ -142,17 +142,15 @@ fn comment_content(issue: &IssueRef, author: &str, body: &str) -> String {
 /// `(author, body)` for every comment with a non-blank body. Anything other
 /// than a list of comments yields none.
 fn comment_bodies(comments: &Value) -> Vec<(String, String)> {
-    comments
-        .as_array()
-        .map_or_default(|a| {
-            a.iter()
-                .filter_map(|c| {
-                    let who = c.get("user")?.get("login")?.as_str()?.to_string();
-                    let body = c.get("body")?.as_str()?.trim().to_string();
-                    (!body.is_empty()).then_some((who, body))
-                })
-                .collect()
-        })
+    comments.as_array().map_or_default(|a| {
+        a.iter()
+            .filter_map(|c| {
+                let who = c.get("user")?.get("login")?.as_str()?.to_string();
+                let body = c.get("body")?.as_str()?.trim().to_string();
+                (!body.is_empty()).then_some((who, body))
+            })
+            .collect()
+    })
 }
 
 /// Join each record gather wrote to the scope's memories it shares an exact
@@ -257,9 +255,18 @@ async fn run(
         .and_then(Value::as_str)
         .ok_or("gather requires `url`: the GitHub issue URL")?
         .to_string();
-    let repo_path = args.get("repoPath").and_then(Value::as_str).map(PathBuf::from);
-    let worked_in = args.get("workedIn").and_then(Value::as_str).map(String::from);
-    let broke_in = args.get("brokeIn").and_then(Value::as_str).map(String::from);
+    let repo_path = args
+        .get("repoPath")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let worked_in = args
+        .get("workedIn")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let broke_in = args
+        .get("brokeIn")
+        .and_then(Value::as_str)
+        .map(String::from);
     let scope = args.get("scope").and_then(Value::as_str).map(String::from);
     let max_comments = args
         .get("maxComments")

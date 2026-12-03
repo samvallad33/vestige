@@ -2,7 +2,6 @@
 
 use crate::retrieval::*;
 
-
 /// Coverage margin (share of total query IC) a same-session challenger must add over slot 1.
 pub(in crate::retrieval) const C2_COVER_MARGIN: f32 = 0.15;
 
@@ -20,7 +19,9 @@ pub(in crate::retrieval) fn c2_group_ic(ix: &Index, plan: &QueryPlan) -> Vec<f32
     for qt in &plan.terms {
         if let Some(g) = qt.group {
             let df = ix.t_own_stats.df.get(&qt.id).copied().unwrap_or(0) as f32;
-            let idf = ((ix.t_own_stats.n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
+            let idf = ((ix.t_own_stats.n - df + 0.5) / (df + 0.5) + 1.0)
+                .ln()
+                .max(0.0);
             if let Some(slot) = g_ic.get_mut(g) {
                 *slot = slot.max(idf * qt.weight);
             }
@@ -30,12 +31,20 @@ pub(in crate::retrieval) fn c2_group_ic(ix: &Index, plan: &QueryPlan) -> Vec<f32
 }
 
 /// Query groups a turn attests (own content or own features).
-pub(in crate::retrieval) fn c2_turn_groups(ix: &Index, plan: &QueryPlan, n_groups: usize, ti: usize) -> Vec<bool> {
+pub(in crate::retrieval) fn c2_turn_groups(
+    ix: &Index,
+    plan: &QueryPlan,
+    n_groups: usize,
+    ti: usize,
+) -> Vec<bool> {
     let t = &ix.turns[ti];
     let mut hit = vec![false; n_groups];
     for qt in &plan.terms {
         let Some(g) = qt.group else { continue };
-        if g < hit.len() && !hit[g] && (t.content.contains(&qt.id) || t.feats.iter().any(|f| f.id == qt.id)) {
+        if g < hit.len()
+            && !hit[g]
+            && (t.content.contains(&qt.id) || t.feats.iter().any(|f| f.id == qt.id))
+        {
             hit[g] = true;
         }
     }
@@ -44,7 +53,11 @@ pub(in crate::retrieval) fn c2_turn_groups(ix: &Index, plan: &QueryPlan, n_group
 
 /// Query term ids a turn attests from its own content or features. Index
 /// token stats only. Not a group collapse: two terms stay two marks.
-pub(in crate::retrieval) fn c2_term_ids(ix: &Index, plan: &QueryPlan, ti: usize) -> DetHashSet<u32> {
+pub(in crate::retrieval) fn c2_term_ids(
+    ix: &Index,
+    plan: &QueryPlan,
+    ti: usize,
+) -> DetHashSet<u32> {
     let t = &ix.turns[ti];
     let mut hit: DetHashSet<u32> = DetHashSet::default();
     for qt in &plan.terms {
@@ -61,12 +74,22 @@ pub(in crate::retrieval) fn c2_coverage(g_ic: &[f32], hit: &[bool]) -> f32 {
     if total <= 0.0 {
         return 0.0;
     }
-    hit.iter().zip(g_ic).filter(|(h, _)| **h).map(|(_, w)| *w).sum::<f32>() / total
+    hit.iter()
+        .zip(g_ic)
+        .filter(|(h, _)| **h)
+        .map(|(_, w)| *w)
+        .sum::<f32>()
+        / total
 }
 
 /// Query groups a turn attests in declarative position: before its terminal question when it
 /// has one, anywhere when it has none. Groups named only inside the question are inquiry.
-pub(in crate::retrieval) fn c2_declarative_groups(ix: &Index, plan: &QueryPlan, n_groups: usize, ti: usize) -> Vec<bool> {
+pub(in crate::retrieval) fn c2_declarative_groups(
+    ix: &Index,
+    plan: &QueryPlan,
+    n_groups: usize,
+    ti: usize,
+) -> Vec<bool> {
     let t = &ix.turns[ti];
     let asks = !t.pre_question_ids.is_empty() || !t.question_clause_ids.is_empty();
     let mut hit = vec![false; n_groups];
@@ -88,9 +111,11 @@ pub(in crate::retrieval) fn c2_declarative_groups(ix: &Index, plan: &QueryPlan, 
 
 /// Position of a turn inside its own session.
 pub(in crate::retrieval) fn c2_session_pos(ix: &Index, ti: usize) -> usize {
-    ix.session_turns[ix.turns[ti].session].iter().position(|&m| m == ti).unwrap_or(0)
+    ix.session_turns[ix.turns[ti].session]
+        .iter()
+        .position(|&m| m == ti)
+        .unwrap_or(0)
 }
-
 
 /// True when the query is a summary request of the form already used by
 /// `summary_hold` in `rank_one`: a summary cue plus a task-under-rules cue,
@@ -118,7 +143,10 @@ pub(in crate::retrieval) fn eff_summary_request(query: &str) -> bool {
 
 /// Unique strict maximum. Equal scores are not a sightline: a survey fixes a
 /// point only when one mark is strictly best. Ties return `None`.
-pub(in crate::retrieval) fn c2_unique_max(ids: &[usize], score: impl Fn(usize) -> f32) -> Option<usize> {
+pub(in crate::retrieval) fn c2_unique_max(
+    ids: &[usize],
+    score: impl Fn(usize) -> f32,
+) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
     let mut tie = false;
     for &id in ids {
@@ -135,7 +163,6 @@ pub(in crate::retrieval) fn c2_unique_max(ids: &[usize], score: impl Fn(usize) -
     }
     if tie { None } else { best.map(|(i, _)| i) }
 }
-
 
 /// First `n` unique session indices in list order (official-k unique sessions).
 pub(in crate::retrieval) fn c2_first_sessions(ix: &Index, list: &[usize], n: usize) -> Vec<usize> {
@@ -154,7 +181,12 @@ pub(in crate::retrieval) fn c2_first_sessions(ix: &Index, list: &[usize], n: usi
 
 /// True when swapping `vs` with `ci` keeps every session that already sat
 /// in the first 5 unique-session slots of the official k.
-pub(in crate::retrieval) fn c2_s5_membership_preserved(ix: &Index, list: &[usize], vs: usize, ci: usize) -> bool {
+pub(in crate::retrieval) fn c2_s5_membership_preserved(
+    ix: &Index,
+    list: &[usize],
+    vs: usize,
+    ci: usize,
+) -> bool {
     let before = c2_first_sessions(ix, list, 5);
     let mut trial = list.to_vec();
     trial.swap(vs, ci);
@@ -165,7 +197,12 @@ pub(in crate::retrieval) fn c2_s5_membership_preserved(ix: &Index, list: &[usize
 /// True when replacing official-k slot `vs` with `cand` (a turn not already
 /// in the list) keeps every session that already sat in the first 5
 /// unique-session slots of the official k.
-pub(in crate::retrieval) fn c2_s5_replace_preserved(ix: &Index, list: &[usize], vs: usize, cand: usize) -> bool {
+pub(in crate::retrieval) fn c2_s5_replace_preserved(
+    ix: &Index,
+    list: &[usize],
+    vs: usize,
+    cand: usize,
+) -> bool {
     if vs >= list.len() {
         return false;
     }
@@ -175,7 +212,6 @@ pub(in crate::retrieval) fn c2_s5_replace_preserved(ix: &Index, list: &[usize], 
     let after = c2_first_sessions(ix, &trial, 5);
     before.iter().all(|s| after.contains(s))
 }
-
 
 /// Queried-speaker first-in-session seat. In a named-speaker dialogue,
 /// an unmentioned speaker at slot 1 yields to a turn already in the
@@ -221,7 +257,11 @@ pub(in crate::retrieval) fn c2_surface_anchor_ids(ix: &Index, plan: &QueryPlan) 
 
 /// Pool the replay dump writes: seated turns first, then scene-descending
 /// turns with a positive scene score, capped at 50.
-pub(in crate::retrieval) fn c2_dump_pool(ix: &Index, list: &[usize], t_scene: &[f32]) -> Vec<usize> {
+pub(in crate::retrieval) fn c2_dump_pool(
+    ix: &Index,
+    list: &[usize],
+    t_scene: &[f32],
+) -> Vec<usize> {
     let mut pool: Vec<usize> = list.to_vec();
     let mut seen: DetHashSet<usize> = pool.iter().copied().collect();
     let turn_ts: Vec<i64> = ix
@@ -245,7 +285,12 @@ pub(in crate::retrieval) fn c2_dump_pool(ix: &Index, list: &[usize], t_scene: &[
 
 /// Surface form of a vocab id, with the stem/entity mark stripped.
 pub(in crate::retrieval) fn c2_term_surface<'a>(ix: &'a Index, id: u32) -> &'a str {
-    let raw = ix.vocab.names.get(id as usize).map(String::as_str).unwrap_or("");
+    let raw = ix
+        .vocab
+        .names
+        .get(id as usize)
+        .map(String::as_str)
+        .unwrap_or("");
     raw.strip_prefix("\u{1}stem:")
         .or_else(|| raw.strip_prefix("\u{1}ent:"))
         .or_else(|| raw.strip_prefix("\u{1}hyp:"))
@@ -255,7 +300,11 @@ pub(in crate::retrieval) fn c2_term_surface<'a>(ix: &'a Index, id: u32) -> &'a s
 /// True when one of the policy turn's stored content terms and a query focal
 /// term differ only by a closed inflectional suffix. Orthographic shape, not
 /// a domain list. `date` does not meet `deadline`.
-pub(in crate::retrieval) fn c2_policy_inflects_query(ix: &Index, ti: usize, plan: &QueryPlan) -> bool {
+pub(in crate::retrieval) fn c2_policy_inflects_query(
+    ix: &Index,
+    ti: usize,
+    plan: &QueryPlan,
+) -> bool {
     fn inflects(shorter: &str, longer: &str) -> bool {
         if shorter.len() < 5 {
             return false;

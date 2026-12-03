@@ -225,7 +225,10 @@ fn law(id: &str, name: &str, text: &str, signals: &[&str]) -> InvariantLaw {
         id: id.to_string(),
         name: name.to_string(),
         law: text.to_string(),
-        signals: signals.iter().map(std::string::ToString::to_string).collect(),
+        signals: signals
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
         severity_if_absent: default_severity(),
     }
 }
@@ -568,7 +571,10 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         str_arg(args, "repoPath").ok_or("heal source=poc requires repoPath (the target repo)")?,
     );
     if !repo_path.is_dir() {
-        return Err(format!("repoPath {} is not a directory", repo_path.display()));
+        return Err(format!(
+            "repoPath {} is not a directory",
+            repo_path.display()
+        ));
     }
     // Scope is optional: named scope pulls that scope's leads; omit it (or
     // includeCrossScope) to pull leads across every scope. The weave itself
@@ -627,7 +633,10 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
 
     // 2. Run the suite once, save the log under ~/Downloads (never /tmp).
     let ((classification, output), command_line) = run_suite(&repo_path, test_command.as_deref());
-    let runs_dir = home_dir().map_or_else(|| PathBuf::from("vestige-heal-runs"), |h| h.join("Downloads/vestige-heal-runs"));
+    let runs_dir = home_dir().map_or_else(
+        || PathBuf::from("vestige-heal-runs"),
+        |h| h.join("Downloads/vestige-heal-runs"),
+    );
     std::fs::create_dir_all(&runs_dir)
         .map_err(|e| format!("could not create {}: {e}", runs_dir.display()))?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -713,8 +722,15 @@ fn heal_github(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
         _ => return Err("issueUrl must be a GitHub issue or pull URL".into()),
     };
     let issue_json = gh_json(&["api", &format!("repos/{owner}/{name}/issues/{number}")])?;
-    let state = issue_json.get("state").and_then(Value::as_str).unwrap_or("open").to_string();
-    let state_reason = issue_json.get("state_reason").and_then(Value::as_str).map(str::to_string);
+    let state = issue_json
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .to_string();
+    let state_reason = issue_json
+        .get("state_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let html_url = issue_json
         .get("html_url")
         .and_then(Value::as_str)
@@ -962,7 +978,8 @@ async fn execute_strata(storage: &Arc<Storage>, mode: &str, args: &Value) -> Res
                 predict_if_true: str_arg(args, "predict_if_true").unwrap_or("").to_string(),
                 predict_if_false: str_arg(args, "predict_if_false").unwrap_or("").to_string(),
             };
-            let (Some(first), Some(second)) = (str_arg(args, "first_id"), str_arg(args, "second_id"))
+            let (Some(first), Some(second)) =
+                (str_arg(args, "first_id"), str_arg(args, "second_id"))
             else {
                 return Err("open needs first_id and second_id".into());
             };

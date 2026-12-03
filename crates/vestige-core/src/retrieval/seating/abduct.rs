@@ -204,21 +204,148 @@ fn is_closed_wrapper(w: &str) -> bool {
     }
     // hardcode-scan: closed-class (light verbs, modals, quantifiers, temporal units, and discourse request wrappers)
     const CLOSED_WRAPPERS: &[&str] = &[
-        "some", "any", "many", "much", "more", "most", "very", "just", "really", "actually",
-        "maybe", "perhaps", "almost", "quite", "rather", "still", "already", "always", "never",
-        "often", "sometimes", "usually", "lately", "recently", "currently", "finally", "soon",
-        "today", "tonight", "yesterday", "tomorrow", "good", "great", "nice", "best", "better",
-        "little", "short", "long", "first", "last", "next", "other", "another", "sure", "want",
-        "wanted", "wants", "need", "needed", "needs", "like", "liked", "feel", "feeling", "think",
-        "thinking", "thought", "know", "knew", "known", "guess", "suppose", "seem", "seems",
-        "look", "looking", "going", "coming", "getting", "make", "made", "making", "take", "took",
-        "taking", "give", "gave", "giving", "help", "tell", "told", "say", "said", "ask", "asked",
-        "try", "trying", "keep", "put", "pull", "find", "filter", "search", "recommend",
-        "recommendations", "suggest", "suggestions", "ideas", "advice", "tips", "options", "thing",
-        "things", "way", "ways", "time", "times", "day", "days", "week", "weeks", "month",
-        "months", "year", "years", "theme", "point", "kind", "type", "sort", "bit", "lot", "part",
-        "case", "stuff", "something", "anything", "everything", "nothing", "someone", "anyone",
-        "everyone", "here", "there", "now", "then", "well", "too", "back", "even", "around",
+        "some",
+        "any",
+        "many",
+        "much",
+        "more",
+        "most",
+        "very",
+        "just",
+        "really",
+        "actually",
+        "maybe",
+        "perhaps",
+        "almost",
+        "quite",
+        "rather",
+        "still",
+        "already",
+        "always",
+        "never",
+        "often",
+        "sometimes",
+        "usually",
+        "lately",
+        "recently",
+        "currently",
+        "finally",
+        "soon",
+        "today",
+        "tonight",
+        "yesterday",
+        "tomorrow",
+        "good",
+        "great",
+        "nice",
+        "best",
+        "better",
+        "little",
+        "short",
+        "long",
+        "first",
+        "last",
+        "next",
+        "other",
+        "another",
+        "sure",
+        "want",
+        "wanted",
+        "wants",
+        "need",
+        "needed",
+        "needs",
+        "like",
+        "liked",
+        "feel",
+        "feeling",
+        "think",
+        "thinking",
+        "thought",
+        "know",
+        "knew",
+        "known",
+        "guess",
+        "suppose",
+        "seem",
+        "seems",
+        "look",
+        "looking",
+        "going",
+        "coming",
+        "getting",
+        "make",
+        "made",
+        "making",
+        "take",
+        "took",
+        "taking",
+        "give",
+        "gave",
+        "giving",
+        "help",
+        "tell",
+        "told",
+        "say",
+        "said",
+        "ask",
+        "asked",
+        "try",
+        "trying",
+        "keep",
+        "put",
+        "pull",
+        "find",
+        "filter",
+        "search",
+        "recommend",
+        "recommendations",
+        "suggest",
+        "suggestions",
+        "ideas",
+        "advice",
+        "tips",
+        "options",
+        "thing",
+        "things",
+        "way",
+        "ways",
+        "time",
+        "times",
+        "day",
+        "days",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "theme",
+        "point",
+        "kind",
+        "type",
+        "sort",
+        "bit",
+        "lot",
+        "part",
+        "case",
+        "stuff",
+        "something",
+        "anything",
+        "everything",
+        "nothing",
+        "someone",
+        "anyone",
+        "everyone",
+        "here",
+        "there",
+        "now",
+        "then",
+        "well",
+        "too",
+        "back",
+        "even",
+        "around",
     ];
     CLOSED_WRAPPERS.contains(&w)
 }
@@ -503,9 +630,7 @@ fn extract_turn_lex_units(text: &str) -> TurnLexUnits {
 
 #[inline]
 fn lz77_hash3(bytes: &[u8], pos: usize) -> usize {
-    let v = (bytes[pos] as u32)
-        | ((bytes[pos + 1] as u32) << 8)
-        | ((bytes[pos + 2] as u32) << 16);
+    let v = (bytes[pos] as u32) | ((bytes[pos + 1] as u32) << 8) | ((bytes[pos + 2] as u32) << 16);
     ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - LZ77_HASH_BITS)) as usize & LZ77_HASH_MASK
 }
 
@@ -944,10 +1069,7 @@ struct SessionPeyrardModel {
     fallback_log_p_dk_q16: i64,
 }
 
-fn build_session_peyrard_model(
-    ix: &Index,
-    session_units: &[TurnLexUnits],
-) -> SessionPeyrardModel {
+fn build_session_peyrard_model(ix: &Index, session_units: &[TurnLexUnits]) -> SessionPeyrardModel {
     let mut sess_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut total_d: u32 = 0;
 
@@ -1162,11 +1284,7 @@ fn mean_content_surprisal_q16(ix: &Index, content_tokens: &[String]) -> i64 {
         sum_ic = sum_ic.saturating_add(word_ic_q16(ix, tok));
         cnt += 1;
     }
-    if cnt == 0 {
-        0
-    } else {
-        sum_ic / cnt
-    }
+    if cnt == 0 { 0 } else { sum_ic / cnt }
 }
 
 fn sperber_wilson_relevance_q16(
@@ -1645,7 +1763,11 @@ mod tests {
                 "s1",
                 1_700_086_400,
                 vec![
-                    mk_turn("t4", "user", "We reviewed quarterly tax brackets and depreciation."),
+                    mk_turn(
+                        "t4",
+                        "user",
+                        "We reviewed quarterly tax brackets and depreciation.",
+                    ),
                     mk_turn("t5", "assistant", "Happy to organize the tax documents."),
                 ],
             ),
@@ -1681,8 +1803,9 @@ mod tests {
         assert_eq!(lz77_len(b""), 0);
 
         let q_atoms = extract_substantive_atoms("Recommend a weekend baking recipe");
-        let rel_atoms =
-            extract_substantive_atoms("The neighborhood bakery makes an incredible sugar cream pie");
+        let rel_atoms = extract_substantive_atoms(
+            "The neighborhood bakery makes an incredible sugar cream pie",
+        );
         let dis_atoms =
             extract_substantive_atoms("Calibrating the orbital spectrometer telescope mirror");
 
@@ -1853,7 +1976,8 @@ mod tests {
         let q_cu = build_query_abduct_specs(&cu_ix, cu_ns, "Evaluate the project runway");
         let t_cu_only = extract_substantive_atoms("We logged the project status briefly.");
         let t_cu_spec = extract_substantive_atoms("The project runway requires disclosure.");
-        let gain_cu_blocked = score_abductive_gain_q16(&cu_ix, cu_ns, &q_cu, &t_cu_only, &mut cache);
+        let gain_cu_blocked =
+            score_abductive_gain_q16(&cu_ix, cu_ns, &q_cu, &t_cu_only, &mut cache);
         let gain_cu_supported =
             score_abductive_gain_q16(&cu_ix, cu_ns, &q_cu, &t_cu_spec, &mut cache);
         assert_eq!(
@@ -1866,7 +1990,8 @@ mod tests {
         );
 
         // 3. Asymmetric Heyting specific=>general hypernym implication (`cello => instrument`).
-        let q_inst = build_query_abduct_specs(&ix, ns, "Recommend maintenance for a musical instrument");
+        let q_inst =
+            build_query_abduct_specs(&ix, ns, "Recommend maintenance for a musical instrument");
         let t_cello = extract_substantive_atoms("My sister plays cello in a chamber quartet.");
         let gain_cello = score_abductive_gain_q16(&ix, ns, &q_inst, &t_cello, &mut cache);
         assert!(
@@ -2001,9 +2126,7 @@ mod tests {
         assert!(is_imperative_or_advisory_frame(
             "What should we emphasize in the financial update?"
         ));
-        assert!(!is_imperative_or_advisory_frame(
-            "When did I visit Denver?"
-        ));
+        assert!(!is_imperative_or_advisory_frame("When did I visit Denver?"));
         assert!(!is_imperative_or_advisory_frame(
             "How many bedrooms did I mention?"
         ));

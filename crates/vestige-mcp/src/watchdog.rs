@@ -11,8 +11,8 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Heartbeat period between daemon and watchdog.
@@ -37,12 +37,14 @@ pub fn harden_process() -> HardeningStatus {
     {
         // PR_SET_DUMPABLE = 4, value = 0
         // Prevents ptrace attach and /proc/$PID/mem scraping.
-        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` operates only on the calling process with scalar args.
         #[allow(
             unsafe_code,
             reason = "Linux prctl(PR_SET_DUMPABLE) process hardening FFI requires unsafe"
         )]
-        let rc = unsafe { libc::prctl(4, 0, 0, 0, 0) };
+        let rc = {
+            // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` operates only on the calling process with scalar args.
+            unsafe { libc::prctl(4, 0, 0, 0, 0) }
+        };
         HardeningStatus {
             anti_dump_applied: rc == 0,
             platform: "linux",

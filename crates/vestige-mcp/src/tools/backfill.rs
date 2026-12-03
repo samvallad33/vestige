@@ -50,11 +50,11 @@ pub fn looks_like_failure(node: &KnowledgeNode) -> bool {
 
 pub(crate) fn autofire_enabled() -> bool {
     !std::env::var("VESTIGE_BACKFILL_AUTOFIRE").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
 }
 
 fn salience_view(node: &KnowledgeNode) -> SalienceMemory {

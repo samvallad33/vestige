@@ -8,15 +8,15 @@ use strata::StrataLog;
 use strata_kernel::checkpoint::Checkpoint;
 use strata_kernel::event::ReviewEvent;
 
-use crate::records::{
-    decode_checkpoint, decode_edge, decode_fsrs_state, decode_genesis, decode_node,
-    decode_params, decode_receipt, decode_review, decode_reviewed_at_ms, decode_supersession,
-    decode_tombstone, EdgeRecord, FsrsStateRecord, GenesisRecord, MigrationReceipt, NodeRecord,
-    ParamsRecord, SupersessionRecord, TombstoneRecord, KIND_CHECKPOINT, KIND_EDGE,
-    KIND_FSRS_REVIEW, KIND_FSRS_STATE, KIND_GENESIS, KIND_MIGRATION_RECEIPT, KIND_NODE,
-    KIND_PARAMS, KIND_SUPERSESSION, KIND_TOMBSTONE,
-};
 use crate::MigrationError;
+use crate::records::{
+    EdgeRecord, FsrsStateRecord, GenesisRecord, KIND_CHECKPOINT, KIND_EDGE, KIND_FSRS_REVIEW,
+    KIND_FSRS_STATE, KIND_GENESIS, KIND_MIGRATION_RECEIPT, KIND_NODE, KIND_PARAMS,
+    KIND_SUPERSESSION, KIND_TOMBSTONE, MigrationReceipt, NodeRecord, ParamsRecord,
+    SupersessionRecord, TombstoneRecord, decode_checkpoint, decode_edge, decode_fsrs_state,
+    decode_genesis, decode_node, decode_params, decode_receipt, decode_review,
+    decode_reviewed_at_ms, decode_supersession, decode_tombstone,
+};
 
 /// Everything a migration wrote, decoded from log frames.
 #[derive(Debug, Clone, Default)]

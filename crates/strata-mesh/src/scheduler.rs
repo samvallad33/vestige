@@ -57,7 +57,11 @@ pub struct ScheduleDecision {
 
 /// Rank missing ranges by demand / (range bytes + prefix bytes).
 /// Ties break by writer did bytes, then segment number.
-pub fn schedule(ranges: &[MissingRange], demand: &[Demand], pulls: &[String]) -> Vec<ScheduleDecision> {
+pub fn schedule(
+    ranges: &[MissingRange],
+    demand: &[Demand],
+    pulls: &[String],
+) -> Vec<ScheduleDecision> {
     let mut ranked: Vec<ScheduleDecision> = ranges
         .iter()
         .map(|range| {
@@ -65,7 +69,12 @@ pub fn schedule(ranges: &[MissingRange], demand: &[Demand], pulls: &[String]) ->
                 .iter()
                 .filter(|item| item.writer == range.writer && range_contains(range, &item.handle))
                 .map(|item| item.record.clone())
-                .chain(pulls.iter().filter(|handle| range_contains(range, handle)).cloned())
+                .chain(
+                    pulls
+                        .iter()
+                        .filter(|handle| range_contains(range, handle))
+                        .cloned(),
+                )
                 .collect();
             let demand_n = u128::from(proof.len() as u64);
             let cost = u128::from(range.bytes.saturating_add(range.prefix_bytes).max(1));

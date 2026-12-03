@@ -10,8 +10,7 @@ use std::sync::OnceLock;
 
 const DATA_TSV: &str = include_str!("../data/wikidata-cc0-4rel.tsv");
 
-pub const DATA_SHA256: &str =
-    "806a5ada7944c2f92fe355b577c1211c9e5b50580dd62b7ceb047e053eba0694";
+pub const DATA_SHA256: &str = "806a5ada7944c2f92fe355b577c1211c9e5b50580dd62b7ceb047e053eba0694";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum EdgeRel {
@@ -87,7 +86,8 @@ fn graph() -> &'static TopoGraph {
         // and NOT a common English noun in WordNet (`senses(tok).is_empty()` prevents `"stuck"` -> `"villa stuck"`,
         // `"attic"` -> `"our lord in the attic museum"`, `"operation"` -> `"OEEC"`) inherits its owner's edges.
         for (tok, owners) in token_owners {
-            if owners.len() <= 2 && !fwd.contains_key(tok) && crate::wordnet::senses(tok).is_empty() {
+            if owners.len() <= 2 && !fwd.contains_key(tok) && crate::wordnet::senses(tok).is_empty()
+            {
                 let mut inherited: Vec<(&'static str, EdgeRel, u16)> = Vec::new();
                 for owner in owners {
                     if let Some(edges) = fwd.get(owner) {
@@ -100,7 +100,11 @@ fn graph() -> &'static TopoGraph {
             }
         }
         for list in fwd.values_mut().chain(rev.values_mut()) {
-            list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)).then_with(|| a.1.cmp(&b.1)));
+            list.sort_by(|a, b| {
+                b.2.cmp(&a.2)
+                    .then_with(|| a.0.cmp(b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             list.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         }
         let mut ambiguous_admin: HashSet<&'static str> = HashSet::new();
@@ -182,7 +186,11 @@ pub fn direct_typed_edges(entity: &str) -> Vec<(&'static str, EdgeRel)> {
     let Some(edges) = g.fwd.get(seed) else {
         return Vec::new();
     };
-    edges.iter().take(8).map(|&(dst, rel, _)| (dst, rel)).collect()
+    edges
+        .iter()
+        .take(8)
+        .map(|&(dst, rel, _)| (dst, rel))
+        .collect()
 }
 
 /// True if `node` is an ambiguous cross-country administrative label (e.g. `"central district"`)

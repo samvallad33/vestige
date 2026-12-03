@@ -418,7 +418,8 @@ impl CrossProjectLearner {
                         // the suggestion index i exceeds it, a plain `-` underflows
                         // — panicking in debug, wrapping to a huge value in release
                         // (which corrupts the Reverse-priority sort). Saturate to 0.
-                        priority: base_priority.saturating_sub(u32::try_from(i).unwrap_or(u32::MAX)),
+                        priority: base_priority
+                            .saturating_sub(u32::try_from(i).unwrap_or(u32::MAX)),
                     });
                 }
             }

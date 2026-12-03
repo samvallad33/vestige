@@ -41,8 +41,8 @@
 //! top-level `decision` on PreToolUse is deprecated). Nothing here reads or
 //! writes the gate's own files beyond reading its receipts.
 
-use std::fmt::Write as _;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -310,7 +310,10 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                 continue;
             }
             let agent = if r.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                r.get("agentId").and_then(Value::as_str).unwrap_or("sidechain").to_string()
+                r.get("agentId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sidechain")
+                    .to_string()
             } else {
                 String::new()
             };
@@ -323,21 +326,27 @@ pub fn replay(paths: &[PathBuf]) -> Value {
                 && agent.is_empty()
                 && r.get("isCompactSummary").and_then(Value::as_bool) != Some(true)
                 && (msg_content.is_some_and(Value::is_string)
-                    || !blocks.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")));
+                    || !blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")));
             if prompt {
                 turn += 1;
             }
             for b in blocks {
                 let b_type = b.get("type").and_then(Value::as_str);
                 if b_type == Some("tool_use") {
-                    if let Some(tool) = b.get("name")
+                    if let Some(tool) = b
+                        .get("name")
                         .and_then(Value::as_str)
                         .and_then(|n| n.strip_prefix("mcp__vestige__"))
                         && let Some(id) = b.get("id").and_then(Value::as_str)
                     {
                         uses.insert(
                             id.to_string(),
-                            (tool.to_string(), b.get("input").cloned().unwrap_or(Value::Null)),
+                            (
+                                tool.to_string(),
+                                b.get("input").cloned().unwrap_or(Value::Null),
+                            ),
                         );
                     }
                     continue;
@@ -391,8 +400,12 @@ pub fn replay(paths: &[PathBuf]) -> Value {
         if before == 0 {
             0.0
         } else {
-            #[allow(clippy::cast_precision_loss, reason = "byte counts fit comfortably within f64 52-bit mantissa")]
-            let pct = ((before.saturating_sub(after)) as f64 * 1000.0 / before as f64).round() / 10.0;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "byte counts fit comfortably within f64 52-bit mantissa"
+            )]
+            let pct =
+                ((before.saturating_sub(after)) as f64 * 1000.0 / before as f64).round() / 10.0;
             pct
         }
     };
@@ -769,7 +782,10 @@ struct Input {
     last_assistant_message: String,
     /// True when the host is already continuing because a Stop hook blocked.
     stop_hook_active: bool,
-    #[allow(clippy::struct_field_names, reason = "matches Claude Code hook JSON field names")]
+    #[allow(
+        clippy::struct_field_names,
+        reason = "matches Claude Code hook JSON field names"
+    )]
     tool_input: Value,
     tool_response: Value,
     tool_calls: Value,
@@ -1485,7 +1501,9 @@ fn registry() -> &'static std::sync::Mutex<HashMap<PathBuf, Arc<std::sync::Mutex
 
 fn global_for(storage: &Arc<Storage>) -> Arc<std::sync::Mutex<Global>> {
     let dir = storage.data_dir().join("reflex");
-    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.entry(dir.clone())
         .or_insert_with(|| Arc::new(std::sync::Mutex::new(Global::load(dir))))
         .clone()
@@ -2261,7 +2279,8 @@ fn command_hash(command: &str) -> String {
 }
 
 fn hhmm(ts: &str) -> String {
-    ts.get(11..16).map_or_else(|| ts.to_string(), |t| format!("{t}Z"))
+    ts.get(11..16)
+        .map_or_else(|| ts.to_string(), |t| format!("{t}Z"))
 }
 
 fn stop_line(n: &StopNote) -> String {

@@ -203,7 +203,11 @@ pub async fn execute(
                 .ids
                 .into_iter()
                 .find(|id| storage.node_is_in_scope(id, scope).unwrap_or(false))
-                .ok_or_else(|| format!("identity_a '{a_trim}' did not resolve to a live memory in scope '{scope}'"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "identity_a '{a_trim}' did not resolve to a live memory in scope '{scope}'"
+                    )
+                })?;
             let node_b = res_b
                 .ids
                 .into_iter()
@@ -215,7 +219,11 @@ pub async fn execute(
                 scope,
                 &[(kind, node_a.clone()), (kind, node_b.clone())],
             )?;
-            let links = crate::strata_memory::save_links(storage.as_ref(), &node_a, &[(kind, node_b.clone())])?;
+            let links = crate::strata_memory::save_links(
+                storage.as_ref(),
+                &node_a,
+                &[(kind, node_b.clone())],
+            )?;
             Ok(json!({
                 "action": "connect_identities",
                 "success": true,

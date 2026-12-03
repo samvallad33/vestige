@@ -1,7 +1,7 @@
 //! Stage 12: Allen/Box-Cox, WAND, Cycle-E Taxa/AC-3/ACT-R/LockeLedger, session Kemeny late-sync, coverage guarantee, and event ordering.
 
-use crate::retrieval::*;
 use crate::retrieval::context::RankCtx;
+use crate::retrieval::*;
 
 /// Prefix of the turn stream inspected for a named speaker label that is
 /// neither empty nor the generic `user` / `assistant` dialogue roles.
@@ -38,9 +38,10 @@ const SESSION_SCENE_MARGIN_NUM: f32 = 5.0;
 const SESSION_SCENE_MARGIN_DEN: f32 = 4.0;
 
 fn corpus_has_named_speakers(ix: &Index) -> bool {
-    ix.turns.iter().take(NAMED_SPEAKER_PREFIX).any(|t| {
-        !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant"
-    })
+    ix.turns
+        .iter()
+        .take(NAMED_SPEAKER_PREFIX)
+        .any(|t| !t.speaker.is_empty() && t.speaker != "user" && t.speaker != "assistant")
 }
 
 fn apply_session_late_sync_and_margin_swap(
@@ -151,9 +152,13 @@ fn apply_session_late_sync_and_margin_swap(
                 }
                 let ctoks = crate::retrieval::calendar_tokens(ts);
                 if let Some(td) = target_date {
-                    ctoks.iter().any(|ct| ct.strip_prefix("__DATE__") == Some(td))
+                    ctoks
+                        .iter()
+                        .any(|ct| ct.strip_prefix("__DATE__") == Some(td))
                 } else if let Some(tmd) = target_md {
-                    ctoks.iter().any(|ct| ct.strip_prefix("__MD__") == Some(tmd))
+                    ctoks
+                        .iter()
+                        .any(|ct| ct.strip_prefix("__MD__") == Some(tmd))
                 } else {
                     false
                 }
@@ -244,7 +249,11 @@ fn apply_session_late_sync_and_margin_swap(
                     }
                 }
             }
-            if tied { None } else { best_cs.map(|(si, _)| si) }
+            if tied {
+                None
+            } else {
+                best_cs.map(|(si, _)| si)
+            }
         } else {
             None
         };
@@ -252,7 +261,10 @@ fn apply_session_late_sync_and_margin_swap(
         let nominee = cal_nominee.unwrap_or(head_sess);
         if !exact_day_promoted
             && nominee != incumbent
-            && let Some(pos) = final_session_indices.iter().take(5).position(|&s| s == nominee)
+            && let Some(pos) = final_session_indices
+                .iter()
+                .take(5)
+                .position(|&s| s == nominee)
         {
             let prom_n = final_turn_indices
                 .iter()
@@ -299,9 +311,16 @@ fn apply_session_late_sync_and_margin_swap(
                 })
                 .map(|ti| ix.turns[ti].session);
             let n_qg = plan.groups.len().min(64);
-            let qg_mask = if n_qg == 64 { u64::MAX } else if n_qg == 0 { 0 } else { (1u64 << n_qg) - 1 };
+            let qg_mask = if n_qg == 64 {
+                u64::MAX
+            } else if n_qg == 0 {
+                0
+            } else {
+                (1u64 << n_qg) - 1
+            };
             let nom_qcnt = (s_exact_mask.get(nominee).copied().unwrap_or(0) & qg_mask).count_ones();
-            let inc_qcnt = (s_exact_mask.get(incumbent).copied().unwrap_or(0) & qg_mask).count_ones();
+            let inc_qcnt =
+                (s_exact_mask.get(incumbent).copied().unwrap_or(0) & qg_mask).count_ones();
             let has_named = corpus_has_named_speakers(ix);
             let w2005_envelope_concordance = nominee == head_sess
                 && max_scene_sess == Some(head_sess)
@@ -392,14 +411,24 @@ fn apply_session_late_sync_and_margin_swap(
             // keep the 3-voter fusion used on BEAM.
             let cue_voter = corpus_has_named_speakers(ix);
             let (mrf_scores, exact_ic_q16) =
-                crate::retrieval::fusion::kemeny_mrf::pool_mrf_and_exact_ic_q16(ix, plan, &pool, s_exact_mask);
+                crate::retrieval::fusion::kemeny_mrf::pool_mrf_and_exact_ic_q16(
+                    ix,
+                    plan,
+                    &pool,
+                    s_exact_mask,
+                );
             let sight_q16: Vec<u64> = pool
                 .iter()
-                .map(|&si| crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(sight(si).to_bits()))
+                .map(|&si| {
+                    crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(sight(si).to_bits())
+                })
                 .collect();
             // Shtok et al. (2012) NQC peak lock: keep the 4-voter (or 3-voter)
             // fusion when #1 is a crisp high-dispersion winner.
-            let nqc_lock = crate::retrieval::fusion::kemeny_mrf::nqc_locks_incumbent(&sight_q16, &exact_ic_q16);
+            let nqc_lock = crate::retrieval::fusion::kemeny_mrf::nqc_locks_incumbent(
+                &sight_q16,
+                &exact_ic_q16,
+            );
             let mrf_voter = cue_voter && !nqc_lock;
             let mut mrf_rank = vec![0usize; n];
             if mrf_voter {
@@ -466,10 +495,18 @@ fn apply_session_late_sync_and_margin_swap(
                 // un-vetoed fusion head. The closer below can still lift a
                 // 5:4 scene winner that ties or beats the incumbent on sight.
                 let win_bb_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
-                    bridge_boost.get(pool[winner]).copied().unwrap_or(0.0).to_bits(),
+                    bridge_boost
+                        .get(pool[winner])
+                        .copied()
+                        .unwrap_or(0.0)
+                        .to_bits(),
                 );
                 let inc_bb_q16 = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
-                    bridge_boost.get(pool[incumbent]).copied().unwrap_or(0.0).to_bits(),
+                    bridge_boost
+                        .get(pool[incumbent])
+                        .copied()
+                        .unwrap_or(0.0)
+                        .to_bits(),
                 );
                 let n_q_groups = plan.groups.len().min(64);
                 let q_full_mask = if n_q_groups == 64 {
@@ -479,7 +516,8 @@ fn apply_session_late_sync_and_margin_swap(
                 } else {
                     (1u64 << n_q_groups) - 1
                 };
-                let inc_mask = s_exact_mask.get(pool[incumbent]).copied().unwrap_or(0) & q_full_mask;
+                let inc_mask =
+                    s_exact_mask.get(pool[incumbent]).copied().unwrap_or(0) & q_full_mask;
                 let top0_misses_group = q_full_mask != 0 && inc_mask != q_full_mask;
                 let q_toks_od = raw_tokens(q_text);
                 let q_refs_od: Vec<&str> = q_toks_od.iter().map(String::as_str).collect();
@@ -491,9 +529,15 @@ fn apply_session_late_sync_and_margin_swap(
                 let strong_bridge_consensus = top0_misses_group
                     && !nqc_lock
                     && votes_for_winner >= 3
-                    && sight_q16[winner].saturating_mul(10) >= sight_q16[incumbent].saturating_mul(11)
+                    && sight_q16[winner].saturating_mul(10)
+                        >= sight_q16[incumbent].saturating_mul(11)
                     && win_bb_q16 > inc_bb_q16;
-                let max_ex_ic = exact_ic_q16.iter().copied().max().unwrap_or(65_536).max(65_536);
+                let max_ex_ic = exact_ic_q16
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(65_536)
+                    .max(65_536);
                 let max_bb_q16 = pool
                     .iter()
                     .map(|&si| {
@@ -506,7 +550,11 @@ fn apply_session_late_sync_and_margin_swap(
                 let proof_ic_of = |idx: usize| -> u64 {
                     let ex = exact_ic_q16[idx];
                     let bb = crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16(
-                        bridge_boost.get(pool[idx]).copied().unwrap_or(0.0).to_bits(),
+                        bridge_boost
+                            .get(pool[idx])
+                            .copied()
+                            .unwrap_or(0.0)
+                            .to_bits(),
                     );
                     let bridge_ic = if max_bb_q16 > 0 && bb > 0 {
                         (((bb as u128).saturating_mul(max_ex_ic as u128) * 4)
@@ -657,7 +705,11 @@ fn apply_session_late_sync_and_margin_swap(
             if final_session_indices.len() < 5 {
                 final_session_indices.push(reg_si);
             } else {
-                let target_slot = if high_spec && eff_it.task_under_rules { 1 } else { 4 };
+                let target_slot = if high_spec && eff_it.task_under_rules {
+                    1
+                } else {
+                    4
+                };
                 let evicted = final_session_indices[target_slot];
                 final_session_indices[target_slot] = reg_si;
                 let ins5 = 5.min(final_session_indices.len());
@@ -708,7 +760,10 @@ fn apply_session_late_sync_and_margin_swap(
         } else if let Some(victim) = (1..5usize).rev().find(|&idx| {
             let vs = final_session_indices[idx];
             !must_keep.contains(&vs)
-                && (hard_locked_head || smax_sync <= 0.0 || sight(vs) < 0.58 * smax_sync || sight(sess) >= 0.55 * sight(vs))
+                && (hard_locked_head
+                    || smax_sync <= 0.0
+                    || sight(vs) < 0.58 * smax_sync
+                    || sight(sess) >= 0.55 * sight(vs))
         }) {
             let evicted = final_session_indices[victim];
             final_session_indices[victim] = sess;
@@ -728,7 +783,6 @@ fn apply_session_late_sync_and_margin_swap(
     }
     exact_day_promoted
 }
-
 
 pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ix = ctx.ix;
@@ -776,7 +830,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             .and_then(|qt| ix.vocab.names.get(qt.id as usize))
             .map(|w| crate::retrieval::graph::taxa::wilkins_term_code_u64(w))
             .unwrap_or(0);
-        let q_zato = crate::retrieval::graph::taxa::zatocode_u128(plan.terms.iter().map(|qt| qt.id));
+        let q_zato =
+            crate::retrieval::graph::taxa::zatocode_u128(plan.terms.iter().map(|qt| qt.id));
         let taxa_locked_head = if !torrens_locked_head {
             crate::retrieval::graph::taxa::apply_deficit_taxa_and_pref_rescue(
                 ix,
@@ -804,7 +859,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // #750 Talmudic Machloket Dormant-Branch Recovery on `!state_intent.current_state && pref_on`
         if !state_intent.current_state && pref_on && final_turn_indices.len() >= 6 {
             let dormant = crate::retrieval::graph::causal::recover_machloket_dormant_turns(ix, 4);
-            if let Some(&dti) = dormant.iter().find(|&&ti| !final_turn_indices.contains(&ti) && base_q16[ti] > 0) {
+            if let Some(&dti) = dormant
+                .iter()
+                .find(|&&ti| !final_turn_indices.contains(&ti) && base_q16[ti] > 0)
+            {
                 let last = final_turn_indices.len() - 1;
                 if base_q16[final_turn_indices[last]] == 0 {
                     final_turn_indices[last] = dti;
@@ -865,19 +923,29 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // `sight_all_q16` + `proof_ic_q16` + `best_scene_q16` + Stage-12 Kemeny consensus.
         if final_session_indices.len() >= 3 {
             use crate::retrieval::fusion::aspect_coverage_q16::Q16_ONE;
-            use crate::retrieval::fusion::kemeny_mrf::{ieee754_bits_to_q16, pool_mrf_and_exact_ic_q16};
+            use crate::retrieval::fusion::kemeny_mrf::{
+                ieee754_bits_to_q16, pool_mrf_and_exact_ic_q16,
+            };
             use crate::retrieval::graph::two_hop_rm3_ppr::lexical_anchored_rrf_kemeny_q16;
 
             let pool_len = final_session_indices.len().min(16);
             let pool: Vec<usize> = final_session_indices[..pool_len].to_vec();
             let (_, exact_ic_pool) = pool_mrf_and_exact_ic_q16(ix, &plan, &pool, &s_exact_mask);
-            let max_ex_ic = exact_ic_pool.iter().copied().max().unwrap_or(65_536).max(65_536);
+            let max_ex_ic = exact_ic_pool
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(65_536)
+                .max(65_536);
             let bb_pool: Vec<u64> = pool
                 .iter()
-                .map(|&si| ieee754_bits_to_q16(bridge_boost.get(si).copied().unwrap_or(0.0).to_bits()))
+                .map(|&si| {
+                    ieee754_bits_to_q16(bridge_boost.get(si).copied().unwrap_or(0.0).to_bits())
+                })
                 .collect();
             let max_bb = bb_pool.iter().copied().max().unwrap_or(0);
-            let mut proof_ic_map: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+            let mut proof_ic_map: std::collections::BTreeMap<usize, u64> =
+                std::collections::BTreeMap::new();
             for (i, &si) in pool.iter().enumerate() {
                 let bridge_ic = if max_bb > 0 && bb_pool[i] > 0 {
                     (((bb_pool[i] as u128).saturating_mul(max_ex_ic as u128) * 4)
@@ -927,13 +995,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 (aux_scene.as_slice(), (Q16_ONE * 3) >> 2),
                 (aux_proof.as_slice(), Q16_ONE >> 1),
             ];
-            let fused_ord = lexical_anchored_rrf_kemeny_q16(&pool, &lex_rank, &aux_specs, full_lex_lock);
+            let fused_ord =
+                lexical_anchored_rrf_kemeny_q16(&pool, &lex_rank, &aux_specs, full_lex_lock);
             if full_lex_lock {
                 crate::retrieval::rank::record_wf_flag("full_lex_lock");
             }
             if exact_day_promoted {
                 let day_head = final_session_indices[0];
-                let mut rest: Vec<usize> = fused_ord.into_iter().filter(|&s| s != day_head).collect();
+                let mut rest: Vec<usize> =
+                    fused_ord.into_iter().filter(|&s| s != day_head).collect();
                 rest.insert(0, day_head);
                 final_session_indices[..pool_len].copy_from_slice(&rest[..pool_len]);
             } else {
@@ -969,7 +1039,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let bb1 = ieee754_bits_to_q16(bridge_boost[s1].to_bits());
                 // Ballot 5: on temporal "When" queries, T39 First-Mention Colophon favors the earlier session
                 // when both match >= 1 query group; otherwise bridge evidence votes.
-                let b5 = if eff_it.temporal && it.sniper_when && c1 >= c0 && ix.session_ts[s1] > 0 && ix.session_ts[s0] > 0 {
+                let b5 = if eff_it.temporal
+                    && it.sniper_when
+                    && c1 >= c0
+                    && ix.session_ts[s1] > 0
+                    && ix.session_ts[s0] > 0
+                {
                     ix.session_ts[s1] < ix.session_ts[s0]
                 } else {
                     bb1 > bb0
@@ -997,14 +1072,25 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         ix.session_turns[sess]
                             .iter()
                             .copied()
-                            .filter(|&ti| !ix.turns[ti].is_question && !ix.turns[ti].is_backchannel && !turn_is_superseded(ix, ti))
+                            .filter(|&ti| {
+                                !ix.turns[ti].is_question
+                                    && !ix.turns[ti].is_backchannel
+                                    && !turn_is_superseded(ix, ti)
+                            })
                             .map(|ti| {
-                                let qc = (t_exact_mask.get(ti).copied().unwrap_or(0) & q_group_mask).count_ones();
-                                (qc, ix.turns[ti].has_temporal, t_own.get(ti).copied().unwrap_or(0.0))
+                                let qc = (t_exact_mask.get(ti).copied().unwrap_or(0)
+                                    & q_group_mask)
+                                    .count_ones();
+                                (
+                                    qc,
+                                    ix.turns[ti].has_temporal,
+                                    t_own.get(ti).copied().unwrap_or(0.0),
+                                )
                             })
                             .max_by(|a, b| {
-                                a.0.cmp(&b.0)
-                                    .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                                a.0.cmp(&b.0).then_with(|| {
+                                    a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal)
+                                })
                             })
                             .unwrap_or((0, false, 0.0))
                     };
@@ -1088,7 +1174,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if si_sight < cov_floor_ratio * smax {
                 continue;
             }
-            if final_turn_indices[..5].iter().any(|&ti| ix.turns[ti].session == si) {
+            if final_turn_indices[..5]
+                .iter()
+                .any(|&ti| ix.turns[ti].session == si)
+            {
                 continue;
             }
             let Some(best_ti) = ix.session_turns[si]
@@ -1129,8 +1218,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     continue;
                 }
                 let vs = ix.turns[vti].session;
-                let cnt = final_turn_indices[..5].iter().filter(|&&t| ix.turns[t].session == vs).count();
-                let min_cnt = if head_dominant && head_s == Some(vs) { 3 } else { 2 };
+                let cnt = final_turn_indices[..5]
+                    .iter()
+                    .filter(|&&t| ix.turns[t].session == vs)
+                    .count();
+                let min_cnt = if head_dominant && head_s == Some(vs) {
+                    3
+                } else {
+                    2
+                };
                 if cnt < min_cnt {
                     continue;
                 }
@@ -1145,7 +1241,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
                 let is_q = ix.turns[vti].is_question;
                 let vsc = t_scene[vti];
-                if best_victim.is_none_or(|(_, bq, bsc)| (is_q && !bq) || (is_q == bq && vsc < bsc)) {
+                if best_victim.is_none_or(|(_, bq, bsc)| (is_q && !bq) || (is_q == bq && vsc < bsc))
+                {
                     best_victim = Some((slot, is_q, vsc));
                 }
             }
@@ -1175,7 +1272,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && !eff_it.is_event_sequence
         && !eff_summary_request(&q.text)
     {
-        use crate::retrieval::fusion::aspect_coverage_q16::{aspect_ic_q16, Q16_ONE};
+        use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, aspect_ic_q16};
         use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
         use crate::retrieval::seating::standing_constraint_q16::score_standing_constraint_q16;
         use std::collections::{BTreeMap, BTreeSet};
@@ -1198,9 +1295,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
         let q_low_pc = q.text.trim_start().to_ascii_lowercase();
         let q_toks_pc = raw_tokens(&q.text);
-        let is_when_participial = q_toks_pc
-            .first()
-            .is_some_and(|w| w == "when")
+        let is_when_participial = q_toks_pc.first().is_some_and(|w| w == "when")
             && q_toks_pc
                 .get(1)
                 .is_some_and(|w| w.len() >= 5 && w.ends_with("ing"));
@@ -1230,7 +1325,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // Match `"What <singular-slot-noun> should I aim for..."` (`c10 #2`) and `"What <NP> have I set..."` (`c20`),
         // while keeping plural `"What steps/precautions/options should I..."` on the advice/rule path!
         let is_what_sing_should_ku = q_toks_pc.first().is_some_and(|w| w == "what")
-            && q_toks_pc.get(1).is_some_and(|w1| w1.len() >= 4 && !w1.ends_with('s') && w1 != "approach")
+            && q_toks_pc
+                .get(1)
+                .is_some_and(|w1| w1.len() >= 4 && !w1.ends_with('s') && w1 != "approach")
             && q_toks_pc.get(2).is_some_and(|w2| w2 == "should")
             && q_toks_pc.get(3).is_some_and(|w3| w3 == "i");
         // Token-level recommendation ask check (never match past-tense "recommended"/"suggested" or `is_did_you`).
@@ -1240,8 +1337,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             && (q_toks_pc.iter().any(|w| {
                 matches!(
                     w.as_str(),
-                    "recommend" | "recommends" | "recommendation" | "recommendations"
-                        | "suggest" | "suggests" | "suggestion" | "suggestions"
+                    "recommend"
+                        | "recommends"
+                        | "recommendation"
+                        | "recommendations"
+                        | "suggest"
+                        | "suggests"
+                        | "suggestion"
+                        | "suggestions"
                 )
             }) || q_low_pc.contains("should i ")
                 || q_low_pc.contains("i should "));
@@ -1254,12 +1357,17 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 && !is_rec_ask
                 && !is_did_i
                 && !is_did_you
-                && (q_toks_pc
-                    .get(2)
-                    .is_some_and(|a| matches!(a.as_str(), "is" | "was" | "does" | "do" | "did" | "have" | "has" | "had"))
-                    || q_toks_pc
-                        .get(3)
-                        .is_some_and(|a| matches!(a.as_str(), "is" | "was" | "does" | "do" | "did" | "have" | "has" | "had"))));
+                && (q_toks_pc.get(2).is_some_and(|a| {
+                    matches!(
+                        a.as_str(),
+                        "is" | "was" | "does" | "do" | "did" | "have" | "has" | "had"
+                    )
+                }) || q_toks_pc.get(3).is_some_and(|a| {
+                    matches!(
+                        a.as_str(),
+                        "is" | "was" | "does" | "do" | "did" | "have" | "has" | "had"
+                    )
+                })));
         let is_ku_shape = q_low_pc.starts_with("what is ")
             || q_low_pc.starts_with("what was ")
             || q_low_pc.starts_with("how long ")
@@ -1333,7 +1441,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let is_explicit_pref_q = is_pure_pref_stmt;
         // Only treat `eff_it.temporal` as a pair/temporal query when the query actually asks about time/span
         // (never `"What are some common responses when something goes wrong with an API?"` or pure preference asks!).
-        let is_real_temporal_q = eff_it.temporal && !is_when_participial && (q_low_pc.starts_with("when ") || q_low_pc.starts_with("how long ") || q_low_pc.starts_with("how many "));
+        let is_real_temporal_q = eff_it.temporal
+            && !is_when_participial
+            && (q_low_pc.starts_with("when ")
+                || q_low_pc.starts_with("how long ")
+                || q_low_pc.starts_with("how many "));
         let is_temp_or_comp = !is_pure_pref_stmt
             && (is_real_temporal_q
                 || q_toks_pc.iter().any(|w| {
@@ -1357,7 +1469,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             ix.session_turns[si]
                 .iter()
                 .copied()
-                .find(|&ti| ix.turns[ti].field == 0 && !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
+                .find(|&ti| {
+                    ix.turns[ti].field == 0
+                        && !ix.turns[ti].is_backchannel
+                        && !ix.turns[ti].is_standing_policy
+                })
                 .is_some_and(|ti| {
                     ix.turns[ti]
                         .body_for_headers
@@ -1390,7 +1506,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 final_turns.truncate(k.max(5));
                 return;
             }
-            if final_turns[..5].iter().any(|&ti| ix.turns[ti].session == sess) {
+            if final_turns[..5]
+                .iter()
+                .any(|&ti| ix.turns[ti].session == sess)
+            {
                 return;
             }
             if let Some(best_ti) = ix.session_turns[sess]
@@ -1401,7 +1520,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     t_scene[a]
                         .partial_cmp(&t_scene[b])
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| u8::from(ix.turns[a].field == 0).cmp(&u8::from(ix.turns[b].field == 0)))
+                        .then_with(|| {
+                            u8::from(ix.turns[a].field == 0).cmp(&u8::from(ix.turns[b].field == 0))
+                        })
                         .then_with(|| b.cmp(&a))
                 })
             {
@@ -1431,7 +1552,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             && standing_rules.first().is_some_and(|sr| {
                 sr.score >= 24.0 && cond_rule_turns.iter().any(|&rt| ix.turns[rt].id == sr.id)
             });
-        let keep_high_spec_rule_sess: Option<usize> = if is_when_date_q && !is_between && !is_have_i {
+        let keep_high_spec_rule_sess: Option<usize> = if is_when_date_q && !is_between && !is_have_i
+        {
             standing_rules
                 .first()
                 .filter(|sr| sr.score >= 10.0)
@@ -1454,10 +1576,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         } else {
             None
         };
-        let strip_rules_here = (is_pair_query || is_considering_q || is_explicit_pref_q || is_did_i || is_did_you || is_agg_multi)
+        let strip_rules_here = (is_pair_query
+            || is_considering_q
+            || is_explicit_pref_q
+            || is_did_i
+            || is_did_you
+            || is_agg_multi)
             && !is_when_date_q;
         let strip_never_traps = !is_have_i
-            && (is_explicit_pref_q || is_agg_multi || is_considering_q || is_between || is_temp_or_comp);
+            && (is_explicit_pref_q
+                || is_agg_multi
+                || is_considering_q
+                || is_between
+                || is_temp_or_comp);
         if strip_rules_here || strip_never_traps {
             let is_excluded = |si: usize| -> bool {
                 (strip_rules_here && is_rule_only_sess(si) && Some(si) != keep_high_spec_rule_sess)
@@ -1476,7 +1607,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if non_rule_pool.len() < 5 {
                 let mut extra: Vec<(u64, usize)> = (0..ns)
                     .filter(|si| !non_rule_pool.contains(si) && !is_excluded(*si))
-                    .map(|si| (ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits()), si))
+                    .map(|si| {
+                        (
+                            ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits()),
+                            si,
+                        )
+                    })
                     .filter(|&(sc, _)| sc > 0)
                     .collect();
                 extra.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1532,9 +1668,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         };
         let sess_has_strong_never = sess_has_strong_never_early;
         let sess_has_num = |si: usize| -> bool {
-            ix.session_turns[si]
-                .iter()
-                .any(|&ti| ix.turns[ti].field == 0 && (ix.turns[ti].has_numeric || ix.turns[ti].has_temporal))
+            ix.session_turns[si].iter().any(|&ti| {
+                ix.turns[ti].field == 0 && (ix.turns[ti].has_numeric || ix.turns[ti].has_temporal)
+            })
         };
         let sess_has_temp = |si: usize| -> bool {
             ix.session_turns[si]
@@ -1542,10 +1678,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 .any(|&ti| ix.turns[ti].field == 0 && ix.turns[ti].has_temporal)
         };
         let sess_incipit_turn = |si: usize| -> Option<usize> {
-            ix.session_turns[si]
-                .iter()
-                .copied()
-                .find(|&ti| ix.turns[ti].field == 0 && !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
+            ix.session_turns[si].iter().copied().find(|&ti| {
+                ix.turns[ti].field == 0
+                    && !ix.turns[ti].is_backchannel
+                    && !ix.turns[ti].is_standing_policy
+            })
         };
 
         // Precompute stemmed + exact query term IC map over `session_bags[si].tf[0]`.
@@ -1614,7 +1751,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     ix.session_turns[si]
                         .iter()
                         .copied()
-                        .filter(|&ti| ix.turns[ti].field == 0 && !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
+                        .filter(|&ti| {
+                            ix.turns[ti].field == 0
+                                && !ix.turns[ti].is_backchannel
+                                && !ix.turns[ti].is_standing_policy
+                        })
                         .any(|ti| {
                             let b = ix.turns[ti].body_for_headers.to_ascii_lowercase();
                             b.contains(" never ")
@@ -1662,7 +1803,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let top4_pos_epochs: DetHashSet<i64> = final_session_indices
                     .iter()
                     .take(4)
-                    .filter(|&&si| !sess_has_strong_never_cr(si) && !is_rule_only_sess(si) && eff_ts[si] > 0)
+                    .filter(|&&si| {
+                        !sess_has_strong_never_cr(si) && !is_rule_only_sess(si) && eff_ts[si] > 0
+                    })
                     .map(|&si| eff_ts[si].div_euclid(86_400))
                     .collect();
                 // 1) Find the best strong-"never" session across `0..ns` (preferring one in `top4_pos_epochs`!).
@@ -1672,17 +1815,21 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         continue;
                     }
                     let (q_ov, q_hits) = q_hits_of(cand_si);
-                    let same_ep = eff_ts[cand_si] > 0 && top4_pos_epochs.contains(&eff_ts[cand_si].div_euclid(86_400));
+                    let same_ep = eff_ts[cand_si] > 0
+                        && top4_pos_epochs.contains(&eff_ts[cand_si].div_euclid(86_400));
                     if !(q_hits >= 2 || (same_ep && q_hits >= 1 && q_ov >= Q16_ONE * 3)) {
                         continue;
                     }
-                    let c_sight = ieee754_bits_to_q16((s_score[cand_si] + bridge_boost[cand_si]).to_bits());
-                    let rel_q = (((c_sight as u128) << 16) / (smax_q16 as u128)).min(Q16_ONE as u128) as u64;
+                    let c_sight =
+                        ieee754_bits_to_q16((s_score[cand_si] + bridge_boost[cand_si]).to_bits());
+                    let rel_q = (((c_sight as u128) << 16) / (smax_q16 as u128))
+                        .min(Q16_ONE as u128) as u64;
                     let sc = q_ov
                         .saturating_mul(2)
                         .saturating_add(rel_q)
                         .saturating_add(if same_ep { Q16_ONE * 6 } else { 0 });
-                    if best_neg_all.is_none_or(|(bs, bsc)| sc > bsc || (sc == bsc && cand_si < bs)) {
+                    if best_neg_all.is_none_or(|(bs, bsc)| sc > bsc || (sc == bsc && cand_si < bs))
+                    {
                         best_neg_all = Some((cand_si, sc));
                     }
                 }
@@ -1741,7 +1888,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         if is_rule_only_sess(cand_si) || sess_has_strong_never_cr(cand_si) {
                             return (0, 0);
                         }
-                        let same_ep = eff_ts[neg_s] > 0 && eff_ts[cand_si].div_euclid(86_400) == neg_epoch;
+                        let same_ep =
+                            eff_ts[neg_s] > 0 && eff_ts[cand_si].div_euclid(86_400) == neg_epoch;
                         let (q_ov, q_hits) = q_hits_of(cand_si);
                         let mut shared_ic: u64 = 0;
                         for &(tid, ic) in &anchor_ic_terms {
@@ -1754,8 +1902,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         if q_hits == 0 && twin_cos_q16 < (Q16_ONE >> 2) {
                             return (0, 0);
                         }
-                        let c_sight = ieee754_bits_to_q16((s_score[cand_si] + bridge_boost[cand_si]).to_bits());
-                        let rel_q16 = (((c_sight as u128) << 16) / (smax_q16 as u128)).min(Q16_ONE as u128) as u64;
+                        let c_sight = ieee754_bits_to_q16(
+                            (s_score[cand_si] + bridge_boost[cand_si]).to_bits(),
+                        );
+                        let rel_q16 = (((c_sight as u128) << 16) / (smax_q16 as u128))
+                            .min(Q16_ONE as u128) as u64;
                         let mut sc = q_ov
                             .saturating_mul(3)
                             .saturating_add(twin_cos_q16.saturating_mul(2))
@@ -1772,10 +1923,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         (sc, q_hits)
                     };
                     let mut pos_cands: Vec<(u64, usize)> = (0..ns)
-                        .filter(|&si| si != neg_s && !is_rule_only_sess(si) && !sess_has_strong_never_cr(si))
+                        .filter(|&si| {
+                            si != neg_s && !is_rule_only_sess(si) && !sess_has_strong_never_cr(si)
+                        })
                         .filter_map(|si| {
                             let (sc, qh) = scop_score_of(si);
-                            let same_ep = eff_ts[neg_s] > 0 && eff_ts[si].div_euclid(86_400) == neg_epoch;
+                            let same_ep =
+                                eff_ts[neg_s] > 0 && eff_ts[si].div_euclid(86_400) == neg_epoch;
                             if sc > 0 && ((same_ep && qh >= 1) || qh >= 2) {
                                 Some((sc, si))
                             } else {
@@ -1799,13 +1953,21 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             })
                             .or_else(|| {
                                 (1..5usize)
-                                    .filter(|&slot| !protected_cr.contains(&final_session_indices[slot]))
-                                    .min_by_key(|&slot| scop_score_of(final_session_indices[slot]).0)
-                                    .filter(|&slot| cand_sc > scop_score_of(final_session_indices[slot]).0)
+                                    .filter(|&slot| {
+                                        !protected_cr.contains(&final_session_indices[slot])
+                                    })
+                                    .min_by_key(|&slot| {
+                                        scop_score_of(final_session_indices[slot]).0
+                                    })
+                                    .filter(|&slot| {
+                                        cand_sc > scop_score_of(final_session_indices[slot]).0
+                                    })
                             });
                         if let Some(victim) = victim {
                             protected_cr.push(pos_si);
-                            if let Some(pos) = final_session_indices.iter().position(|&s| s == pos_si) {
+                            if let Some(pos) =
+                                final_session_indices.iter().position(|&s| s == pos_si)
+                            {
                                 final_session_indices.remove(pos);
                             }
                             let evicted = final_session_indices[victim];
@@ -1852,12 +2014,20 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 if is_ku_shape {
                     'ku_pair_chk: for i in 0..5.min(final_session_indices.len()) {
                         let si = final_session_indices[i];
-                        if is_rule_only_sess(si) || sess_has_strong_never(si) || eff_ts[si] <= 0 || q_bag_score_of(si).1 < 2 {
+                        if is_rule_only_sess(si)
+                            || sess_has_strong_never(si)
+                            || eff_ts[si] <= 0
+                            || q_bag_score_of(si).1 < 2
+                        {
                             continue;
                         }
                         for j in (i + 1)..5.min(final_session_indices.len()) {
                             let sj = final_session_indices[j];
-                            if is_rule_only_sess(sj) || sess_has_strong_never(sj) || eff_ts[sj] != eff_ts[si] || q_bag_score_of(sj).1 < 2 {
+                            if is_rule_only_sess(sj)
+                                || sess_has_strong_never(sj)
+                                || eff_ts[sj] != eff_ts[si]
+                                || q_bag_score_of(sj).1 < 2
+                            {
                                 continue;
                             }
                             let (se, sl) = (si.min(sj), si.max(sj));
@@ -1869,11 +2039,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     }
                 }
                 if existing_ku_pair.is_none() {
-                    let top5_set: DetHashSet<usize> = final_session_indices.iter().take(5).copied().collect();
-                    let top4_mask: u64 = final_session_indices
-                        .iter()
-                        .take(4)
-                        .fold(0u64, |acc, &si| acc | s_exact_mask.get(si).copied().unwrap_or(0));
+                    let top5_set: DetHashSet<usize> =
+                        final_session_indices.iter().take(5).copied().collect();
+                    let top4_mask: u64 =
+                        final_session_indices.iter().take(4).fold(0u64, |acc, &si| {
+                            acc | s_exact_mask.get(si).copied().unwrap_or(0)
+                        });
                     let anchor_list: Vec<(usize, usize)> = final_session_indices
                         .iter()
                         .take(5)
@@ -1881,7 +2052,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .filter(|&(_, &si)| !is_rule_only_sess(si) && !sess_has_strong_never(si))
                         .map(|(rk, &si)| (rk, si))
                         .collect();
-                    let anchor_s = anchor_list.first().map(|&(_, si)| si).unwrap_or(final_session_indices[0]);
+                    let anchor_s = anchor_list
+                        .first()
+                        .map(|&(_, si)| si)
+                        .unwrap_or(final_session_indices[0]);
                     let anchor_mask = s_exact_mask.get(anchor_s).copied().unwrap_or(0);
                     let top_epochs: Vec<(usize, usize, i64)> = anchor_list
                         .iter()
@@ -1926,16 +2100,24 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         let is_rsb = rsb_partners.contains(&cand_si);
                         let cand_ep = eff_ts[cand_si].div_euclid(86_400);
                         let matched_anchor = if eff_ts[cand_si] > 0 {
-                            top_epochs.iter().find(|&&(_, _, ep)| ep == cand_ep).map(|&(rk, asi, _)| (rk, asi))
+                            top_epochs
+                                .iter()
+                                .find(|&&(_, _, ep)| ep == cand_ep)
+                                .map(|&(rk, asi, _)| (rk, asi))
                         } else {
                             None
                         };
                         let same_epoch = matched_anchor.is_some();
                         let is_complementary_ku_zone = matched_anchor.is_some_and(|(_, asi)| {
-                            (epoch_offset[asi] <= 16 && epoch_offset[cand_si] >= 18 && cand_si >= asi + 4)
-                                || (epoch_offset[asi] >= 18 && epoch_offset[cand_si] <= 16 && asi >= cand_si + 4)
+                            (epoch_offset[asi] <= 16
+                                && epoch_offset[cand_si] >= 18
+                                && cand_si >= asi + 4)
+                                || (epoch_offset[asi] >= 18
+                                    && epoch_offset[cand_si] <= 16
+                                    && asi >= cand_si + 4)
                         });
-                        let is_later_same_epoch = matched_anchor.is_some_and(|(_, asi)| cand_si > asi);
+                        let is_later_same_epoch =
+                            matched_anchor.is_some_and(|(_, asi)| cand_si > asi);
                         let epoch_rank_bonus: u64 = match matched_anchor {
                             Some((0, _)) => Q16_ONE * 5,
                             Some((1, _)) => Q16_ONE * 4,
@@ -1943,8 +2125,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             Some(_) => Q16_ONE,
                             None => 0,
                         };
-                        let c_sight_q16 =
-                            ieee754_bits_to_q16((s_score[cand_si] + bridge_boost[cand_si]).to_bits());
+                        let c_sight_q16 = ieee754_bits_to_q16(
+                            (s_score[cand_si] + bridge_boost[cand_si]).to_bits(),
+                        );
                         let rel_q16 = (((c_sight_q16 as u128) << 16) / (smax_q16 as u128))
                             .min(Q16_ONE as u128) as u64;
 
@@ -1989,9 +2172,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             || (is_ku_shape
                                 && same_epoch
                                 && (q_bag_hits >= 2 || twin_cos_q16 >= (Q16_ONE >> 2))
-                                && (sess_has_num(cand_si) || is_complementary_ku_zone || is_later_same_epoch))
+                                && (sess_has_num(cand_si)
+                                    || is_complementary_ku_zone
+                                    || is_later_same_epoch))
                             || (!is_ku_shape
-                                && (uncov_bits >= 2 || (uncov_bits == 1 && rel_q16 >= (Q16_ONE * 2) / 5)));
+                                && (uncov_bits >= 2
+                                    || (uncov_bits == 1 && rel_q16 >= (Q16_ONE * 2) / 5)));
                         if strong_couple
                             && best_twin.is_none_or(|(bs, _, bsc)| {
                                 sc_q16 > bsc || (sc_q16 == bsc && cand_si > bs)
@@ -2007,7 +2193,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             (2..5usize)
                                 .filter(|&slot| {
                                     let vs = final_session_indices[slot];
-                                    vs != anchor_s && vs != paired_anc && Some(vs) != keep_high_spec_rule_sess
+                                    vs != anchor_s
+                                        && vs != paired_anc
+                                        && Some(vs) != keep_high_spec_rule_sess
                                 })
                                 .min_by_key(|&slot| {
                                     let vs = final_session_indices[slot];
@@ -2016,22 +2204,26 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 })
                                 .or(Some(4))
                         } else {
-                            (2..5usize)
-                                .rev()
-                                .find(|&slot| {
-                                    let vs = final_session_indices[slot];
-                                    if vs == anchor_s || Some(vs) == keep_high_spec_rule_sess {
-                                        return false;
-                                    }
-                                    let vm = s_exact_mask.get(vs).copied().unwrap_or(0);
-                                    let other_m = (0..5usize)
-                                        .filter(|&j| j != slot)
-                                        .fold(0u64, |acc, j| acc | s_exact_mask.get(final_session_indices[j]).copied().unwrap_or(0));
-                                    (vm & !other_m) == 0
-                                })
+                            (2..5usize).rev().find(|&slot| {
+                                let vs = final_session_indices[slot];
+                                if vs == anchor_s || Some(vs) == keep_high_spec_rule_sess {
+                                    return false;
+                                }
+                                let vm = s_exact_mask.get(vs).copied().unwrap_or(0);
+                                let other_m =
+                                    (0..5usize).filter(|&j| j != slot).fold(0u64, |acc, j| {
+                                        acc | s_exact_mask
+                                            .get(final_session_indices[j])
+                                            .copied()
+                                            .unwrap_or(0)
+                                    });
+                                (vm & !other_m) == 0
+                            })
                         };
                         if let Some(victim) = victim_slot {
-                            if let Some(pos) = final_session_indices.iter().position(|&s| s == twin_si) {
+                            if let Some(pos) =
+                                final_session_indices.iter().position(|&s| s == twin_si)
+                            {
                                 final_session_indices.remove(pos);
                             }
                             let evicted = final_session_indices[victim];
@@ -2061,11 +2253,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 || is_between;
             if let Some((_, after_bt)) = q_lc.split_once("between ") {
                 if let Some((a_raw, b_raw)) = after_bt.split_once(" and ") {
-                    let a_toks: Vec<String> = raw_tokens(a_raw).into_iter().filter(|w| is_content(w)).collect();
-                    let mut b_toks: Vec<String> = raw_tokens(b_raw.split(['?', ',']).next().unwrap_or(b_raw))
+                    let a_toks: Vec<String> = raw_tokens(a_raw)
                         .into_iter()
                         .filter(|w| is_content(w))
                         .collect();
+                    let mut b_toks: Vec<String> =
+                        raw_tokens(b_raw.split(['?', ',']).next().unwrap_or(b_raw))
+                            .into_iter()
+                            .filter(|w| is_content(w))
+                            .collect();
                     // Hobbs cross-clause pronominal anaphora: if Clause 2 contains a 3rd-person pronoun
                     // ("her"/"him"/"them"/"she"/"he"), carry any capitalized proper entity from Clause 1!
                     let b_raw_toks = raw_tokens(b_raw);
@@ -2091,14 +2287,32 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             } else if let Some((a_raw, b_raw)) = q_lc
                 .split_once(" compared to ")
                 .or_else(|| q_lc.split_once(" compare to "))
-                .or_else(|| if is_temporal_span { q_lc.split_once(" before ") } else { None })
-                .or_else(|| if is_temporal_span { q_lc.split_once(" after ") } else { None })
+                .or_else(|| {
+                    if is_temporal_span {
+                        q_lc.split_once(" before ")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if is_temporal_span {
+                        q_lc.split_once(" after ")
+                    } else {
+                        None
+                    }
+                })
             {
                 let mut a_toks: Vec<String> = raw_tokens(a_raw)
                     .into_iter()
-                    .filter(|w| is_content(w) && !matches!(w.as_str(), "days" | "weeks" | "months" | "long" | "many"))
+                    .filter(|w| {
+                        is_content(w)
+                            && !matches!(w.as_str(), "days" | "weeks" | "months" | "long" | "many")
+                    })
                     .collect();
-                let mut b_toks: Vec<String> = raw_tokens(b_raw).into_iter().filter(|w| is_content(w)).collect();
+                let mut b_toks: Vec<String> = raw_tokens(b_raw)
+                    .into_iter()
+                    .filter(|w| is_content(w))
+                    .collect();
                 // Handle `"How many days after <Clause A> did <Clause B>?"` where `a_raw` is pure temporal scaffold!
                 if a_toks.is_empty() && is_temporal_span {
                     if let Some((ca, cb)) = b_raw
@@ -2107,8 +2321,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .or_else(|| b_raw.split_once(" were "))
                         .or_else(|| b_raw.split_once(" do "))
                     {
-                        a_toks = raw_tokens(ca).into_iter().filter(|w| is_content(w)).collect();
-                        b_toks = raw_tokens(cb).into_iter().filter(|w| is_content(w)).collect();
+                        a_toks = raw_tokens(ca)
+                            .into_iter()
+                            .filter(|w| is_content(w))
+                            .collect();
+                        b_toks = raw_tokens(cb)
+                            .into_iter()
+                            .filter(|w| is_content(w))
+                            .collect();
                     }
                 }
                 if !a_toks.is_empty() && !b_toks.is_empty() {
@@ -2130,7 +2350,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .unwrap_or(head);
                 for seg in list_part.split([',', ';']) {
                     for sub in seg.split(" and ") {
-                        let toks: Vec<String> = raw_tokens(sub).into_iter().filter(|w| is_content(w)).collect();
+                        let toks: Vec<String> = raw_tokens(sub)
+                            .into_iter()
+                            .filter(|w| is_content(w))
+                            .collect();
                         if !toks.is_empty() && anchor_clauses.len() < 4 {
                             anchor_clauses.push(toks);
                         }
@@ -2172,7 +2395,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 }
                             }
                         };
-                        for (lem, _) in crate::wordnet::full_lexicon_neighbors(w).into_iter().take(12) {
+                        for (lem, _) in crate::wordnet::full_lexicon_neighbors(w)
+                            .into_iter()
+                            .take(12)
+                        {
                             add_clx(lem);
                         }
                         for (lem, _) in crate::roget::conceptual_neighbors(w, 16) {
@@ -2224,7 +2450,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 ic_sum = ic_sum.saturating_add(ic_sum >> 2);
                             }
                         }
-                        let sight_q = ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits());
+                        let sight_q =
+                            ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits());
                         let tot = ic_sum.saturating_mul(3).saturating_add(sight_q >> 4);
                         if best_s.is_none_or(|(bs, bsc, bh)| {
                             (tot, hit_cnt) > (bsc, bh) || ((tot, hit_cnt) == (bsc, bh) && si < bs)
@@ -2236,13 +2463,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         if cl_hits >= 1 && !pinned_clause_sessions.contains(&cl_si) {
                             pinned_clause_sessions.push(cl_si);
                             if !final_session_indices[..5].contains(&cl_si) {
-                                if let Some(pos) = final_session_indices.iter().position(|&s| s == cl_si) {
+                                if let Some(pos) =
+                                    final_session_indices.iter().position(|&s| s == cl_si)
+                                {
                                     final_session_indices.remove(pos);
                                 }
-                                if let Some(victim) = (1..5usize)
-                                    .rev()
-                                    .find(|&slot| !pinned_clause_sessions.contains(&final_session_indices[slot]))
-                                {
+                                if let Some(victim) = (1..5usize).rev().find(|&slot| {
+                                    !pinned_clause_sessions.contains(&final_session_indices[slot])
+                                }) {
                                     let evicted = final_session_indices[victim];
                                     final_session_indices[victim] = cl_si;
                                     if !final_session_indices.contains(&evicted) {
@@ -2283,9 +2511,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                     let sc_q = ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits());
-                    let rel_q = (((sc_q as u128) << 16) / (smax_q as u128)).min(Q16_ONE as u128) as u64;
-                    let mut tot = inc_ic.saturating_mul(2).saturating_add(rel_q.saturating_mul(2));
-                    if (q_lc.starts_with("how many") || q_lc.starts_with("how much")) && sess_has_num(si) {
+                    let rel_q =
+                        (((sc_q as u128) << 16) / (smax_q as u128)).min(Q16_ONE as u128) as u64;
+                    let mut tot = inc_ic
+                        .saturating_mul(2)
+                        .saturating_add(rel_q.saturating_mul(2));
+                    if (q_lc.starts_with("how many") || q_lc.starts_with("how much"))
+                        && sess_has_num(si)
+                    {
                         tot = tot.saturating_add(tot >> 2);
                     }
                     ms_sc_vec[si] = tot;
@@ -2329,7 +2562,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                 && final_session_indices[..5]
                                     .iter()
                                     .enumerate()
-                                    .any(|(oi, &os)| oi != slot && eff_ts[os].div_euclid(86_400) == vd)
+                                    .any(|(oi, &os)| {
+                                        oi != slot && eff_ts[os].div_euclid(86_400) == vd
+                                    })
                         })
                         .min_by_key(|&slot| ms_sc_vec[final_session_indices[slot]]);
                     if let Some(victim) = dup_victim {
@@ -2367,7 +2602,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 for &si in final_session_indices.iter().take(3) {
                     for &eid in &ix.session_entities[si] {
                         let df = ix.s_stats.df.get(&eid).copied().unwrap_or(0);
-                        if (2..=max_hub_df).contains(&df) && !q_bag_ic.iter().any(|&(q, _)| q == eid) {
+                        if (2..=max_hub_df).contains(&df)
+                            && !q_bag_ic.iter().any(|&(q, _)| q == eid)
+                        {
                             *cluster_ent_cnt.entry(eid).or_insert(0) += 1;
                         }
                     }
@@ -2416,7 +2653,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     if p2_sc == 0 {
                         continue;
                     }
-                    if eff_ts[cand_si] > 0 && !top5_days.contains(&eff_ts[cand_si].div_euclid(86_400)) {
+                    if eff_ts[cand_si] > 0
+                        && !top5_days.contains(&eff_ts[cand_si].div_euclid(86_400))
+                    {
                         p2_sc = p2_sc.saturating_add(Q16_ONE * 2);
                     }
                     let cl_ov = ix.session_entities[cand_si]
@@ -2435,25 +2674,23 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     if final_session_indices[..5].contains(&p2_si) {
                         continue;
                     }
-                    let victim = (2..5usize)
-                        .rev()
-                        .find(|&slot| {
-                            let vs = final_session_indices[slot];
-                            if pinned_clause_sessions.contains(&vs) {
-                                return false;
-                            }
-                            let vd = eff_ts[vs].div_euclid(86_400);
-                            let dup_day = vd > 0
-                                && final_session_indices[..slot]
-                                    .iter()
-                                    .any(|&os| eff_ts[os].div_euclid(86_400) == vd);
-                            let cl_dup = ix.session_entities[vs]
+                    let victim = (2..5usize).rev().find(|&slot| {
+                        let vs = final_session_indices[slot];
+                        if pinned_clause_sessions.contains(&vs) {
+                            return false;
+                        }
+                        let vd = eff_ts[vs].div_euclid(86_400);
+                        let dup_day = vd > 0
+                            && final_session_indices[..slot]
                                 .iter()
-                                .filter(|eid| saturated_cluster.contains(eid))
-                                .count()
-                                >= 2;
-                            (dup_day || cl_dup) && ms_sc_vec[vs] < ms_sc_vec[p2_si]
-                        });
+                                .any(|&os| eff_ts[os].div_euclid(86_400) == vd);
+                        let cl_dup = ix.session_entities[vs]
+                            .iter()
+                            .filter(|eid| saturated_cluster.contains(eid))
+                            .count()
+                            >= 2;
+                        (dup_day || cl_dup) && ms_sc_vec[vs] < ms_sc_vec[p2_si]
+                    });
                     if let Some(vslot) = victim {
                         if let Some(pos) = final_session_indices.iter().position(|&s| s == p2_si) {
                             final_session_indices.remove(pos);
@@ -2475,14 +2712,20 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         let best_u = ix.session_turns[si]
                             .iter()
                             .copied()
-                            .filter(|&ti| !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
+                            .filter(|&ti| {
+                                !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy
+                            })
                             .max_by(|&a, &b| {
-                                let au = u8::from(ix.turns[a].field == 0 && !ix.turns[a].is_question);
-                                let bu = u8::from(ix.turns[b].field == 0 && !ix.turns[b].is_question);
+                                let au =
+                                    u8::from(ix.turns[a].field == 0 && !ix.turns[a].is_question);
+                                let bu =
+                                    u8::from(ix.turns[b].field == 0 && !ix.turns[b].is_question);
                                 let sa = t_scene.get(a).copied().unwrap_or(0.0);
                                 let sb = t_scene.get(b).copied().unwrap_or(0.0);
                                 au.cmp(&bu)
-                                    .then_with(|| sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal))
+                                    .then_with(|| {
+                                        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                                    })
                                     .then_with(|| b.cmp(&a))
                             });
                         if let Some(ti) = best_u
@@ -2524,7 +2767,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 .iter()
                 .take(5)
                 .copied()
-                .filter(|&si| !is_rule_only_sess(si) && (s_score[si] + bridge_boost[si]) >= 0.45 * smax)
+                .filter(|&si| {
+                    !is_rule_only_sess(si) && (s_score[si] + bridge_boost[si]) >= 0.45 * smax
+                })
                 .collect();
             let mut cur_top5_sess: BTreeSet<usize> = BTreeSet::new();
             for &ti in final_turn_indices.iter().take(5) {
@@ -2546,9 +2791,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .filter(|&ti| {
                             !ix.turns[ti].is_backchannel
                                 && !ix.turns[ti].is_standing_policy
-                                && (is_ku_shape
-                                    || is_have_i
-                                    || !turn_is_superseded(ix, ti))
+                                && (is_ku_shape || is_have_i || !turn_is_superseded(ix, ti))
                                 && t_scene.get(ti).copied().unwrap_or(0.0) > 0.0
                         })
                         .max_by(|&a, &b| {
@@ -2564,8 +2807,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                                         && ix.turns[b].field == 0
                                         && !ix.turns[b].is_pure_info_question),
                             );
-                            let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & q_group_mask).count_ones();
-                            let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & q_group_mask).count_ones();
+                            let ea = (t_exact_mask.get(a).copied().unwrap_or(0) & q_group_mask)
+                                .count_ones();
+                            let eb = (t_exact_mask.get(b).copied().unwrap_or(0) & q_group_mask)
+                                .count_ones();
                             au.cmp(&bu)
                                 .then_with(|| ea.cmp(&eb))
                                 .then_with(|| {
@@ -2634,11 +2879,17 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             rare_hits.sort_by_key(|&(udf, si)| {
                 (
                     udf,
-                    std::cmp::Reverse(ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits())),
+                    std::cmp::Reverse(ieee754_bits_to_q16(
+                        (s_score[si] + bridge_boost[si]).to_bits(),
+                    )),
                     si,
                 )
             });
-            let max_rare_seats = if is_ku_shape || is_have_i { 2usize } else { 1usize };
+            let max_rare_seats = if is_ku_shape || is_have_i {
+                2usize
+            } else {
+                1usize
+            };
             let mut seated_rare: Vec<usize> = Vec::new();
             for &(_, rare_si) in rare_hits.iter().take(max_rare_seats) {
                 if final_session_indices[..5].contains(&rare_si) {
@@ -2677,30 +2928,50 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 is_content(w)
                     && !matches!(
                         w.as_str(),
-                        "approach" | "recommend" | "recommended" | "suggest" | "suggested" | "ensure" | "ensuring" | "make" | "help"
+                        "approach"
+                            | "recommend"
+                            | "recommended"
+                            | "suggest"
+                            | "suggested"
+                            | "ensure"
+                            | "ensuring"
+                            | "make"
+                            | "help"
                     )
             }) {
                 let st = stem(qw);
-                for eid in [ix.vocab.get(qw), ix.vocab.get(&stem_term(&st))].into_iter().flatten() {
+                for eid in [ix.vocab.get(qw), ix.vocab.get(&stem_term(&st))]
+                    .into_iter()
+                    .flatten()
+                {
                     let df = ix.s_stats.df.get(&eid).copied().unwrap_or(0);
                     if (1..=max_dy_df).contains(&df) {
                         let ic = aspect_ic_q16(df, ns_u32);
-                        let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16).max((Q16_ONE >> 3) as u128) as u64;
+                        let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16)
+                            .max((Q16_ONE >> 3) as u128) as u64;
                         dy_exact_ic.insert(eid, ic_sq);
                     }
                 }
                 let mut add_syn = |lem: &str| {
                     let lst = stem(lem);
-                    for lid in [ix.vocab.get(lem), ix.vocab.get(&stem_term(&lst))].into_iter().flatten() {
+                    for lid in [ix.vocab.get(lem), ix.vocab.get(&stem_term(&lst))]
+                        .into_iter()
+                        .flatten()
+                    {
                         if !dy_exact_ic.contains_key(&lid) {
                             let df = ix.s_stats.df.get(&lid).copied().unwrap_or(0);
                             if (1..=(ns_u32 / 2).max(3)).contains(&df) {
-                                dy_syn_ic.entry(lid).or_insert_with(|| aspect_ic_q16(df, ns_u32));
+                                dy_syn_ic
+                                    .entry(lid)
+                                    .or_insert_with(|| aspect_ic_q16(df, ns_u32));
                             }
                         }
                     }
                 };
-                for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw).into_iter().take(20) {
+                for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw)
+                    .into_iter()
+                    .take(20)
+                {
                     add_syn(lem);
                 }
                 for (lem, _) in crate::roget::conceptual_neighbors(qw, 24) {
@@ -2721,7 +2992,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let open_ti = sess_incipit_turn(si);
                 for (&eid, &ic) in &dy_exact_ic {
                     if open_ti.is_some_and(|ti| {
-                        ix.turns[ti].content.contains(&eid) || ix.turns[ti].feats.iter().any(|f| f.id == eid)
+                        ix.turns[ti].content.contains(&eid)
+                            || ix.turns[ti].feats.iter().any(|f| f.id == eid)
                     }) {
                         u_sc = u_sc.saturating_add(ic.saturating_mul(2));
                     } else if ix.session_bags[si].tf[0].contains_key(&eid) {
@@ -2743,8 +3015,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     continue;
                 }
                 let sight_q = ieee754_bits_to_q16((s_score[si] + bridge_boost[si]).to_bits());
-                let rel_q = (((sight_q as u128) << 16) / (smax_dy as u128)).min(Q16_ONE as u128) as u64;
-                let mut tot = u_sc.saturating_add(a_sc).saturating_add(rel_q.saturating_mul(2));
+                let rel_q =
+                    (((sight_q as u128) << 16) / (smax_dy as u128)).min(Q16_ONE as u128) as u64;
+                let mut tot = u_sc
+                    .saturating_add(a_sc)
+                    .saturating_add(rel_q.saturating_mul(2));
                 if u_sc > 0 && a_sc > 0 {
                     tot = (tot.saturating_mul(135)) / 100;
                 }
@@ -2798,7 +3073,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 || eff_it.task_under_rules
                 || q_toks_pc.windows(2).any(|p| {
                     ((p[0] == "can" || p[0] == "could" || p[0] == "would") && p[1] == "you")
-                        || (p[0] == "how" && (p[1] == "can" || p[1] == "should" || p[1] == "do" || p[1] == "to"))
+                        || (p[0] == "how"
+                            && (p[1] == "can" || p[1] == "should" || p[1] == "do" || p[1] == "to"))
                         || (p[0] == "what" && p[1] == "should")
                         || (p[0] == "where" && p[1] == "do")
                 }));
@@ -2854,7 +3130,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
             prf_scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             prf_scored.truncate(18);
-            let prf_ic_map: BTreeMap<u32, u64> = prf_scored.iter().map(|&(ic, id)| (id, ic)).collect();
+            let prf_ic_map: BTreeMap<u32, u64> =
+                prf_scored.iter().map(|&(ic, id)| (id, ic)).collect();
             let mut q_lex_ic: BTreeMap<u32, u64> = BTreeMap::new();
             for qw in q_toks_pc
                 .iter()
@@ -2869,12 +3146,17 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         if !q_wide_ic.contains_key(&lid) {
                             let df = ix.s_stats.df.get(&lid).copied().unwrap_or(0);
                             if (1..=max_pref_df).contains(&df) {
-                                q_lex_ic.entry(lid).or_insert_with(|| aspect_ic_q16(df, ns_u32));
+                                q_lex_ic
+                                    .entry(lid)
+                                    .or_insert_with(|| aspect_ic_q16(df, ns_u32));
                             }
                         }
                     }
                 };
-                for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw).into_iter().take(24) {
+                for (lem, _) in crate::wordnet::full_lexicon_neighbors(qw)
+                    .into_iter()
+                    .take(24)
+                {
                     add_qlex(lem);
                 }
                 for (lem, _) in crate::roget::conceptual_neighbors(qw, 32) {
@@ -2888,7 +3170,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             // ("writing", "editing", "probability", "hiring") discriminate preference turns!
             let mut q_pref_ic: BTreeMap<u32, u64> = BTreeMap::new();
             for (&qid, &ic) in &q_wide_ic {
-                let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16).max((Q16_ONE >> 4) as u128) as u64;
+                let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16)
+                    .max((Q16_ONE >> 4) as u128) as u64;
                 q_pref_ic.insert(qid, ic_sq);
             }
             let mut scored_prefs: Vec<(u64, u64, usize, usize, bool)> = Vec::new();
@@ -2907,7 +3190,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 {
                     continue;
                 }
-                let is_stance_pref = is_explicit_stance_directive(&body_low, tr.is_personal_constraint);
+                let is_stance_pref =
+                    is_explicit_stance_directive(&body_low, tr.is_personal_constraint);
                 if tr.content.len() > 80 && !is_stance_pref {
                     continue;
                 }
@@ -2918,18 +3202,29 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 for f in &tr.feats {
                     turn_ents.insert(f.id);
                 }
-                let direct_ic = score_standing_constraint_q16(true, true, &turn_ents, &q_pref_ic, Q16_ONE >> 5);
-                let prf_ic = score_standing_constraint_q16(true, true, &turn_ents, &prf_ic_map, Q16_ONE >> 1);
-                let lex_ic = score_standing_constraint_q16(true, true, &turn_ents, &q_lex_ic, Q16_ONE >> 3);
-                let is_compound_pref = crate::retrieval::has_compound_preference_frame(&tr.body_for_headers);
-                let is_comparative_pref = crate::retrieval::has_comparative_choice_frame(&tr.body_for_headers);
+                let direct_ic =
+                    score_standing_constraint_q16(true, true, &turn_ents, &q_pref_ic, Q16_ONE >> 5);
+                let prf_ic = score_standing_constraint_q16(
+                    true,
+                    true,
+                    &turn_ents,
+                    &prf_ic_map,
+                    Q16_ONE >> 1,
+                );
+                let lex_ic =
+                    score_standing_constraint_q16(true, true, &turn_ents, &q_lex_ic, Q16_ONE >> 3);
+                let is_compound_pref =
+                    crate::retrieval::has_compound_preference_frame(&tr.body_for_headers);
+                let is_comparative_pref =
+                    crate::retrieval::has_comparative_choice_frame(&tr.body_for_headers);
                 // hardcode-scan: closed-class (1st-person explicit preference markers vs 3rd-person mentions)
                 let is_first_person_prefer = body_low.contains("i prefer ")
                     || body_low.contains("i'd prefer ")
                     || body_low.contains("i would prefer ")
                     || body_low.contains("my preference")
                     || body_low.contains("i always prefer ");
-                let is_third_person_prefer = !is_first_person_prefer && body_low.contains(" prefer ");
+                let is_third_person_prefer =
+                    !is_first_person_prefer && body_low.contains(" prefer ");
                 let mut total_sc = direct_ic
                     .saturating_mul(5)
                     .saturating_add(prf_ic >> 1)
@@ -2944,9 +3239,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     || ((is_pure_pref_stmt || is_coexist_advice_q) && prf_ic >= (Q16_ONE >> 1));
                 let compact_pref_reg = ix.preference_directive_turns.len() <= 6;
                 if is_stance_pref && is_compound_pref && (has_topic_ev || compact_pref_reg) {
-                    total_sc = total_sc
-                        .saturating_mul(3)
-                        .saturating_add(if has_topic_ev { Q16_ONE >> 2 } else { Q16_ONE >> 4 });
+                    total_sc = total_sc.saturating_mul(3).saturating_add(if has_topic_ev {
+                        Q16_ONE >> 2
+                    } else {
+                        Q16_ONE >> 4
+                    });
                 } else if is_comparative_pref && total_sc > 0 {
                     total_sc = total_sc.saturating_add(total_sc >> 1);
                 } else if is_compound_pref && direct_ic > 0 {
@@ -2969,27 +3266,36 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             // 5-Slot Coexistence Partition:
             // Preferences take up to 3 seats while Standing Rules take up to 2 seats -> `3 + 2 = 5`,
             // awarding Slot 0 to the top topical preference whenever no high-spec condition-matched rule dominates!
-            let cond_rule_sessions: BTreeSet<usize> =
-                cond_rule_turns.iter().map(|&rt| ix.turns[rt].session).collect();
+            let cond_rule_sessions: BTreeSet<usize> = cond_rule_turns
+                .iter()
+                .map(|&rt| ix.turns[rt].session)
+                .collect();
             let dom_cond_rule = standing_rules.first().is_some_and(|sr| {
                 sr.score >= 16.0 && cond_rule_turns.iter().any(|&rt| ix.turns[rt].id == sr.id)
             });
             let sr0_sc = standing_rules.first().map(|sr| sr.score).unwrap_or(0.0);
-            let max_pref_seats = if is_pure_pref_stmt || (is_coexist_advice_q && !dom_cond_rule && sr0_sc < 14.0) {
+            let max_pref_seats = if is_pure_pref_stmt
+                || (is_coexist_advice_q && !dom_cond_rule && sr0_sc < 14.0)
+            {
                 3usize
             } else if is_coexist_advice_q || ((eff_it.preference || is_rec_ask) && !dom_cond_rule) {
                 2usize
             } else {
                 1usize
             };
-            let lead_pref_slot0 = (is_pure_pref_stmt || eff_it.preference || is_coexist_advice_q || is_rec_ask)
-                && !is_did_you
-                && !dom_cond_rule
-                && sr0_sc < 14.0
-                && scored_prefs
-                    .first()
-                    .is_some_and(|&(tot, dir, _, _, _)| dir > 0 || tot >= (Q16_ONE >> 1));
-            let pref_slot_order: [usize; 3] = if lead_pref_slot0 { [0, 1, 2] } else { [1, 2, 0] };
+            let lead_pref_slot0 =
+                (is_pure_pref_stmt || eff_it.preference || is_coexist_advice_q || is_rec_ask)
+                    && !is_did_you
+                    && !dom_cond_rule
+                    && sr0_sc < 14.0
+                    && scored_prefs
+                        .first()
+                        .is_some_and(|&(tot, dir, _, _, _)| dir > 0 || tot >= (Q16_ONE >> 1));
+            let pref_slot_order: [usize; 3] = if lead_pref_slot0 {
+                [0, 1, 2]
+            } else {
+                [1, 2, 0]
+            };
             let mut placed_p = 0usize;
             for (_, direct_ic, pref_sess, pref_ti, is_stance_pref) in scored_prefs {
                 if placed_p >= max_pref_seats {
@@ -3004,15 +3310,24 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 if desired_slot == 0 && slot0_protected_rule {
                     continue;
                 }
-                let existing_top5 = final_session_indices[..5].iter().position(|&s| s == pref_sess);
+                let existing_top5 = final_session_indices[..5]
+                    .iter()
+                    .position(|&s| s == pref_sess);
                 if desired_slot < final_session_indices.len() && !is_stance_pref {
                     let inc_s = final_session_indices[desired_slot];
                     if inc_s != pref_sess && (existing_top5.is_none() || desired_slot == 0) {
-                        let mut inc_ents: BTreeSet<u32> = ix.session_content[inc_s].iter().copied().collect();
+                        let mut inc_ents: BTreeSet<u32> =
+                            ix.session_content[inc_s].iter().copied().collect();
                         for (&cid, _) in &ix.session_bags[inc_s].tf[0] {
                             inc_ents.insert(cid);
                         }
-                        let inc_dir_ic = score_standing_constraint_q16(true, true, &inc_ents, &q_pref_ic, Q16_ONE >> 5);
+                        let inc_dir_ic = score_standing_constraint_q16(
+                            true,
+                            true,
+                            &inc_ents,
+                            &q_pref_ic,
+                            Q16_ONE >> 5,
+                        );
                         if inc_dir_ic > direct_ic {
                             continue;
                         }
@@ -3036,7 +3351,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     } else {
                         (0..5usize)
                             .rev()
-                            .find(|&slot| !protected_pref_sessions.contains(&final_session_indices[slot]))
+                            .find(|&slot| {
+                                !protected_pref_sessions.contains(&final_session_indices[slot])
+                            })
                             .unwrap_or(2)
                     };
                     let evicted = final_session_indices[victim];
@@ -3047,7 +3364,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     }
                     final_session_indices.truncate(k.max(5));
                 }
-                sync_sess_turn_at(pref_sess, Some(pref_ti), desired_slot, &mut final_turn_indices);
+                sync_sess_turn_at(
+                    pref_sess,
+                    Some(pref_ti),
+                    desired_slot,
+                    &mut final_turn_indices,
+                );
                 placed_p += 1;
             }
         }
@@ -3081,7 +3403,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let strat_top_turns: Vec<(usize, f32)> = standing_rules
                 .iter()
                 .take(2)
-                .filter_map(|sr| ix.turns.iter().position(|t| t.id == sr.id).map(|ti| (ti, sr.score)))
+                .filter_map(|sr| {
+                    ix.turns
+                        .iter()
+                        .position(|t| t.id == sr.id)
+                        .map(|ti| (ti, sr.score))
+                })
                 .collect();
             let single_dominant_sr = strat_top_turns.len() >= 2
                 && strat_top_turns[0].1 >= 24.0
@@ -3135,7 +3462,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     continue;
                 }
                 let rturn = st_turn;
-                let slot0_is_topical_pref = protected_pref_sessions.contains(&final_session_indices[0])
+                let slot0_is_topical_pref = protected_pref_sessions
+                    .contains(&final_session_indices[0])
                     && !is_rule_only_sess(final_session_indices[0]);
                 // Explicit Preference vs Standing Rule Exact-IC Arbitrator:
                 // When an explicit Top-5 user preference covers more rare exact non-framing query IC
@@ -3154,7 +3482,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .map(|nm| nm.strip_prefix("\u{1}stem:").unwrap_or(nm.as_str()))
                         .unwrap_or("");
                     if raw_nm.is_empty()
-                        || crate::retrieval::seating::preference_lattice::is_pref_framing_word(raw_nm)
+                        || crate::retrieval::seating::preference_lattice::is_pref_framing_word(
+                            raw_nm,
+                        )
                     {
                         continue;
                     }
@@ -3197,8 +3527,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     .map(turn_exact_ic)
                     .max()
                     .unwrap_or(0);
-                let pref_beats_rule_slot0 =
-                    is_pref_addressed_q && best_top5_pref_ic > rule_exact_ic && best_top5_pref_ic > 0;
+                let pref_beats_rule_slot0 = is_pref_addressed_q
+                    && best_top5_pref_ic > rule_exact_ic
+                    && best_top5_pref_ic > 0;
                 // hardcode-scan: closed-class (personal 1st-person narrative asks where user preferences own ties)
                 let is_personal_pref_narrative = is_first_person_open_q
                     || q_low_pc.contains("prefer")
@@ -3239,14 +3570,18 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         || st_sc >= 10.0);
                 let target_slot = if promote_slot0 {
                     0usize
-                } else if placed_rule_sessions.is_empty() && (slot0_is_topical_pref || pref_beats_rule_slot0) {
+                } else if placed_rule_sessions.is_empty()
+                    && (slot0_is_topical_pref || pref_beats_rule_slot0)
+                {
                     1usize
                 } else if placed_rule_sessions.is_empty() {
                     4usize
                 } else {
                     3usize
                 };
-                if let Some(existing_top5) = final_session_indices[..5].iter().position(|&s| s == rsess) {
+                if let Some(existing_top5) =
+                    final_session_indices[..5].iter().position(|&s| s == rsess)
+                {
                     if target_slot == 0 && existing_top5 > 0 {
                         final_session_indices.remove(existing_top5);
                         final_session_indices.insert(0, rsess);
@@ -3264,7 +3599,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         .or_else(|| {
                             (0..5usize).rev().find(|&slot| {
                                 let vs = final_session_indices[slot];
-                                !protected_pref_sessions.contains(&vs) && !placed_rule_sessions.contains(&vs)
+                                !protected_pref_sessions.contains(&vs)
+                                    && !placed_rule_sessions.contains(&vs)
                             })
                         })
                         .or(Some(target_slot));
@@ -3392,9 +3728,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && ix.session_turns.len() >= 4
     {
         use crate::retrieval::event_ordering::topic_thread::{
-            select_and_order_topic_thread_q16, ThreadSessionNode,
+            ThreadSessionNode, select_and_order_topic_thread_q16,
         };
-        use crate::retrieval::fusion::aspect_coverage_q16::{aspect_ic_q16, Q16_ONE};
+        use crate::retrieval::fusion::aspect_coverage_q16::{Q16_ONE, aspect_ic_q16};
         use crate::retrieval::fusion::kemeny_mrf::ieee754_bits_to_q16;
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -3474,7 +3810,15 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 for nxt in q_toks_eo.iter().skip(i + 1).take(4) {
                     if matches!(
                         nxt.as_str(),
-                        "in" | "on" | "of" | "to" | "for" | "with" | "across" | "throughout" | "during" | "and"
+                        "in" | "on"
+                            | "of"
+                            | "to"
+                            | "for"
+                            | "with"
+                            | "across"
+                            | "throughout"
+                            | "during"
+                            | "and"
                     ) {
                         break;
                     }
@@ -3494,7 +3838,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 continue;
             }
             let user_df = (0..ns)
-                .filter(|&si| !is_rule_only_sess(si) && ix.session_bags[si].tf[0].contains_key(&qt.id))
+                .filter(|&si| {
+                    !is_rule_only_sess(si) && ix.session_bags[si].tf[0].contains_key(&qt.id)
+                })
                 .count() as u32;
             let df = if user_df > 0 {
                 user_df
@@ -3505,7 +3851,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 continue;
             }
             let ic = aspect_ic_q16(df, ns_u32);
-            let ic_sq = ((ic as u128).saturating_mul(ic as u128) >> 16).max((Q16_ONE >> 3) as u128) as u64;
+            let ic_sq =
+                ((ic as u128).saturating_mul(ic as u128) >> 16).max((Q16_ONE >> 3) as u128) as u64;
             let bare_nm = ix
                 .vocab
                 .names
@@ -3531,7 +3878,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
         // Precompute OOV / low-hit topic-clause lexicon neighbors (WordNet 3.1 + Roget + ConceptNet)
         // so class terms ("framework" -> "bootstrap") seed the topic thread cleanly!
-        for tw in raw_tokens(eo_topic_slice).into_iter().filter(|w| is_content(w)) {
+        for tw in raw_tokens(eo_topic_slice)
+            .into_iter()
+            .filter(|w| is_content(w))
+        {
             let tw_df = ix
                 .vocab
                 .get(&tw)
@@ -3553,7 +3903,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         }
                     }
                 };
-                for (lem, _) in crate::wordnet::full_lexicon_neighbors(&tw).into_iter().take(20) {
+                for (lem, _) in crate::wordnet::full_lexicon_neighbors(&tw)
+                    .into_iter()
+                    .take(20)
+                {
                     add_eo_lex(lem);
                 }
                 for (lem, _) in crate::roget::conceptual_neighbors(&tw, 24) {
@@ -3590,7 +3943,11 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let open_ti = ix.session_turns[si]
                 .iter()
                 .copied()
-                .find(|&ti| ix.turns[ti].field == 0 && !ix.turns[ti].is_backchannel && !ix.turns[ti].is_standing_policy)
+                .find(|&ti| {
+                    ix.turns[ti].field == 0
+                        && !ix.turns[ti].is_backchannel
+                        && !ix.turns[ti].is_standing_policy
+                })
                 .or_else(|| ix.session_turns[si].first().copied());
             incipit_turn[si] = open_ti;
             if let Some(ti) = open_ti {
@@ -3651,8 +4008,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if is_rule_only_sess(si) {
                 continue;
             }
-            let i_norm = (((incipit_sc[si] as u128) << 16) / (max_inc as u128)).min(Q16_ONE as u128) as u64;
-            let w_norm = (((whole_q16[si] as u128) << 16) / (max_whole as u128)).min(Q16_ONE as u128) as u64;
+            let i_norm =
+                (((incipit_sc[si] as u128) << 16) / (max_inc as u128)).min(Q16_ONE as u128) as u64;
+            let w_norm =
+                (((whole_q16[si] as u128) << 16) / (max_whole as u128)).min(Q16_ONE as u128) as u64;
             let base_q16 = i_norm.saturating_mul(3).saturating_add(w_norm);
             let mut ents: Vec<(u32, u64)> = Vec::new();
             let mut seen_e: DetHashSet<u32> = DetHashSet::default();
@@ -3707,17 +4066,24 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         }
 
         // T12 Hard Round-Robin Era Apportionment over real running-date epochs + Domain B Topic-Thread PPR + Josselyn RSB:
-        let ppr_eo = crate::retrieval::event_ordering::topic_thread::bipartite_entity_session_ppr_q16(
-            &nodes,
-            &seed_entities_q16,
-            8,
-        );
+        let ppr_eo =
+            crate::retrieval::event_ordering::topic_thread::bipartite_entity_session_ppr_q16(
+                &nodes,
+                &seed_entities_q16,
+                8,
+            );
         let mut eo_scores: BTreeMap<usize, u64> = BTreeMap::new();
-        let max_b_eo = nodes.iter().map(|n| n.base_score_q16).max().unwrap_or(0).max(1);
+        let max_b_eo = nodes
+            .iter()
+            .map(|n| n.base_score_q16)
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let max_p_eo = ppr_eo.values().copied().max().unwrap_or(0).max(1);
         for n in &nodes {
             let bn = (((n.base_score_q16 as u128) << 16) / (max_b_eo as u128)) as u64;
-            let pn = (((ppr_eo.get(&n.session_idx).copied().unwrap_or(0) as u128) << 16) / (max_p_eo as u128)) as u64;
+            let pn = (((ppr_eo.get(&n.session_idx).copied().unwrap_or(0) as u128) << 16)
+                / (max_p_eo as u128)) as u64;
             let mut sc = ((bn.saturating_mul(3)).saturating_add(pn)) >> 2;
             // TReMu / Ebbinghaus Archival Epoch-Onset Primacy Envelope (`epoch_offset = si - last_dated_si`):
             // foundational event-ordering milestones live in `offset <= 12`, whereas `offset >= 17` are probing tail traps!
@@ -3732,7 +4098,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 }
             }
             // Fold Chen entity novelty so previously unseen chronological milestone epochs break ties cleanly.
-            let chen_nov = (ix.session_entities[n.session_idx].len().min(6) as u64).saturating_mul(Q16_ONE >> 3);
+            let chen_nov = (ix.session_entities[n.session_idx].len().min(6) as u64)
+                .saturating_mul(Q16_ONE >> 3);
             eo_scores.insert(n.session_idx, sc.saturating_add(chen_nov));
         }
         let top_eo_sc = eo_scores.values().copied().max().unwrap_or(0);
@@ -3745,7 +4112,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
 
         let mut by_eo: Vec<(u64, i64, usize)> = nodes
             .iter()
-            .map(|n| (eo_scores.get(&n.session_idx).copied().unwrap_or(0), n.session_ts, n.session_idx))
+            .map(|n| {
+                (
+                    eo_scores.get(&n.session_idx).copied().unwrap_or(0),
+                    n.session_ts,
+                    n.session_idx,
+                )
+            })
             .collect();
         by_eo.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
 
@@ -3765,7 +4138,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let mut era_ranked: BTreeMap<i64, Vec<(u64, i64, usize)>> = BTreeMap::new();
         for &(sc, ts, si) in &by_eo {
             if sc >= min_era_sc && sc > 0 {
-                era_ranked.entry(ts.div_euclid(86_400)).or_default().push((sc, ts, si));
+                era_ranked
+                    .entry(ts.div_euclid(86_400))
+                    .or_default()
+                    .push((sc, ts, si));
             }
         }
         for list in era_ranked.values_mut() {
@@ -3881,11 +4257,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         }
         if !merged.is_empty() {
-            let eo_pool_cap = if crate::retrieval::fusion::lin_bilmes::deep_session_pool_enabled(eff_it, &q.text) {
-                96.max(k.max(5))
-            } else {
-                k.max(5)
-            };
+            let eo_pool_cap =
+                if crate::retrieval::fusion::lin_bilmes::deep_session_pool_enabled(eff_it, &q.text)
+                {
+                    96.max(k.max(5))
+                } else {
+                    k.max(5)
+                };
             merged.truncate(eo_pool_cap);
             final_session_indices = merged;
         }
@@ -3900,9 +4278,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && !final_session_indices.is_empty()
     {
         let is_sum_sync = eff_summary_request(&q.text);
-        let is_chrono_prog =
-            eff_it.is_event_sequence
-                || crate::retrieval::fusion::summary_silhouette_q16::is_chronological_progression_query(&q.text);
+        let is_chrono_prog = eff_it.is_event_sequence
+            || crate::retrieval::fusion::summary_silhouette_q16::is_chronological_progression_query(
+                &q.text,
+            );
         let target_k = k.max(5);
         // GeoRAG Multi-Clause Facility Location (`2606.29328`) for `summarization` and `event_ordering`
         // (keeps top-16 multi-clause milestones alive for Matroid 5-era stratification below):
@@ -4022,7 +4401,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         // Chronological milestone interleaving for progression queries (Wave C1 consolidation:
         // replaces redundant ScalDPP + Matroid Intersection passes superseded by GeoRAG + C10 VCG):
         if !is_sum_sync
-            && crate::retrieval::fusion::summary_silhouette_q16::is_chronological_progression_query(&q.text)
+            && crate::retrieval::fusion::summary_silhouette_q16::is_chronological_progression_query(
+                &q.text,
+            )
             && final_session_indices.len() >= 3
         {
             final_session_indices =
@@ -4035,7 +4416,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         let mut synced_turns: Vec<usize> = Vec::with_capacity(target_k);
         let mut dyad_partners: Vec<usize> = Vec::new();
         let n_qg = plan.groups.len().min(64);
-        let qg_mask = if n_qg == 64 { u64::MAX } else if n_qg == 0 { 0 } else { (1u64 << n_qg) - 1 };
+        let qg_mask = if n_qg == 64 {
+            u64::MAX
+        } else if n_qg == 0 {
+            0
+        } else {
+            (1u64 << n_qg) - 1
+        };
         let smax_sync_d = s_score.iter().copied().fold(0.0f32, f32::max);
         if is_sum_sync {
             // hardcode-scan: closed-class (chronological progression / overview summary openings)
@@ -4046,7 +4433,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 || q_sum_low2.contains("comprehensive")
                 || q_sum_low2.contains("how i worked")
                 || q_sum_low2.contains("how my");
-            let pick_sum_turn = |si: usize, force_user_slot0: bool| -> Option<(usize, Option<usize>)> {
+            let pick_sum_turn = |si: usize,
+                                 force_user_slot0: bool|
+             -> Option<(usize, Option<usize>)> {
                 let members = &ix.session_turns[si];
                 // #5 Query-Anchored Session-Summary Silhouette: select best substantive USER initiative
                 // turn (`field == 0`) separately from `best_asst` (`field == 1`) so long assistant
@@ -4113,9 +4502,14 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let any_sc = t_scene.get(best_any).copied().unwrap_or(0.0);
                 if let Some(asst_ti) = best_asst {
                     let asst_sc = t_scene.get(asst_ti).copied().unwrap_or(0.0);
-                    let any_bits = (t_exact_mask.get(best_any).copied().unwrap_or(0) & qg_mask).count_ones();
-                    let asst_bits = (t_exact_mask.get(asst_ti).copied().unwrap_or(0) & qg_mask).count_ones();
-                    let u_low = ix.turns[best_any].body_for_headers.trim_start().to_ascii_lowercase();
+                    let any_bits =
+                        (t_exact_mask.get(best_any).copied().unwrap_or(0) & qg_mask).count_ones();
+                    let asst_bits =
+                        (t_exact_mask.get(asst_ti).copied().unwrap_or(0) & qg_mask).count_ones();
+                    let u_low = ix.turns[best_any]
+                        .body_for_headers
+                        .trim_start()
+                        .to_ascii_lowercase();
                     // hardcode-scan: closed-class (praise/acknowledgement reaction openings)
                     let user_is_ack_reaction = u_low.starts_with("this plan looks")
                         || u_low.starts_with("that looks ")
@@ -4140,7 +4534,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             || any_bits > asst_bits
                             || (any_bits >= asst_bits && any_sc >= 0.85 * asst_sc));
                     if !keep_user_primary && asst_sc >= 0.72 * any_sc {
-                        let pt = (asst_ti != best_any && ix.turns[best_any].field == 0).then_some(best_any);
+                        let pt = (asst_ti != best_any && ix.turns[best_any].field == 0)
+                            .then_some(best_any);
                         return Some((asst_ti, pt));
                     }
                 }
@@ -4155,7 +4550,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             let strong_sum_sess = final_session_indices
                 .iter()
                 .take(5)
-                .filter(|&&si| smax_sync_d > 0.0 && s_score.get(si).copied().unwrap_or(0.0) >= 0.52 * smax_sync_d)
+                .filter(|&&si| {
+                    smax_sync_d > 0.0
+                        && s_score.get(si).copied().unwrap_or(0.0) >= 0.52 * smax_sync_d
+                })
                 .count();
             let mut used_p0 = false;
             let mut used_p1 = false;
@@ -4219,11 +4617,16 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     synced_turns.push(pt);
                 }
             }
-            for &si in final_session_indices.iter().skip(5).take(target_k.saturating_sub(5)) {
+            for &si in final_session_indices
+                .iter()
+                .skip(5)
+                .take(target_k.saturating_sub(5))
+            {
                 if synced_turns.len() >= target_k {
                     break;
                 }
-                if smax_sync_d > 0.0 && s_score.get(si).copied().unwrap_or(0.0) < 0.45 * smax_sync_d {
+                if smax_sync_d > 0.0 && s_score.get(si).copied().unwrap_or(0.0) < 0.45 * smax_sync_d
+                {
                     break;
                 }
                 if let Some((chosen, _)) = pick_sum_turn(si, false)
@@ -4242,7 +4645,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         } else {
             for (rank_i, &si) in final_session_indices.iter().take(target_k).enumerate() {
-                if rank_i >= 5 && smax_sync_d > 0.0 && s_score.get(si).copied().unwrap_or(0.0) < 0.45 * smax_sync_d {
+                if rank_i >= 5
+                    && smax_sync_d > 0.0
+                    && s_score.get(si).copied().unwrap_or(0.0) < 0.45 * smax_sync_d
+                {
                     break;
                 }
                 let ql_sync = q.text.to_ascii_lowercase();
@@ -4266,13 +4672,18 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                         } else {
                             u8::from(ix.turns[b].field == 0)
                         };
-                        let a_exact = (t_exact_mask.get(a).copied().unwrap_or(0) & qg_mask).count_ones();
-                        let b_exact = (t_exact_mask.get(b).copied().unwrap_or(0) & qg_mask).count_ones();
+                        let a_exact =
+                            (t_exact_mask.get(a).copied().unwrap_or(0) & qg_mask).count_ones();
+                        let b_exact =
+                            (t_exact_mask.get(b).copied().unwrap_or(0) & qg_mask).count_ones();
                         let a_sc = t_scene.get(a).copied().unwrap_or(0.0);
                         let b_sc = t_scene.get(b).copied().unwrap_or(0.0);
-                        a_role.cmp(&b_role)
+                        a_role
+                            .cmp(&b_role)
                             .then_with(|| a_exact.cmp(&b_exact))
-                            .then_with(|| a_sc.partial_cmp(&b_sc).unwrap_or(std::cmp::Ordering::Equal))
+                            .then_with(|| {
+                                a_sc.partial_cmp(&b_sc).unwrap_or(std::cmp::Ordering::Equal)
+                            })
                             .then_with(|| b.cmp(&a))
                     });
                 if let Some(ti) = pick
@@ -4334,7 +4745,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         && ((!is_pref_addressed_pl
             && standing_rules.first().is_some_and(|sr| {
                 sr.score >= 10.0
-                    || (sr.score >= 6.0 && cond_rule_turns.iter().any(|&rt| ix.turns[rt].id == sr.id))
+                    || (sr.score >= 6.0
+                        && cond_rule_turns.iter().any(|&rt| ix.turns[rt].id == sr.id))
             }))
             || (!q_low_pl.contains("prefer")
                 && !q_low_pl.starts_with("how should i ")
@@ -4396,11 +4808,7 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         } else {
             n_grp.max(2)
         };
-        let max_t_sc = t_scene
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max)
-            .max(1e-6);
+        let max_t_sc = t_scene.iter().copied().fold(0.0f32, f32::max).max(1e-6);
         let mut payoff_rc: Vec<Vec<i64>> = vec![vec![0i64; c_cap]; r_facets];
         let mut atom_masks: Vec<u64> = vec![0u64; c_cap];
         let n_atoms = (n_grp + 8).min(64);
@@ -4411,7 +4819,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             if col > 0 && (tr.is_pure_info_question || tr.is_backchannel) {
                 continue;
             }
-            let scn_q = (((t_scene.get(ti).copied().unwrap_or(0.0).max(0.0)) / max_t_sc) * 32_768.0) as i64;
+            let scn_q =
+                (((t_scene.get(ti).copied().unwrap_or(0.0).max(0.0)) / max_t_sc) * 32_768.0) as i64;
             let ex_m = t_exact_mask.get(ti).copied().unwrap_or(0) & ((1u64 << n_grp) - 1);
             let sess_bit = 1u64 << (n_grp + (tr.session % (64 - n_grp).max(1)));
             atom_masks[col] = ex_m | sess_bit;
@@ -4593,7 +5002,12 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
     let ql_sr = ctx.q.text.trim().to_ascii_lowercase();
     let top_sr_verified_cond = ctx.standing_rules.first().is_some_and(|sr| {
         sr.score >= 14.0
-            && (ctx.ix.turns.iter().position(|t| t.id == sr.id).is_some_and(|ti| ctx.cond_rule_turns.contains(&ti))
+            && (ctx
+                .ix
+                .turns
+                .iter()
+                .position(|t| t.id == sr.id)
+                .is_some_and(|ti| ctx.cond_rule_turns.contains(&ti))
                 || (ql_sr.starts_with("when ") && sr.score >= 15.0))
     });
     let sr_excluded_q = ql_sr.contains("did i ")
@@ -4613,8 +5027,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         || ql_sr.starts_with("i\u{2019}m looking ")
         || ql_sr.contains("between ")
         || ql_sr.contains(" across ");
-    let allow_how_much_rule =
-        !ctx.eff_it.sniper_how_many || (!ql_sr.starts_with("how many ") && !ctx.cond_rule_turns.is_empty());
+    let allow_how_much_rule = !ctx.eff_it.sniper_how_many
+        || (!ql_sr.starts_with("how many ") && !ctx.cond_rule_turns.is_empty());
     if !ctx.has_named_speakers_eff
         && !ctx.is_monologue_corpus
         && !ctx.ix.has_tool_calls
@@ -4741,7 +5155,10 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let mut best_fallback: Option<(u32, u32)> = None;
                 for tok in raw_tokens(&ctx.q.text) {
                     if !is_content(&tok)
-                        || matches!(tok.as_str(), "long" | "been" | "have" | "did" | "had" | "with" | "how")
+                        || matches!(
+                            tok.as_str(),
+                            "long" | "been" | "have" | "did" | "had" | "with" | "how"
+                        )
                     {
                         continue;
                     }
@@ -4780,24 +5197,27 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             }
         } else if is_1p_bio_q {
             let early_cap = ctx.ix.turns.len().min(28);
-            rescue_ti = ctx.ix.turns[..early_cap].iter().enumerate().find_map(|(ti, tr)| {
-                if tr.field != 0 || tr.is_backchannel || tr.is_standing_policy {
-                    return None;
-                }
-                let low = tr.body_for_headers.to_ascii_lowercase();
-                let has_intro = (low.starts_with("i'm ")
-                    || low.starts_with("i\u{2019}m ")
-                    || low.starts_with("i am ")
-                    || low.contains(" i work as ")
-                    || low.contains(" working as "))
-                    && (low.contains(", a ")
-                        || low.contains(", an ")
-                        || low.contains("work as a ")
-                        || low.contains("work as an ")
-                        || low.contains("working as a ")
-                        || low.contains("working as an "));
-                if has_intro { Some(ti) } else { None }
-            });
+            rescue_ti = ctx.ix.turns[..early_cap]
+                .iter()
+                .enumerate()
+                .find_map(|(ti, tr)| {
+                    if tr.field != 0 || tr.is_backchannel || tr.is_standing_policy {
+                        return None;
+                    }
+                    let low = tr.body_for_headers.to_ascii_lowercase();
+                    let has_intro = (low.starts_with("i'm ")
+                        || low.starts_with("i\u{2019}m ")
+                        || low.starts_with("i am ")
+                        || low.contains(" i work as ")
+                        || low.contains(" working as "))
+                        && (low.contains(", a ")
+                            || low.contains(", an ")
+                            || low.contains("work as a ")
+                            || low.contains("work as an ")
+                            || low.contains("working as a ")
+                            || low.contains("working as an "));
+                    if has_intro { Some(ti) } else { None }
+                });
         }
         if let Some(rti) = rescue_ti
             && !ctx.final_turn_indices[..5].contains(&rti)
@@ -4822,5 +5242,3 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         ctx.final_session_indices.truncate(ctx.k);
     }
 }
-
-

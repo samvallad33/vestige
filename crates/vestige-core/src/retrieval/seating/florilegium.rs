@@ -2,13 +2,14 @@
 
 use crate::retrieval::*;
 
-
 // ---- moved verbatim from former `src/steps7_10.rs` (was `include!()`d into retrieval.rs) ----
 
 /// Step 10 (#26 Florilegium multi-session top-5 seat guarantee): when multiple strong top-5
 /// sessions compete (`strong_top_sessions >= 2`), relax Q4 thresholds to `(0.38, 0.20)` and block
 /// single-session `bypass_cap` monopolies in top-5.
-pub(in crate::retrieval) fn step10_florilegium_floors(strong_top_sessions: usize) -> (f32, f32, bool) {
+pub(in crate::retrieval) fn step10_florilegium_floors(
+    strong_top_sessions: usize,
+) -> (f32, f32, bool) {
     if strong_top_sessions >= 2 {
         (0.38, 0.20, false)
     } else {
@@ -38,7 +39,12 @@ pub(in crate::retrieval) fn apply_step10a_evidence_seat(
         return;
     }
     let v_sess = ix.turns[v].session;
-    if seats.iter().filter(|&&t| ix.turns[t].session == v_sess).count() < 2 {
+    if seats
+        .iter()
+        .filter(|&&t| ix.turns[t].session == v_sess)
+        .count()
+        < 2
+    {
         return;
     }
     let others: u64 = seats[..4].iter().fold(0, |m, &t| m | t_exact_mask[t]) & group_limit;
@@ -56,8 +62,15 @@ pub(in crate::retrieval) fn apply_step10a_evidence_seat(
         let best = ix.session_turns[si]
             .iter()
             .copied()
-            .filter(|&t| t_scene[t] > 0.0 && !t_floored(t) && (t_exact_mask[t] & group_limit & !covered) != 0)
-            .max_by(|&a, &b| t_scene[a].partial_cmp(&t_scene[b]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a)));
+            .filter(|&t| {
+                t_scene[t] > 0.0 && !t_floored(t) && (t_exact_mask[t] & group_limit & !covered) != 0
+            })
+            .max_by(|&a, &b| {
+                t_scene[a]
+                    .partial_cmp(&t_scene[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.cmp(&a))
+            });
         if let Some(bt) = best {
             if let Some(pos) = final_turn_indices.iter().position(|&t| t == bt) {
                 final_turn_indices.remove(pos);

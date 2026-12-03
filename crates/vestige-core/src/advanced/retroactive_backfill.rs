@@ -367,7 +367,8 @@ pub fn looks_like_failure(_content: &str, tags: &[String]) -> bool {
     tags.iter().any(|t| {
         let t = t.trim();
         t.eq_ignore_ascii_case("failure")
-            || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("failure:"))
+            || t.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("failure:"))
     })
 }
 
@@ -897,7 +898,9 @@ impl RetroactiveBackfill {
         // the failure would otherwise deflate the very cause being ranked.
         let in_window: Vec<&BackfillCandidate> = candidates
             .iter()
-            .filter(|c| c.age_days_before_failure > 0.0 && c.age_days_before_failure <= lookback_days_f64)
+            .filter(|c| {
+                c.age_days_before_failure > 0.0 && c.age_days_before_failure <= lookback_days_f64
+            })
             .collect();
         let n = in_window.len();
         let mut df: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -1042,7 +1045,8 @@ impl RetroactiveBackfill {
                 let window_entities: HashSet<&str> = candidates
                     .iter()
                     .filter(|c| {
-                        c.age_days_before_failure > 0.0 && c.age_days_before_failure <= lookback_days_f64
+                        c.age_days_before_failure > 0.0
+                            && c.age_days_before_failure <= lookback_days_f64
                     })
                     .flat_map(|c| c.entities.iter().map(String::as_str))
                     .collect();
@@ -1606,11 +1610,23 @@ mod tests {
             "pinned rails to 5.2 for the tz workaround",
             &[]
         ));
-        assert!(!looks_like_failure("connection pool saturated at 100%", &[]));
+        assert!(!looks_like_failure(
+            "connection pool saturated at 100%",
+            &[]
+        ));
         // The recorded label does.
-        assert!(looks_like_failure("connection pool saturated at 100%", &["failure".to_string()]));
-        assert!(looks_like_failure("deploy went fine", &["Failure:checkout".to_string()]));
-        assert!(!looks_like_failure("deploy went fine", &["failures-list".to_string()]));
+        assert!(looks_like_failure(
+            "connection pool saturated at 100%",
+            &["failure".to_string()]
+        ));
+        assert!(looks_like_failure(
+            "deploy went fine",
+            &["Failure:checkout".to_string()]
+        ));
+        assert!(!looks_like_failure(
+            "deploy went fine",
+            &["failures-list".to_string()]
+        ));
     }
 
     #[test]

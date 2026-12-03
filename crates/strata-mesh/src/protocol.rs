@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use strata_store::{
-    mesh_grant_context, AdmissionContext, ChainManifest, ImportReport, StoreError, StrataStore,
+    AdmissionContext, ChainManifest, ImportReport, StoreError, StrataStore, mesh_grant_context,
 };
 use thiserror::Error;
 
@@ -55,7 +55,10 @@ pub struct SyncReport {
 }
 
 /// Exchange the two stores' chains directly. Tests use this. A socket does not.
-pub fn exchange(local: &mut StrataStore, remote: &mut StrataStore) -> Result<SyncReport, MeshError> {
+pub fn exchange(
+    local: &mut StrataStore,
+    remote: &mut StrataStore,
+) -> Result<SyncReport, MeshError> {
     let local_bytes = pack_export(local)?;
     let remote_bytes = pack_export(remote)?;
     let local_side = apply_export(local, &remote_bytes, None, true)?;
@@ -153,7 +156,10 @@ fn append_ack(path: &Path, seq: u64, frame_hash: &[u8; 32]) -> Result<(), MeshEr
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     writeln!(file, "{seq} {}", hex32(frame_hash))?;
     file.sync_all()?;
     Ok(())

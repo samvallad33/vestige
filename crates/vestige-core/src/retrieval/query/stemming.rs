@@ -1,6 +1,5 @@
 //! UK-to-US spelling normalization and deterministic suffix stemming.
 
-
 // UK -> US orthography is closed-class spelling normalization, kept on purpose.
 pub(in crate::retrieval) fn uk_exact(w: &str) -> Option<&'static str> {
     Some(match w {
@@ -112,13 +111,22 @@ pub(in crate::retrieval) fn our_tail(tail: &str) -> bool {
 pub(in crate::retrieval) fn map_our(w: &str) -> Option<String> {
     // hardcode-scan: closed-class (UK/US spelling normalization)
     const ROOTS: &[&str] = &[
-        "neighbour", "behaviour", "flavour", "honour", "colour", "labour", "humour", "favour",
+        "neighbour",
+        "behaviour",
+        "flavour",
+        "honour",
+        "colour",
+        "labour",
+        "humour",
+        "favour",
     ];
     let mut best: Option<(usize, String)> = None;
     for root in ROOTS {
         let mut from = 0;
         while from < w.len() {
-            let Some(rel) = w[from..].find(root) else { break };
+            let Some(rel) = w[from..].find(root) else {
+                break;
+            };
             let i = from + rel;
             let prefix = &w[..i];
             let tail = &w[i + root.len()..];
@@ -150,13 +158,23 @@ pub(in crate::retrieval) fn map_yse(w: &str) -> Option<String> {
     };
     // hardcode-scan: closed-class (UK/US spelling normalization)
     const BASES: &[&str] = &[
-        "psychoanal", "electrol", "breathal", "hydrol", "paral", "catal", "pyrol", "anal", "dial",
+        "psychoanal",
+        "electrol",
+        "breathal",
+        "hydrol",
+        "paral",
+        "catal",
+        "pyrol",
+        "anal",
+        "dial",
     ];
     let ok = BASES.iter().any(|b| {
         base == *b
             || (base.ends_with(b)
                 && base.len() > b.len()
-                && base[..base.len() - b.len()].bytes().all(|c| c.is_ascii_alphabetic()))
+                && base[..base.len() - b.len()]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphabetic()))
     });
     if base.is_empty() || !ok {
         return None;
@@ -318,7 +336,9 @@ pub(in crate::retrieval) fn classic_stem(w: &str) -> String {
     for (suf, rep, min) in rules {
         if let Some(base) = w.strip_suffix(suf) {
             if base.len() >= *min {
-                if *suf == "s" && (base.ends_with('s') || base.ends_with('u') || base.ends_with('i')) {
+                if *suf == "s"
+                    && (base.ends_with('s') || base.ends_with('u') || base.ends_with('i'))
+                {
                     break;
                 }
                 out = format!("{base}{rep}");
