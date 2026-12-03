@@ -1,0 +1,51 @@
+publiccodeYmlVersion: '0.4'
+name: Vestige
+url: https://github.com/samvallad33/vestige
+landingURL: https://samvallad33.github.io/vestige/
+softwareVersion: 7.1.0
+releaseDate: '2026-11-29'
+platforms:
+  - linux
+  - macos
+  - windows
+categories:
+  - application-development
+  - cybersecurity
+  - compliance
+developmentStatus: stable
+softwareType: standalone/desktop
+description:
+  en:
+    localisedName: Vestige
+    shortDescription: Local Rust safety kernel, signed audit log, and deterministic memory for AI coding agents.
+    longDescription: >
+      Vestige stops AI coding agents from running destructive shell commands, leaking secrets,
+      or forgetting architectural decisions across sessions. It enforces 102 deterministic
+      local pre-execution rules without calling cloud APIs, appends every decision and safety
+      block to a local BLAKE3 hash-chained ledger called Strata, and generates offline
+      in-toto DSSE proof bundles for CI verification and EU AI Act Article 12 and 14 logging.
+    features:
+      - Sub-10ms native Rust pre-execution command guardrails covering 102 safety rules
+      - Tamper-evident BLAKE3 hash-chained local audit log with zero external cloud egress
+      - Offline in-toto Statement v1 DSSE verification for proof-carrying pull requests
+      - Deterministic zero-vector cross-session memory for MCP coding agents
+    genericName: AI Coding Agent Safety Kernel
+legal:
+  license: AGPL-3.0-only
+  mainCopyrightOwner: Sam Valladares
+maintenance:
+  type: community
+  contacts:
+    - name: Sam Valladares
+localisation:
+  localisationReady: false
+  availableLanguages:
+    - en
+intendedAudience:
+  countries:
+    - eu
+  scope:
+    - security
+    - research
+    - science-and-technology
+    - local-authorities
