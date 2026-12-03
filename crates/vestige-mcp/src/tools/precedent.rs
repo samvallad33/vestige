@@ -27,10 +27,12 @@ pub fn schema() -> Value {
         "properties": {
             "query": {
                 "type": "string",
-                "enum": ["stops", "receipt", "replay", "prove", "forgotten_lesson", "verify_log", "scan_secrets", "selftest", "reopen_triangle"],
+                "enum": ["stops", "receipt", "replay", "prove", "forgotten_lesson", "verify_log", "scan_secrets", "selftest", "reopen_triangle", "rules", "lint_text"],
                 "default": "stops",
-                "description": "'stops': Operator gate history; 'receipt'/'replay': inspect or re-derive a write receipt; 'verify_log': run live cryptographic log verification; 'scan_secrets': scan memories for secret patterns; 'selftest': run planted-cause self-calibration; 'reopen_triangle': chain-ladder reopen triangle for a repository."
+                "description": "'stops': Operator gate history; 'receipt'/'replay': inspect or re-derive a write receipt; 'verify_log': run live cryptographic log verification; 'scan_secrets': scan memories for secret patterns; 'selftest': run planted-cause self-calibration; 'reopen_triangle': chain-ladder reopen triangle; 'rules': list active O(1) compiled enforcement rules; 'lint_text': validate text against compiled Strata rules."
             },
+            "text": {"type": "string", "description": "For 'lint_text': outbound draft or reply text to check against compiled Strata rules."},
+            "surface": {"type": "string", "enum": ["all_output", "public_copy", "tool_shell", "tool_file_write"], "default": "all_output", "description": "For 'lint_text': enforcement surface to check."},
             "receipt_id": {"type": "string", "description": "For 'receipt' or 'replay': receipt ID."},
             "since": {"type": "string", "default": "24h", "description": "Window, e.g. 30m, 24h, 7d."},
             "cwd": {"type": "string", "description": "Only receipts whose cwd starts with this path."},
@@ -770,9 +772,9 @@ fn run(home: &Path, q: &Query) -> Value {
         obj.insert(
             "warning".to_string(),
             json!(format!(
-                "The receipt chain is broken at {first} ({} break{} in the files read): a receipt was edited, removed or reordered after the gate wrote it, or another writer forked the chain. Treat these records as unverified and run `operator-gate verify`.",
-                chain.breaks.len(),
-                if chain.breaks.len() == 1 { "" } else { "s" }
+            "The receipt chain is broken at {first} ({} break{} in the files read): a receipt was edited, removed or reordered after the gate wrote it, or another writer forked the chain. Treat these records as unverified and run `operator-gate verify`.",
+            chain.breaks.len(),
+            if chain.breaks.len() == 1 { "" } else { "s" }
             )),
         );
     }
@@ -846,6 +848,50 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             }))
         }
         "selftest" => crate::tools::selftest::execute(storage, Some(raw)).await,
+        "rules" => {
+            crate::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
+            let snap = vestige_rules::load_snapshot(storage.data_dir());
+            Ok(json!({
+                "query": "rules",
+                "schema_version": snap.schema_version,
+                "revision": snap.revision,
+                "updated_at_ms": snap.updated_at_ms,
+                "sha256": snap.sha256,
+                "count": snap.rules.len(),
+                "rules": snap.rules,
+            }))
+        }
+        "lint_text" => {
+            crate::tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
+            let text = raw
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "lint_text requires 'text'".to_string())?;
+            let surface = match raw
+                .get("surface")
+                .and_then(Value::as_str)
+                .unwrap_or("all_output")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "public_copy" => vestige_rules::RuleSurface::PublicCopy,
+                "tool_shell" => vestige_rules::RuleSurface::ToolShell,
+                "tool_file_write" => vestige_rules::RuleSurface::ToolFileWrite,
+                _ => vestige_rules::RuleSurface::AllOutput,
+            };
+            let snap = vestige_rules::load_snapshot(storage.data_dir());
+            let engine = vestige_rules::RuleEngine::new(&snap);
+            let violations = engine.evaluate_text(text, surface);
+            Ok(json!({
+                "query": "lint_text",
+                "surface": surface,
+                "rules_revision": snap.revision,
+                "pass": violations.is_empty(),
+                "violation_count": violations.len(),
+                "violations": violations,
+            }))
+        }
         "stops" => {
             let q = parse_query(Some(raw))?;
             Ok(run(&operator_home(), &q))

@@ -105,7 +105,7 @@ pub async fn execute(
         }
         "demote" => {
             let id = args.id.ok_or("demote requires 'id'")?;
-            tools::memory_unified::execute(
+            let res = tools::memory_unified::execute(
                 storage,
                 cognitive,
                 Some(json!({
@@ -115,12 +115,14 @@ pub async fn execute(
                     "role": args.role,
                 })),
             )
-            .await
+            .await?;
+            let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            Ok(res)
         }
         "edit" => {
             let id = args.id.ok_or("edit requires 'id'")?;
             let content = args.content.ok_or("edit requires 'content'")?;
-            tools::memory_unified::execute(
+            let mut res = tools::memory_unified::execute(
                 storage,
                 cognitive,
                 Some(json!({
@@ -129,11 +131,32 @@ pub async fn execute(
                     "content": content,
                 })),
             )
-            .await
+            .await?;
+            let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            let new_id = res
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            if let Ok(Some(node)) = storage.get_node(&new_id)
+                && let Ok(compiled) = vestige_rules::upsert_memory_rules(
+                    storage.data_dir(),
+                    &node.id,
+                    &node.content,
+                    &node.node_type,
+                    &node.tags,
+                    args.scope.as_deref().unwrap_or("user"),
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.insert("compiled_rules_count".to_string(), json!(compiled.len()));
+            }
+            Ok(res)
         }
         "suppress" => {
             let id = args.id.ok_or("suppress requires 'id'")?;
-            tools::suppress::execute(
+            let res = tools::suppress::execute(
                 storage,
                 Some(json!({
                     "id": id,
@@ -141,7 +164,21 @@ pub async fn execute(
                     "confirm": args.confirm,
                 })),
             )
-            .await
+            .await?;
+            let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            if let Some(entries) = res
+                .pointer("/cascadeDerivedFrom/entries")
+                .and_then(Value::as_array)
+            {
+                for entry in entries {
+                    if entry.get("outcome").and_then(Value::as_str) == Some("suppressed")
+                        && let Some(cid) = entry.get("id").and_then(Value::as_str)
+                    {
+                        let _ = vestige_rules::remove_memory_rules(storage.data_dir(), cid);
+                    }
+                }
+            }
+            Ok(res)
         }
         "link" => {
             let src = args

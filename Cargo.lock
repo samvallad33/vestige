@@ -4573,6 +4573,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "tempfile",
+ "vestige-rules",
 ]
 
 [[package]]
@@ -4634,6 +4635,7 @@ dependencies = [
  "uuid",
  "vestige-core",
  "vestige-proof",
+ "vestige-rules",
 ]
 
 [[package]]
@@ -4644,6 +4646,16 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "fips204",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+]
+
+[[package]]
+name = "vestige-rules"
+version = "7.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",

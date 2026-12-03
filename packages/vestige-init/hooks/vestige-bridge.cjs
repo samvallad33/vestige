@@ -316,6 +316,7 @@ function loadConfig(runtime, explicitConfig) {
     vestigeBin: resolveHome(cfg.vestigeBin || process.env.VESTIGE_BIN || findExecutable(['vestige']) || (process.platform === 'win32' ? 'vestige.exe' : 'vestige')),
     hookBin: resolveHome(cfg.hookBin || process.env.VESTIGE_HOOK_BIN || findExecutable(['vestige-hook']) || ''),
     dataDir,
+    extraDataDirs: Array.isArray(cfg.extraDataDirs) ? cfg.extraDataDirs.map(resolveHome).filter(Boolean) : [],
     memoryConfig: effectiveMemCfgPath,
     memCfg: effectiveMemCfg,
     hooksDir: resolvedHooksDir,
@@ -919,23 +920,38 @@ function resolveFastHookBin(cfg) {
   return '';
 }
 
+function resolveExtraDataDirsEnv(cfg) {
+  const dirs = Array.isArray(cfg && cfg.extraDataDirs) ? cfg.extraDataDirs.filter(Boolean) : [];
+  if (!dirs.length) return process.env;
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const existing = process.env.VESTIGE_EXTRA_DATA_DIRS ? [process.env.VESTIGE_EXTRA_DATA_DIRS] : [];
+  return { ...process.env, VESTIGE_EXTRA_DATA_DIRS: [...existing, ...dirs].join(sep) };
+}
+
 function nativeMissionHookRun(cfg, event, payload) {
   const hookBin = resolveFastHookBin(cfg);
   const bin = hookBin || cfg.vestigeBin;
   if (!bin || !fs.existsSync(bin)) return null;
+  const dataDirArgs = cfg && cfg.dataDir ? ['--data-dir', cfg.dataDir] : [];
+  const receiptArgs = String(event).toLowerCase() === 'stop' ? [] : ['--no-receipt'];
   const args = hookBin
-    ? ['dispatch', cfg.runtime || 'claude-code', event, '--no-receipt']
-    : ['hook', 'dispatch', cfg.runtime || 'claude-code', event, '--no-receipt'];
+    ? ['dispatch', cfg.runtime || 'claude-code', event, ...dataDirArgs, ...receiptArgs]
+    : ['hook', 'dispatch', cfg.runtime || 'claude-code', event, ...dataDirArgs, ...receiptArgs];
   try {
     const r = spawnSync(bin, args, {
       input: JSON.stringify(payload),
       encoding: 'utf8',
       timeout: 4000,
       maxBuffer: 256 * 1024,
+      env: resolveExtraDataDirsEnv(cfg),
       windowsHide: true,
     });
     const out = String(r.stdout || '').trim();
-    return out ? JSON.parse(out) : null;
+    if (out) return JSON.parse(out);
+    if (r.status === 2 && String(r.stderr || '').trim()) {
+      return { decision: 'block', reason: String(r.stderr || '').trim() };
+    }
+    return null;
   } catch {
     return null;
   }
@@ -994,13 +1010,14 @@ async function handlePreToolUse(cfg, payload, nativeEvent, input) {
         return { deny: true, reason: `Native Vestige gate binary missing at ${bin || 'vestige'}. Fail-closed: a missing gate is never permission to run.` };
       }
       const gateArgs = hookBin
-        ? ['gate', '--source', cfg.runtime]
+        ? ['gate', '--source', cfg.runtime, ...(cfg.dataDir ? ['--data-dir', cfg.dataDir] : [])]
         : ['gate', 'hook', '--source', cfg.runtime];
       r = spawnSync(bin, gateArgs, {
         input: JSON.stringify(payload),
         encoding: 'utf8',
         timeout: cfg.gateTimeoutMs,
         maxBuffer: 1024 * 1024,
+        env: resolveExtraDataDirsEnv(cfg),
         windowsHide: true,
       });
     } else {
@@ -1019,9 +1036,9 @@ async function handlePreToolUse(cfg, payload, nativeEvent, input) {
     const stderr = String(r.stderr || '').trim();
     if (r.error) return { deny: true, reason: `Operator gate did not answer (${r.error.code || r.error.message}). Fail-closed.` };
     if (r.status !== 0) {
-      const ruleMatch = /\b(OP-[A-Z0-9-]+)\b/.exec(stderr);
+      const ruleMatch = /\b(OP-[A-Z0-9-]+|MEM-RULE)\b/.exec(stderr);
       const ruleId = ruleMatch ? ruleMatch[1] : 'OP-STOP';
-      if (payload.session_id) {
+      if (payload.session_id && ruleId !== 'MEM-RULE') {
         const t = turnState(cfg.runtime, payload.session_id);
         t.s.pendingOperatorStop = { rule: ruleId, tool: payload.tool_name, ts: Date.now() };
         t.save(t.s);
@@ -1030,6 +1047,9 @@ async function handlePreToolUse(cfg, payload, nativeEvent, input) {
         );
       }
       const msg = stderr || `Operator gate exited ${r.status}. Fail-closed.`;
+      if (ruleId === 'MEM-RULE') {
+        return { deny: true, reason: msg };
+      }
       return { deny: true, reason: `${msg}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant alternative.` };
     }
   }
@@ -1200,11 +1220,17 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
 }
 
 async function handleStop(cfg, payload, input, nativeEvent) {
-  await memoryContext(cfg, payload, 'turn');
-  if (nativeEvent === 'afterAgentResponse') return {};
+  if (!payload.last_assistant_message && payload.transcript_path && typeof agy.readLastAssistantFromTranscript === 'function') {
+    const fallbackMsg = agy.readLastAssistantFromTranscript(payload.transcript_path);
+    if (fallbackMsg) payload.last_assistant_message = fallbackMsg;
+  }
   const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
   const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
-  const rfxOut = await reflexRun(cfg, payload, 'Stop');
+  if (nativeEvent === 'afterAgentResponse' && !missionBlock) {
+    await memoryContext(cfg, payload, 'turn');
+    return {};
+  }
+  const rfxOut = missionBlock ? null : await reflexRun(cfg, payload, 'Stop');
   const reason = missionBlock || (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
   const t = payload.session_id ? turnState(cfg.runtime, payload.session_id) : null;
   const maxBlocks = 3;
@@ -1221,6 +1247,7 @@ async function handleStop(cfg, payload, input, nativeEvent) {
     }
     return { block: true, reason };
   }
+  await memoryContext(cfg, payload, 'turn');
   return {};
 }
 
