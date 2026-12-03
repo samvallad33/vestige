@@ -1,0 +1,15 @@
+{
+  "name": "vestige",
+  "version": "7.1.0",
+  "description": "Local Rust command guardrails, signed audit logs, and cross-session memory that stop AI coding agents from breaking your repo or forgetting decisions.",
+  "mcpServers": {
+    "vestige": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "vestige-mcp-server"
+      ]
+    }
+  },
+  "contextFileName": "GEMINI.md"
+}
