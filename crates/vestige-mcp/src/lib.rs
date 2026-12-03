@@ -32,6 +32,7 @@ pub mod resources;
 pub mod rulebook;
 pub mod rules_hook;
 pub mod server;
+pub mod store_registry;
 pub mod strata_memory;
 pub mod tools;
 pub mod trace_recorder;

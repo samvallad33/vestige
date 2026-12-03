@@ -357,6 +357,9 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                 "how many ",
                 "how much ",
                 "how long ",
+                "how old ",
+                "was i ",
+                "were we ",
                 "was my ",
                 "were my ",
                 "what was ",
@@ -476,17 +479,48 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
                     }
                 }
                 if let Some((uti, ati, _)) = best_commit {
-                    for (ins_idx, c_ti) in [(0usize, uti), (1usize, ati)] {
-                        if let Some(pos) = final_turn_indices.iter().position(|&x| x == c_ti) {
-                            final_turn_indices.remove(pos);
+                    let h0_exact = match final_turn_indices.first() {
+                        Some(&h0) => t_exact_mask[h0].count_ones(),
+                        None => 0,
+                    };
+                    let commit_mask = t_exact_mask[uti] | t_exact_mask[ati];
+                    let commit_exact = commit_mask.count_ones();
+                    let a_low = ix.turns[ati].body_for_headers.to_ascii_lowercase();
+                    // hardcode-scan: closed-class: explicit memory-commit acknowledgment phrases
+                    let has_mem_ack = [
+                        "i'll remember",
+                        "will remember",
+                        "make a note",
+                        "made a note",
+                        "i've noted",
+                        "noted down",
+                        "keep that in mind",
+                        "keep this in mind",
+                        "keep it in mind",
+                        "keep your ",
+                        "noted your ",
+                    ]
+                    .iter()
+                    .any(|p| a_low.contains(p));
+                    // Never let a zero-exact-overlap non-acknowledgment pair hijack a
+                    // Rank-1 head that already covers >= 75% of all query groups.
+                    let total_g = plan.groups.len().min(64) as u32;
+                    let h0_full_lex = total_g >= 4 && h0_exact * 4 >= total_g * 3;
+                    if has_mem_ack || commit_exact > 0 || !h0_full_lex {
+                        let pair = [uti, ati];
+                        for ins_idx in 0..pair.len() {
+                            let c_ti = pair[ins_idx];
+                            if let Some(pos) = final_turn_indices.iter().position(|&x| x == c_ti) {
+                                final_turn_indices.remove(pos);
+                            }
+                            let at = ins_idx.min(final_turn_indices.len());
+                            final_turn_indices.insert(at, c_ti);
                         }
-                        let at = ins_idx.min(final_turn_indices.len());
-                        final_turn_indices.insert(at, c_ti);
+                        if final_turn_indices.len() > k {
+                            final_turn_indices.truncate(k);
+                        }
+                        return false;
                     }
-                    if final_turn_indices.len() > k {
-                        final_turn_indices.truncate(k);
-                    }
-                    return false;
                 }
             }
         }
