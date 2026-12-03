@@ -1,18 +1,23 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-01/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.samvallad33/vestige",
-  "description": "Deterministic Operating System, Safety Kernel, and Zero-Vector Causal Memory Engine for AI Agents. Enforces BLAKE3 hash-chained audit logs, out-of-band Operator execution gates, and deterministic retrieval in Rust.",
-  "version": "7.1.0",
+  "title": "Vestige",
+  "description": "Causal Proof Engine & safety kernel for AI agents: signed Strata log, zero vectors, local-first.",
+  "websiteUrl": "https://github.com/samvallad33/vestige",
   "repository": {
     "url": "https://github.com/samvallad33/vestige",
-    "source": "github"
+    "source": "github",
+    "id": "1141662059",
+    "subfolder": "packages/vestige-mcp-npm"
   },
+  "version": "7.1.0",
   "packages": [
     {
-      "registry_name": "npm",
-      "name": "@vestige/mcp",
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "vestige-mcp-server",
       "version": "7.1.0",
-      "runtime": "node",
+      "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
       }
