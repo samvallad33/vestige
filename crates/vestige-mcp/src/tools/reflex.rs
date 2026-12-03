@@ -65,7 +65,7 @@ pub mod pairing;
 mod stale;
 mod witness;
 
-pub use enforce::coach_replay_jsonl;
+pub use enforce::{coach_replay_jsonl, ensure_compiled_rules_bootstrapped};
 pub use stale::record as record_retirement;
 pub(crate) use witness::{actor_for, config_for, session_tag};
 
@@ -5361,5 +5361,153 @@ mod tests {
         assert!(context(&next).contains("rate_limit"), "{next}");
         let view = fx.fire(json!({"action": "ledger", "since": "1h"})).await;
         assert_eq!(view["chain"]["status"], "ok", "{view}");
+    }
+
+    #[tokio::test]
+    async fn mid_session_directive_compiles_o1_blocks_pretool_and_stop_and_curate_evicts() {
+        let fx = Fixture::new();
+
+        // 1. Casual "never" sentence must NOT auto-pin or compile rules
+        let casual = fx
+            .fire(json!({
+                "event": "UserPromptSubmit",
+                "session": "s-memrule",
+                "prompt": "save this list so we never forget it"
+            }))
+            .await;
+        assert!(
+            !context(&casual).contains("auto-saved owner directive"),
+            "casual prompt must not auto-pin: {casual}"
+        );
+        assert!(
+            vestige_rules::load_snapshot(fx.storage.data_dir())
+                .rules
+                .is_empty()
+        );
+
+        // 2. Genuine imperative directive compiles in O(1) before token #1 and deduplicates repeated firings
+        let prompt =
+            "From now on never use the word \"synergy\" and never use em-dashes in public copy.";
+        let cap1 = fx
+            .fire(json!({
+                "event": "UserPromptSubmit",
+                "session": "s-memrule",
+                "prompt": prompt
+            }))
+            .await;
+        let cap1_ctx = context(&cap1);
+        assert!(cap1_ctx.contains("auto-saved owner directive"), "{cap1}");
+        let snap1 = vestige_rules::load_snapshot(fx.storage.data_dir());
+        assert!(
+            snap1.rules.len() >= 2,
+            "rules must compile immediately: {snap1:?}"
+        );
+        let mem_id = snap1.rules[0].source_memory_id.clone();
+
+        // Repeated firing with identical prompt does NOT duplicate rules
+        let cap2 = fx
+            .fire(json!({
+                "event": "UserPromptSubmit",
+                "session": "s-memrule",
+                "prompt": prompt
+            }))
+            .await;
+        assert!(
+            !context(&cap2).contains("auto-saved owner directive"),
+            "{cap2}"
+        );
+        assert_eq!(
+            vestige_rules::load_snapshot(fx.storage.data_dir())
+                .rules
+                .len(),
+            snap1.rules.len()
+        );
+
+        // 3. PreToolUse immediately denies violating Write
+        let denied = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-memrule",
+                "tool": "Write",
+                "file": "docs/launch.md",
+                "tool_input": { "file_path": "docs/launch.md", "content": "This s\u{200B}yNeRgY ships fast." }
+            }))
+            .await;
+        assert_eq!(
+            denied
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "{denied}"
+        );
+        let deny_reason = denied
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            deny_reason.contains("MEM-RULE") && deny_reason.contains(&mem_id),
+            "{denied}"
+        );
+
+        // 4. Stop immediately blocks violating last_assistant_message
+        let stop_bad = fx
+            .fire(json!({
+                "event": "Stop",
+                "session": "s-memrule",
+                "last_assistant_message": "Done with synergy today."
+            }))
+            .await;
+        assert_eq!(stop_bad["decision"], "block", "{stop_bad}");
+        assert!(
+            stop_bad["reason"].as_str().unwrap_or("").contains(&mem_id),
+            "{stop_bad}"
+        );
+
+        // 5. precedent(query="rules") and precedent(query="lint_text") reflect active compiled rules
+        let listed = crate::tools::precedent::execute(&fx.storage, Some(json!({"query": "rules"})))
+            .await
+            .unwrap();
+        assert_eq!(listed["count"].as_u64(), Some(snap1.rules.len() as u64));
+        let linted = crate::tools::precedent::execute(
+            &fx.storage,
+            Some(json!({"query": "lint_text", "text": "Pure synergy.", "surface": "public_copy"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(linted["pass"], false);
+
+        // 6. O(1) curate(suppress) immediately removes rule and unblocks subsequent Write
+        let cognitive = Arc::new(tokio::sync::Mutex::new(
+            crate::cognitive::CognitiveEngine::new(),
+        ));
+        crate::tools::curate_unified::execute(
+            &fx.storage,
+            &cognitive,
+            Some(json!({"action": "suppress", "id": mem_id, "confirm": true, "reason": "test retire"})),
+        )
+        .await
+        .unwrap();
+        assert!(
+            vestige_rules::load_snapshot(fx.storage.data_dir())
+                .rules
+                .is_empty()
+        );
+
+        let allowed = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-memrule",
+                "tool": "Write",
+                "file": "docs/launch.md",
+                "tool_input": { "file_path": "docs/launch.md", "content": "This synergy ships fast." }
+            }))
+            .await;
+        assert_ne!(
+            allowed
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "{allowed}"
+        );
     }
 }
