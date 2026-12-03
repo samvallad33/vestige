@@ -49,6 +49,9 @@ function loadConfig() {
     saveGate: resolveHome(cfg.saveGate || path.join(os.homedir(), '.vestige', 'gate', 'save-gate.py')),
     vestigeBin: resolveHome(cfg.vestigeBin || path.join(os.homedir(), '.vestige', 'bin', process.platform === 'win32' ? 'vestige.exe' : 'vestige')),
     dataDir: resolveHome(cfg.dataDir || path.join(os.homedir(), '.vestige', 'store')),
+    extraDataDirs: Array.isArray(cfg.extraDataDirs) ? cfg.extraDataDirs.map(resolveHome).filter(Boolean) : [],
+    storesRegistry: resolveHome(cfg.storesRegistry || process.env.VESTIGE_STORES_REGISTRY || path.join(os.homedir(), '.vestige', 'stores.json')),
+    extraStoreTimeoutMs: cfg.extraStoreTimeoutMs || 1800,
     memoryConfig: memCfgPath,
     memCfg,
     hooksDir: cfg.hooksDir ? resolveHome(cfg.hooksDir) : path.join(HERE, 'hooks'),
@@ -58,6 +61,216 @@ function loadConfig() {
     capsuleTimeoutMs: cfg.capsuleTimeoutMs || 6000,
     debug: Boolean(cfg.debug),
   };
+}
+
+// ---------------------------------------------------------------- multi-store registry & scoped routing
+function normalizeStoreKey(p) {
+  if (!p || typeof p !== 'string') return '';
+  const resolved = path.resolve(resolveHome(p)).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function storeDisplayName(dir, explicitName) {
+  if (explicitName && String(explicitName).trim()) return String(explicitName).trim();
+  const norm = path.resolve(resolveHome(String(dir || '')));
+  const base = path.basename(norm) || 'store';
+  const low = base.toLowerCase();
+  if (low === 'store' || low === 'strata' || low === '.vestige') {
+    const parent = path.dirname(norm);
+    const parentBase = path.basename(parent) || '';
+    if (parentBase.toLowerCase() === '.vestige') {
+      const grand = path.dirname(parent);
+      if (normalizeStoreKey(grand) === normalizeStoreKey(os.homedir())) return 'default';
+      return path.basename(grand) || 'default';
+    }
+    return parentBase || base;
+  }
+  return base;
+}
+
+function hasStrataMarkers(dir) {
+  try {
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
+    return (
+      fs.existsSync(path.join(dir, 'log')) ||
+      fs.existsSync(path.join(dir, 'strata.key')) ||
+      fs.existsSync(path.join(dir, 'vestige.toml')) ||
+      fs.existsSync(path.join(dir, '.serve.endpoint'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function readRegisteredStores(registryPath) {
+  const regFile = resolveHome(registryPath || process.env.VESTIGE_STORES_REGISTRY || path.join(os.homedir(), '.vestige', 'stores.json'));
+  if (!regFile || !fs.existsSync(regFile)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(regFile, 'utf8'));
+    const rawList = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.stores) ? parsed.stores : []);
+    const out = [];
+    for (const item of rawList) {
+      if (typeof item === 'string' && item.trim()) {
+        const dir = path.resolve(resolveHome(item.trim()));
+        out.push({ dir, name: storeDisplayName(dir), repoPath: null });
+      } else if (item && typeof item === 'object' && typeof item.path === 'string' && item.path.trim()) {
+        const dir = path.resolve(resolveHome(item.path.trim()));
+        const repoPath = typeof item.repoPath === 'string' && item.repoPath.trim() ? path.resolve(resolveHome(item.repoPath.trim())) : null;
+        out.push({ dir, name: storeDisplayName(dir, item.name), repoPath });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function repoLocalStrataDirs(cwd) {
+  if (!cwd || typeof cwd !== 'string') return [];
+  const roots = new Set();
+  try {
+    const absCwd = path.resolve(resolveHome(cwd));
+    if (fs.existsSync(absCwd)) roots.add(absCwd);
+    const gitRoot = findGitRootForPath(path.join(absCwd, '_'));
+    if (gitRoot) roots.add(path.resolve(gitRoot));
+  } catch {}
+  const found = [];
+  const seen = new Set();
+  for (const root of roots) {
+    const candidates = [
+      path.join(root, '.vestige', 'store'),
+      path.join(root, '.vestige', 'strata'),
+      path.join(root, '.strata'),
+    ];
+    for (const cand of candidates) {
+      const key = normalizeStoreKey(cand);
+      if (seen.has(key)) continue;
+      if (hasStrataMarkers(cand)) {
+        seen.add(key);
+        found.push({ dir: cand, name: storeDisplayName(cand), repoPath: root });
+      }
+    }
+  }
+  return found;
+}
+
+function resolveAllDataDirs(cfg, cwd) {
+  const primaryDir = cfg && cfg.dataDir ? path.resolve(resolveHome(cfg.dataDir)) : path.join(os.homedir(), '.vestige', 'store');
+  const candidates = [];
+  candidates.push({ dir: primaryDir, name: storeDisplayName(primaryDir), repoPath: null, isPrimary: true });
+  for (const extra of (cfg && Array.isArray(cfg.extraDataDirs) ? cfg.extraDataDirs : [])) {
+    const dir = path.resolve(resolveHome(extra));
+    candidates.push({ dir, name: storeDisplayName(dir), repoPath: null, isPrimary: false });
+  }
+  for (const reg of readRegisteredStores(cfg && cfg.storesRegistry)) {
+    candidates.push({ ...reg, isPrimary: false });
+  }
+  for (const loc of repoLocalStrataDirs(cwd)) {
+    candidates.push({ ...loc, isPrimary: false });
+  }
+
+  const byKey = new Map();
+  const ordered = [];
+  for (const cand of candidates) {
+    if (!cand.dir) continue;
+    let existsDir = false;
+    try { existsDir = fs.existsSync(cand.dir) && fs.statSync(cand.dir).isDirectory(); } catch {}
+    if (!existsDir) continue;
+    const key = normalizeStoreKey(cand.dir);
+    if (byKey.has(key)) {
+      const existing = byKey.get(key);
+      if (!existing.repoPath && cand.repoPath) existing.repoPath = cand.repoPath;
+      if (existing.name === 'store' && cand.name && cand.name !== 'store') existing.name = cand.name;
+      continue;
+    }
+    byKey.set(key, cand);
+    ordered.push(cand);
+  }
+  return ordered;
+}
+
+function pathMatchesPrefix(targetPath, prefixPath) {
+  const t = normalizeStoreKey(targetPath);
+  const p = normalizeStoreKey(prefixPath);
+  if (!t || !p) return false;
+  return t === p || t.startsWith(p + path.sep);
+}
+
+function resolveWriteStoreDir(cfg, cwd) {
+  const primaryDir = cfg && cfg.dataDir ? path.resolve(resolveHome(cfg.dataDir)) : path.join(os.homedir(), '.vestige', 'store');
+  if (!cwd || typeof cwd !== 'string') return primaryDir;
+  const stores = resolveAllDataDirs(cfg, cwd);
+  const absCwd = path.resolve(resolveHome(cwd));
+  const gitRoot = findGitRootForPath(path.join(absCwd, '_')) || absCwd;
+  let best = null;
+  let bestLen = -1;
+  for (const s of stores) {
+    if (!s.repoPath) continue;
+    if (pathMatchesPrefix(absCwd, s.repoPath) || pathMatchesPrefix(gitRoot, s.repoPath)) {
+      const len = normalizeStoreKey(s.repoPath).length;
+      if (len > bestLen) {
+        best = s;
+        bestLen = len;
+      }
+    }
+  }
+  if (best) return best.dir;
+  const locals = repoLocalStrataDirs(cwd);
+  if (locals.length > 0) return locals[0].dir;
+  return primaryDir;
+}
+
+function binaryArgsForStore(baseArgs, storeDir) {
+  const out = [];
+  const src = Array.isArray(baseArgs) ? baseArgs : [];
+  let replaced = false;
+  for (let i = 0; i < src.length; i++) {
+    const a = String(src[i] || '');
+    if (a === '--data-dir') {
+      out.push('--data-dir', storeDir);
+      i++;
+      replaced = true;
+    } else if (a.startsWith('--data-dir=')) {
+      out.push('--data-dir', storeDir);
+      replaced = true;
+    } else {
+      out.push(src[i]);
+    }
+  }
+  if (!replaced && storeDir) out.push('--data-dir', storeDir);
+  return out;
+}
+
+function tagAndDedupeStoreLines(entries, seenStoreNodePairs = null) {
+  const seen = seenStoreNodePairs instanceof Set ? seenStoreNodePairs : new Set();
+  const seenRaw = new Set();
+  const out = [];
+  for (const entry of entries || []) {
+    if (!entry || !entry.text) continue;
+    const storeTag = `[${entry.storeName || 'store'}]`;
+    for (const rawLine of String(entry.text).split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^(?:Vestige memory summaries|Vestige local memory candidates|Rulebook:)/i.test(line)) {
+        if (!seenRaw.has(line)) { seenRaw.add(line); out.push(line); }
+        continue;
+      }
+      const idMatch = /\b(mem-[0-9a-f]{8,})\b/i.exec(line);
+      if (idMatch) {
+        const pairKey = `${entry.storeName || 'store'}::${idMatch[1].toLowerCase()}`;
+        if (seen.has(pairKey)) continue;
+        seen.add(pairKey);
+      }
+      const alreadyTagged = line.includes(storeTag);
+      const tagged = alreadyTagged
+        ? line
+        : (line.startsWith('- ') ? `- ${storeTag} ${line.slice(2)}` : `${storeTag} ${line}`);
+      if (seenRaw.has(tagged)) continue;
+      seenRaw.add(tagged);
+      out.push(tagged);
+    }
+  }
+  return out.join('\n');
 }
 
 function log(cfg, record) {
@@ -298,10 +511,11 @@ function postCommitReceiptRun(cfg, payload) {
   const cmd = String((payload.tool_input && payload.tool_input.command) || '');
   if (!isGitCommitCommand(cmd)) return;
   const repoDir = extractGitRepoFromCommand(cmd, payload.cwd);
+  const writeDataDir = resolveWriteStoreDir(cfg, repoDir);
   try {
     spawnSync(
       cfg.vestigeBin,
-      ['--data-dir', cfg.dataDir, 'hook', 'post-commit', '--repo', repoDir],
+      ['--data-dir', writeDataDir, 'hook', 'post-commit', '--repo', repoDir],
       {
         encoding: 'utf8',
         timeout: 5000,
@@ -378,12 +592,13 @@ function compactCapsule(raw, maxChars = 1100) {
   return joined.length > maxChars ? joined.slice(0, maxChars - 3).trimEnd() + '...' : joined;
 }
 
-function capsuleRun(cfg, source, cwd) {
+function capsuleRun(cfg, source, cwd, overrideDataDir = null) {
   if (!cfg.vestigeBin || !fs.existsSync(cfg.vestigeBin)) return '';
+  const targetDir = overrideDataDir || cfg.dataDir;
   try {
     const r = spawnSync(
       cfg.vestigeBin,
-      ['--data-dir', cfg.dataDir, 'capsule', '--harness', 'claude-code', '--event', 'session-start'],
+      ['--data-dir', targetDir, 'capsule', '--harness', 'claude-code', '--event', 'session-start'],
       {
         input: JSON.stringify({ source: source || 'startup', cwd: cwd || process.cwd() }),
         encoding: 'utf8',
@@ -403,11 +618,14 @@ function capsuleRun(cfg, source, cwd) {
   }
 }
 
-async function openRpc(cfg, timeoutMs = 2000) {
+async function openRpc(cfg, timeoutMs = 2000, overrideDataDir = null) {
   const { rpc } = shim(cfg, 'memory.cjs');
   const mc = cfg.memCfg || {};
   if (!mc.binary) return null;
-  const client = rpc(mc.binary, mc.binaryArgs || [], timeoutMs, {
+  const args = overrideDataDir
+    ? binaryArgsForStore(mc.binaryArgs || [], overrideDataDir)
+    : (mc.binaryArgs || []);
+  const client = rpc(mc.binary, args, timeoutMs, {
     ...process.env,
     VESTIGE_HTTP_ENABLED: '0',
     VESTIGE_DASHBOARD_ENABLED: 'false',
@@ -415,6 +633,75 @@ async function openRpc(cfg, timeoutMs = 2000) {
   });
   await client.ready();
   return client;
+}
+
+async function querySecondaryStoreRead(cfg, store, mode, payload, timeoutMs) {
+  const perStoreMs = Math.max(250, Number(timeoutMs || cfg.extraStoreTimeoutMs || 1800));
+  let client = null;
+  try {
+    client = await openRpc(cfg, perStoreMs, store.dir);
+    if (!client) return '';
+    const cwd = (payload && payload.cwd) || process.cwd();
+    const lines = [];
+    if (mode === 'prompt') {
+      const prompt = String((payload && payload.prompt) || '');
+      const res = await client.tool('session', {
+        action: 'start',
+        memory_hook: {
+          prompt,
+          cwd,
+          limit: 4,
+          session: String((payload && payload.session_id) || 'agy'),
+          host: 'antigravity',
+          event: 'prompt',
+        },
+      }).catch(() => null);
+      const mems = (res && Array.isArray(res.memories)) ? res.memories : [];
+      for (const m of mems.slice(0, 4)) {
+        const id = m.id || m.nodeId || '';
+        const text = String(m.text || m.content || '').replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        const summary = text.length > 200 ? text.slice(0, 197).trimEnd() + '...' : text;
+        lines.push(`- ${id ? id + ': ' : ''}${summary}`);
+      }
+      if (!lines.length && res && typeof res.context === 'string') {
+        const ctxLines = res.context.split(/\r?\n/).map(l => l.trim()).filter(l => /^- mem-[0-9a-f]+/i.test(l));
+        lines.push(...ctxLines.slice(0, 4));
+      }
+    } else {
+      // 'session' or 'stop': read pinned rules / startup context cleanly
+      const res = await client.tool('session', { action: 'start', cwd }).catch(() => null);
+      if (res && typeof res.context === 'string') {
+        const ctxLines = res.context.split(/\r?\n/).map(l => l.trim()).filter(l => /^- mem-[0-9a-f]+/i.test(l));
+        lines.push(...ctxLines.slice(0, mode === 'stop' ? 3 : 5));
+      }
+    }
+    return lines.join('\n');
+  } catch (e) {
+    log(cfg, { multiStoreError: String(e && e.message), store: store.name, mode });
+    return '';
+  } finally {
+    if (client) try { client.close(); } catch {}
+  }
+}
+
+async function fanOutStoresRead(cfg, mode, payload, maxChars = 750, seenStoreNodePairs = null) {
+  const stores = resolveAllDataDirs(cfg, payload && payload.cwd);
+  const secondary = stores.filter(s => !s.isPrimary);
+  if (!secondary.length) return '';
+  const perStoreMs = Math.max(250, Number(cfg.extraStoreTimeoutMs || 1800));
+  const settled = await Promise.allSettled(
+    secondary.map(async (store) => {
+      const text = await querySecondaryStoreRead(cfg, store, mode, payload, perStoreMs);
+      return { storeName: store.name, isPrimary: false, text };
+    })
+  );
+  const entries = settled
+    .filter(r => r.status === 'fulfilled' && r.value && r.value.text)
+    .map(r => r.value);
+  if (!entries.length) return '';
+  const merged = tagAndDedupeStoreLines(entries, seenStoreNodePairs);
+  return merged.length > maxChars ? merged.slice(0, maxChars - 3).trimEnd() + '...' : merged;
 }
 
 async function intentionsStartContext(cfg, maxChars = 750) {
@@ -456,10 +743,11 @@ async function intentionsStartContext(cfg, maxChars = 750) {
   }
 }
 
-async function getLatestTimelineId(cfg) {
+async function getLatestTimelineId(cfg, cwd = null) {
   let client = null;
   try {
-    client = await openRpc(cfg, 1500);
+    const writeDir = cwd ? resolveWriteStoreDir(cfg, cwd) : null;
+    client = await openRpc(cfg, 1500, writeDir);
     if (!client) return null;
     const res = await client.tool('session', { action: 'status', view: 'timeline', limit: 1 });
     const firstDay = res && Array.isArray(res.timeline) && res.timeline[0];
@@ -744,21 +1032,22 @@ async function sessionStart(cfg, input) {
   payload.source = input.source || 'startup';
   turnoverSessionStart(cfg, payload);
 
-  const [intentions, mem, rfxOut] = await Promise.all([
+  const [intentions, mem, rfxOut, multiStoreMem] = await Promise.all([
     intentionsStartContext(cfg, 750),
     memoryContext(cfg, payload, 'session', 800),
     reflexRun(cfg, payload, 'SessionStart'),
+    fanOutStoresRead(cfg, 'session', payload, 700),
   ]);
   const capsule = capsuleRun(cfg, payload.source, payload.cwd);
   const rfx = compactContext(extractContext(rfxOut), null, 450);
 
-  const text = compactContext([intentions, capsule, rfx, mem].filter(Boolean).join('\n\n'), null, 2400);
+  const text = compactContext([intentions, capsule, rfx, mem, multiStoreMem].filter(Boolean).join('\n\n'), null, 2400);
   if (payload.session_id && intentions) {
     const t = turnState(payload.session_id);
     t.s.intentionsShown = true;
     t.save(t.s);
   }
-  log(cfg, { capsuleChars: capsule.length, intentionsChars: intentions.length, memChars: mem.length, reflexChars: rfx.length });
+  log(cfg, { capsuleChars: capsule.length, intentionsChars: intentions.length, memChars: mem.length, multiStoreChars: multiStoreMem.length, reflexChars: rfx.length });
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 
@@ -773,9 +1062,11 @@ async function preInvocation(cfg, input) {
   if (t.s.promptKey !== promptKey) {
     const sgOut = saveGateRun(cfg, payload, 'UserPromptSubmit');
     const sgCtx = extractContext(sgOut);
-    // Serialize reflex ahead of memory context so they never contend on the Strata store lock.
+    // Serialize primary reflex ahead of primary memory context; fan out secondary stores in parallel!
+    const secondaryPromise = fanOutStoresRead(cfg, 'prompt', payload, 700);
     const rfxOut = await reflexRun(cfg, payload, 'UserPromptSubmit');
     const mem = await memoryContext(cfg, payload, 'prompt', 900);
+    const multiStoreMem = await secondaryPromise;
     const firstIntentions = !t.s.intentionsShown ? await intentionsStartContext(cfg, 550) : '';
     if (firstIntentions) {
       parts.push(firstIntentions);
@@ -784,6 +1075,7 @@ async function preInvocation(cfg, input) {
     const rfx = compactContext([sgCtx, extractContext(rfxOut)].filter(Boolean).join('\n'), t.s.seenGhost, 550);
     if (rfx) parts.push(rfx);
     if (mem) parts.push(mem);
+    if (multiStoreMem) parts.push(multiStoreMem);
     t.s.promptKey = promptKey;
     t.s.rememberedThisTurn = false;
     t.s.unanchoredSourceEdits = false;
@@ -939,7 +1231,9 @@ async function autoSaveAtStop(cfg, input, payload) {
     t.s.seenAutoSaves = Array.isArray(t.s.seenAutoSaves) ? t.s.seenAutoSaves : [];
     if (t.s.seenAutoSaves.includes(sig)) return null;
 
-    const client = await openRpc(cfg, Math.min(2500, cfg.memoryDeadlineMs || 2500));
+    // Scoped write isolation: route auto-saves strictly to the single store owning payload.cwd.
+    const writeDir = resolveWriteStoreDir(cfg, payload.cwd);
+    const client = await openRpc(cfg, Math.min(2500, cfg.memoryDeadlineMs || 2500), writeDir);
     if (!client) return null;
     try {
       const res = await client.tool('remember', {
@@ -968,8 +1262,14 @@ async function autoSaveAtStop(cfg, input, payload) {
 
 async function stop(cfg, input) {
   const payload = toClaudePayload(input, 'Stop');
-  await memoryContext(cfg, payload, 'turn');
-  const autoRes = await autoSaveAtStop(cfg, input, payload);
+  // Parallel read-only rule check across extra stores + scoped turn flush to owning write store.
+  const writeDir = resolveWriteStoreDir(cfg, payload.cwd);
+  const writeCfg = writeDir !== cfg.dataDir ? { ...cfg, dataDir: writeDir } : cfg;
+  await Promise.allSettled([
+    memoryContext(writeCfg, payload, 'turn'),
+    fanOutStoresRead(cfg, 'stop', payload, 400),
+  ]);
+  const autoRes = await autoSaveAtStop(writeCfg, input, payload);
   const autoId = autoRes && (autoRes.nodeId || autoRes.echoNodeId || autoRes.replayOf);
   if (autoId) {
     const settlePayload = {
@@ -1027,6 +1327,15 @@ async function main() {
 }
 
 module.exports = {
+  normalizeStoreKey,
+  storeDisplayName,
+  readRegisteredStores,
+  repoLocalStrataDirs,
+  resolveAllDataDirs,
+  resolveWriteStoreDir,
+  binaryArgsForStore,
+  tagAndDedupeStoreLines,
+  fanOutStoresRead,
   toClaudeTool,
   toClaudePayload,
   isGitCommitCommand,
