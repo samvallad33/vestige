@@ -272,34 +272,6 @@ jobs:
         with:
           node-version: 22
 
-      # fastembed 7 pairs with ort rc.13 / ONNX Runtime 1.28, whose static
-      # library references GCC-13-era libstdc++ symbols (GLIBCXX_3.4.31+,
-      # e.g. std::__cxx11::basic_string::_M_replace_cold). GCC 12 from this
-      # container cannot satisfy them at link time. Install GCC 13 from the
-      # toolchain PPA and statically link libstdc++: the binary embeds the
-      # newer runtime and keeps ZERO dynamic GLIBCXX references, so the
-      # Debian 12 / Ubuntu 22.04 floor holds (check-linux-glibc.sh reads the
-      # dynamic symbol table only).
-      - name: Install GCC 13 (ONNX 1.28 libstdc++ requirements)
-        run: |
-          bash -lc '
-            opts="-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
-            for attempt in 1 2 3; do
-              if timeout 120 apt-get $opts update \
-                && timeout 180 apt-get $opts install -y --no-install-recommends software-properties-common gnupg \
-                && timeout 120 add-apt-repository -y ppa:ubuntu-toolchain-r/test \
-                && timeout 120 apt-get $opts update \
-                && timeout 180 apt-get $opts install -y --no-install-recommends g++-13; then
-                exit 0
-              fi
-              echo "::warning::GCC 13 apt attempt $attempt failed or timed out; retrying..."
-              apt-get clean || true
-              rm -rf /var/lib/apt/lists/*
-              sleep 5
-            done
-            exit 1
-          '
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -379,17 +351,6 @@ jobs:
           NODE
 
       - name: Build
-        env:
-          CXX: g++-13
-          # ort-sys emits its libstdc++ link from ORT_CXX_STDLIB/CXXSTDLIB;
-          # 'static=stdc++' makes it a static-kind link resolved from GCC-13's
-          # archive (-L native), so the shipped ELF records no libstdc++.so.6
-          # NEEDED and the dynamic GLIBCXX set is empty (floor: Debian 12 /
-          # Ubuntu 22.04). Verified in the docker build lab: objdump GLIBCXX
-          # refs = none, ceiling check passes, smoke passes on aarch64.
-          ORT_CXX_STDLIB: static=stdc++
-          CXXSTDLIB: static=stdc++
-          RUSTFLAGS: -C link-arg=-static-libstdc++ -L native=/usr/lib/gcc/x86_64-linux-gnu/13
         run: |
           cargo build --locked --package vestige-mcp --release --target x86_64-unknown-linux-gnu
           cargo build --locked --package vestige-hook --release --target x86_64-unknown-linux-gnu
@@ -512,34 +473,6 @@ jobs:
         with:
           node-version: 22
 
-      # fastembed 7 pairs with ort rc.13 / ONNX Runtime 1.28, whose static
-      # library references GCC-13-era libstdc++ symbols (GLIBCXX_3.4.31+,
-      # e.g. std::__cxx11::basic_string::_M_replace_cold). GCC 12 from this
-      # container cannot satisfy them at link time. Install GCC 13 from the
-      # toolchain PPA and statically link libstdc++: the binary embeds the
-      # newer runtime and keeps ZERO dynamic GLIBCXX references, so the
-      # Debian 12 / Ubuntu 22.04 floor holds (check-linux-glibc.sh reads the
-      # dynamic symbol table only).
-      - name: Install GCC 13 (ONNX 1.28 libstdc++ requirements)
-        run: |
-          bash -lc '
-            opts="-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
-            for attempt in 1 2 3; do
-              if timeout 120 apt-get $opts update \
-                && timeout 180 apt-get $opts install -y --no-install-recommends software-properties-common gnupg \
-                && timeout 120 add-apt-repository -y ppa:ubuntu-toolchain-r/test \
-                && timeout 120 apt-get $opts update \
-                && timeout 180 apt-get $opts install -y --no-install-recommends g++-13; then
-                exit 0
-              fi
-              echo "::warning::GCC 13 apt attempt $attempt failed or timed out; retrying..."
-              apt-get clean || true
-              rm -rf /var/lib/apt/lists/*
-              sleep 5
-            done
-            exit 1
-          '
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -619,17 +552,6 @@ jobs:
           NODE
 
       - name: Build
-        env:
-          CXX: g++-13
-          # ort-sys emits its libstdc++ link from ORT_CXX_STDLIB/CXXSTDLIB;
-          # 'static=stdc++' makes it a static-kind link resolved from GCC-13's
-          # archive (-L native), so the shipped ELF records no libstdc++.so.6
-          # NEEDED and the dynamic GLIBCXX set is empty (floor: Debian 12 /
-          # Ubuntu 22.04). Verified in the docker build lab: objdump GLIBCXX
-          # refs = none, ceiling check passes, smoke passes on aarch64.
-          ORT_CXX_STDLIB: static=stdc++
-          CXXSTDLIB: static=stdc++
-          RUSTFLAGS: -C link-arg=-static-libstdc++ -L native=/usr/lib/gcc/aarch64-linux-gnu/13
         run: |
           cargo build --locked --package vestige-mcp --release --target aarch64-unknown-linux-gnu
           cargo build --locked --package vestige-hook --release --target aarch64-unknown-linux-gnu

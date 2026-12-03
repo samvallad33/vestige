@@ -4,6 +4,13 @@ export const prerender = true;
 
 const ITEMS = [
 	{
+		title: 'Vestige v7.1.1: Active Memory-Compiled Rule Enforcement, Lightspeed O(1) Engine & Linux Build Fix',
+		link: `${SITE_URL}/hooks/`,
+		pubDate: 'Thu, 03 Dec 2026 19:45:00 GMT',
+		description:
+			'Vestige v7.1.1 adds O(1) active memory-compiled rule enforcement in PreToolUse and Stop hooks via vestige-rules, advances local retrieval pipelines, hardens Iron Wall lint checks, and updates Ubuntu 22.04 release builds to stock toolchain packages.'
+	},
+	{
 		title: 'Vestige v7.1.0: Native Rust Hooks, Windows Named Pipes, and CPU-Only Benchmarks',
 		link: `${SITE_URL}/benchmarks/`,
 		pubDate: 'Sun, 29 Nov 2026 07:36:33 GMT',

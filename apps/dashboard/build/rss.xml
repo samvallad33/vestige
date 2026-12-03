@@ -4,8 +4,15 @@
     <title>Vestige Releases, Benchmarks, and Security Notes</title>
     <link>https://samvallad33.github.io/vestige/</link>
     <atom:link href="https://samvallad33.github.io/vestige/rss.xml" rel="self" type="application/rss+xml" />
-    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks (2026-11-29, https://github.com/samvallad33/vestige).</description>
+    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks (2026-12-03, https://github.com/samvallad33/vestige).</description>
     <language>en-us</language>
+    <item>
+      <title>Vestige v7.1.1: Active Memory-Compiled Rule Enforcement, Lightspeed O(1) Engine & Linux Build Fix</title>
+      <link>https://samvallad33.github.io/vestige/hooks/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/hooks/</guid>
+      <pubDate>Thu, 03 Dec 2026 19:45:00 GMT</pubDate>
+      <description>Vestige v7.1.1 adds O(1) active memory-compiled rule enforcement in PreToolUse and Stop hooks via vestige-rules, advances local retrieval pipelines, hardens Iron Wall lint checks, and updates Ubuntu 22.04 release builds to stock toolchain packages.</description>
+    </item>
     <item>
       <title>Vestige v7.1.0: Native Rust Hooks, Windows Named Pipes, and CPU-Only Benchmarks</title>
       <link>https://samvallad33.github.io/vestige/benchmarks/</link>
