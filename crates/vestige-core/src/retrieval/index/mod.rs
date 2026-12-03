@@ -2,6 +2,8 @@
 
 use crate::retrieval::*;
 
+pub(in crate::retrieval) mod epoch_seg_q16;
+pub(in crate::retrieval) mod fluent_compiler;
 pub(in crate::retrieval) mod kite_typed;
 pub(in crate::retrieval) mod normalize;
 pub(in crate::retrieval) mod policy;
@@ -118,6 +120,12 @@ pub(in crate::retrieval) struct TurnIx {
     pub(in crate::retrieval) is_personal_constraint: bool,
     /// Closed-class 1st-person prose personal state/disclosure flag (preserves `is_personal_constraint` contract).
     pub(in crate::retrieval) has_prose_disclosure: bool,
+    /// Clause-level preference/constraint flag (`DIH-PCE`: detects preferences even in compound `?` turns).
+    pub(in crate::retrieval) has_pref_clause: bool,
+    /// Closed-class formatting/output standing policy flag (separates format directives from personal preferences).
+    pub(in crate::retrieval) is_meta_format_rule: bool,
+    /// Typed Event Calculus Fluent Ledger (`ECFL`) atoms extracted at ingest time.
+    pub(in crate::retrieval) fluent_atoms: Vec<fluent_compiler::FluentAtom>,
     pub(in crate::retrieval) has_temporal: bool,
     pub(in crate::retrieval) has_numeric: bool,
     pub(in crate::retrieval) has_spatial: bool,
@@ -290,6 +298,14 @@ pub(in crate::retrieval) struct Index {
     pub(in crate::retrieval) has_tool_calls: bool,
     /// Lazy KITE upward-cone typed facet index (WordNet 3.1 synsets + Wikidata containers).
     pub(in crate::retrieval) kite: OnceLock<kite_typed::KiteTypedIndex>,
+    /// Unsupervised LCseg-PELT epoch index per session (handles timestamp-free longitudinal corpora).
+    pub(in crate::retrieval) session_epoch: Vec<u16>,
+    /// Start session indices of each PELT-detected thematic epoch.
+    pub(in crate::retrieval) epoch_bounds: Vec<(usize, usize)>,
+    /// TDT First-Story Detection novelty flux per session in `Q16.16`.
+    pub(in crate::retrieval) session_novelty_q16: Vec<u64>,
+    /// Compiled Event Calculus Fluent Ledger (`ECFL`) mutual-exclusion state transitions.
+    pub(in crate::retrieval) fluent_transitions: Vec<fluent_compiler::FluentTransition>,
 }
 
 impl Index {
@@ -1263,6 +1279,26 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
                 anaphoric,
                 is_personal_constraint,
                 has_prose_disclosure,
+                has_pref_clause: field == 0
+                    && crate::retrieval::query::pref_clauses::extract_pref_clause_profile(
+                        prose_body,
+                        is_personal_constraint,
+                        is_standing_policy,
+                    )
+                    .has_pref_clause,
+                is_meta_format_rule: field == 0
+                    && crate::retrieval::query::pref_clauses::extract_pref_clause_profile(
+                        prose_body,
+                        is_personal_constraint,
+                        is_standing_policy,
+                    )
+                    .is_meta_format_rule,
+                fluent_atoms: fluent_compiler::extract_turn_fluents(
+                    turn_idx,
+                    prose_body,
+                    is_standing_policy,
+                    &vocab,
+                ),
                 has_temporal,
                 has_numeric,
                 has_spatial,
@@ -1760,6 +1796,31 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         }
     }
 
+    // Compile LCseg-PELT epochs + TDT novelty flux (zero-vector, timestamp-free longitudinal spine).
+    let epoch_seg = epoch_seg_q16::compute_unsupervised_epochs(
+        &session_turns,
+        &turns,
+        &session_content,
+        &s_stats.df,
+    );
+    let session_epoch = epoch_seg.session_epoch;
+    let epoch_bounds = epoch_seg.epoch_bounds;
+    let session_novelty_q16 = epoch_seg.session_novelty_q16;
+    // Compile Event Calculus Fluent Ledger (`ECFL`) mutual-exclusion transitions.
+    let fluent_transitions = fluent_compiler::compile_fluent_transitions(&turns, &t_own_stats.df);
+    for ft in &fluent_transitions {
+        if ft.explicit_replace
+            && ft.from < turns.len()
+            && ft.terminates < turns.len()
+            && !turns[ft.from].supersedes_turns.contains(&ft.terminates)
+        {
+            turns[ft.from].supersedes_turns.push(ft.terminates);
+            if ft.terminates < turn_superseded.len() {
+                turn_superseded[ft.terminates] = true;
+            }
+        }
+    }
+
     let has_tool_calls = turns.iter().any(|t| t.has_tool_call);
 
     Index {
@@ -1808,5 +1869,9 @@ pub(in crate::retrieval) fn build_index(sessions: &[Session], p: &Params) -> Ind
         speaker_trait_bags,
         has_tool_calls,
         kite: OnceLock::new(),
+        session_epoch,
+        epoch_bounds,
+        session_novelty_q16,
+        fluent_transitions,
     }
 }

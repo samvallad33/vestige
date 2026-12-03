@@ -1,16 +1,19 @@
 //! Stage 7: Final turn seating passes, gatekeeper, C2 lane, W2 passes, and vault closers.
 
 pub(in crate::retrieval) mod abduct;
+pub(in crate::retrieval) mod adjacency_reply;
 pub(in crate::retrieval) mod afriat_kratzer_garp_q16;
 pub(in crate::retrieval) mod at1_scorer_q16;
 pub(in crate::retrieval) mod c2;
 pub(in crate::retrieval) mod constraint_density_q16;
 pub(in crate::retrieval) mod corgi;
 pub(in crate::retrieval) mod cues;
+pub(in crate::retrieval) mod eat_span_density_q16;
 pub(in crate::retrieval) mod florilegium;
 pub(in crate::retrieval) mod gatekeeper;
 pub(in crate::retrieval) mod gricean_constraint_turn_q16;
 pub(in crate::retrieval) mod habitus_energy_q16;
+pub(in crate::retrieval) mod intra_session_pinpoint_q16;
 pub(in crate::retrieval) mod opener_and_hearsay;
 pub(in crate::retrieval) mod preference_lattice;
 pub(in crate::retrieval) mod primacy;

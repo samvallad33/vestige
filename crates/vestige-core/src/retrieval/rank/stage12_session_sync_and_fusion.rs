@@ -4283,9 +4283,35 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 &q.text,
             );
         let target_k = k.max(5);
-        // GeoRAG Multi-Clause Facility Location (`2606.29328`) for `summarization` and `event_ordering`
-        // (keeps top-16 multi-clause milestones alive for Matroid 5-era stratification below):
-        if is_sum_sync || is_chrono_prog {
+        // Shahaf-Guestrin Metro-Map Bottleneck Viterbi Chain Solver for `event_ordering`
+        // (locks out conflicting multi-clause facility overwrites so longitudinal chains survive).
+        let mut metro_event_locked = false;
+        if eff_it.is_event_sequence && !is_sum_sync {
+            if let Some(metro) =
+                crate::retrieval::rank::metro_viterbi_q16::select_metro_chain_sessions_q16(
+                    ix,
+                    &q.text,
+                    &plan,
+                    &final_session_indices,
+                    &s_score,
+                    &bridge_boost,
+                    target_k.max(10),
+                )
+                && metro.bottleneck_q16 > 0
+                && !metro.sessions.is_empty()
+            {
+                let mut merged = metro.sessions;
+                for &si in &final_session_indices {
+                    if !merged.contains(&si) {
+                        merged.push(si);
+                    }
+                }
+                final_session_indices = merged;
+                metro_event_locked = true;
+            }
+        }
+        // GeoRAG Multi-Clause Facility Location (`2606.29328`) for `summarization` and non-Metro chrono queries
+        if !metro_event_locked && (is_sum_sync || is_chrono_prog) {
             final_session_indices =
                 crate::retrieval::fusion::summary_silhouette_q16::select_multiclause_facility_sessions_q16(
                     ix,
@@ -4543,7 +4569,17 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
             };
             let mut top5_picks: Vec<(usize, Option<usize>)> = Vec::new();
             for &si in final_session_indices.iter().take(5) {
-                if let Some(pair) = pick_sum_turn(si, is_prog_sum_turn) {
+                if let Some(pair) =
+                    crate::retrieval::fusion::grasshopper_dyad_q16::pick_summary_dyad_turn_q16(
+                        ix,
+                        &q.text,
+                        si,
+                        &t_scene,
+                        &t_exact_mask,
+                        qg_mask,
+                    )
+                    .or_else(|| pick_sum_turn(si, is_prog_sum_turn))
+                {
                     top5_picks.push(pair);
                 }
             }

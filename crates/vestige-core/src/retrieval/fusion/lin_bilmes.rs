@@ -955,6 +955,38 @@ pub(in crate::retrieval) fn select_submodular_sessions(
                 }
             }
         }
+        // Query-Biased Temporalized Grasshopper Absorbing Markov Chain (`Q16.16`):
+        // Balances query centrality with absorbing-state diversity across PELT epochs so
+        // redundant same-epoch clusters drain immediately while cross-epoch milestones survive.
+        let grass_picks =
+            crate::retrieval::fusion::grasshopper_dyad_q16::select_grasshopper_summary_sessions_q16(
+                ix,
+                &fused_q16,
+                &selected,
+                k.max(12),
+            );
+        if !grass_picks.is_empty() {
+            for si in grass_picks {
+                if selected.len() >= k {
+                    break;
+                }
+                if !selected.contains(&si) {
+                    selected.push(si);
+                }
+            }
+            let mut by_fused: Vec<(u64, usize)> = (0..ns)
+                .filter(|&si| !selected.contains(&si) && fused_q16[si] > 0)
+                .map(|si| (fused_q16[si], si))
+                .collect();
+            by_fused.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, si) in by_fused {
+                if selected.len() >= pool_cap {
+                    break;
+                }
+                selected.push(si);
+            }
+            return selected;
+        }
         let sub_picks = select_xquad_residual_sessions_q16(
             &cands,
             &aspect_weights_q16,
@@ -1006,6 +1038,27 @@ pub(in crate::retrieval) fn select_submodular_sessions(
             selected.push(si);
         }
         return selected;
+    }
+
+    // Dual-Regime Predicate-Instance Facility Location (M1) & PM-2 Clause Apportionment (M2)
+    // for cross-session aggregation / multi-clause synthesis queries on non-named multi-session chats.
+    if !ctx.has_named_speakers_eff
+        && !ctx.is_monologue_corpus
+        && ns >= 8
+        && let Some(msr_sessions) =
+            crate::retrieval::fusion::msr_regime_cover_q16::select_msr_sessions_q16(
+                ix,
+                &ctx.q.text,
+                &ctx.plan,
+                eff_it,
+                s_ord_base,
+                s_score,
+                bridge_boost,
+                &ctx.s_exact_mask,
+                k,
+            )
+    {
+        return msr_sessions.into_iter().take(pool_cap).collect();
     }
 
     if p.enable_submodular && ns > 1 {

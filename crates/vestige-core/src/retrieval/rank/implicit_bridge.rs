@@ -2205,10 +2205,12 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
     }
     for (ti, tr) in ctx.ix.turns.iter().enumerate() {
         if tr.field == 0
-            && !tr.is_question
             && !tr.is_backchannel
             && !tr.is_standing_policy
-            && (tr.is_personal_constraint || (tr.has_prose_disclosure && ctx.nt <= 2_500))
+            && !tr.is_meta_format_rule
+            && (tr.has_pref_clause
+                || (!tr.is_question
+                    && (tr.is_personal_constraint || (tr.has_prose_disclosure && ctx.nt <= 2_500))))
             && seen_pool.insert(ti)
         {
             pool.push(ti);
@@ -2341,6 +2343,10 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         (d0 * 1.45 + f0 * 1.15 + 0.10 * ctx.t_scene[t0].max(0.0)).max(2.2)
     };
     let trop_q_toks = raw_tokens(&ctx.q.text);
+    let q_concepts_dih =
+        crate::retrieval::lexical::directional_entailment_q16::ConceptListQ16::from_words(
+            &trop_q_toks,
+        );
     let tropical_field =
         crate::retrieval::graph::tropical_concept_router_q16::build_tropical_query_field(
             ctx.ix,
@@ -2351,12 +2357,14 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
 
     for ti in pool {
         let tr = &ctx.ix.turns[ti];
+        let blocked_q =
+            !tr.has_pref_clause && (tr.is_question || tr.body_for_headers.contains('?'));
         if tr.field != 0
-            || tr.is_question
+            || blocked_q
             || tr.is_backchannel
             || tr.is_standing_policy
-            || tr.body_for_headers.contains('?')
-            || is_request_or_gratitude_wrapper(&tr.body_for_headers)
+            || tr.is_meta_format_rule
+            || (!tr.has_pref_clause && is_request_or_gratitude_wrapper(&tr.body_for_headers))
         {
             continue;
         }
@@ -2520,6 +2528,19 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         } else {
             0.0
         };
+        let (dih_q16, dih_cnt) = if tr.has_pref_clause || tr.is_personal_constraint {
+            let t_concepts =
+                crate::retrieval::lexical::directional_entailment_q16::ConceptListQ16::from_words(
+                    &toks,
+                );
+            crate::retrieval::lexical::directional_entailment_q16::bidirectional_bal_apinc_q16(
+                &q_concepts_dih,
+                &t_concepts,
+            )
+        } else {
+            (0, 0)
+        };
+        let dih_bonus = ((dih_q16 as f32) / 65_536.0) * 2.4;
         let has_real_concept = dh > 0
             || next_dh > 0
             || fh >= 1
@@ -2530,7 +2551,8 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             || g_sc.hazard_resonance_q16 > 0
             || next_g > 0.0
             || next_haz > 0.0
-            || has_sheaf_proof;
+            || has_sheaf_proof
+            || dih_cnt >= 2;
         let has_concept_link = dh > 0
             || next_dh > 0
             || fh >= 2
@@ -2540,6 +2562,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             || next_g > 0.0
             || next_haz > 0.0
             || has_sheaf_proof
+            || dih_cnt >= 2
             || (s_rank.is_some() && (trop_q16 >= 20_480 || gloss_q16 >= 20_480 || trop_hits >= 2))
             || (s_rank == Some(0) && has_rst_nucleus)
             || (in_top3_sess
@@ -2562,7 +2585,13 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
         } else {
             0.0
         };
-        let deontic_bonus = if has_stance && bonus_gate { 0.95 } else { 0.0 };
+        let deontic_bonus = if tr.has_pref_clause && bonus_gate {
+            1.65
+        } else if has_stance && bonus_gate {
+            0.95
+        } else {
+            0.0
+        };
         let anaphoric_bonus = if anaphoric_val && toks.len() >= 7 && has_real_concept {
             1.15
         } else {
@@ -2579,6 +2608,7 @@ fn apply_dense_advice_user_rescue(ctx: &mut RankCtx<'_>) {
             + next_d * 0.90
             + next_f * 0.60
             + trop_bonus * 1.40
+            + dih_bonus
             + g_meet
             + haz_res
             + next_g

@@ -1236,6 +1236,17 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
     let (topical_mask, star_bit, queried_speakers) = compute_topical_and_star(ctx);
     snap_assistant_echo_to_user_origin(ctx, topical_mask);
     rescue_zero_exact_entity_head(ctx, topical_mask, star_bit, &queried_speakers);
+    // Wave 2: Assertion-vs-Echo + Polarity Symmetry Law + 1SG Episodic Grounding (`AED`)
+    crate::retrieval::graph::assertion_echo_disc::apply_echo_and_episodic_grounding(
+        ctx,
+        topical_mask,
+    );
+    // Wave 2: Event Calculus Fluent Ledger + Pollock Policy Undercutter + Dung Grounded Extension (`ME-SRD`)
+    crate::retrieval::graph::fluent_defeasible::apply_ecfl_grounded_extension(
+        ctx,
+        topical_mask,
+        star_bit,
+    );
     apply_forward_supersession_chain(ctx, topical_mask, star_bit);
 
     // Pass 3: Dominant Session-0 Declarative Turn Synchronization (closes 91.0% S@1 -> 57.4% T@1 gap on LME Temporal):
@@ -1354,15 +1365,42 @@ pub(in crate::retrieval) fn apply_supersession_and_entity_guard(ctx: &mut RankCt
             }
         }
     }
+    let is_hist_q = ctx.eff_it.is_event_sequence || is_historical_or_order_query(&ctx.q.text);
     let neutral_present_state =
         ctx.eff_it.current_state || is_present_state_query(&ctx.q.text, &ctx.eff_it);
     crate::retrieval::graph::state_entrenchment_dag::apply_agm_entrenchment_demotion(
         ctx.ix,
         neutral_present_state,
-        ctx.eff_it.is_event_sequence || is_historical_or_order_query(&ctx.q.text),
+        is_hist_q,
         &ctx.t_exact_mask,
         &mut ctx.final_turn_indices,
     );
+    // Keep Rank-1 session synchronized when Slot-0 turn explicitly supersedes a turn inside Rank-1 session.
+    if !is_hist_q && !ctx.final_turn_indices.is_empty() && !ctx.final_session_indices.is_empty() {
+        let head_ti = ctx.final_turn_indices[0];
+        let head_s = ctx.ix.turns[head_ti].session;
+        let cur_s0 = ctx.final_session_indices[0];
+        if head_s != cur_s0
+            && ctx.ix.turns[head_ti]
+                .supersedes_turns
+                .iter()
+                .any(|&old| ctx.ix.turns[old].session == cur_s0)
+        {
+            if let Some(sp) = ctx.final_session_indices.iter().position(|&s| s == head_s) {
+                if sp < 5 {
+                    ctx.final_session_indices[..=sp].rotate_right(1);
+                } else {
+                    ctx.final_session_indices.remove(sp);
+                    ctx.final_session_indices.insert(0, head_s);
+                }
+            } else {
+                ctx.final_session_indices.insert(0, head_s);
+                ctx.final_session_indices.truncate(ctx.k);
+            }
+        }
+    }
+    // Wave 3: 5-Channel Dual-QPP HodgeRank-BTL Calibrator with Exact Curl-Ratio Brake
+    crate::retrieval::rank::hodgerank_cal_q16::apply_qpp_hodgerank_calibration_q16(ctx);
 }
 
 #[cfg(test)]
