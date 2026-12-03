@@ -733,8 +733,15 @@ mod tests {
             .unwrap();
         let mut gone = false;
         for _ in 0..200 {
-            // SAFETY: signal 0 only asks whether the process exists.
-            if unsafe { libc::kill(pid, 0) } != 0 {
+            #[allow(
+                unsafe_code,
+                reason = "Unix timeout test verifies child process termination via libc::kill(pid, 0)"
+            )]
+            let alive = {
+                // SAFETY: signal 0 only asks whether the process exists.
+                unsafe { libc::kill(pid, 0) }
+            };
+            if alive != 0 {
                 gone = true;
                 break;
             }

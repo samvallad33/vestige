@@ -1,6 +1,11 @@
 //! The scratch copy made for a source with a live WAL lives in the data
 //! directory, is owner-only, and never outlives the run.
 
+#![allow(
+    unsafe_code,
+    reason = "Edition 2024 std::env::set_var/remove_var in ENV_LOCK-serialized tests requires unsafe"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};

@@ -1071,6 +1071,10 @@ mod strata_preview {
 
     #[cfg(unix)]
     #[test]
+    #[allow(
+        unsafe_code,
+        reason = "Unix FIFO non-blocking test creates a named pipe via libc::mkfifo"
+    )]
     fn fifo_target_is_refused_without_blocking() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1078,6 +1082,7 @@ mod strata_preview {
         let root = tempfile::tempdir().unwrap();
         let fifo = root.path().join("CLAUDE.md");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path created immediately above.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         let root_path = root.path().to_path_buf();

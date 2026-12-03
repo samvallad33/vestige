@@ -107,8 +107,7 @@ fn try_set_linux_immutable(path: &Path, enable: bool) -> bool {
         .arg(flag)
         .arg(path)
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]
