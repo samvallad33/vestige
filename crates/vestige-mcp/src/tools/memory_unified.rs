@@ -572,6 +572,7 @@ async fn execute_demote(
         Some(outcome) => outcome.node.clone(),
         None => storage.demote_memory(id).map_err(|e| e.to_string())?,
     };
+    let _ = vestige_rules::remove_memory_rules(storage.data_dir(), id);
 
     // Cognitive feedback pipeline
     if let Ok(mut cog) = cognitive.try_lock() {
@@ -700,6 +701,18 @@ async fn execute_edit(
     } else {
         id.to_string()
     };
+    let _ = vestige_rules::remove_memory_rules(storage.data_dir(), id);
+    if let Ok(Some(updated_node)) = storage.get_node(&node_id) {
+        let _ = vestige_rules::upsert_memory_rules(
+            storage.data_dir(),
+            &updated_node.id,
+            &updated_node.content,
+            &updated_node.node_type,
+            &updated_node.tags,
+            "user",
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
     let embedding_status = if strata {
         "refused"
     } else if storage

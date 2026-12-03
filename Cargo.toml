@@ -4,6 +4,7 @@ members = [
     "crates/vestige-lexicons",
     "crates/vestige-core",
     "crates/vestige-hook",
+    "crates/vestige-rules",
     "crates/vestige-mcp",
     "crates/vestige-proof",
     "crates/vestige-upgrade",

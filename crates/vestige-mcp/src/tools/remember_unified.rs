@@ -258,10 +258,29 @@ pub async fn execute(
     let scope_for_intake = parsed.scope.as_deref().unwrap_or("user");
     let explicit_files_for_intake = parsed.files.clone().unwrap_or_default();
     let repo_for_intake = fence_base_dir(&raw_args, &parsed);
+    let now_ms = Utc::now().timestamp_millis();
+    let mut compiled_rule_ids: Vec<String> = Vec::new();
     let mut intake_reports = Vec::new();
     let mut auto_superseded_links = Vec::new();
     for nid in &new_node_ids {
         if let Ok(Some(node)) = storage.get_node(nid) {
+            if !machine_receipt
+                && let Ok(compiled) = vestige_rules::upsert_memory_rules(
+                    storage.data_dir(),
+                    &node.id,
+                    &node.content,
+                    &node.node_type,
+                    &node.tags,
+                    scope_for_intake,
+                    now_ms,
+                )
+            {
+                for rule in compiled {
+                    if !compiled_rule_ids.contains(&rule.rule_id) {
+                        compiled_rule_ids.push(rule.rule_id);
+                    }
+                }
+            }
             let report = crate::cognitive_kernel::compile_ingest_write(
                 storage.as_ref(),
                 &crate::cognitive_kernel::IntakeWriteRequest {
@@ -432,6 +451,10 @@ pub async fn execute(
             if let Some(error) = recompiled_fence_error {
                 obj.insert("recompiled_fence_error".to_string(), json!(error));
             }
+        }
+        obj.insert("compiled_rules_count".to_string(), json!(compiled_rule_ids.len()));
+        if !compiled_rule_ids.is_empty() {
+            obj.insert("compiled_rule_ids".to_string(), json!(compiled_rule_ids));
         }
         if !standing_policies.is_empty() {
             obj.insert("standing_policies".to_string(), json!(standing_policies));

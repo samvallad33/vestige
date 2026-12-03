@@ -161,6 +161,9 @@ pub(super) struct TurnLedger {
     /// Files whose Chesterton's Fence / Labile anchors have been explicitly inspected via `causal_walk`/`recall`.
     #[serde(default)]
     pub fenced_files: Vec<String>,
+    /// Normalized hashes of user prompts already auto-captured as owner directives this session (prevents duplicates on multi-step PreInvocation).
+    #[serde(default)]
+    pub captured_prompt_hashes: Vec<String>,
     /// Transient one-shot owner HALT directive captured in `observe` for `decide`.
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
@@ -411,6 +414,7 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             ));
         }
         "SessionStart" => {
+            ensure_compiled_rules_bootstrapped(storage.as_ref());
             lines.extend(resume_lines(g, inp));
             lines.extend(instruction_file_lines(g, inp, storage));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
@@ -829,15 +833,13 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
 
 fn is_standing_directive_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim();
-    trimmed.chars().count() >= 16
-        && !trimmed.ends_with('?')
-        && !is_conversational_venting_or_question(trimmed)
+    !is_conversational_venting_or_question(trimmed)
+        && vestige_rules::is_imperative_directive_prompt(trimmed)
 }
 
 /// Autonomic pre-turn directive capture: persists standing directives into Strata
-/// BEFORE token #1 (never passive, never waiting for Stop). Retrieval & standing
-/// rule surfacing are handled directly by the full `vestige_core::retrieval` engine
-/// inside `memory_packet`.
+/// BEFORE token #1 and compiles them into active `O(1)` rules in `<data_dir>/rules/compiled_rules.json`
+/// (never passive, never waiting for Stop).
 fn capture_and_surface_directives(
     g: &mut Global,
     inp: &Input,
@@ -847,14 +849,32 @@ fn capture_and_surface_directives(
     if inp.prompt.is_empty() || is_conversational_venting_or_question(&inp.prompt) {
         return lines;
     }
+    let is_imperative = vestige_rules::is_imperative_directive_prompt(&inp.prompt);
     let matched: Vec<String> = directive_phrases()
         .into_iter()
         .filter(|phrase| contains_phrase(&inp.prompt, phrase))
         .collect();
 
-    if !matched.is_empty() {
+    if !matched.is_empty() || is_imperative {
         if !inp.no_enforce && is_standing_directive_prompt(&inp.prompt) {
             let trimmed = inp.prompt.trim();
+            let norm_for_hash = trimmed
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            let prompt_hash: String = sha2::Sha256::digest(norm_for_hash.as_bytes())
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if g.session(&inp.session)
+                .ledger
+                .captured_prompt_hashes
+                .contains(&prompt_hash)
+            {
+                return lines;
+            }
             let content = trim_chars(trimmed, 1200);
             let mut tags = vec![
                 "pinned".to_string(),
@@ -867,10 +887,11 @@ fn capture_and_surface_directives(
                     tags.push(tag);
                 }
             }
+            let node_type = "decision".to_string();
             match storage.ingest_in_scope(
                 vestige_core::IngestInput {
                     content,
-                    node_type: "decision".into(),
+                    node_type,
                     tags,
                     ..Default::default()
                 },
@@ -878,19 +899,46 @@ fn capture_and_surface_directives(
             ) {
                 Ok(node) => {
                     crate::circuit_index::mark_zset_delta(storage.as_ref(), &node.id, 1);
-                    let turn = g.session(&inp.session).turn;
-                    g.session(&inp.session).context(&inp.agent).hold(
+                    let compiled_count = vestige_rules::upsert_memory_rules(
+                        storage.data_dir(),
+                        &node.id,
+                        &node.content,
+                        &node.node_type,
+                        &node.tags,
+                        "user",
+                        Utc::now().timestamp_millis(),
+                    )
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                    let s = g.session(&inp.session);
+                    if !s.ledger.captured_prompt_hashes.contains(&prompt_hash) {
+                        s.ledger.captured_prompt_hashes.push(prompt_hash);
+                        if s.ledger.captured_prompt_hashes.len() > 32 {
+                            s.ledger.captured_prompt_hashes.remove(0);
+                        }
+                    }
+                    let turn = s.turn;
+                    s.context(&inp.agent).hold(
                         &node.id,
                         turn,
                         "reflex:auto-directive",
                         None,
                     );
-                    let preview_phrases: Vec<&str> =
+                    let mut preview_phrases: Vec<&str> =
                         matched.iter().take(3).map(String::as_str).collect();
+                    if preview_phrases.is_empty() {
+                        preview_phrases.push("imperative");
+                    }
+                    let compiled_suffix = if compiled_count > 0 {
+                        format!(" ({compiled_count} active enforcement rule(s) compiled)")
+                    } else {
+                        String::new()
+                    };
                     lines.push(format!(
-                        "Vestige ledger: auto-saved owner directive (\"{}\") as {} [pinned, owner-directive] before response.",
+                        "Vestige ledger: auto-saved owner directive (\"{}\") as {} [pinned, owner-directive]{} before response.",
                         preview_phrases.join("\", \""),
-                        node.id
+                        node.id,
+                        compiled_suffix
                     ));
                 }
                 Err(_) => {
@@ -898,7 +946,7 @@ fn capture_and_surface_directives(
                     note_directives(g, inp);
                 }
             }
-        } else {
+        } else if !matched.is_empty() {
             note_directives(g, inp);
         }
     }
@@ -1564,6 +1612,30 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             return;
         }
     }
+    if !inp.no_enforce {
+        ensure_compiled_rules_bootstrapped(storage.as_ref());
+        let snap = vestige_rules::load_snapshot(storage.data_dir());
+        if !snap.rules.is_empty() {
+            let engine = vestige_rules::RuleEngine::new(&snap);
+            let write_text = extract_write_payload_text(&inp.tool_input);
+            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+            let violations = engine.evaluate_tool_payload(
+                &inp.tool,
+                (!inp.file.is_empty()).then_some(inp.file.as_str()),
+                write_text.as_deref(),
+                (!inp.command.is_empty()).then_some(inp.command.as_str()),
+                cwd_path,
+            );
+            if let Some(v) = violations.first() {
+                d.permission_decision = Some("deny".into());
+                d.permission_reason = Some(format!(
+                    "Vestige Active Rule Gate [MEM-RULE {}]: {} (matched: `{}`). {}",
+                    v.source_memory_id, v.summary, v.matched_snippet, v.remediation
+                ));
+                return;
+            }
+        }
+    }
     if pairing::is_shell(&inp.tool) && is_git_commit(&inp.command) {
         let missing = unsaved(g, &inp.session);
         if !missing.is_empty() {
@@ -2201,8 +2273,95 @@ fn mark_delivered(g: &mut Global, inp: &Input, delivered: &str) {
     }
 }
 
+fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
+    let obj = tool_input.as_object()?;
+    for key in ["new_text", "new_string", "content", "CodeContent", "ReplacementContent"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(chunks) = obj.get("ReplacementChunks").and_then(Value::as_array) {
+        let joined: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| c.get("ReplacementContent").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join("\n"));
+        }
+    }
+    None
+}
+
+/// Cold-start snapshot builder using exact tag index lookups (never a full linear scan).
+pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
+    let data_dir = storage.data_dir();
+    if vestige_rules::rules_snapshot_path(data_dir).exists() {
+        return;
+    }
+    // hardcode-scan: protocol — indexed rule/directive tag handles queried via exact resolve_handle
+    const BOOTSTRAP_TAGS: &[&str] = &[
+        "owner-directive",
+        "writing-style",
+        "standing-rule",
+        "hard-constraint",
+        "pinned",
+    ];
+    let mut candidate_ids = Vec::new();
+    for tag in BOOTSTRAP_TAGS {
+        let res = storage.resolve_handle(tag);
+        for id in res.ids {
+            if !candidate_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        }
+    }
+    if candidate_ids.is_empty() {
+        return;
+    }
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let mut records: Vec<(String, String, String, Vec<String>, String, i64)> = Vec::new();
+    for id in candidate_ids {
+        if retired.contains(&id) {
+            continue;
+        }
+        if let Ok(Some(node)) = storage.get_node(&id)
+            && node.suppression_count == 0
+        {
+            records.push((
+                node.id,
+                node.content,
+                node.node_type,
+                node.tags,
+                "user".to_string(),
+                node.created_at.timestamp_millis(),
+            ));
+        }
+    }
+    let _ = vestige_rules::bootstrap_snapshot(
+        data_dir,
+        records.iter().map(|(id, content, nt, tags, scope, ts)| {
+            (id.as_str(), content.as_str(), nt.as_str(), tags.as_slice(), scope.as_str(), *ts)
+        }),
+    );
+}
+
 fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let mut reasons = Vec::new();
+    if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
+        ensure_compiled_rules_bootstrapped(storage.as_ref());
+        let snap = vestige_rules::load_snapshot(storage.data_dir());
+        if !snap.rules.is_empty() {
+            let engine = vestige_rules::RuleEngine::new(&snap);
+            for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
+                reasons.push(format!(
+                    "Turn blocked [MEM-RULE {}]: {} (matched: `{}`). Rewrite before stopping.",
+                    v.source_memory_id, v.summary, v.matched_snippet
+                ));
+            }
+        }
+    }
     let agent = inp.agent.clone();
     let turn = g.session(&inp.session).turn;
     let pending = g.session(&inp.session).ledger.pending.clone();

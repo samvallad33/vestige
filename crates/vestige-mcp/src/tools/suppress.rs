@@ -142,6 +142,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         let node = storage
             .suppress_memory(&args.id)
             .map_err(|e| format!("Suppress failed: {}", e))?;
+        let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &args.id);
 
         if strata {
             let receipt_id = node
