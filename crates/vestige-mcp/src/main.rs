@@ -31,7 +31,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use vestige_mcp::attach;
 use vestige_mcp::cognitive;
 use vestige_mcp::protocol;
-use vestige_mcp::server;
+use vestige_mcp::{server, store_registry};
 
 use directories::BaseDirs;
 use std::ffi::OsString;
@@ -488,6 +488,10 @@ async fn serve() {
             }
         },
     };
+
+    // Auto-register this Strata store in the global stores.json registry so hook
+    // bridges can discover isolated stores automatically without manual config edits.
+    let _ = store_registry::register_store(&strata_dir);
 
     // Presence of vestige.db is the whole v3 check. The file is not opened.
     // `vestige-upgrade` does the import when it sits beside this binary or on PATH.
