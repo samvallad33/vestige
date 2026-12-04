@@ -14,10 +14,10 @@ exclude_globs = [
 # whose cursor increments (`i += 1`) mutate into infinite-loop timeouts and are already
 # fuzz-tested by proptest_frontier and Rust-vs-JS differential E2E suites.
 exclude_re = [
-  "fn main",
-  "fn emit_dispatch_output",
-  "fn extract_embedded_shell_fragments",
-  "fn tokenize_shell_segment",
-  "fn split_shell_segments_depth",
-  "fn strip_shell_wrappers",
+  "in main$",
+  "emit_dispatch_output",
+  "extract_embedded_shell_fragments",
+  "tokenize_shell_segment",
+  "split_shell_segments_depth",
+  "strip_shell_wrappers",
 ]
