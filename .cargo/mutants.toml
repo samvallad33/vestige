@@ -1,0 +1,23 @@
+# Mutation testing configuration for security-critical Rust hook and rule crates.
+test_tool = "nextest"
+profile = "mutants"
+timeout_multiplier = 3.0
+minimum_test_timeout = 15
+examine_globs = [
+  "crates/vestige-hook/src/**/*.rs",
+  "crates/vestige-rules/src/**/*.rs",
+]
+exclude_globs = [
+  "crates/vestige-hook/src/proptest_frontier.rs",
+]
+# Exclude CLI entrypoint, stdout printer, and low-level manual byte/index scanner loops
+# whose cursor increments (`i += 1`) mutate into infinite-loop timeouts and are already
+# fuzz-tested by proptest_frontier and Rust-vs-JS differential E2E suites.
+exclude_re = [
+  "in main$",
+  "emit_dispatch_output",
+  "extract_embedded_shell_fragments",
+  "tokenize_shell_segment",
+  "split_shell_segments_depth",
+  "strip_shell_wrappers",
+]

@@ -1013,55 +1013,160 @@ async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds 
   }
 }
 
+function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (attempt < 7 && e && (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY')) {
+        const until = Date.now() + 5 + attempt * 5;
+        while (Date.now() < until) {}
+        continue;
+      }
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
+}
+
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch (err) {
+    return err === null;
+  }
+}
+
+function safeReadJsonFile(file) {
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    return err ? null : null;
+  }
+}
+
 function turnState(session) {
   const safeSession = session || 'default';
   const file = path.join(STATE_DIR, 'turns', crypto.createHash('sha256').update(safeSession).digest('hex').slice(0, 24) + '.json');
   const lockFile = `${file}.lock`;
-  let s = {}; try { s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+  const s = safeReadJsonFile(file) || {};
+  const orig = JSON.parse(JSON.stringify(s));
+  function withLock(fn) {
+    let locked = false;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      for (let i = 0; i < 80; i += 1) {
+        try {
+          const fd = fs.openSync(lockFile, 'wx');
+          fs.closeSync(fd);
+          locked = true;
+          break;
+        } catch (lockErr) {
+          if (lockErr && lockErr.code === 'EEXIST' && fs.existsSync(lockFile)) {
+            try {
+              if (Date.now() - fs.statSync(lockFile).mtimeMs > 3000) fs.rmSync(lockFile, { force: true });
+            } catch (statErr) {
+              if (statErr && statErr.code !== 'ENOENT') break;
+            }
+          }
+          const until = Date.now() + 5 + (i % 5);
+          while (Date.now() < until) {}
+        }
+      }
+      return fn();
+    } finally {
+      if (locked && fs.existsSync(lockFile)) {
+        fs.rmSync(lockFile, { force: true });
+      }
+    }
+  }
   return {
     s,
-    save: (v) => {
-      let locked = false;
-      try {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        for (let i = 0; i < 20; i++) {
-          try {
-            const fd = fs.openSync(lockFile, 'wx');
-            fs.closeSync(fd);
-            locked = true;
-            break;
-          } catch {
-            try {
-              if (Date.now() - fs.statSync(lockFile).mtimeMs > 3000) fs.unlinkSync(lockFile);
-            } catch {}
-            const until = Date.now() + 5;
-            while (Date.now() < until) {}
+    update: (mutator) => withLock(() => {
+      const latest = safeReadJsonFile(file) || {};
+      const before = JSON.parse(JSON.stringify(latest));
+      const res = mutator(latest);
+      if (res && res.write !== false) {
+        writeJsonAtomic(file, latest);
+      }
+      for (const k of new Set([...Object.keys(before), ...Object.keys(latest)])) {
+        if (!deepEqualJson(before[k], latest[k])) {
+          if (Object.prototype.hasOwnProperty.call(latest, k)) {
+            s[k] = latest[k];
+            orig[k] = JSON.parse(JSON.stringify(latest[k]));
+          } else {
+            delete s[k];
+            delete orig[k];
           }
         }
-        // Merge monotonic same-turn flags from disk so parallel PreToolUse/PostToolUse never lose recall/causal_walk clears.
-        let merged = { ...v };
-        try {
-          const latest = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (latest && latest.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true) {
-            if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn && v.blindReadsThisTurn > 0) {
+      }
+      return res;
+    }),
+    save: (v) => withLock(() => {
+      try {
+        // 3-way locked merge against latest on disk so parallel PreToolUse/PostToolUse bursts never lose counters or taint flags.
+        const latest = safeReadJsonFile(file);
+        let merged = latest && typeof latest === 'object' ? { ...latest } : { ...v };
+        if (latest && typeof latest === 'object') {
+          const sameTurn = Boolean(latest.promptKey && v.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true);
+          const allKeys = new Set([...Object.keys(orig), ...Object.keys(v)]);
+          for (const k of allKeys) {
+            if (!Object.prototype.hasOwnProperty.call(v, k)) {
+              if (Object.prototype.hasOwnProperty.call(orig, k)) delete merged[k];
+              continue;
+            }
+            if (deepEqualJson(v[k], orig[k])) continue;
+            if (k === 'blindReadsThisTurn' && sameTurn) {
+              const origN = Number(orig.blindReadsThisTurn || 0);
+              const nextN = Number(v.blindReadsThisTurn || 0);
+              const latestN = Number(latest.blindReadsThisTurn || 0);
+              if (nextN === 0) {
+                merged.blindReadsThisTurn = 0;
+              } else if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn) {
+                merged.causalCheckedThisTurn = true;
+                merged.blindReadsThisTurn = 0;
+              } else if (nextN > origN) {
+                merged.blindReadsThisTurn = latestN + (nextN - origN);
+              } else {
+                merged.blindReadsThisTurn = Math.max(latestN, nextN);
+              }
+              continue;
+            }
+            if (['fencedFiles', 'editedFiles', 'readFiles', 'shownMemoryIds', 'unresolvedContradictions'].includes(k)) {
+              const cur = Array.isArray(v[k]) ? v[k] : [];
+              const prev = Array.isArray(orig[k]) ? orig[k] : [];
+              const lat = Array.isArray(latest[k]) ? latest[k] : [];
+              if (cur.length === 0 && prev.length > 0) {
+                merged[k] = [];
+              } else {
+                merged[k] = [...new Set([...lat, ...cur])].slice(-64);
+              }
+              continue;
+            }
+            merged[k] = v[k];
+          }
+          if (sameTurn) {
+            if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn && Number(merged.blindReadsThisTurn || 0) > 0) {
               merged.causalCheckedThisTurn = true;
               merged.blindReadsThisTurn = 0;
             }
-            if (latest.sessionBooted && !v.sessionBooted) merged.sessionBooted = true;
-            if (latest.hasActiveIntention && !v.hasActiveIntention) merged.hasActiveIntention = true;
-            for (const arrKey of ['fencedFiles', 'editedFiles', 'readFiles', 'shownMemoryIds']) {
-              if (Array.isArray(latest[arrKey]) && latest[arrKey].length > 0) {
-                const cur = Array.isArray(merged[arrKey]) ? merged[arrKey] : [];
-                merged[arrKey] = [...new Set([...latest[arrKey], ...cur])].slice(-64);
-              }
-            }
+            if (latest.sessionBooted && !merged.sessionBooted) merged.sessionBooted = true;
+            if (latest.hasActiveIntention && !merged.hasActiveIntention) merged.hasActiveIntention = true;
           }
-        } catch {}
-        fs.writeFileSync(file, JSON.stringify(merged), { mode: 0o600 });
-      } catch {} finally {
-        if (locked) { try { fs.unlinkSync(lockFile); } catch {} }
+        }
+        writeJsonAtomic(file, merged);
+      } catch (saveErr) {
+        if (process.env.VESTIGE_DEBUG_HOOK === '1') {
+          process.stderr.write(`turnState save error: ${saveErr && saveErr.message}\n`);
+        }
       }
-    },
+    }),
   };
 }
 
@@ -1141,31 +1246,162 @@ function hasFreshSlowBuildPermit(cfg) {
   return false;
 }
 
-function splitShellSegments(cmd) {
+function stripShellComment(cmd) {
+  return String(cmd || '').split(/\r?\n/).map((line) => {
+    let out = '';
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i];
+      if (c === '\\' && !inSingle && i + 1 < line.length) {
+        out += c + line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (c === '\'' && !inDouble) { inSingle = !inSingle; out += c; continue; }
+      if (c === '"' && !inSingle) { inDouble = !inDouble; out += c; continue; }
+      if (c === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+        break;
+      }
+      out += c;
+    }
+    return out;
+  }).join('\n');
+}
+
+function extractEmbeddedShellFragments(seg) {
+  const frags = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg[i];
+    if (c === '\\' && !inSingle && i + 1 < seg.length) { i += 1; continue; }
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (c === '`' && !inSingle) {
+      let j = i + 1;
+      let inner = '';
+      while (j < seg.length && seg[j] !== '`') {
+        if (seg[j] === '\\' && j + 1 < seg.length) { inner += seg[j + 1]; j += 2; continue; }
+        inner += seg[j];
+        j += 1;
+      }
+      if (inner.trim()) frags.push(inner.trim());
+      i = j;
+      continue;
+    }
+    const isDollarSub = !inSingle && c === '$' && seg[i + 1] === '(';
+    const isProcSub = !inSingle && !inDouble && (c === '<' || c === '>') && seg[i + 1] === '(';
+    const isBareSub = !inSingle && !inDouble && c === '(';
+    if (isDollarSub || isProcSub || isBareSub) {
+      let j = isBareSub ? i + 1 : i + 2;
+      let pDepth = 1;
+      let subSingle = false;
+      let subDouble = false;
+      let inner = '';
+      while (j < seg.length) {
+        const ch = seg[j];
+        if (ch === '\\' && !subSingle && j + 1 < seg.length) { inner += ch + seg[j + 1]; j += 2; continue; }
+        if (ch === '\'' && !subDouble) { subSingle = !subSingle; inner += ch; j += 1; continue; }
+        if (ch === '"' && !subSingle) { subDouble = !subDouble; inner += ch; j += 1; continue; }
+        if (!subSingle && !subDouble) {
+          if (ch === '(') pDepth += 1;
+          else if (ch === ')') {
+            pDepth -= 1;
+            if (pDepth === 0) break;
+          }
+        }
+        inner += ch;
+        j += 1;
+      }
+      if (inner.trim()) frags.push(inner.trim());
+      i = j;
+    }
+  }
+  return frags;
+}
+
+function stripShellWrappers(toks) {
+  let idx = 0;
+  while (idx < toks.length) {
+    const tok = toks[idx];
+    const low = tok.toLowerCase();
+    const exe = baseExeName(tok);
+    if (/^(?:env|time|nice|command|builtin|nohup|sudo|stdbuf|exec|&|export|set)$/.test(exe)) {
+      idx += 1;
+      while (idx < toks.length) {
+        const arg = toks[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (arg.startsWith('-')) {
+          const takesVal = (exe === 'nice' && arg === '-n')
+            || (exe === 'sudo' && /^-(?:u|g|C)$/.test(arg))
+            || (exe === 'env' && /^-(?:u|C|S)$/.test(arg))
+            || (exe === 'stdbuf' && /^-(?:i|o|e)$/.test(arg));
+          idx += takesVal ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (exe === 'timeout') {
+      idx += 1;
+      while (idx < toks.length && toks[idx].startsWith('-')) {
+        idx += /^-(?:k|s|-kill-after|-signal)$/.test(toks[idx]) ? 2 : 1;
+      }
+      if (idx < toks.length) idx += 1;
+      continue;
+    }
+    if (low === '{' || low === '(') { idx += 1; continue; }
+    if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(tok)) {
+      idx += 1;
+      if (toks[idx] === '=') idx += 2;
+      continue;
+    }
+    break;
+  }
+  return toks.slice(idx);
+}
+
+function splitShellSegments(cmd, depth = 0) {
+  const MAX_EXPANDED = 256;
   const out = [];
   let cur = '';
   let inSingle = false;
   let inDouble = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
   for (let i = 0; i < cmd.length; i += 1) {
     const c = cmd[i];
+    if (c === '\\' && !inSingle && i + 1 < cmd.length) {
+      cur += c + cmd[i + 1];
+      i += 1;
+      continue;
+    }
     if (c === '\'' && !inDouble) { inSingle = !inSingle; cur += c; continue; }
     if (c === '"' && !inSingle) { inDouble = !inDouble; cur += c; continue; }
     if (!inSingle && !inDouble) {
-      if (c === '\n' || c === '\r' || c === ';') {
-        if (cur.trim()) out.push(cur.trim());
-        cur = '';
-        continue;
-      }
-      if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
-        if (cur.trim()) out.push(cur.trim());
-        cur = '';
-        i += 1;
-        continue;
-      }
-      if (c === '|' || c === '&') {
-        if (cur.trim()) out.push(cur.trim());
-        cur = '';
-        continue;
+      if (c === '(') { parenDepth += 1; cur += c; continue; }
+      if (c === ')' && parenDepth > 0) { parenDepth -= 1; cur += c; continue; }
+      if (c === '{') { braceDepth += 1; cur += c; continue; }
+      if (c === '}' && braceDepth > 0) { braceDepth -= 1; cur += c; continue; }
+      if (parenDepth === 0 && braceDepth === 0) {
+        if (c === '\n' || c === '\r' || c === ';') {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          continue;
+        }
+        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          i += 1;
+          continue;
+        }
+        if (c === '|' || c === '&') {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          continue;
+        }
       }
     }
     cur += c;
@@ -1173,15 +1409,34 @@ function splitShellSegments(cmd) {
   if (cur.trim()) out.push(cur.trim());
   const expanded = [];
   for (const seg of out) {
+    if (expanded.length >= MAX_EXPANDED) break;
     expanded.push(seg);
-    const toks = tokenizeShellSegment(seg);
-    if (toks.length >= 3) {
+    if (depth >= 4) continue;
+    for (const frag of extractEmbeddedShellFragments(seg)) {
+      if (expanded.length >= MAX_EXPANDED) break;
+      if (frag !== seg) {
+        for (const sub of splitShellSegments(frag, depth + 1)) {
+          if (expanded.length >= MAX_EXPANDED) break;
+          expanded.push(sub);
+        }
+      }
+    }
+    const toks = stripShellWrappers(tokenizeShellSegment(seg));
+    if (toks.length >= 2) {
       const exe = baseExeName(toks[0]);
-      if (/^(?:bash|sh|zsh|pwsh|powershell|cmd)$/.test(exe)) {
+      if (exe === 'eval') {
+        for (const sub of splitShellSegments(toks.slice(1).join(' '), depth + 1)) {
+          if (expanded.length >= MAX_EXPANDED) break;
+          expanded.push(sub);
+        }
+      } else if (toks.length >= 3 && /^(?:bash|sh|zsh|dash|pwsh|powershell|cmd)$/.test(exe)) {
         for (let idx = 1; idx < toks.length - 1; idx += 1) {
           const fl = toks[idx].toLowerCase();
-          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc') {
-            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '))) expanded.push(sub);
+          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc' || fl === '-ic' || fl === '-xc') {
+            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '), depth + 1)) {
+              if (expanded.length >= MAX_EXPANDED) break;
+              expanded.push(sub);
+            }
             break;
           }
         }
@@ -1196,7 +1451,16 @@ function tokenizeShellSegment(seg) {
   let cur = '';
   let inSingle = false;
   let inDouble = false;
-  for (const c of seg) {
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg[i];
+    if (c === '\\' && !inSingle && i + 1 < seg.length) {
+      const nxt = seg[i + 1];
+      if (!inDouble || nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
+        cur += nxt;
+        i += 1;
+        continue;
+      }
+    }
     if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
     if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
     if (/\s/.test(c) && !inSingle && !inDouble) {
@@ -1216,25 +1480,14 @@ function baseExeName(tok) {
 }
 
 function checkCargoFastPath(cmd, cfg) {
-  const raw = String(cmd || '').replace(/(^|\s)#[^\r\n]*/g, '$1');
+  const raw = stripShellComment(cmd);
   if (!raw.trim()) return null;
   const segments = splitShellSegments(raw);
   const cargoArgsList = [];
   for (const seg of segments) {
-    const toks = tokenizeShellSegment(seg);
-    let idx = 0;
-    while (idx < toks.length) {
-      const low = toks[idx].toLowerCase();
-      if (/^(?:env|time|nice|&|export|set)$/.test(low)) { idx += 1; continue; }
-      if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(toks[idx])) {
-        idx += 1;
-        if (toks[idx] === '=') idx += 2;
-        continue;
-      }
-      break;
-    }
-    if (idx < toks.length && baseExeName(toks[idx]) === 'cargo') {
-      cargoArgsList.push(toks.slice(idx + 1));
+    const toks = stripShellWrappers(tokenizeShellSegment(seg));
+    if (toks.length > 0 && baseExeName(toks[0]) === 'cargo') {
+      cargoArgsList.push(toks.slice(1));
     }
   }
   if (cargoArgsList.length === 0) return null;
@@ -1380,25 +1633,32 @@ async function preToolUse(cfg, input) {
 
   const enforceBlindReadLimit = (viaShell) => {
     if (!sessionState) return null;
-    if (!sessionState.s.sessionBooted && !sessionState.s.everCalledVestige) {
-      const sessionReads = Number(sessionState.s.sessionBlindReadsWithoutVestige || 0);
-      if (sessionReads >= 3) {
-        return deny(
-          `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads/searches across turns without ever calling Vestige. Call session(action="start") or recall(...) before inspecting more files${viaShell ? ' via shell' : ''}.`
-        );
+    const decision = sessionState.update((latest) => {
+      if (!latest.sessionBooted && !latest.everCalledVestige) {
+        const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
+        if (sessionReads >= 3) {
+          return {
+            write: false,
+            denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads/searches across turns without ever calling Vestige. Call session(action="start") or recall(...) before inspecting more files${viaShell ? ' via shell' : ''}.`,
+          };
+        }
+        latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
       }
-      sessionState.s.sessionBlindReadsWithoutVestige = sessionReads + 1;
-    }
-    if (!sessionState.s.causalCheckedThisTurn) {
-      const blindReads = Number(sessionState.s.blindReadsThisTurn || 0);
-      if (blindReads >= 2) {
-        return deny(
-          `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files${viaShell ? ' via shell' : ''}.`
-        );
+      if (!latest.causalCheckedThisTurn) {
+        const blindReads = Number(latest.blindReadsThisTurn || 0);
+        if (blindReads >= 2) {
+          return {
+            write: false,
+            denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files${viaShell ? ' via shell' : ''}.`,
+          };
+        }
+        latest.blindReadsThisTurn = blindReads + 1;
       }
-      sessionState.s.blindReadsThisTurn = blindReads + 1;
+      return { write: true, denyReason: null };
+    });
+    if (decision && decision.denyReason) {
+      return deny(decision.denyReason);
     }
-    sessionState.save(sessionState.s);
     return null;
   };
 
@@ -2247,9 +2507,22 @@ module.exports = {
   readLastAssistantFromTranscript,
 };
 if (require.main === module) {
+  const selfDeadlineMs = Math.max(5000, Number(process.env.VESTIGE_BRIDGE_DEADLINE_MS || 25000));
+  const selfTimer = setTimeout(() => {
+    if (EVENT === 'PreToolUse') {
+      process.stdout.write(JSON.stringify({ decision: 'deny', reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` }) + '\n', () => process.exit(0));
+    } else {
+      process.stdout.write('{}\n', () => process.exit(0));
+    }
+  }, selfDeadlineMs);
+  if (typeof selfTimer.unref === 'function') selfTimer.unref();
   main().then(
-    (out) => { process.stdout.write(JSON.stringify(out || {}) + '\n', () => process.exit(0)); },
+    (out) => {
+      clearTimeout(selfTimer);
+      process.stdout.write(JSON.stringify(out || {}) + '\n', () => process.exit(0));
+    },
     (e) => {
+      clearTimeout(selfTimer);
       if (EVENT === 'PreToolUse') {
         process.stdout.write(JSON.stringify({ decision: 'deny', reason: `Vestige bridge crashed (${e && e.message}). Fail-closed.` }) + '\n', () => process.exit(0));
       } else {

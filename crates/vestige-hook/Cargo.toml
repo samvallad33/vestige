@@ -20,6 +20,7 @@ sha2 = "0.11"
 vestige-rules = { path = "../vestige-rules" }
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 
 [lints]

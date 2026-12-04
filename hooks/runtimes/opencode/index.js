@@ -60,6 +60,7 @@ function callBridge(event, payload, directory) {
 export const VestigePlugin = async ({ directory, worktree }) => {
   const cwd = worktree || directory || process.cwd();
   const seenSessions = new Set();
+  const callArgsById = new Map();
 
   return {
     "experimental.chat.system.transform": async (input, output) => {
@@ -76,35 +77,49 @@ export const VestigePlugin = async ({ directory, worktree }) => {
 
     "tool.execute.before": async (input, output) => {
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
+      const cid = String(input?.callID || input?.callId || "");
+      const initialArgs = (output && output.args) || {};
+      if (cid) {
+        callArgsById.set(cid, initialArgs);
+        if (callArgsById.size > 256) {
+          const firstKey = callArgsById.keys().next().value;
+          if (firstKey !== undefined) callArgsById.delete(firstKey);
+        }
+      }
       const ans = callBridge(
         "PreToolUse",
         {
           session_id: sid,
-          tool_use_id: input?.callID || input?.callId || "",
+          tool_use_id: cid,
           tool_name: input?.tool || "",
-          tool_input: (output && output.args) || {},
+          tool_input: initialArgs,
           cwd,
         },
         cwd
       );
       if (ans && (ans.deny || ans.permission === "deny" || ans.permissionDecision === "deny")) {
+        if (cid) callArgsById.delete(cid);
         throw new Error(ans.reason || "Vestige blocked this tool execution.");
       }
       if (ans && ans.updatedInput && typeof ans.updatedInput === "object" && output) {
         output.args = ans.updatedInput;
+        if (cid) callArgsById.set(cid, ans.updatedInput);
       }
     },
 
     "tool.execute.after": async (input, output) => {
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
+      const cid = String(input?.callID || input?.callId || "");
+      const cachedArgs = cid && callArgsById.has(cid) ? callArgsById.get(cid) : undefined;
+      if (cid) callArgsById.delete(cid);
       const hasErr = Boolean(output?.metadata?.error || (output?.output && /error|failed/i.test(String(output.title || ""))));
       const ans = callBridge(
         hasErr ? "PostToolUseFailure" : "PostToolUse",
         {
           session_id: sid,
-          tool_use_id: input?.callID || input?.callId || "",
+          tool_use_id: cid,
           tool_name: input?.tool || "",
-          tool_input: input?.args || {},
+          tool_input: input?.args || cachedArgs || {},
           tool_response: {
             exit_code: hasErr ? 1 : 0,
             stdout: typeof output?.output === "string" ? output.output : "",

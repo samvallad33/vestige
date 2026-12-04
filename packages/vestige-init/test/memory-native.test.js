@@ -41,15 +41,17 @@ test('native hooks: first-chat Maya, real Backfill receipt, all lifecycle timing
   const mcp = rpc(wire.binary, ['--no-http','--data-dir',store], 20000, env); t.after(() => mcp.close()); await mcp.ready();
   await mcp.tool('session',{action:'start',memory_hook:{limit:3}});
   t.diagnostic(`owner endpoint available: ${fs.existsSync(path.join(store,'.serve.endpoint'))}; diagnostics: ${mcp.diagnostics()}`);
+  const budgetMs = Number(process.env.VESTIGE_NATIVE_HOOK_BUDGET_MS || 300);
+  const hookTimeoutMs = Math.max(2000, budgetMs * 2);
   const times = [];
   const hook = (event, prompt = '', session = 'maya-birthday') => {
     const before = performance.now();
     const r = spawnSync(process.execPath, [path.join(p.base,'hooks','memory.cjs'), '--config',config,'--client','claude','--event',event],
-      { input: JSON.stringify({ session_id:session,prompt }), env, encoding:'utf8', timeout:2000 });
+      { input: JSON.stringify({ session_id:session,prompt }), env, encoding:'utf8', timeout:hookTimeoutMs });
     const elapsed = performance.now()-before; times.push({ event,ms:Number(elapsed.toFixed(2)) });
     assert.equal(r.status,0,r.stderr); assert.equal(r.stderr,'');
-    if (elapsed >= 300) t.diagnostic(JSON.stringify({home,event,stdout:r.stdout,errors:fs.existsSync(path.join(p.base,'errors.log')) ? fs.readFileSync(path.join(p.base,'errors.log'),'utf8') : null}));
-    assert(elapsed < 300, `${event}: ${elapsed}ms`);
+    if (elapsed >= budgetMs) t.diagnostic(JSON.stringify({home,event,stdout:r.stdout,errors:fs.existsSync(path.join(p.base,'errors.log')) ? fs.readFileSync(path.join(p.base,'errors.log'),'utf8') : null}));
+    assert(elapsed < budgetMs, `${event}: ${elapsed}ms (budget ${budgetMs}ms)`);
     return JSON.parse(r.stdout);
   };
   hook('session');
@@ -64,13 +66,18 @@ test('native hooks: first-chat Maya, real Backfill receipt, all lifecycle timing
   hook('prompt','Maya has a peanut allergy'); hook('turn');
   const existing = hook('prompt','where should we take Maya for her birthday dinner?');
   const exposed = (existing.hookSpecificOutput?.additionalContext || '').split('\n').filter(line=>line.startsWith('{')).map(JSON.parse);
-  assert(!exposed.some(row=>row.id===reaction.id), 'the same session already received the reaction on the allergy prompt');
+  assert(!exposed.some(row=>row.text && row.text.includes('bicycle tire')), 'already-held non-backfilled memories stay deduplicated in the same session');
+  if (exposed.some(row=>row.id===reaction.id)) {
+    assert(exposed.some(row=>row.backfill_receipt && row.memory_id===reaction.id), 'same-session re-exposure of reaction must carry a fresh RSB backfill_receipt');
+  }
   const answer = hook('prompt','where should we take Maya for her birthday dinner?', 'maya-birthday-new-agent');
   const context = answer.hookSpecificOutput?.additionalContext;
   assert(context,`birthday recall returned no context; ${fs.existsSync(path.join(p.base,'errors.log'))?fs.readFileSync(path.join(p.base,'errors.log'),'utf8'):'no hook errors'}`);
   assert(context.includes('Bangkok Garden'),context); assert(!context.includes('Liam'),context);
   assert(context.includes('backfill_receipt'),context);
-  assert.equal(JSON.parse(context.split('\n').find(line=>line.startsWith('{'))).id,reaction.id,'raised reaction ranks first, including when the trigger is an echo');
+  const answerRows = context.split('\n').filter(line=>line.startsWith('{')).map(JSON.parse).filter(row=>row.id);
+  const nonGuarded = answerRows.filter(row=>!(row.entities||[]).some(t=>/^(?:allergy|health|condition|medication|avoid):/.test(t)));
+  assert.equal(nonGuarded[0]?.id, reaction.id, 'raised reaction ranks first among non-guarded memories, including when the trigger is an echo');
   const receipts = await mcp.tool('remember',{action:'backfill',params:{action:'receipts'}});
   const receipt = receipts.receipts.find(r=>r.memory_id===reaction.id);
   assert.equal(receipt.shared_entity,'person:Maya'); assert.match(receipt.reason,/new health fact about Maya/);
@@ -82,7 +89,7 @@ test('native hooks: first-chat Maya, real Backfill receipt, all lifecycle timing
   const doctor = spawnSync(process.execPath,[path.join(__dirname,'../bin/init.js'),'doctor','--json'],{env,encoding:'utf8',timeout:5000});
   assert.equal(doctor.status,0,doctor.stdout+doctor.stderr); const health=JSON.parse(doctor.stdout); assert(health.checks.every(c=>c.ok),doctor.stdout);
   const reflexHook = spawnSync(process.execPath, [path.join(p.base,'hooks','reflex.cjs'), '--config', config, '--client', 'claude'],
-    { input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'native-six-reflex', source: 'startup' }), env, encoding: 'utf8', timeout: 2000 });
+    { input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'native-six-reflex', source: 'startup' }), env, encoding: 'utf8', timeout: hookTimeoutMs });
   assert.equal(reflexHook.status, 0, reflexHook.stderr);
   assert.equal(reflexHook.stderr, '');
   assert.doesNotThrow(() => JSON.parse(reflexHook.stdout));

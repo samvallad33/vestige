@@ -5,6 +5,7 @@ on:
     branches: [main, v4, release/**]
   pull_request:
     branches: [main, v4, release/**]
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
@@ -201,7 +202,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     env:
       ANDROID_API: "24"
     steps:
@@ -280,7 +282,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     needs: [test]
     strategy:
       fail-fast: false
@@ -350,7 +353,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     steps:
       - uses: actions/checkout@v4
 
@@ -423,7 +427,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     needs: [test]
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -495,7 +500,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     steps:
       - uses: actions/checkout@v4
 
@@ -539,7 +545,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     needs: [test]
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -611,7 +618,8 @@ jobs:
     if: |
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group'
     steps:
       - uses: actions/checkout@v4
 

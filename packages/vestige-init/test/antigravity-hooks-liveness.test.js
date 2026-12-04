@@ -1059,7 +1059,10 @@ test('12. UNDENIABLE E2E: ultra-thin vestige-hook binary enforces OP-GPU-DRYRUN 
     VESTIGE_BIN ? path.join(path.dirname(VESTIGE_BIN), process.platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook') : '',
     path.join(REPO_ROOT, 'target', 'debug', process.platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook'),
   ].find(p => p && fs.existsSync(p));
-  if (!hookBin) return; // skip cleanly when vestige-hook binary is not built in this test run
+  assert.ok(
+    hookBin,
+    'vestige-hook binary is required for Test 12 (set VESTIGE_HOOK_BIN or build cargo build -p vestige-hook)'
+  );
 
   const env = createIsolatedBridgeEnv();
   try {

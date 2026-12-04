@@ -13,7 +13,23 @@ const { defaults, trigger } = require('../lib/memory-triggers.cjs');
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const atomic = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+  const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  const body = JSON.stringify(value);
+  fs.writeFileSync(tmp, body, { mode: 0o600 });
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (attempt < 5 && e && (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY')) {
+        const until = Date.now() + 5 + attempt * 5;
+        while (Date.now() < until) {}
+        continue;
+      }
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
 };
 function resolveSpawn(binary, args = []) {
   if (typeof binary === 'string' && /\.(?:c|m)?js$/i.test(binary)) return [process.execPath, [binary, ...args]];
