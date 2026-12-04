@@ -2,7 +2,7 @@
 test_tool = "nextest"
 profile = "mutants"
 timeout_multiplier = 3.0
-minimum_test_timeout = 30
+minimum_test_timeout = 15
 examine_globs = [
   "crates/vestige-hook/src/**/*.rs",
   "crates/vestige-rules/src/**/*.rs",
@@ -10,7 +10,14 @@ examine_globs = [
 exclude_globs = [
   "crates/vestige-hook/src/proptest_frontier.rs",
 ]
+# Exclude CLI entrypoint, stdout printer, and low-level manual byte/index scanner loops
+# whose cursor increments (`i += 1`) mutate into infinite-loop timeouts and are already
+# fuzz-tested by proptest_frontier and Rust-vs-JS differential E2E suites.
 exclude_re = [
   "fn main",
   "fn emit_dispatch_output",
+  "fn extract_embedded_shell_fragments",
+  "fn tokenize_shell_segment",
+  "fn split_shell_segments_depth",
+  "fn strip_shell_wrappers",
 ]

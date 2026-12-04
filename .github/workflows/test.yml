@@ -222,6 +222,8 @@ jobs:
         run: |
           cargo mutants \
             --no-shuffle \
+            -j 2 \
+            --timeout 20 \
             -vV \
             --in-diff pr-hooks.diff \
             --test-tool nextest \
