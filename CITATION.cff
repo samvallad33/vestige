@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "Vestige: Deterministic Local Rust Safety Kernel, Signed BLAKE3 Audit Ledger, and Zero-Vector Causal Memory for AI Coding Agents"
+message: "If you use Vestige, Strata, or its reproducible CPU retrieval and security benchmarks in research or engineering evaluations, please cite this software."
+type: software
+authors:
+  - family-names: "Valladares"
+    given-names: "Sam"
+    alias: "samvallad33"
+repository-code: "https://github.com/samvallad33/vestige"
+url: "https://samvallad33.github.io/vestige/"
+abstract: "Vestige is a local-first Rust safety kernel, tamper-evident BLAKE3 audit log, and zero-vector cross-session memory engine for Model Context Protocol coding agents. It enforces 102 deterministic pre-execution command guardrails in under 10 ms on local CPU, preserves exact code handles and git lineage in an append-only ledger called Strata, and signs offline Ed25519 in-toto Statement v1 DSSE Proof-Carrying Pull Requests."
+keywords:
+  - model-context-protocol
+  - ai-agent-security
+  - deterministic-retrieval
+  - causal-memory
+  - in-toto
+  - dsse
+  - blake3
+  - rust
+  - coding-agents
+  - owasp-agentic-top-10
+license: AGPL-3.0-only
+version: "7.1.1"
+date-released: "2026-12-03"

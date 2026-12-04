@@ -1,0 +1,30 @@
+apiVersion: obot.ai/v1
+kind: MCPServerCatalogEntry
+metadata:
+  name: vestige
+  labels:
+    category: security-and-memory
+    runtime: rust
+    network-egress: none
+spec:
+  displayName: Vestige
+  description: Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic zero-vector cross-session memory for AI coding agents.
+  homepage: https://samvallad33.github.io/vestige/
+  repository: https://github.com/samvallad33/vestige
+  license: AGPL-3.0-only
+  transport: stdio
+  command: vestige-mcp
+  args: []
+  tools:
+    - session
+    - remember
+    - recall
+    - causal_walk
+    - curate
+    - precedent
+  compliance:
+    - OWASP-ASI01-ASI09
+    - CSA-MAESTRO
+    - NIST-CAISI
+    - SOC2-Audit-Log
+    - EU-AI-Act-Article-12-14

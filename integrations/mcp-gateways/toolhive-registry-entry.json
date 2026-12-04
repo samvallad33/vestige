@@ -1,0 +1,40 @@
+{
+  "name": "vestige",
+  "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic zero-vector cross-session memory for AI coding agents.",
+  "tier": "Community",
+  "status": "Active",
+  "transport": "stdio",
+  "repository_url": "https://github.com/samvallad33/vestige",
+  "homepage_url": "https://samvallad33.github.io/vestige/",
+  "license": "AGPL-3.0-only",
+  "tags": [
+    "security",
+    "guardrails",
+    "memory",
+    "audit-log",
+    "in-toto",
+    "dsse",
+    "rust",
+    "local-first"
+  ],
+  "tools": [
+    "session",
+    "remember",
+    "recall",
+    "causal_walk",
+    "curate",
+    "precedent"
+  ],
+  "permissions": {
+    "network": {
+      "outbound": {
+        "allow_host": []
+      }
+    }
+  },
+  "provenance": {
+    "sigstore_url": "https://github.com/samvallad33/vestige/releases/tag/v7.1.1",
+    "repository_uri": "https://github.com/samvallad33/vestige",
+    "metadata_url": "https://samvallad33.github.io/.well-known/mcp/server-card.json"
+  }
+}
