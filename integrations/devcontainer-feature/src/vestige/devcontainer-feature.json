@@ -1,0 +1,22 @@
+{
+  "id": "vestige",
+  "version": "7.1.1",
+  "name": "Vestige MCP & Safety Kernel",
+  "documentationURL": "https://samvallad33.github.io/vestige/",
+  "licenseURL": "https://github.com/samvallad33/vestige/blob/main/LICENSE",
+  "description": "Installs the native Rust Vestige MCP server and pre-execution safety hook binaries with SHA-256 verification.",
+  "options": {
+    "version": {
+      "type": "string",
+      "proposals": [
+        "latest",
+        "7.1.1"
+      ],
+      "default": "7.1.1",
+      "description": "Vestige release version to install from GitHub Releases."
+    }
+  },
+  "installsAfter": [
+    "ghcr.io/devcontainers/features/common-utils"
+  ]
+}

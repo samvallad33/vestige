@@ -1,0 +1,27 @@
+packages:
+  - type: github_release
+    repo_owner: samvallad33
+    repo_name: vestige
+    description: Local Rust safety kernel, 102 pre-execution command guardrails, signed BLAKE3 audit log, and deterministic cross-session memory for AI coding agents
+    asset: vestige-mcp-{{.Arch}}-{{.OS}}.{{.Format}}
+    format: tar.gz
+    replacements:
+      amd64: x86_64
+      arm64: aarch64
+      darwin: apple-darwin
+      linux: unknown-linux-gnu
+      windows: pc-windows-msvc
+    overrides:
+      - goos: windows
+        format: zip
+    files:
+      - name: vestige-mcp
+      - name: vestige-hook
+    checksum:
+      type: github_release
+      asset: "{{.Asset}}.sha256"
+      algorithm: sha256
+    supported_envs:
+      - darwin
+      - linux
+      - windows/amd64
