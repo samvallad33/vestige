@@ -15,6 +15,7 @@
 
 	const navLinks = [
 		{ label: 'Overview', href: '/' },
+		{ label: 'Playground', href: '/playground/' },
 		{ label: 'Benchmarks', href: '/benchmarks/' },
 		{ label: 'Comparisons', href: '/vs/' },
 		{ label: 'vs Mem0', href: '/vs/mem0/' },

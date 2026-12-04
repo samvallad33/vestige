@@ -81,6 +81,7 @@ jobs:
               "keyLocation": "https://samvallad33.github.io/vestige/4f9b7e2c1a8d6035e2f4a9b1c8d70234.txt",
               "urlList": [
                 "https://samvallad33.github.io/vestige/",
+                "https://samvallad33.github.io/vestige/playground/",
                 "https://samvallad33.github.io/vestige/benchmarks/",
                 "https://samvallad33.github.io/vestige/vs/",
                 "https://samvallad33.github.io/vestige/vs/mem0/",
