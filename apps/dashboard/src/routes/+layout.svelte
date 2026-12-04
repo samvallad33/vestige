@@ -45,7 +45,8 @@
 		'/vs',
 		'/hooks',
 		'/proof-carrying-pr',
-		'/audit-log'
+		'/audit-log',
+		'/playground'
 	];
 	let isMarketingRoute = $derived(
 		(__VESTIGE_PUBLIC_SITE__ && dashboardPath === '/') ||

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: vestige-mcp-dashboard
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    envVars:
+      - key: VESTIGE_BIND_HOST
+        value: 0.0.0.0
+      - key: VESTIGE_PORT
+        value: "10000"

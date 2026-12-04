@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.samvallad33/vestige",
+  "title": "Vestige",
+  "description": "Local Rust MCP safety kernel, 102 command guardrails, signed BLAKE3 audit log, and zero-vector memory.",
+  "websiteUrl": "https://samvallad33.github.io/vestige/",
+  "repository": {
+    "url": "https://github.com/samvallad33/vestige",
+    "source": "github"
+  },
+  "version": "7.1.1",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://vestige-public-mcp.samvallad33.workers.dev/mcp"
+    }
+  ]
+}

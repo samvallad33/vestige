@@ -1,0 +1,16 @@
+app = "vestige-mcp"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  VESTIGE_BIND_HOST = "0.0.0.0"
+  VESTIGE_PORT = "8080"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
