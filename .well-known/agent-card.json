@@ -1,0 +1,39 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "Vestige",
+  "version": "7.1.1",
+  "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic zero-vector causal memory for AI coding agents.",
+  "url": "https://samvallad33.github.io/vestige/",
+  "documentationUrl": "https://samvallad33.github.io/vestige/llms.txt",
+  "provider": {
+    "organization": "Vestige",
+    "url": "https://github.com/samvallad33/vestige"
+  },
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true
+  },
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["application/json", "text/plain"],
+  "skills": [
+    {
+      "id": "vestige-guardrails",
+      "name": "Pre-Execution Coding Agent Guardrails",
+      "description": "Blocks 102 destructive git, shell, cloud, supply-chain, test-masking, and secret-exfiltration commands locally in Rust in under 10 ms before execution.",
+      "tags": ["security", "guardrails", "owasp-asi", "pretooluse", "claude-code", "cursor"]
+    },
+    {
+      "id": "vestige-causal-debug",
+      "name": "Deterministic Causal Root-Cause Debugging",
+      "description": "Walks failing tests and regressions backward across Strata edges to exact git commits and enforces Chesterton Fence before modifying guarded code.",
+      "tags": ["debugging", "causal-walk", "memory", "mcp", "root-cause"]
+    },
+    {
+      "id": "vestige-proof-pr",
+      "name": "Offline Proof-Carrying Pull Requests",
+      "description": "Signs passing local test witnesses and safety receipts into Ed25519 in-toto Statement v1 DSSE envelopes verified offline in GitHub Actions.",
+      "tags": ["in-toto", "dsse", "audit-log", "soc2", "eu-ai-act", "ci"]
+    }
+  ]
+}
