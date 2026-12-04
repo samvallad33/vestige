@@ -81,7 +81,10 @@ fn is_ephemeral_temp_path(path: &Path) -> bool {
     let norm = normalize_store_path(path);
     let temp_key = comparison_key(&temp.to_string_lossy());
     let norm_key = comparison_key(&norm.to_string_lossy());
-    if !temp_key.is_empty() && (norm_key == temp_key || norm_key.starts_with(&format!("{temp_key}{}", std::path::MAIN_SEPARATOR))) {
+    if !temp_key.is_empty()
+        && (norm_key == temp_key
+            || norm_key.starts_with(&format!("{temp_key}{}", std::path::MAIN_SEPARATOR)))
+    {
         return true;
     }
     norm_key.contains("tmp") && (norm_key.contains("vestige-test") || norm_key.contains("bountry-"))
@@ -100,25 +103,25 @@ pub fn derive_store_name(store_dir: &Path) -> String {
         let parent_name = parent
             .file_name()
             .map_or_default(|s| s.to_string_lossy().into_owned());
-            if parent_name.eq_ignore_ascii_case(".vestige") {
-                if let Some(grand) = parent.parent().and_then(|p| p.file_name()) {
-                    let g = grand.to_string_lossy().to_string();
-                    // Home directory `~/.vestige/store` -> "default"
-                    if let Some(home) = BaseDirs::new()
-                        && comparison_key(&parent.parent().unwrap_or(parent).to_string_lossy())
-                            == comparison_key(&home.home_dir().to_string_lossy())
-                    {
-                        return "default".to_string();
-                    }
-                    if !g.is_empty() {
-                        return g;
-                    }
+        if parent_name.eq_ignore_ascii_case(".vestige") {
+            if let Some(grand) = parent.parent().and_then(|p| p.file_name()) {
+                let g = grand.to_string_lossy().to_string();
+                // Home directory `~/.vestige/store` -> "default"
+                if let Some(home) = BaseDirs::new()
+                    && comparison_key(&parent.parent().unwrap_or(parent).to_string_lossy())
+                        == comparison_key(&home.home_dir().to_string_lossy())
+                {
+                    return "default".to_string();
                 }
-                return "default".to_string();
+                if !g.is_empty() {
+                    return g;
+                }
             }
-            if !parent_name.is_empty() {
-                return parent_name;
-            }
+            return "default".to_string();
+        }
+        if !parent_name.is_empty() {
+            return parent_name;
+        }
     }
     base
 }
@@ -158,7 +161,11 @@ fn parse_registry_bytes(raw: &str) -> StoreRegistryFile {
 
 /// Register `store_dir` in the specified registry file (or `~/.vestige/stores.json`).
 /// Returns `Ok(true)` if the registry was written, `Ok(false)` if skipped (e.g., ephemeral temp dir).
-pub fn register_store_at(store_dir: &Path, registry_path: &Path, allow_temp: bool) -> io::Result<bool> {
+pub fn register_store_at(
+    store_dir: &Path,
+    registry_path: &Path,
+    allow_temp: bool,
+) -> io::Result<bool> {
     if !allow_temp && is_ephemeral_temp_path(store_dir) {
         return Ok(false);
     }
@@ -226,8 +233,7 @@ pub fn register_store_at(store_dir: &Path, registry_path: &Path, allow_temp: boo
 
 /// Best-effort registration into the global `~/.vestige/stores.json` (or `VESTIGE_STORES_REGISTRY`).
 pub fn register_store(store_dir: &Path) -> io::Result<bool> {
-    let explicit_env = std::env::var(STORES_REGISTRY_ENV)
-        .is_ok_and(|v| !v.trim().is_empty());
+    let explicit_env = std::env::var(STORES_REGISTRY_ENV).is_ok_and(|v| !v.trim().is_empty());
     let Some(reg_path) = default_registry_path() else {
         return Ok(false);
     };
