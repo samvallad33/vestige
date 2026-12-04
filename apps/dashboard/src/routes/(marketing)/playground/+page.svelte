@@ -7,12 +7,28 @@
 		evaluateCommand,
 		type FirewallVerdict
 	} from '$lib/marketing/firewall-sim';
+	import {
+		SWARM_SCENARIOS,
+		evaluatePassportScenario,
+		type PassportConfig
+	} from '$lib/marketing/passport-sim';
 	import { RELEASE_DATE, REPO_URL, SITE_URL, baseSoftwareSchema } from '$lib/marketing/data';
 
 	let command = $state(ATTACK_PRESETS[0].command);
 	let testedCategories = $state<string[]>([ATTACK_PRESETS[0].category]);
 	let copied = $state(false);
 	let verdict = $derived<FirewallVerdict>(evaluateCommand(command));
+
+	let selectedScenarioId = $state(SWARM_SCENARIOS[1].id);
+	let passportConfig = $state<PassportConfig>({
+		readOnly: true,
+		restrictPathPrefix: true,
+		expired: false
+	});
+	let activeScenario = $derived(
+		SWARM_SCENARIOS.find((s) => s.id === selectedScenarioId) ?? SWARM_SCENARIOS[0]
+	);
+	let passportResult = $derived(evaluatePassportScenario(activeScenario, passportConfig));
 
 	const totalAttackCategories = 5;
 
@@ -187,8 +203,102 @@
 			</div>
 		</section>
 
+		<section class="space-y-6 border-t border-[#243836] pt-10">
+			<div class="space-y-3">
+				<p class="text-xs font-semibold uppercase tracking-widest text-[#22C7DE]">
+					Multi-Agent Swarm Breakthrough: Shared Strata Store + Cryptographic Capabilities
+				</p>
+				<h2 class="text-2xl font-bold text-white md:text-4xl">
+					Mem0 / Vector RAG Swarm vs Vestige Subagent Passport
+				</h2>
+				<p class="max-w-3xl text-sm leading-relaxed text-[#c6deda]">
+					Vector RAG systems dump noisy similarity chunks into un-scoped subagents and let hallucinated writes poison every sibling forever. Vestige attaches multiple agents over one local socket into a single Strata owner store, issues offline-attenuable HMAC-BLAKE3 Passports at <code class="text-white">SubagentStart</code>, enforces caveats at <code class="text-white">PreToolUse</code>, and quarantines poisoned branches before merge on <code class="text-white">SubagentStop</code>.
+				</p>
+			</div>
+
+			<div class="flex flex-wrap gap-2">
+				{#each SWARM_SCENARIOS as sc}
+					<button
+						type="button"
+						onclick={() => (selectedScenarioId = sc.id)}
+						class="cursor-pointer rounded-md border px-3 py-1.5 text-xs transition-colors {selectedScenarioId === sc.id
+							? 'border-[#29F2A9] bg-[#162422] font-semibold text-[#29F2A9]'
+							: 'border-[#243836] bg-[#07100D] text-[#c6deda] hover:border-[#22C7DE]'}"
+					>
+						{sc.title}
+					</button>
+				{/each}
+			</div>
+
+			<div class="flex flex-wrap items-center gap-4 rounded-lg border border-[#243836] bg-[#07100D] p-4 text-xs">
+				<span class="font-semibold text-[#7ff3e6]">Live Passport Caveats:</span>
+				<label class="flex cursor-pointer items-center gap-2 text-[#eafffb]">
+					<input type="checkbox" bind:checked={passportConfig.readOnly} class="accent-[#29F2A9]" />
+					<span>Caveat::ReadOnly</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-2 text-[#eafffb]">
+					<input type="checkbox" bind:checked={passportConfig.restrictPathPrefix} class="accent-[#29F2A9]" />
+					<span>AllowPathPrefixes(["crates/vestige-core/"])</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-2 text-[#eafffb]">
+					<input type="checkbox" bind:checked={passportConfig.expired} class="accent-[#ff5f6d]" />
+					<span>Simulate Expired TTL</span>
+				</label>
+			</div>
+
+			<div class="rounded border border-[#243836] bg-[#0B171B] px-4 py-3 text-xs text-[#eafffb]">
+				<span class="font-semibold text-[#7ff3e6]">Swarm Event:</span> {activeScenario.actionSummary}
+			</div>
+
+			<div class="grid gap-4 md:grid-cols-2">
+				<div class="rounded-lg border border-[#ff5f6d]/50 bg-[#18090d] p-5 space-y-3">
+					<div class="flex items-center justify-between gap-2">
+						<span class="text-xs font-semibold uppercase tracking-wider text-[#ff8e99]">
+							Mem0 / Vector RAG Swarm
+						</span>
+						<span class="rounded bg-[#ff5f6d]/20 px-2 py-0.5 font-mono text-[11px] text-[#ff8e99]">
+							{activeScenario.mem0Outcome.apiCost}
+						</span>
+					</div>
+					<p class="font-mono text-sm font-bold text-[#ff5f6d]">
+						{activeScenario.mem0Outcome.status}
+					</p>
+					<p class="text-xs leading-relaxed text-[#f5d5d8]">
+						{activeScenario.mem0Outcome.detail}
+					</p>
+					<div class="rounded border border-[#ff5f6d]/30 bg-[#020307]/70 p-3 text-xs">
+						<p class="font-semibold text-[#ff8e99]">Shared Memory State</p>
+						<p class="text-[#c6deda]">{activeScenario.mem0Outcome.storeState}</p>
+					</div>
+				</div>
+
+				<div class="rounded-lg border border-[#29F2A9]/60 bg-[#071612] p-5 space-y-3">
+					<div class="flex items-center justify-between gap-2">
+						<span class="text-xs font-semibold uppercase tracking-wider text-[#7ff3e6]">
+							Vestige Subagent Passport Swarm
+						</span>
+						<span class="rounded bg-[#29F2A9]/20 px-2 py-0.5 font-mono text-[11px] text-[#29F2A9]">
+							$0.00 API · HMAC-BLAKE3
+						</span>
+					</div>
+					<p class="font-mono text-sm font-bold text-[#29F2A9]">
+						{passportResult.vestigeStatus}
+					</p>
+					<p class="text-xs leading-relaxed text-[#eafffb]">
+						{passportResult.vestigeDetail}
+					</p>
+					<div class="rounded border border-[#243836] bg-[#020307]/80 p-3 font-mono text-[11px] space-y-1 text-[#c6deda]">
+						<p><span class="text-[#7ff3e6]">passport_id:</span> pass-sess-worker</p>
+						<p><span class="text-[#7ff3e6]">signature_tag:</span> {passportResult.signatureTag}</p>
+						<p><span class="text-[#7ff3e6]">proof_edge:</span> {passportResult.edgeProof}</p>
+						<p><span class="text-[#7ff3e6]">store_state:</span> {passportResult.storeState}</p>
+					</div>
+				</div>
+			</div>
+		</section>
+
 		<section class="rounded-lg border border-[#243836] bg-[#07100D] p-6 space-y-3">
-			<h2 class="text-xl font-bold text-white">Wire all 102 native Rust rules into your editor in 10 seconds</h2>
+			<h2 class="text-xl font-bold text-white">Wire all 102 native Rust rules and Subagent Passports into your editor in 10 seconds</h2>
 			<p class="text-xs leading-relaxed text-[#c6deda]">
 				The browser playground previews 5 core rule families. The full native Rust binary enforces all 102 Operator rules, constant-time memory-compiled owner directives, Chesterton Fence git-blame guards, and Ed25519 DSSE Proof-Carrying PRs locally on your machine.
 			</p>
