@@ -1,0 +1,30 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Vestige",
+  "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic zero-vector cross-session memory for AI coding agents.",
+  "folders": [
+    "docs",
+    "skills",
+    "benchmarks"
+  ],
+  "excludeFolders": [
+    "apps/dashboard/build",
+    "crates",
+    "node_modules",
+    "packages",
+    "tests",
+    "scripts",
+    "assets",
+    "examples"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "Cargo.lock",
+    "pnpm-lock.yaml"
+  ],
+  "rules": [
+    "Vestige runs 100% locally in Rust on CPU at $0.00 API cost with zero vector databases, zero embeddings, and zero cloud accounts.",
+    "Always call session(action='start') first, recall(handle='...') or causal_walk(...) before debugging or editing guarded files, and remember(action='save', ...) after verified fixes.",
+    "Never bypass an Operator safety stop; inspect the BLAKE3 receipt via precedent(query='stops') and propose a compliant command."
+  ]
+}
