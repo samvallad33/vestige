@@ -1,0 +1,33 @@
+name: Vestige Shield SARIF & Proof-Carrying PR
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  vestige-security-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Verify Offline Proof-Carrying PR
+        uses: samvallad33/proof-carrying-pr-action@v1
+
+      - name: Run Vestige Shield SARIF Scan
+        uses: samvallad33/vestige@v7.1.1
+        with:
+          mode: shield
+          sarif-file: vestige-shield.sarif
+
+      - name: Upload SARIF to GitHub Security Tab
+        if: always() && hashFiles('vestige-shield.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: vestige-shield.sarif
