@@ -10,6 +10,7 @@ export function GET() {
 ## Core Pages
 
 - [Overview](${SITE_URL}/): Product summary, one-command install, live hook walkthrough, and headline v7.1.0 benchmark scorecard.
+- [Interactive Playground](${SITE_URL}/playground/): 4-tab live simulator for PreToolUse firewall rules, 6 memory server comparisons with Subagent Passports, causal blast radius, and Proof-Carrying PRs.
 - [Benchmarks](${SITE_URL}/benchmarks/): Complete CPU-only deterministic retrieval scores across InMind, LongMemEval-S, LongMemEval Temporal, LoCoMo-10, BEAM 100K, STATE-Bench, and ConvoMem.
 - [Benchmarks Dataset JSON](${SITE_URL}/benchmarks/v7.1.0.json): Structured JSON export of all v7.1.0 benchmark metrics.
 - [All Comparisons Matrix](${SITE_URL}/vs/): Master side-by-side matrix comparing Vestige with Mem0, Cognee MCP, claude-mem, Zep, Graphiti, Supermemory, Letta, nono, Skylos, and Snyk agent-scan.

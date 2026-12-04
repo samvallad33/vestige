@@ -4,6 +4,7 @@ export const prerender = true;
 
 const ROUTES = [
 	'/',
+	'/playground/',
 	'/benchmarks/',
 	'/vs/',
 	'/vs/mem0/',
