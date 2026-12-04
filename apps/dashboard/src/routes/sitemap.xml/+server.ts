@@ -5,8 +5,14 @@ export const prerender = true;
 const ROUTES = [
 	'/',
 	'/benchmarks/',
+	'/vs/',
 	'/vs/mem0/',
 	'/vs/zep/',
+	'/vs/cognee/',
+	'/vs/claude-mem/',
+	'/vs/supermemory/',
+	'/vs/letta/',
+	'/vs/mcp-security/',
 	'/hooks/',
 	'/proof-carrying-pr/',
 	'/audit-log/'

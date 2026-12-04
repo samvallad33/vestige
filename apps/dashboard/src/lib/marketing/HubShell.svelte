@@ -16,15 +16,20 @@
 	const navLinks = [
 		{ label: 'Overview', href: '/' },
 		{ label: 'Benchmarks', href: '/benchmarks/' },
+		{ label: 'Comparisons', href: '/vs/' },
 		{ label: 'vs Mem0', href: '/vs/mem0/' },
-		{ label: 'vs Zep', href: '/vs/zep/' },
+		{ label: 'vs Cognee', href: '/vs/cognee/' },
+		{ label: 'vs claude-mem', href: '/vs/claude-mem/' },
 		{ label: 'Hooks', href: '/hooks/' },
 		{ label: 'Proof-Carrying PRs', href: '/proof-carrying-pr/' },
 		{ label: 'Audit Logs', href: '/audit-log/' }
 	];
 
+	const ogImageUrl = `${SITE_URL}/og-card.png`;
+
 	function isCurrent(href: string): boolean {
 		if (href === '/') return path === '/';
+		if (href === '/vs/') return path === '/vs/';
 		return path === href || path.startsWith(href);
 	}
 </script>
@@ -33,11 +38,19 @@
 	<title>{title}</title>
 	<meta name="description" content={description} />
 	<link rel="canonical" href={canonicalUrl(path)} />
-	<meta property="og:type" content="article" />
+	<meta property="og:type" content={path === '/' ? 'website' : 'article'} />
 	<meta property="og:title" content={title} />
 	<meta property="og:description" content={description} />
 	<meta property="og:url" content={canonicalUrl(path)} />
 	<meta property="og:site_name" content="Vestige" />
+	<meta property="og:image" content={ogImageUrl} />
+	<meta property="og:image:width" content="1200" />
+	<meta property="og:image:height" content="630" />
+	<meta property="og:image:alt" content="Vestige v7.1.1 local Rust safety guardrails, BLAKE3 audit logs, and deterministic agent memory benchmarks" />
+	<meta name="twitter:card" content="summary_large_image" />
+	<meta name="twitter:title" content={title} />
+	<meta name="twitter:description" content={description} />
+	<meta name="twitter:image" content={ogImageUrl} />
 	{#if jsonLd}
 		{@html jsonLdTag(jsonLd)}
 	{/if}
@@ -63,10 +76,10 @@
 					</a>
 				{/each}
 				<a
-					href="{base}/palace"
+					href="https://stara-companion.pages.dev/?v=pro-reset"
 					class="rounded-md border border-[#22C7DE]/40 bg-[#0B171B] px-2.5 py-1.5 text-[#7ff3e6] hover:border-[#22C7DE]"
 				>
-					Live Palace
+					Live 3D Demo
 				</a>
 				<a
 					href={REPO_URL}
