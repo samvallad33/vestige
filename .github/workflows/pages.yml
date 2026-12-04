@@ -82,10 +82,18 @@ jobs:
               "urlList": [
                 "https://samvallad33.github.io/vestige/",
                 "https://samvallad33.github.io/vestige/benchmarks/",
+                "https://samvallad33.github.io/vestige/vs/",
                 "https://samvallad33.github.io/vestige/vs/mem0/",
                 "https://samvallad33.github.io/vestige/vs/zep/",
+                "https://samvallad33.github.io/vestige/vs/cognee/",
+                "https://samvallad33.github.io/vestige/vs/claude-mem/",
+                "https://samvallad33.github.io/vestige/vs/supermemory/",
+                "https://samvallad33.github.io/vestige/vs/letta/",
+                "https://samvallad33.github.io/vestige/vs/mcp-security/",
                 "https://samvallad33.github.io/vestige/hooks/",
                 "https://samvallad33.github.io/vestige/proof-carrying-pr/",
-                "https://samvallad33.github.io/vestige/audit-log/"
+                "https://samvallad33.github.io/vestige/audit-log/",
+                "https://samvallad33.github.io/vestige/llms.txt",
+                "https://samvallad33.github.io/vestige/sitemap.xml"
               ]
             }' || true

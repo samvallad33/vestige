@@ -26,3 +26,17 @@
 - [Codex Setup](https://github.com/samvallad33/vestige/blob/main/docs/integrations/codex.md): How to connect Vestige to Codex CLI.
 - [Storage and Backups](https://github.com/samvallad33/vestige/blob/main/docs/STORAGE.md): Local append-only Strata storage layout and backup semantics.
 - [Benchmarks](https://github.com/samvallad33/vestige/blob/main/benchmarks/README.md): Reproducible CPU-only benchmark tables across InMind, LongMemEval-S, LoCoMo-10, BEAM 100K, STATE-Bench, and ConvoMem.
+
+## Public benchmark and comparison hub
+
+- [Vestige Site Overview](https://samvallad33.github.io/vestige/): Product walkthrough, one-command install, and benchmark scorecard.
+- [Benchmark Proofs](https://samvallad33.github.io/vestige/benchmarks/): Full local CPU benchmark methodology and machine-readable JSON scores.
+- [All Comparisons Matrix](https://samvallad33.github.io/vestige/vs/): Master technical matrix across AI memory servers and MCP security tools.
+- [Vestige vs Mem0](https://samvallad33.github.io/vestige/vs/mem0/): Local Rust exact handles and BM25 compared against Mem0 embeddings and vector stores.
+- [Vestige vs Cognee MCP](https://samvallad33.github.io/vestige/vs/cognee/): Single native Rust binary compared against Python cognify knowledge-graph ETL stacks.
+- [Vestige vs claude-mem](https://samvallad33.github.io/vestige/vs/claude-mem/): Exact code-anchored BLAKE3 receipts and 102 PreToolUse hooks compared against Chroma vector summarization.
+- [Vestige vs Zep and Graphiti](https://samvallad33.github.io/vestige/vs/zep/): Local Strata file store compared against Zep Cloud and Neo4j-backed Graphiti.
+- [Vestige vs Supermemory](https://samvallad33.github.io/vestige/vs/supermemory/): Uncapped local storage with zero external egress compared against hosted cloud tiers.
+- [Vestige vs Letta and MemGPT](https://samvallad33.github.io/vestige/vs/letta/): Drop-in editor MCP binary compared against standalone Python and Postgres servers.
+- [Vestige vs MCP Security Scanners](https://samvallad33.github.io/vestige/vs/mcp-security/): Sub-10ms PreToolUse command firewall compared against nono, Skylos, Snyk agent-scan, and Guardrails AI.
+- [Cursor and Claude Code SOC 2 Audit Logs](https://samvallad33.github.io/vestige/audit-log/): Tamper-evident BLAKE3 chains and offline Ed25519 in-toto DSSE verification.

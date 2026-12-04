@@ -8,6 +8,14 @@
 	let { children } = $props();
 </script>
 
+<svelte:head>
+	<title>Vestige</title>
+	<meta
+		name="description"
+		content="Vestige dashboard: the Strata log, its timeline, its receipts and its causal walks."
+	/>
+</svelte:head>
+
 <!--
 	Full-bleed positioned host for every organ route. The (app) routes render
 	full-screen WebGPU canvases with `absolute inset-0` / `h-full`, which resolve

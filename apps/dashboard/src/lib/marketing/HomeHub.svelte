@@ -143,24 +143,48 @@
 		</div>
 	</section>
 
-	<section class="grid gap-4 pt-10 md:grid-cols-3">
-		<a href="{base}/vs/mem0/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
-			<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Mem0</h3>
-			<p class="text-xs leading-relaxed text-[#8aa9a5]">
-				Compare Keep It InMind, LongMemEval-S, LoCoMo-10, vector-database removal, and local CPU cost.
-			</p>
-		</a>
-		<a href="{base}/vs/zep/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
-			<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Zep and Graphiti</h3>
-			<p class="text-xs leading-relaxed text-[#8aa9a5]">
-				Replace Neo4j, FalkorDB, and cloud credit tiers with a single local Rust binary and BLAKE3 ledger.
-			</p>
-		</a>
-		<a href="{base}/proof-carrying-pr/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
-			<h3 class="mb-2 text-base font-semibold text-white">Proof-Carrying PRs</h3>
-			<p class="text-xs leading-relaxed text-[#8aa9a5]">
-				Sign local test witnesses in in-toto DSSE envelopes and block unverified AI pull requests offline in CI.
-			</p>
-		</a>
+	<section class="space-y-4 pt-10">
+		<div class="flex flex-wrap items-baseline justify-between gap-2">
+			<h2 class="text-2xl font-bold text-white">Compare Vestige across the AI memory and MCP safety stack</h2>
+			<a href="{base}/vs/" class="text-xs text-[#22C7DE] hover:underline">View full 7-tool comparison matrix</a>
+		</div>
+		<div class="grid gap-4 md:grid-cols-3">
+			<a href="{base}/vs/mem0/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Mem0</h3>
+				<p class="text-xs leading-relaxed text-[#8aa9a5]">
+					Compare Keep It InMind, LongMemEval-S, LoCoMo-10, vector-database removal, and local CPU cost.
+				</p>
+			</a>
+			<a href="{base}/vs/cognee/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Cognee MCP</h3>
+				<p class="text-xs leading-relaxed text-[#8aa9a5]">
+					Compare a single native Rust ledger and exact handles against Python cognify LLM graph ETL stacks.
+				</p>
+			</a>
+			<a href="{base}/vs/claude-mem/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs claude-mem</h3>
+				<p class="text-xs leading-relaxed text-[#8aa9a5]">
+					Preserve exact code handles and block 102 destructive shell commands without Chroma vectors.
+				</p>
+			</a>
+			<a href="{base}/vs/zep/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Zep and Graphiti</h3>
+				<p class="text-xs leading-relaxed text-[#8aa9a5]">
+					Replace Neo4j, FalkorDB, and cloud credit tiers with a single local Rust binary and BLAKE3 ledger.
+				</p>
+			</a>
+			<a href="{base}/vs/supermemory/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Supermemory</h3>
+				<p class="text-xs leading-relaxed text-[#8aa9a5]">
+					Keep repository context uncapped on local disk at zero runtime API cost with zero external egress.
+				</p>
+			</a>
+			<a href="{base}/vs/mcp-security/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs nono, Skylos, and agent-scan</h3>
+				<p class="text-xs leading-relaxed text-[#8aa9a5]">
+					Combine sub-10ms PreToolUse command blocking, O(1) owner directives, and offline DSSE PR proofs.
+				</p>
+			</a>
+		</div>
 	</section>
 </HubShell>

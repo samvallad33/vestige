@@ -28,6 +28,16 @@
 	}
 </script>
 
+<svelte:head>
+	{#if !isPublicSite}
+		<title>Vestige</title>
+		<meta
+			name="description"
+			content="Vestige dashboard: the Strata log, its timeline, its receipts and its causal walks."
+		/>
+	{/if}
+</svelte:head>
+
 {#if isPublicSite}
 	<HomeHub />
 {/if}

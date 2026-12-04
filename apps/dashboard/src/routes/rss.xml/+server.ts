@@ -2,6 +2,15 @@ import { RELEASE_DATE, REPO_URL, SITE_URL } from '$lib/marketing/data';
 
 export const prerender = true;
 
+function escapeXml(value: string): string {
+	return value
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&apos;');
+}
+
 const ITEMS = [
 	{
 		title: 'Vestige v7.1.1: Active Memory-Compiled Rule Enforcement, Lightspeed O(1) Engine & Linux Build Fix',
@@ -9,6 +18,13 @@ const ITEMS = [
 		pubDate: 'Thu, 03 Dec 2026 19:45:00 GMT',
 		description:
 			'Vestige v7.1.1 adds O(1) active memory-compiled rule enforcement in PreToolUse and Stop hooks via vestige-rules, advances local retrieval pipelines, hardens Iron Wall lint checks, and updates Ubuntu 22.04 release builds to stock toolchain packages.'
+	},
+	{
+		title: 'Vestige vs Cognee, claude-mem, Supermemory, Letta, and MCP Security Scanners',
+		link: `${SITE_URL}/vs/`,
+		pubDate: 'Thu, 03 Dec 2026 19:30:00 GMT',
+		description:
+			'Side-by-side architecture and benchmark breakdown comparing Vestige against Mem0, Zep, Graphiti, Cognee MCP, claude-mem, Supermemory, Letta, nono, Skylos, and Snyk agent-scan.'
 	},
 	{
 		title: 'Vestige v7.1.0: Native Rust Hooks, Windows Named Pipes, and CPU-Only Benchmarks',
@@ -43,21 +59,25 @@ const ITEMS = [
 export function GET() {
 	const itemsXml = ITEMS.map(
 		(item) => `    <item>
-      <title>${item.title}</title>
-      <link>${item.link}</link>
-      <guid isPermaLink="true">${item.link}</guid>
-      <pubDate>${item.pubDate}</pubDate>
-      <description>${item.description}</description>
+      <title>${escapeXml(item.title)}</title>
+      <link>${escapeXml(item.link)}</link>
+      <guid isPermaLink="true">${escapeXml(item.link)}</guid>
+      <pubDate>${escapeXml(item.pubDate)}</pubDate>
+      <description>${escapeXml(item.description)}</description>
     </item>`
 	).join('\n');
+
+	const channelDesc = escapeXml(
+		`Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks from ${RELEASE_DATE} at ${REPO_URL}.`
+	);
 
 	const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
     <title>Vestige Releases, Benchmarks, and Security Notes</title>
-    <link>${SITE_URL}/</link>
-    <atom:link href="${SITE_URL}/rss.xml" rel="self" type="application/rss+xml" />
-    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks (${RELEASE_DATE}, ${REPO_URL}).</description>
+    <link>${escapeXml(`${SITE_URL}/`)}</link>
+    <atom:link href="${escapeXml(`${SITE_URL}/rss.xml`)}" rel="self" type="application/rss+xml" />
+    <description>${channelDesc}</description>
     <language>en-us</language>
 ${itemsXml}
   </channel>

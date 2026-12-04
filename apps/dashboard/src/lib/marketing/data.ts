@@ -136,6 +136,191 @@ export const ZEP_COMPARISON: ComparisonRow[] = [
 	}
 ];
 
+export const COGNEE_COMPARISON: ComparisonRow[] = [
+	{
+		dimension: 'Runtime and deployment stack',
+		vestige: 'Single native Rust binary with an append-only local Strata file ledger',
+		competitor: 'Python ETL knowledge-graph pipeline backed by relational, vector, and graph stores'
+	},
+	{
+		dimension: 'Memory ingestion and query cost',
+		vestige: 'Runs 100% locally on CPU at $0.00 API spend using exact handles, BM25, and 15 Q16.16 algorithms',
+		competitor: 'Runs cognify LLM entity extraction and dense embedding passes during ingestion and search'
+	},
+	{
+		dimension: 'Verified retrieval benchmarks',
+		vestige: '97.6% on InMind, 97.66% Session Any@5 on LongMemEval-S, and 93.95% Session R@5 on LoCoMo-10',
+		competitor: 'Depends on chosen external LLM and embedding model quality across graph extraction steps'
+	},
+	{
+		dimension: 'Pre-execution command firewall',
+		vestige: 'Blocks 102 destructive shell, cloud, secret-leak, and supply-chain patterns in under 10 ms',
+		competitor: 'Memory and knowledge-graph server only without PreToolUse shell execution blocking'
+	},
+	{
+		dimension: 'Cryptographic provenance and CI proofs',
+		vestige: 'BLAKE3 hash-chained Strata receipts plus offline Ed25519 in-toto DSSE Proof-Carrying PRs',
+		competitor: 'Mutable graph nodes and vector indexes without cryptographic commit or test attestations'
+	}
+];
+
+export const CLAUDE_MEM_COMPARISON: ComparisonRow[] = [
+	{
+		dimension: 'Core engine and storage model',
+		vestige: 'Native Rust binary writing an append-only BLAKE3 hash-chained Strata ledger on disk',
+		competitor: 'TypeScript worker service combining SQLite tables with a local Chroma vector database'
+	},
+	{
+		dimension: 'Compression vs exact provenance',
+		vestige: 'Preserves exact code identifiers, file paths, SHAs, and handles without lossy LLM rewriting',
+		competitor: 'Summarizes tool observations through an LLM worker and retrieves via semantic vector search'
+	},
+	{
+		dimension: 'Destructive command protection',
+		vestige: 'Enforces 102 deterministic PreToolUse safety stops plus O(1) active memory-compiled rules',
+		competitor: 'Captures session observations without blocking destructive git, rm, or cloud commands'
+	},
+	{
+		dimension: 'Root-cause debugging workflow',
+		vestige: 'Includes causal_walk backward graph traversal, Chesterton Fence guards, and Anti-Spiral gates',
+		competitor: 'Provides progressive timeline search without git blame fences or deterministic bisect proofs'
+	},
+	{
+		dimension: 'Cross-editor and OS parity',
+		vestige: 'Supports Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity across Linux, macOS, and Windows Named Pipes',
+		competitor: 'Built primarily around Claude Code session compression hooks and Bun worker processes'
+	}
+];
+
+export const SUPERMEMORY_COMPARISON: ComparisonRow[] = [
+	{
+		dimension: 'Hosting and data residency',
+		vestige: 'Local-first Rust binary keeping source code, prompts, and rules strictly on your machine',
+		competitor: 'Cloud API platform with hosted token/document tiers and external network egress'
+	},
+	{
+		dimension: 'Scale limits and ongoing cost',
+		vestige: 'Uncapped local Strata records on your disk at $0.00 runtime API cost',
+		competitor: 'Metered monthly token and document allowances across free and paid cloud plans'
+	},
+	{
+		dimension: 'Coding-agent safety kernel',
+		vestige: 'Blocks dangerous shell commands, secret exfiltration, and guarded-file regressions before execution',
+		competitor: 'Hosted context and connector API without local PreToolUse command enforcement'
+	},
+	{
+		dimension: 'Auditability for SOC 2 and EU AI Act',
+		vestige: 'Tamper-evident local BLAKE3 chain and offline verifiable Ed25519 in-toto DSSE bundles',
+		competitor: 'Hosted SaaS logs without offline cryptographic git-tree witness verification'
+	}
+];
+
+export const LETTA_COMPARISON: ComparisonRow[] = [
+	{
+		dimension: 'Integration model for coding editors',
+		vestige: 'One-command MCP server and native lifecycle hook binary inside Claude Code, Cursor, Codex, and Windsurf',
+		competitor: 'Standalone stateful Python agent server and runtime requiring Docker or Letta Cloud'
+	},
+	{
+		dimension: 'Runtime dependencies',
+		vestige: 'Zero Python, Postgres, Docker, or external LLM API keys required',
+		competitor: 'Runs an LLM-driven self-editing memory loop backed by server database infrastructure'
+	},
+	{
+		dimension: 'Latency on every tool call',
+		vestige: 'Sub-10ms native Rust PreToolUse and Stop hook execution on local CPU',
+		competitor: 'Multi-step LLM tool calls to edit core and archival memory blocks'
+	},
+	{
+		dimension: 'Repository safety and commit proofs',
+		vestige: 'Anchors memories to git commits, enforces Chesterton Fence, and signs DSSE Proof-Carrying PRs',
+		competitor: 'General stateful agent framework without git-tree DSSE receipts or shell command firewalling'
+	}
+];
+
+export const MCP_SECURITY_COMPARISON: ComparisonRow[] = [
+	{
+		dimension: 'Protection timing',
+		vestige: 'Blocks dangerous commands, secret leaks, and Unicode smuggling inline at PreToolUse in under 10 ms',
+		competitor: 'Static config scanners inspect MCP files offline while OS sandboxes lack git and causal context'
+	},
+	{
+		dimension: 'Rule coverage for coding agents',
+		vestige: '102 purpose-built rules covering git destruction, cloud teardown, postinstall scripts, and test exit masking',
+		competitor: 'Point tools cover either filesystem sandboxing, static SAST, or cloud prompt-guard APIs separately'
+	},
+	{
+		dimension: 'Memory-compiled custom rules',
+		vestige: 'Compiles natural-language owner directives from Strata into O(1) PreToolUse and Stop enforcement',
+		competitor: 'Requires hand-written YAML policies or separate Python validator services'
+	},
+	{
+		dimension: 'Cryptographic audit trail and CI gate',
+		vestige: 'Writes signed BLAKE3 stop receipts and verifies Ed25519 in-toto DSSE bundles offline in GitHub Actions',
+		competitor: 'Ephemeral terminal warnings without hash-chained causal memory or proof-carrying PR attestations'
+	}
+];
+
+export interface ComparisonCard {
+	slug: string;
+	href: string;
+	name: string;
+	category: string;
+	summary: string;
+}
+
+export const COMPARISON_CATALOG: ComparisonCard[] = [
+	{
+		slug: 'mem0',
+		href: '/vs/mem0/',
+		name: 'Vestige vs Mem0',
+		category: 'AI Memory',
+		summary: '97.6% vs 6.4% on InMind and 97.66% vs 67.56% on LongMemEval-S on local CPU without vector databases or OpenAI keys.'
+	},
+	{
+		slug: 'cognee',
+		href: '/vs/cognee/',
+		name: 'Vestige vs Cognee MCP',
+		category: 'MCP Memory Graph',
+		summary: 'Single native Rust binary and exact handles vs Python knowledge-graph LLM cognify pipelines and vector stores.'
+	},
+	{
+		slug: 'claude-mem',
+		href: '/vs/claude-mem/',
+		name: 'Vestige vs claude-mem',
+		category: 'Coding Agent Memory',
+		summary: 'Exact code-anchored BLAKE3 ledger plus 102 PreToolUse safety stops vs Chroma vectors and lossy LLM summarization.'
+	},
+	{
+		slug: 'zep',
+		href: '/vs/zep/',
+		name: 'Vestige vs Zep and Graphiti',
+		category: 'Temporal Graph Memory',
+		summary: 'Zero-dependency local Strata file store scoring 97.63% Sess@5 on LongMemEval Temporal without Neo4j or FalkorDB.'
+	},
+	{
+		slug: 'supermemory',
+		href: '/vs/supermemory/',
+		name: 'Vestige vs Supermemory',
+		category: 'Cloud Context API',
+		summary: 'Uncapped local disk storage with zero code egress and $0.00 runtime cost vs metered hosted cloud tiers.'
+	},
+	{
+		slug: 'letta',
+		href: '/vs/letta/',
+		name: 'Vestige vs Letta and MemGPT',
+		category: 'Stateful Agent Runtime',
+		summary: 'Drop-in MCP server and sub-10ms Rust editor hooks vs running a standalone Python/Docker stateful server.'
+	},
+	{
+		slug: 'mcp-security',
+		href: '/vs/mcp-security/',
+		name: 'Vestige vs nono, Skylos, and Snyk agent-scan',
+		category: 'MCP Security & Guardrails',
+		summary: 'Unifies 102 PreToolUse command blocks, O(1) owner directives, BLAKE3 audit logs, and offline DSSE PR proofs.'
+	}
+];
+
 export const HOOK_RULES = [
 	{
 		rule: 'OP-004',

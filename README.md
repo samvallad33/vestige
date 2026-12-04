@@ -81,7 +81,12 @@ All results below were measured on `v7.1.0` running purely on a local CPU with n
 | **STATE-Bench** (86 episodes) | Turn Exact R@5 / R@10 | **95.35%** / **100.0%** |
 | **ConvoMem** (100 queries) | Turn Exact R@5 / Sess@5 | **93.0%** / **100.0%** |
 
-You can reproduce every number locally with `bash benchmarks/run_all.sh`, read the full tables in [benchmarks/README.md](benchmarks/README.md), or explore the [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset).
+You can reproduce every number locally with `bash benchmarks/run_all.sh`, read the full tables in [benchmarks/README.md](benchmarks/README.md), browse the [Benchmark and Documentation Site](https://samvallad33.github.io/vestige/), or explore the [Live WebGPU Demo](https://stara-companion.pages.dev/?v=pro-reset).
+
+## Comparisons and security guides
+
+- [All Comparisons Matrix](https://samvallad33.github.io/vestige/vs/) · [Vestige vs Mem0](https://samvallad33.github.io/vestige/vs/mem0/) · [Vestige vs Cognee MCP](https://samvallad33.github.io/vestige/vs/cognee/) · [Vestige vs claude-mem](https://samvallad33.github.io/vestige/vs/claude-mem/) · [Vestige vs Zep and Graphiti](https://samvallad33.github.io/vestige/vs/zep/) · [Vestige vs Supermemory](https://samvallad33.github.io/vestige/vs/supermemory/) · [Vestige vs Letta and MemGPT](https://samvallad33.github.io/vestige/vs/letta/) · [Vestige vs MCP Security Scanners](https://samvallad33.github.io/vestige/vs/mcp-security/)
+- [Native Rust PreToolUse Hooks](https://samvallad33.github.io/vestige/hooks/) · [Offline in-toto DSSE Proof-Carrying PRs](https://samvallad33.github.io/vestige/proof-carrying-pr/) · [SOC 2 and EU AI Act Coding Agent Audit Logs](https://samvallad33.github.io/vestige/audit-log/) · [Machine-Readable llms.txt](https://samvallad33.github.io/vestige/llms.txt)
 
 ## Docs and license
 
