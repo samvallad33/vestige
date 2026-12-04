@@ -1,0 +1,16 @@
+# Mutation testing configuration for security-critical Rust hook and rule crates.
+test_tool = "nextest"
+profile = "mutants"
+timeout_multiplier = 3.0
+minimum_test_timeout = 30
+examine_globs = [
+  "crates/vestige-hook/src/**/*.rs",
+  "crates/vestige-rules/src/**/*.rs",
+]
+exclude_globs = [
+  "crates/vestige-hook/src/proptest_frontier.rs",
+]
+exclude_re = [
+  "fn main",
+  "fn emit_dispatch_output",
+]

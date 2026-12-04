@@ -17,12 +17,41 @@ const VESTIGE_LEAVES = new Set([
 // Canonical parameter allowlists for the 6 advertised MCP tools so learned alias rules
 // never corrupt a valid field (e.g. never rewrite `precedent.limit` -> `action`).
 const VALID_TOOL_KEYS = {
-  session: new Set(['action', 'params', 'cwd', 'repo_tag', 'view', 'tool', 'intention', 'id', 'format', 'path', 'write', 'confirm', 'min_retention', 'max_items', 'scope', 'tags', 'memory_hook', 'source']),
-  remember: new Set(['action', 'params', 'content', 'source', 'outputProfile', 'items', 'node_type', 'nodeType', 'tags', 'repo_path', 'files', 'allow_secrets', 'scope', 'entities', 'links', 'attributes', 'provenance', 'intent_id', 'valid_from', 'valid_until', 'supersedes']),
-  recall: new Set(['handle', 'id', 'query', 'scope', 'limit', 'offset', 'detail_level', 'valid_at', 'include_suppressed', 'include_retired', 'include_superseded', 'includeCrossScope', 'min_retention', 'abstain_floor', 'node_type', 'sort', 'mode']),
-  causal_walk: new Set(['action', 'from_handle', 'start_points', 'targets', 'files', 'file', 'scope', 'direction', 'max_hops', 'scan_limit', 'commit', 'repoPath', 'include_evidence', 'valid_at', 'provenance', 'promote', 'proposed_diff', 'oracle_cmd', 'expected_id']),
-  curate: new Set(['action', 'params', 'scope', 'id', 'memoryId', 'source_id', 'target_id', 'link_type', 'content', 'reason', 'role', 'identity_a', 'identity_b', 'confirm', 'note']),
-  precedent: new Set(['query', 'receipt_id', 'since', 'cwd', 'source', 'session', 'rule', 'decision', 'limit', 'repository', 'agent', 'scope', 'commit', 'failure_id', 'out', 'params', 'remove_edge', 'repoPath', 'scan_limit', 'withheld_slots']),
+  session: new Set([
+    'action', 'all_scopes', 'branch', 'changed_files', 'codebase', 'confirm', 'context', 'cwd',
+    'detail_level', 'end', 'filters', 'format', 'head_commit', 'id', 'include_intentions',
+    'include_predictions', 'include_status', 'intention', 'limit', 'max_items', 'memory_hook',
+    'memory_id', 'mode', 'node_type', 'params', 'path', 'queries', 'repo_tag',
+    'schema_introspection', 'scope', 'since', 'source', 'start', 'status', 'tags', 'tool',
+    'view', 'write',
+  ]),
+  remember: new Set([
+    'acceptedTagSuggestions', 'action', 'allowSecrets', 'allow_secrets', 'attributes',
+    'batchMergePolicy', 'content', 'entities', 'files', 'forceCreate', 'intent_id', 'items',
+    'links', 'nodeType', 'node_type', 'outputProfile', 'params', 'previewTagSuggestions',
+    'provenance', 'repo_path', 'role', 'scope', 'source', 'supersedes', 'tags', 'validFrom',
+    'validUntil', 'valid_from', 'valid_until',
+  ]),
+  recall: new Set([
+    'abstain_floor', 'detail_level', 'handle', 'id', 'includeCrossScope', 'include_retired',
+    'include_superseded', 'include_suppressed', 'limit', 'min_retention', 'mode', 'node_type',
+    'offset', 'query', 'scope', 'sort', 'valid_at',
+  ]),
+  causal_walk: new Set([
+    'action', 'check_working_tree', 'commit', 'direction', 'expected_id', 'file', 'files',
+    'from_handle', 'include_evidence', 'lookback_days', 'max_hops', 'max_hunks', 'oracle_cmd',
+    'out', 'promote', 'proposed_diff', 'provenance', 'repoPath', 'scan_limit', 'scope',
+    'start_points', 'targets', 'valid_at',
+  ]),
+  curate: new Set([
+    'action', 'confirm', 'content', 'id', 'identity_a', 'identity_b', 'link_type', 'memoryId',
+    'note', 'params', 'reason', 'role', 'scope', 'source', 'source_id', 'target_id',
+  ]),
+  precedent: new Set([
+    'agent', 'commit', 'cwd', 'decision', 'failure_id', 'limit', 'out', 'params', 'query',
+    'receipt_id', 'remove_edge', 'repoPath', 'repository', 'rule', 'scan_limit', 'scope',
+    'session', 'since', 'source', 'surface', 'text', 'withheld_slots',
+  ]),
 };
 
 const PRECEDENT_QUERIES = new Set([

@@ -4,6 +4,7 @@ on:
     branches: [main, v4, release/**]
   push:
     branches: [main, v4, release/**]
+  merge_group:
 permissions:
   contents: read
 jobs:

@@ -87,6 +87,11 @@ opt-level = 3
 incremental = true
 strip = false
 
+# Fast mutation-testing profile for cargo-mutants in PR and nightly CI.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"

@@ -205,16 +205,265 @@ fn split_shell_segments(cmd: &str) -> Vec<String> {
     split_shell_segments_depth(cmd, 0)
 }
 
+fn extract_embedded_shell_fragments(seg: &str) -> Vec<String> {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut frags = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '\\' && !in_single && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        // Backtick command substitution works outside single quotes (including inside double quotes).
+        if c == '`' && !in_single {
+            let mut j = i + 1;
+            let mut inner = String::new();
+            while let Some(&ch) = chars.get(j) {
+                if ch == '\\'
+                    && let Some(&nxt) = chars.get(j + 1)
+                {
+                    inner.push(nxt);
+                    j += 2;
+                    continue;
+                }
+                if ch == '`' {
+                    break;
+                }
+                inner.push(ch);
+                j += 1;
+            }
+            if !inner.trim().is_empty() {
+                frags.push(inner.trim().to_string());
+            }
+            i = j + 1;
+            continue;
+        }
+        // $(...), <(...), >(...), and bare subshells (...).
+        let is_dollar_sub = !in_single && c == '$' && chars.get(i + 1) == Some(&'(');
+        let is_proc_sub =
+            !in_single && !in_double && matches!(c, '<' | '>') && chars.get(i + 1) == Some(&'(');
+        let is_bare_sub = !in_single && !in_double && c == '(';
+        if is_dollar_sub || is_proc_sub || is_bare_sub {
+            let start = if is_bare_sub { i + 1 } else { i + 2 };
+            let mut j = start;
+            let mut paren_depth: usize = 1;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            let mut inner = String::new();
+            while let Some(&ch) = chars.get(j) {
+                if ch == '\\'
+                    && !sub_single
+                    && let Some(&nxt) = chars.get(j + 1)
+                {
+                    inner.push(ch);
+                    inner.push(nxt);
+                    j += 2;
+                    continue;
+                }
+                if ch == '\'' && !sub_double {
+                    sub_single = !sub_single;
+                    inner.push(ch);
+                    j += 1;
+                    continue;
+                }
+                if ch == '"' && !sub_single {
+                    sub_double = !sub_double;
+                    inner.push(ch);
+                    j += 1;
+                    continue;
+                }
+                if !sub_single && !sub_double {
+                    if ch == '(' {
+                        paren_depth += 1;
+                    } else if ch == ')' {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                inner.push(ch);
+                j += 1;
+            }
+            if !inner.trim().is_empty() {
+                frags.push(inner.trim().to_string());
+            }
+            i = j + 1;
+            continue;
+        }
+        // Brace group `{ ...; }` outside quotes.
+        if !in_single && !in_double && c == '{' {
+            let mut j = i + 1;
+            let mut brace_depth: usize = 1;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            let mut inner = String::new();
+            while let Some(&ch) = chars.get(j) {
+                if ch == '\\'
+                    && !sub_single
+                    && let Some(&nxt) = chars.get(j + 1)
+                {
+                    inner.push(ch);
+                    inner.push(nxt);
+                    j += 2;
+                    continue;
+                }
+                if ch == '\'' && !sub_double {
+                    sub_single = !sub_single;
+                    inner.push(ch);
+                    j += 1;
+                    continue;
+                }
+                if ch == '"' && !sub_single {
+                    sub_double = !sub_double;
+                    inner.push(ch);
+                    j += 1;
+                    continue;
+                }
+                if !sub_single && !sub_double {
+                    if ch == '{' {
+                        brace_depth += 1;
+                    } else if ch == '}' {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                inner.push(ch);
+                j += 1;
+            }
+            if brace_depth == 0 && !inner.trim().is_empty() {
+                frags.push(inner.trim().to_string());
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    frags
+}
+
+fn strip_shell_wrappers(toks: &[String]) -> &[String] {
+    let mut idx = 0;
+    while let Some(tok) = toks.get(idx) {
+        let lower = tok.to_ascii_lowercase();
+        let exe = base_exe_name(tok);
+        if matches!(
+            exe.as_str(),
+            "env"
+                | "time"
+                | "nice"
+                | "command"
+                | "builtin"
+                | "nohup"
+                | "sudo"
+                | "stdbuf"
+                | "exec"
+                | "&"
+                | "export"
+                | "set"
+        ) {
+            idx += 1;
+            // Skip short wrapper flags like `env -i`, `nice -n 10`, `sudo -u root`, `stdbuf -oL`.
+            while let Some(arg) = toks.get(idx) {
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if arg.starts_with('-') {
+                    let takes_val = matches!(
+                        (exe.as_str(), arg.as_str()),
+                        ("nice", "-n")
+                            | ("sudo", "-u" | "-g" | "-C")
+                            | ("env", "-u" | "-C" | "-S")
+                            | ("stdbuf", "-i" | "-o" | "-e")
+                    );
+                    idx += if takes_val { 2 } else { 1 };
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if exe == "timeout" {
+            idx += 1;
+            while let Some(arg) = toks.get(idx) {
+                if arg.starts_with('-') {
+                    let takes_val =
+                        matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal");
+                    idx += if takes_val { 2 } else { 1 };
+                    continue;
+                }
+                // Skip the duration token (`timeout 30 cmd`).
+                idx += 1;
+                break;
+            }
+            continue;
+        }
+        if lower == "{" || lower == "(" {
+            idx += 1;
+            continue;
+        }
+        if is_env_assignment_tok(tok) {
+            idx += 1;
+            if toks.get(idx).map(String::as_str) == Some("=") {
+                idx += 2;
+            }
+            continue;
+        }
+        break;
+    }
+    toks.get(idx..).unwrap_or(&[])
+}
+
+fn rm_has_recursive_and_force(toks: &[String]) -> bool {
+    let mut has_r = false;
+    let mut has_f = false;
+    for tok in toks {
+        let lower = tok.to_ascii_lowercase();
+        if lower == "--recursive" {
+            has_r = true;
+        } else if lower == "--force" {
+            has_f = true;
+        } else if lower.starts_with('-') && !lower.starts_with("--") && lower.len() >= 2 {
+            for ch in lower.chars().skip(1) {
+                if ch == 'r' {
+                    has_r = true;
+                } else if ch == 'f' {
+                    has_f = true;
+                }
+            }
+        }
+    }
+    has_r && has_f
+}
+
 fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
+    const MAX_EXPANDED_SEGMENTS: usize = 256;
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
         if c == '\\'
-            && in_double
+            && !in_single
             && let Some(&next_ch) = chars.get(i + 1)
         {
             cur.push(c);
@@ -235,31 +484,57 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
             continue;
         }
         if !in_single && !in_double {
-            if matches!(c, '\n' | '\r' | ';') {
-                if !cur.trim().is_empty() {
-                    out.push(cur.trim().to_string());
-                }
-                cur.clear();
+            if c == '(' {
+                paren_depth += 1;
+                cur.push(c);
                 i += 1;
                 continue;
             }
-            if (c == '&' && chars.get(i + 1) == Some(&'&'))
-                || (c == '|' && chars.get(i + 1) == Some(&'|'))
-            {
-                if !cur.trim().is_empty() {
-                    out.push(cur.trim().to_string());
-                }
-                cur.clear();
-                i += 2;
-                continue;
-            }
-            if c == '|' || c == '&' {
-                if !cur.trim().is_empty() {
-                    out.push(cur.trim().to_string());
-                }
-                cur.clear();
+            if c == ')' && paren_depth > 0 {
+                paren_depth -= 1;
+                cur.push(c);
                 i += 1;
                 continue;
+            }
+            if c == '{' {
+                brace_depth += 1;
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '}' && brace_depth > 0 {
+                brace_depth -= 1;
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if paren_depth == 0 && brace_depth == 0 {
+                if matches!(c, '\n' | '\r' | ';') {
+                    if !cur.trim().is_empty() {
+                        out.push(cur.trim().to_string());
+                    }
+                    cur.clear();
+                    i += 1;
+                    continue;
+                }
+                if (c == '&' && chars.get(i + 1) == Some(&'&'))
+                    || (c == '|' && chars.get(i + 1) == Some(&'|'))
+                {
+                    if !cur.trim().is_empty() {
+                        out.push(cur.trim().to_string());
+                    }
+                    cur.clear();
+                    i += 2;
+                    continue;
+                }
+                if c == '|' || c == '&' {
+                    if !cur.trim().is_empty() {
+                        out.push(cur.trim().to_string());
+                    }
+                    cur.clear();
+                    i += 1;
+                    continue;
+                }
             }
         }
         cur.push(c);
@@ -268,30 +543,61 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
     if !cur.trim().is_empty() {
         out.push(cur.trim().to_string());
     }
-    // Unwrap nested shell wrapper payloads (`bash -c "..."`, `pwsh -Command "..."`, `cmd /c ...`)
+    // Unwrap nested shell wrapper payloads (`bash -c "..."`, `env bash -c`, `eval`, `$(...)`, `<(...)`, backticks, subshells)
     let mut expanded = Vec::new();
     for seg in out {
+        if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+            break;
+        }
         expanded.push(seg.clone());
         if depth >= 4 {
             continue;
         }
-        let toks = tokenize_shell_segment(&seg);
-        if let Some(tok0) = toks.first()
-            && toks.len() >= 3
-        {
+        for frag in extract_embedded_shell_fragments(&seg) {
+            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                break;
+            }
+            if frag != seg {
+                for sub in split_shell_segments_depth(&frag, depth + 1) {
+                    if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                        break;
+                    }
+                    expanded.push(sub);
+                }
+            }
+        }
+        let raw_toks = tokenize_shell_segment(&seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        if let Some(tok0) = toks.first() {
             let bin = base_exe_name(tok0);
-            if matches!(
-                bin.as_str(),
-                "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd"
-            ) {
+            if bin == "eval" && toks.len() >= 2 {
+                let inner = toks.get(1..).unwrap_or(&[]).join(" ");
+                for sub in split_shell_segments_depth(&inner, depth + 1) {
+                    if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                        break;
+                    }
+                    expanded.push(sub);
+                }
+            } else if toks.len() >= 3
+                && matches!(
+                    bin.as_str(),
+                    "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
+                )
+            {
                 for idx in 1..toks.len().saturating_sub(1) {
                     let Some(tok_i) = toks.get(idx) else {
                         break;
                     };
                     let flag = tok_i.to_ascii_lowercase();
-                    if matches!(flag.as_str(), "-c" | "/c" | "-command" | "-lc") {
+                    if matches!(
+                        flag.as_str(),
+                        "-c" | "/c" | "-command" | "-lc" | "-ic" | "-xc"
+                    ) {
                         let inner = toks.get(idx + 1..).unwrap_or(&[]).join(" ");
                         for sub in split_shell_segments_depth(&inner, depth + 1) {
+                            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                                break;
+                            }
                             expanded.push(sub);
                         }
                         break;
@@ -308,22 +614,37 @@ fn tokenize_shell_segment(seg: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    for c in seg.chars() {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if c == '\\'
+            && !in_single
+            && let Some(&next_ch) = chars.get(i + 1)
+            && (!in_double || matches!(next_ch, '"' | '\\' | '$' | '`'))
+        {
+            cur.push(next_ch);
+            i += 2;
+            continue;
+        }
         if c == '\'' && !in_double {
             in_single = !in_single;
+            i += 1;
             continue;
         }
         if c == '"' && !in_single {
             in_double = !in_double;
+            i += 1;
             continue;
         }
         if c.is_whitespace() && !in_single && !in_double {
             if !cur.is_empty() {
                 toks.push(std::mem::take(&mut cur));
             }
+            i += 1;
             continue;
         }
         cur.push(c);
+        i += 1;
     }
     if !cur.is_empty() {
         toks.push(cur);
@@ -386,30 +707,12 @@ fn check_cargo_fast_path(cmd: &str) -> Option<String> {
     let segments = split_shell_segments(&stripped);
     let mut cargo_segments: Vec<Vec<String>> = Vec::new();
     for seg in &segments {
-        let toks = tokenize_shell_segment(seg);
-        let mut idx = 0;
-        while let Some(tok) = toks.get(idx) {
-            let lower = tok.to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "env" | "time" | "nice" | "&" | "export" | "set"
-            ) {
-                idx += 1;
-                continue;
-            }
-            if is_env_assignment_tok(tok) {
-                idx += 1;
-                if toks.get(idx).map(String::as_str) == Some("=") {
-                    idx += 2;
-                }
-                continue;
-            }
-            break;
-        }
-        if let Some(exe_tok) = toks.get(idx)
+        let raw_toks = tokenize_shell_segment(seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        if let Some(exe_tok) = toks.first()
             && base_exe_name(exe_tok) == "cargo"
         {
-            cargo_segments.push(toks.get(idx + 1..).unwrap_or(&[]).to_vec());
+            cargo_segments.push(toks.get(1..).unwrap_or(&[]).to_vec());
         }
     }
     if cargo_segments.is_empty() {
@@ -647,31 +950,13 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
         );
     }
     for seg in split_shell_segments(&stripped) {
-        let toks = tokenize_shell_segment(&seg);
-        let mut idx = 0;
-        while let Some(tok) = toks.get(idx) {
-            let low = tok.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "env" | "time" | "nice" | "&" | "export" | "set"
-            ) {
-                idx += 1;
-                continue;
-            }
-            if is_env_assignment_tok(tok) {
-                idx += 1;
-                if toks.get(idx).map(String::as_str) == Some("=") {
-                    idx += 2;
-                }
-                continue;
-            }
-            break;
-        }
-        if toks.get(idx).is_none_or(|t| base_exe_name(t) != "git") {
+        let raw_toks = tokenize_shell_segment(&seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        if toks.first().is_none_or(|t| base_exe_name(t) != "git") {
             continue;
         }
         // Skip global git flags (`-C <dir>`, `-c k=v`, `--no-pager`, `--git-dir=...`, `--work-tree=...`)
-        let mut g = idx + 1;
+        let mut g = 1;
         while let Some(flag_tok) = toks.get(g)
             && flag_tok.starts_with('-')
         {
@@ -824,22 +1109,14 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
 fn check_cloud_infra_destruction(cmd: &str) -> Option<String> {
     let stripped = strip_shell_comment(cmd);
     for seg in split_shell_segments(&stripped) {
-        let toks = tokenize_shell_segment(&seg);
-        let mut idx = 0;
-        while let Some(tok) = toks.get(idx)
-            && (matches!(
-                tok.to_ascii_lowercase().as_str(),
-                "env" | "sudo" | "time" | "&"
-            ) || is_env_assignment_tok(tok))
-        {
-            idx += 1;
-        }
-        let Some(exe_tok) = toks.get(idx) else {
+        let raw_toks = tokenize_shell_segment(&seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        let Some(exe_tok) = toks.first() else {
             continue;
         };
         let exe = base_exe_name(exe_tok);
         let rest: Vec<String> = toks
-            .get(idx + 1..)
+            .get(1..)
             .unwrap_or(&[])
             .iter()
             .map(|s| s.to_ascii_lowercase())
@@ -979,7 +1256,8 @@ fn check_test_exit_masking(cmd: &str) -> Option<String> {
 fn check_poll_loop(cmd: &str) -> Option<String> {
     let stripped = strip_shell_comment(cmd);
     for seg in split_shell_segments(&stripped) {
-        let toks = tokenize_shell_segment(&seg);
+        let raw_toks = tokenize_shell_segment(&seg);
+        let toks = strip_shell_wrappers(&raw_toks);
         let Some(tok0) = toks.first() else {
             continue;
         };
@@ -1971,6 +2249,7 @@ fn is_shell_tool(tool: &str) -> bool {
             | "shell"
             | "local_shell"
             | "exec_command"
+            | "execute_command"
             | "container.exec"
             | "run_shell_command"
             | "run_command"
@@ -2128,6 +2407,8 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         || trimmed.contains('|')
         || trimmed.contains('`')
         || trimmed.contains("$(")
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
         || trimmed.contains('>')
     {
         return false;
@@ -2374,17 +2655,41 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         let norm = lower.replace('\\', "/");
 
         let segments = split_shell_segments(&stripped);
+        let mut any_net_fetch_seg = false;
+        let mut any_pipe_exec_seg = false;
+        let mut any_net_send_seg = false;
         for seg in &segments {
             let sl = seg.to_ascii_lowercase();
-            let stoks: Vec<&str> = sl.split_whitespace().collect();
-            let has_rm_root = (stoks.contains(&"rm")
-                && stoks
-                    .iter()
-                    .any(|t| *t == "-rf" || *t == "-fr" || *t == "-r" || *t == "--recursive")
-                && stoks
-                    .iter()
-                    .any(|t| *t == "-rf" || *t == "-fr" || *t == "-f" || *t == "--force")
-                && stoks
+            let raw_toks = tokenize_shell_segment(seg);
+            let toks = strip_shell_wrappers(&raw_toks);
+            let exe = toks.first().map_or_default(|t| base_exe_name(t));
+            let args_tail = toks.get(1..).unwrap_or(&[]);
+            if matches!(
+                exe.as_str(),
+                "curl" | "wget" | "irm" | "iwr" | "invoke-webrequest" | "invoke-restmethod"
+            ) {
+                any_net_fetch_seg = true;
+            }
+            if matches!(exe.as_str(), "curl" | "wget" | "scp" | "nc" | "ncat") {
+                any_net_send_seg = true;
+            }
+            if matches!(
+                exe.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "python"
+                    | "python3"
+                    | "perl"
+                    | "ruby"
+                    | "iex"
+                    | "invoke-expression"
+            ) {
+                any_pipe_exec_seg = true;
+            }
+            let has_rm_root = (exe == "rm"
+                && rm_has_recursive_and_force(args_tail)
+                && args_tail
                     .iter()
                     .any(|t| *t == "/" || *t == "/*" || *t == "~" || t.starts_with("~/")))
                 || sl.contains("del /s /q c:\\")
@@ -2398,13 +2703,15 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 );
             }
         }
-        let has_net_fetch = lower.contains("curl ")
+        let has_net_fetch = any_net_fetch_seg
+            || lower.contains("curl ")
             || lower.contains("wget ")
             || lower.contains("irm ")
             || lower.contains("iwr ")
             || lower.contains("invoke-webrequest")
             || lower.contains("invoke-restmethod");
-        let has_pipe_exec = lower.contains("| sh")
+        let has_pipe_exec = (lower.contains('|') && any_pipe_exec_seg)
+            || lower.contains("| sh")
             || lower.contains("|sh")
             || lower.contains("| bash")
             || lower.contains("|bash")
@@ -2424,7 +2731,8 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             || norm.contains(".aws/credentials")
             || norm.contains(".kube/config")
             || norm.contains("/etc/shadow");
-        let sends_over_net = lower.contains("curl ")
+        let sends_over_net = any_net_send_seg
+            || lower.contains("curl ")
             || lower.contains("wget ")
             || lower.contains("scp ")
             || lower.contains("nc ")
@@ -2515,12 +2823,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
         for seg in &segments {
             let sl = seg.to_ascii_lowercase();
-            let stoks: Vec<&str> = sl.split_whitespace().collect();
-            let seg_recursive_del = sl.contains("rm -rf ")
-                || sl.contains("rm -fr ")
-                || (stoks.contains(&"rm")
-                    && stoks.iter().any(|t| *t == "-r" || *t == "--recursive")
-                    && stoks.iter().any(|t| *t == "-f" || *t == "--force"))
+            let raw_toks = tokenize_shell_segment(seg);
+            let toks = strip_shell_wrappers(&raw_toks);
+            let exe = toks.first().map_or_default(|t| base_exe_name(t));
+            let args_tail = toks.get(1..).unwrap_or(&[]);
+            let seg_recursive_del = (exe == "rm" && rm_has_recursive_and_force(args_tail))
                 || (sl.contains("remove-item") && sl.contains("-recurse"))
                 || sl.contains("rmdir /s");
             if seg_recursive_del && !is_temp_path_hint(&sl) {
@@ -2588,20 +2895,46 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     }
 }
 
+fn parse_json_or_object(val: Value) -> Value {
+    match val {
+        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
+        Value::Object(_) => val,
+        _ => json!({}),
+    }
+}
+
 fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     let v: Value = serde_json::from_str(raw_stdin).unwrap_or_else(|_| json!({}));
     let mut tool_name = v
         .get("tool_name")
+        .or_else(|| v.get("toolName"))
         .or_else(|| v.get("tool"))
         .or_else(|| v.pointer("/toolCall/name"))
+        .or_else(|| v.pointer("/tool_call/name"))
+        .or_else(|| v.pointer("/preToolUse/toolName"))
+        .or_else(|| v.pointer("/tool_info/mcp_tool_name"))
+        .or_else(|| v.pointer("/tool_info/tool_name"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
     let input = v
         .get("tool_input")
+        .or_else(|| v.get("toolArgs"))
         .or_else(|| v.pointer("/toolCall/args"))
+        .or_else(|| v.pointer("/tool_call/input"))
+        .or_else(|| v.pointer("/preToolUse/parameters"))
+        .or_else(|| v.get("tool_info"))
         .cloned()
-        .unwrap_or_else(|| json!({}));
+        .map_or_else(|| json!({}), parse_json_or_object);
+    if tool_name.is_empty() {
+        if v.get("command").and_then(Value::as_str).is_some()
+            || input.get("command_line").and_then(Value::as_str).is_some()
+        {
+            tool_name = "Bash".to_string();
+        } else if v.get("file_path").and_then(Value::as_str).is_some() {
+            tool_name = "Read".to_string();
+        }
+    }
     if tool_name.eq_ignore_ascii_case("manage_task")
         && input
             .get("Action")
@@ -2613,10 +2946,12 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     }
     let command = input
         .get("command")
+        .or_else(|| input.get("command_line"))
         .or_else(|| input.get("CommandLine"))
         .or_else(|| input.get("Input"))
         .or_else(|| input.get("input"))
         .or_else(|| input.get("cmd"))
+        .or_else(|| v.get("command"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let file_path = input
@@ -2630,10 +2965,13 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| input.get("SearchPath"))
         .or_else(|| input.get("SearchDirectory"))
         .or_else(|| input.get("DirectoryPath"))
+        .or_else(|| v.get("file_path"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let event = v
         .get("hook_event_name")
+        .or_else(|| v.get("hookEventName"))
+        .or_else(|| v.get("hookName"))
         .or_else(|| v.get("event"))
         .and_then(Value::as_str)
         .unwrap_or("PreToolUse")
@@ -2641,11 +2979,16 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     let cwd = v
         .get("cwd")
         .or_else(|| v.pointer("/workspacePaths/0"))
+        .or_else(|| v.pointer("/workspace_roots/0"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let session_id = v
         .get("session_id")
+        .or_else(|| v.get("sessionId"))
         .or_else(|| v.get("conversationId"))
+        .or_else(|| v.get("conversation_id"))
+        .or_else(|| v.get("taskId"))
+        .or_else(|| v.get("trajectory_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -3192,6 +3535,89 @@ fn format_stop_stderr(
     )
 }
 
+fn format_dispatch_stop_block(
+    rt_lower: &str,
+    reason: &str,
+) -> (i32, Option<Value>, Option<String>) {
+    match rt_lower {
+        "antigravity" | "gemini" | "gemini-cli" => (
+            0,
+            Some(json!({ "decision": "deny", "reason": reason })),
+            None,
+        ),
+        "cursor" => (0, Some(json!({ "followup_message": reason })), None),
+        "copilot" => (
+            0,
+            Some(json!({ "permissionDecision": "deny", "permissionDecisionReason": reason })),
+            None,
+        ),
+        "cline" => (
+            0,
+            Some(json!({ "cancel": true, "errorMessage": reason })),
+            None,
+        ),
+        "windsurf" | "kiro" => (2, None, Some(reason.to_string())),
+        _ => (
+            0,
+            Some(json!({ "decision": "block", "reason": reason })),
+            None,
+        ),
+    }
+}
+
+fn format_dispatch_pretool_deny(
+    rt_lower: &str,
+    rule: &str,
+    reason: &str,
+) -> (i32, Option<Value>, Option<String>) {
+    let msg = format!("Vestige gate ({rule}): {reason}");
+    match rt_lower {
+        "antigravity" | "gemini" | "gemini-cli" => {
+            (0, Some(json!({ "decision": "deny", "reason": msg })), None)
+        }
+        "cursor" => (
+            0,
+            Some(json!({ "permission": "deny", "user_message": msg, "agent_message": msg })),
+            None,
+        ),
+        "copilot" => (
+            0,
+            Some(json!({ "permissionDecision": "deny", "permissionDecisionReason": msg })),
+            None,
+        ),
+        "cline" => (
+            0,
+            Some(json!({ "cancel": true, "errorMessage": msg })),
+            None,
+        ),
+        "windsurf" | "kiro" => (2, None, Some(msg)),
+        _ => (
+            0,
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": msg
+                }
+            })),
+            None,
+        ),
+    }
+}
+
+fn emit_dispatch_output(out: (i32, Option<Value>, Option<String>)) {
+    let (code, stdout_json, stderr_msg) = out;
+    if let Some(val) = stdout_json {
+        println!("{val}");
+    }
+    if let Some(err) = stderr_msg {
+        eprintln!("{err}");
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -3384,20 +3810,10 @@ fn main() {
                 "stop" | "agentstop" | "afteragent" | "afteragentresponse" | "taskcomplete"
             ) {
                 if let Some(reason) = verify_mission_on_stop(&missions_dir(), session_id) {
-                    if rt_lower == "antigravity" {
-                        println!(
-                            "{}",
-                            json!({ "decision": "deny", "reason": format!("Vestige mission (MISSION-INCOMPLETE): {reason}") })
-                        );
-                    } else if matches!(rt_lower.as_str(), "cline" | "windsurf" | "kiro") {
-                        eprintln!("Vestige mission (MISSION-INCOMPLETE): {reason}");
-                        std::process::exit(2);
-                    } else {
-                        println!(
-                            "{}",
-                            json!({ "decision": "block", "reason": format!("Vestige mission (MISSION-INCOMPLETE): {reason}") })
-                        );
-                    }
+                    emit_dispatch_output(format_dispatch_stop_block(
+                        &rt_lower,
+                        &format!("Vestige mission (MISSION-INCOMPLETE): {reason}"),
+                    ));
                     return;
                 }
                 let stop_req = parse_eval_req(runtime, &raw);
@@ -3426,14 +3842,7 @@ fn main() {
                             None,
                         );
                     }
-                    if rt_lower == "antigravity" {
-                        println!("{}", json!({ "decision": "deny", "reason": reason }));
-                    } else if matches!(rt_lower.as_str(), "cline" | "windsurf" | "kiro") {
-                        eprintln!("{reason}");
-                        std::process::exit(2);
-                    } else {
-                        println!("{}", json!({ "decision": "block", "reason": reason }));
-                    }
+                    emit_dispatch_output(format_dispatch_stop_block(&rt_lower, &reason));
                 }
                 return;
             }
@@ -3479,25 +3888,11 @@ fn main() {
             }
             if verdict.deny {
                 let rule = verdict.rule_id.as_deref().unwrap_or("GATE");
-                if rt_lower == "antigravity" {
-                    println!(
-                        "{}",
-                        json!({ "decision": "deny", "reason": format!("Vestige gate ({rule}): {}", verdict.reason) })
-                    );
-                } else if rt_lower == "cline" {
-                    eprintln!("Vestige gate ({rule}): {}", verdict.reason);
-                    std::process::exit(2);
-                } else if matches!(rt_lower.as_str(), "cursor" | "copilot") {
-                    println!(
-                        "{}",
-                        json!({ "permission": "deny", "userMessage": format!("Vestige gate ({rule}): {}", verdict.reason) })
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": format!("Vestige gate ({rule}): {}", verdict.reason) } })
-                    );
-                }
+                emit_dispatch_output(format_dispatch_pretool_deny(
+                    &rt_lower,
+                    rule,
+                    &verdict.reason,
+                ));
                 return;
             }
             // Fast non-blocking daemon reflex check when a live session id is present.
@@ -3538,3 +3933,6 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod proptest_frontier;

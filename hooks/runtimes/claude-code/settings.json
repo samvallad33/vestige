@@ -30,7 +30,8 @@
           {
             "type": "command",
             "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PreToolUse",
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }

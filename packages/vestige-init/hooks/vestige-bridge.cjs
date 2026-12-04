@@ -1225,7 +1225,12 @@ async function handleStop(cfg, payload, input, nativeEvent) {
     if (fallbackMsg) payload.last_assistant_message = fallbackMsg;
   }
   const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
-  const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
+  const missionBlock = (missionOut && (
+    ((missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason)
+    || (typeof missionOut.followup_message === 'string' && missionOut.followup_message)
+    || (missionOut.cancel === true && missionOut.errorMessage)
+    || (missionOut.permissionDecision === 'deny' && missionOut.permissionDecisionReason)
+  )) || '';
   if (nativeEvent === 'afterAgentResponse' && !missionBlock) {
     await memoryContext(cfg, payload, 'turn');
     return {};
@@ -1335,7 +1340,10 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
       };
     }
     if (dialect.style === 'copilot') {
-      return { exitCode: 0, stdout: res.context ? { additionalContext: res.context } : {} };
+      const out = {};
+      if (res.updatedInput) out.modifiedArgs = res.updatedInput;
+      if (res.context) out.additionalContext = res.context;
+      return { exitCode: 0, stdout: out };
     }
     if (dialect.style === 'cline') {
       return { exitCode: 0, stdout: res.context ? { contextModification: res.context } : {} };
@@ -1383,7 +1391,9 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
   // SessionStart / UserPromptSubmit / PostToolUse / PreCompact / PostCompact / SessionEnd
   const ctx = res.context || '';
   if (dialect.style === 'cursor') {
-    if (eventLabel === 'beforeSubmitPrompt') return { exitCode: 0, stdout: { continue: true } };
+    if (eventLabel === 'beforeSubmitPrompt') {
+      return { exitCode: 0, stdout: ctx ? { continue: true, additional_context: ctx } : { continue: true } };
+    }
     if (ctx && ['sessionStart', 'postToolUse', 'postToolUseFailure'].includes(eventLabel)) {
       return { exitCode: 0, stdout: { additional_context: ctx } };
     }

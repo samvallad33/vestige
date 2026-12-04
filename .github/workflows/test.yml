@@ -5,6 +5,11 @@ on:
     branches: [main, v4, release/**]
   pull_request:
     branches: [main, v4, release/**]
+  merge_group:
+
+concurrency:
+  group: test-suite-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,7 +34,7 @@ jobs:
   operator-lite:
     name: Native Rust Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -43,18 +48,30 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
-      - name: Run native Rust gate & hook unit suites
-        run: |
-          cargo test -p vestige-hook
-          cargo test -p vestige-mcp --lib native_
-      - name: Build vestige CLI and run offline gate self-test + status
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run native Rust gate, rules & proptest suites via cargo-nextest (zero skips)
         shell: bash
         run: |
-          cargo build -p vestige-hook --bin vestige-hook
+          cargo nextest run --profile ci -p vestige-hook -p vestige-rules
+          PY=python3
+          command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+          cargo test -p vestige-mcp --lib native_
+      - name: Build vestige CLI and enforce offline gate + release latency budget
+        shell: bash
+        run: |
+          cargo build --release -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bin vestige
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          "./target/debug/vestige-hook${ext}" --version
+          export VESTIGE_HOOK_BIN="$PWD/target/release/vestige-hook${ext}"
+          "$VESTIGE_HOOK_BIN" --version
+          node scripts/check-hook-latency.mjs
           "./target/debug/vestige${ext}" gate test
           "./target/debug/vestige${ext}" gate status
 
@@ -121,11 +138,11 @@ jobs:
   antigravity-hooks-e2e:
     name: Antigravity 6-Tool E2E Hooks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -142,15 +159,74 @@ jobs:
         run: |
           cargo build -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bins
-      - name: Run undeniable Antigravity & Multi-Runtime E2E hook suites against live Rust binaries
+      - name: Run ALL 8 live-binary hook E2E suites (zero unexpected skips)
         shell: bash
         run: |
           ext=""
-          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ext=".exe"
+            export VESTIGE_HOOK_DEADLINE_MS=2500
+            export VESTIGE_NATIVE_HOOK_BUDGET_MS=3500
+          else
+            export VESTIGE_HOOK_DEADLINE_MS=1000
+            export VESTIGE_NATIVE_HOOK_BUDGET_MS=1500
+          fi
           export VESTIGE_HOOK_BIN="$PWD/target/debug/vestige-hook${ext}"
           export VESTIGE_MCP_BIN="$PWD/target/debug/vestige-mcp${ext}"
+          export VESTIGE_TEST_MCP_BIN="$PWD/target/debug/vestige-mcp${ext}"
           export VESTIGE_BIN="$PWD/target/debug/vestige${ext}"
-          node --test packages/vestige-init/test/antigravity-hooks-liveness.test.js packages/vestige-init/test/multi-runtime-hooks.test.js packages/vestige-init/test/nervous-system-5-organs-e2e.test.js
+          node scripts/ci-node-test.mjs \
+            --require-no-skips \
+            --allow-skip-pattern "2\\. Live Antigravity installation" \
+            packages/vestige-init/test/antigravity-hooks-liveness.test.js \
+            packages/vestige-init/test/multi-runtime-hooks.test.js \
+            packages/vestige-init/test/nervous-system-5-organs-e2e.test.js \
+            packages/vestige-init/test/active-memory-rules-e2e.test.js \
+            packages/vestige-init/test/vestige-organs-e2e.test.js \
+            packages/vestige-init/test/frontier-hook-hardening-e2e.test.js \
+            packages/vestige-init/test/memory-native.test.js \
+            packages/vestige-init/test/memory-edge.test.js
+
+  mutants-hook:
+    name: PR-Diff Mutation Gate (vestige-hook & vestige-rules)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check if Rust hook or rule files changed
+        id: diff
+        shell: bash
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" -- crates/vestige-hook/src crates/vestige-rules/src > pr-hooks.diff
+          if [ -s pr-hooks.diff ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.diff.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - if: steps.diff.outputs.changed == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.diff.outputs.changed == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-mutants
+      - if: steps.diff.outputs.changed == 'true'
+        name: Run PR-diff mutation testing on modified hook & rule lines
+        shell: bash
+        run: |
+          cargo mutants \
+            --no-shuffle \
+            -vV \
+            --in-diff pr-hooks.diff \
+            --test-tool nextest \
+            -p vestige-hook \
+            -p vestige-rules
 
   dashboard:
     name: Dashboard Build
@@ -165,8 +241,27 @@ jobs:
         with:
           node-version: 22
       - run: pnpm install --frozen-lockfile && pnpm --filter @vestige/dashboard build
-      - name: "@vestige/init: the PRECEDENT terminal journey"
-        run: node --test packages/vestige-init/test/*.test.js
+      - name: "@vestige/init: unit, setup & contract suites (zero unexpected skips)"
+        run: |
+          node scripts/ci-node-test.mjs \
+            --require-no-skips \
+            --allow-skip-pattern "receipts|story" \
+            packages/vestige-init/test/album-share.test.js \
+            packages/vestige-init/test/booking.test.js \
+            packages/vestige-init/test/call-coach.test.js \
+            packages/vestige-init/test/direct-attach.test.js \
+            packages/vestige-init/test/guard-deny.test.js \
+            packages/vestige-init/test/init-modes.test.js \
+            packages/vestige-init/test/kernel.test.js \
+            packages/vestige-init/test/memory-capture.test.js \
+            packages/vestige-init/test/memory-rsb-shape.test.js \
+            packages/vestige-init/test/memory-setup.test.js \
+            packages/vestige-init/test/precedent.test.js \
+            packages/vestige-init/test/raster.test.js \
+            packages/vestige-init/test/replay.test.js \
+            packages/vestige-init/test/six-tool-memory-hooks.test.js \
+            packages/vestige-init/test/stage.test.js \
+            packages/vestige-init/test/story.test.js
 
   coverage:
     name: Code Coverage
@@ -179,8 +274,32 @@ jobs:
           components: llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: |
+          cargo build -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bin vestige-mcp --bin vestige
           cargo llvm-cov --workspace --lcov --output-path lcov.info
       - uses: codecov/codecov-action@v5
         with:
           files: lcov.info
+
+  test-pass:
+    name: Test Suite Gate
+    if: always()
+    needs: [hook-tests, operator-lite, unit-tests, mcp-tests, journey-tests, antigravity-hooks-e2e, dashboard, mutants-hook]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify every required job passed without silent skip
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const needs = ${{ toJson(needs) }};
+            const optionalOnPush = new Set(['mutants-hook']);
+            const failed = [];
+            for (const [name, info] of Object.entries(needs)) {
+              const res = info && info.result;
+              if (res === 'success') continue;
+              if (res === 'skipped' && optionalOnPush.has(name) && context.eventName !== 'pull_request') continue;
+              failed.push(`${name}=${res}`);
+            }
+            if (failed.length > 0) {
+              core.setFailed(`Required Test Suite jobs did not pass: ${failed.join(', ')}`);
+            }

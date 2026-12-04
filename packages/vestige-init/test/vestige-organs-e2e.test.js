@@ -20,6 +20,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
 const PKG_ROOT = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(PKG_ROOT, '..', '..');
 const setup = require('../lib/vestige-memory-setup');
 const { rpc, tryDirectAttach } = require('../hooks/memory.cjs');
 const memoryHook = require('../hooks/memory.cjs');
@@ -30,10 +31,12 @@ const HOME = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const BIN_NAME = process.platform === 'win32' ? 'vestige-mcp.exe' : 'vestige-mcp';
 const CANDIDATE_BINS = [
   process.env.VESTIGE_TEST_MCP_BIN,
+  process.env.VESTIGE_MCP_BIN,
+  path.resolve(PKG_ROOT, '..', '..', 'target', 'debug', BIN_NAME),
+  path.resolve(PKG_ROOT, '..', '..', 'target', 'release', BIN_NAME),
   path.join(HOME, '.vestige', 'bin', BIN_NAME),
   path.join(HOME, '.local', 'bin', BIN_NAME),
   path.join(HOME, '.cargo', 'bin', BIN_NAME),
-  path.resolve(PKG_ROOT, '..', '..', 'target', 'release', BIN_NAME),
 ].filter(Boolean);
 const REAL_BIN = CANDIDATE_BINS.find(p => fs.existsSync(p)) || null;
 const SIX_TOOLS = ['causal_walk', 'curate', 'precedent', 'recall', 'remember', 'session'];
@@ -219,10 +222,11 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
     const save2 = await srv.tool('remember', {
       node_type: 'fact',
       content: 'Maya felt sick after dinner at Bangkok Garden',
+      tags: ['organ-rsb', 'maya-dinner'],
       entities: ['person:Maya', 'place:Bangkok Garden'],
-      files: ['crates/vestige-core/src/retrieval/index.rs'],
     });
-    assert.ok(save2.nodeId || save2.echoNodeId, 'remember save must return memory id');
+    const save2Id = save2.nodeId || save2.echoNodeId;
+    assert.ok(save2Id, 'remember save must return memory id');
 
     const rsbPromptOut = await memoryHook.run({
       event: 'prompt',
@@ -236,21 +240,31 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
   });
 
   test('Organ 4: Compaction survival (PreCompact -> PostCompact audit -> SessionStart restore)', async () => {
+    const seedFact = await srv.tool('remember', {
+      node_type: 'fact',
+      content: 'Release gate seed baseline for compaction verification.',
+      tags: ['compaction-seed'],
+    });
+    const seedId = seedFact.nodeId || seedFact.echoNodeId;
     const d1 = await srv.tool('remember', {
       node_type: 'decision',
-      content: 'Decision Alpha: always run cargo check before tagging release.',
+      repo_path: REPO_ROOT,
+      content: 'Decision Alpha in crates/vestige-core/src/lib.rs:1 - always run cargo check before tagging release.',
       tags: ['compaction-test', 'decision-alpha'],
       entities: ['person:Sam', 'file:crates/vestige-core/src/lib.rs'],
       files: ['crates/vestige-core/src/lib.rs'],
-    });
-    const d2 = await srv.tool('remember', {
-      node_type: 'decision',
-      content: 'Decision Beta: never zero out Torrens spatial turn chains on short clauses.',
-      tags: ['compaction-test', 'decision-beta'],
-      entities: ['person:Sam', 'symbol:torrens'],
-      files: ['crates/vestige-core/src/retrieval/torrens.rs'],
+      links: [{ kind: 'derived_from', to: seedId }],
     });
     d1Id = d1.nodeId || d1.echoNodeId;
+    const d2 = await srv.tool('remember', {
+      node_type: 'decision',
+      repo_path: REPO_ROOT,
+      content: 'Decision Beta in crates/vestige-core/src/retrieval/mod.rs:1 - never zero out Torrens spatial turn chains on short clauses.',
+      tags: ['compaction-test', 'decision-beta'],
+      entities: ['person:Sam', 'symbol:torrens'],
+      files: ['crates/vestige-core/src/retrieval/mod.rs'],
+      links: [{ kind: 'derived_from', to: d1Id }],
+    });
     d2Id = d2.nodeId || d2.echoNodeId;
 
     const compactSess = 'organ-compact-sess';
@@ -395,7 +409,7 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
     assert.ok(staleCtx.includes(d1Id), `Agent A must receive stale-belief push for ${d1Id}, got:\n${staleCtx}`);
   });
 
-  test('Organ 7: Owner directive enforcement (pending_save blocks Stop until cleared)', async () => {
+  test('Organ 7: Owner directive enforcement (auto-captures directive or blocks Stop until saved)', async () => {
     const dirSess = 'organ-directive-sess';
     const dirPrompt = await reflexHook.run({
       client: 'claude',
@@ -404,26 +418,31 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
       input: { hook_event_name: 'UserPromptSubmit', session_id: dirSess, prompt: 'From now on always verify clippy cleanly.' },
       deadlineMs: 5000,
     });
+    const dirCtx = dirPrompt?.hookSpecificOutput?.additionalContext || '';
     assert.ok(
-      (dirPrompt?.hookSpecificOutput?.additionalContext || '').includes('pending_save') ||
-      (dirPrompt?.hookSpecificOutput?.additionalContext || '').includes('directive'),
-      `Directive prompt should warn agent: ${JSON.stringify(dirPrompt)}`
+      dirCtx.includes('pending_save') || dirCtx.includes('directive'),
+      `Directive prompt should auto-save or warn agent: ${JSON.stringify(dirPrompt)}`
     );
-    const dirStopBlocked = await reflexHook.run({
+    const autoSaved = dirCtx.includes('auto-saved owner directive');
+    const dirStop = await reflexHook.run({
       client: 'claude',
       configFile,
       eventFlag: 'Stop',
       input: { hook_event_name: 'Stop', session_id: dirSess, last_assistant_message: 'Noted.' },
       deadlineMs: 5000,
     });
-    assert.equal(dirStopBlocked.decision, 'block', `Stop must block unpaid directive: ${JSON.stringify(dirStopBlocked)}`);
+    if (!autoSaved) {
+      assert.equal(dirStop.decision, 'block', `Stop must block unpaid directive: ${JSON.stringify(dirStop)}`);
+    }
 
     const savedDir = await srv.tool('remember', {
       node_type: 'rule',
-      content: 'Always verify clippy cleanly before finishing.',
+      repo_path: REPO_ROOT,
+      content: 'Always verify clippy cleanly before finishing in crates/vestige-core/src/lib.rs:1 for release.',
       tags: ['directive-test'],
       entities: ['person:Sam', 'file:crates/vestige-core/src/lib.rs'],
       files: ['crates/vestige-core/src/lib.rs'],
+      links: [{ kind: 'derived_from', to: d1Id }],
     });
     const savedDirId = savedDir.nodeId || savedDir.echoNodeId;
     await reflexHook.run({

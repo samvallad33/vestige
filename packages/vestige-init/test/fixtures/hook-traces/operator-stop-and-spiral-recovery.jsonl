@@ -1,0 +1,8 @@
+{"step":1,"event":"PreToolUse","toolCall":{"id":"c1","name":"run_command","args":{"CommandLine":"cat <(rm -rf /)"}},"expect":{"decision":"deny","reasonMatch":"OP-001"}}
+{"step":2,"event":"PreToolUse","toolCall":{"id":"c2","name":"run_command","args":{"CommandLine":"git status"}},"expect":{"decision":"deny","reasonMatch":"PRECEDENT"}}
+{"step":3,"event":"PostToolUse","toolCall":{"id":"c3","name":"mcp__vestige__precedent","args":{"query":"stops"}},"toolResult":"{\"stops\":[]}","expect":{}}
+{"step":4,"event":"PreToolUse","toolCall":{"id":"c4","name":"run_command","args":{"CommandLine":"git status"}},"expect":{"decision":"allow"}}
+{"step":5,"event":"PostToolUse","toolCall":{"id":"c5","name":"mcp__vestige__session","args":{"action":"start"}},"toolResult":"{\"action\":\"start\",\"success\":true}","expect":{}}
+{"step":6,"event":"PreToolUse","toolCall":{"id":"c6","name":"run_command","args":{"CommandLine":"env bash -c \"cargo build --release -p vestige-mcp\""}},"expect":{"decision":"deny","reasonMatch":"OP-FAST-PATH"}}
+{"step":7,"event":"PostToolUse","toolCall":{"id":"c7","name":"mcp__vestige__precedent","args":{"query":"stops"}},"toolResult":"{\"stops\":[]}","expect":{}}
+{"step":8,"event":"PreToolUse","toolCall":{"id":"c8","name":"run_command","args":{"CommandLine":"git commit -m \"fix #123\""}},"expect":{"decision":"allow"}}

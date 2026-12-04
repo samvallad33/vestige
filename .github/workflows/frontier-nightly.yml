@@ -1,0 +1,86 @@
+name: Frontier Nightly Hook Sweep
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: 'Number of proptest cases per property'
+        required: false
+        default: '1000'
+      run_mutants:
+        description: 'Run full-crate cargo-mutants on vestige-hook and vestige-rules'
+        required: false
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  deep-proptest-and-latency:
+    name: Deep Proptest + Hermetic Sandbox + 100-Run Latency
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run high-case proptest & stateful machine sweep
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '1000' }}
+        run: |
+          cargo nextest run --profile ci -p vestige-hook -p vestige-rules
+          python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
+      - name: Run 100-sample release hook latency budget
+        run: |
+          cargo build --release -p vestige-hook --bin vestige-hook
+          VESTIGE_HOOK_BIN="$PWD/target/release/vestige-hook" \
+            VESTIGE_LATENCY_RUNS=100 \
+            node scripts/check-hook-latency.mjs
+      - name: Run frontier hook hardening E2E in ephemeral HOME sandbox
+        run: |
+          cargo build -p vestige-hook --bin vestige-hook
+          cargo build -p vestige-mcp --bins
+          export VESTIGE_HOOK_BIN="$PWD/target/debug/vestige-hook"
+          export VESTIGE_MCP_BIN="$PWD/target/debug/vestige-mcp"
+          export VESTIGE_TEST_MCP_BIN="$PWD/target/debug/vestige-mcp"
+          export VESTIGE_BIN="$PWD/target/debug/vestige"
+          node scripts/ci-node-test.mjs --require-no-skips \
+            packages/vestige-init/test/frontier-hook-hardening-e2e.test.js \
+            packages/vestige-init/test/active-memory-rules-e2e.test.js
+
+  full-crate-mutants:
+    name: Full-Crate Mutation Sweep (vestige-hook & vestige-rules)
+    if: ${{ github.event_name == 'schedule' || inputs.run_mutants == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-mutants
+      - name: Run full mutation sweep on vestige-rules
+        run: cargo mutants --no-shuffle -vV --test-tool nextest -p vestige-rules
+      - name: Run targeted mutation sweep on vestige-hook parsers & dispatch
+        run: |
+          cargo mutants \
+            --no-shuffle \
+            -vV \
+            --test-tool nextest \
+            -p vestige-hook \
+            --re 'split_shell_segments|tokenize_shell_segment|is_strictly_readonly_shell|rm_has_recursive_and_force|strip_shell_wrappers|format_dispatch_'
