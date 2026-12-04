@@ -48,7 +48,7 @@
 		<div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-4">
 			<a href="{base}/" class="flex items-center gap-2.5 text-sm font-semibold tracking-wide text-white">
 				<span class="inline-block h-2.5 w-2.5 rounded-full bg-[#29F2A9]"></span>
-				<span>VESTIGE v7.1.0</span>
+				<span>VESTIGE v7.1.1</span>
 			</a>
 
 			<nav aria-label="Primary site navigation" class="flex flex-wrap items-center gap-2 text-xs">

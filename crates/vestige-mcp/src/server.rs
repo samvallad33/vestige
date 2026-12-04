@@ -1095,6 +1095,7 @@ impl McpServer {
     pub fn new(storage: Arc<Storage>, cognitive: Arc<Mutex<CognitiveEngine>>) -> Self {
         let output_config = load_output_config(&storage);
         let actor = load_process_actor(&storage);
+        tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
         Self {
             storage,
             cognitive,
@@ -1118,6 +1119,7 @@ impl McpServer {
     ) -> Self {
         let output_config = load_output_config(&storage);
         let actor = load_process_actor(&storage);
+        tools::reflex::ensure_compiled_rules_bootstrapped(storage.as_ref());
         Self {
             storage,
             cognitive,

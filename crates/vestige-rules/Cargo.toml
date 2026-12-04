@@ -1,0 +1,19 @@
+[package]
+name = "vestige-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-bloat deterministic O(1) Strata rule compiler and single-pass Aho-Corasick enforcement engine"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

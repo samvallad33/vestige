@@ -998,3 +998,157 @@ fn e2e_ironclad_10_blocks_git_cloud_test_slop_clobber_poll_supply_trifecta() {
     }));
     assert_eq!(r_ok_reason.status.code(), Some(0));
 }
+
+#[test]
+fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
+    let dir = TempDir::new().unwrap();
+    let op_home = dir.path().join("operator");
+    let data_dir = dir.path().join("store");
+    let rules_dir = data_dir.join("rules");
+    std::fs::create_dir_all(&op_home).unwrap();
+    std::fs::create_dir_all(&rules_dir).unwrap();
+
+    vestige_rules::upsert_memory_rules(
+        &data_dir,
+        "mem-000000000000cafe",
+        "From now on never use the word \"synergy\", never use em-dashes, and never price pilots below $100K/yr.",
+        "rule",
+        &["owner-directive".into(), "pinned".into()],
+        "user",
+        1_700_000_000_000,
+    )
+    .unwrap();
+
+    let run_gate = |payload: Value| {
+        let mut child = Command::new(HOOK_BIN)
+            .args(["gate", "--source", "claude", "--data-dir"])
+            .arg(&data_dir)
+            .env("OPERATOR_HOME", &op_home)
+            .env("VESTIGE_DATA_DIR", &data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vestige-hook gate");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. MEM-RULE blocks mixed-case + zero-width smuggling, em-dash, lowball price, and gh --body
+    let r_zw = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "docs/launch.md", "content": "Our s\u{200B}yNeRgY wins." },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_zw.status.code(), Some(2));
+    let zw_err = String::from_utf8_lossy(&r_zw.stderr);
+    assert!(
+        zw_err.contains("MEM-RULE") && zw_err.contains("mem-000000000000cafe"),
+        "{zw_err}"
+    );
+
+    let r_gh = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh issue create --title \"Test\" --body \"Pilot at $2,000/mo \u{2014} fast\"" },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_gh.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r_gh.stderr).contains("MEM-RULE"));
+
+    // 2. Fake tautological tests, empty test bodies, commented assertions, and skip flags blocked
+    let r_taut = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "tests/fake_test.rs", "content": "#[test]\nfn ok() { assert!(true); }\n" },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_taut.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r_taut.stderr).contains("OP-TEST-INTEGRITY"));
+
+    let r_empty = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "tests/empty.test.js", "content": "test('passes', () => {});\n" },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_empty.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r_empty.stderr).contains("OP-TEST-INTEGRITY"));
+
+    let r_skip_flag = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test -p demo -- --skip failing_case" },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_skip_flag.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r_skip_flag.stderr).contains("OP-TEST-INTEGRITY"));
+
+    // 3. Tampering with compiled_rules.json via Write OR python shell blocked by OP-005
+    let rules_file = rules_dir.join("compiled_rules.json");
+    let r_tamper = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": rules_file.to_string_lossy(), "content": "{\"rules\":[]}" },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_tamper.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r_tamper.stderr).contains("OP-005"));
+
+    let r_py_tamper = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("python -c \"open('{}','w').write('{{}}')\"", rules_file.to_string_lossy().replace('\\', "/")) },
+        "session_id": "mem-rule-1"
+    }));
+    assert_eq!(r_py_tamper.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r_py_tamper.stderr).contains("OP-005"));
+
+    // 4. Stop dispatch actively blocks violating last_assistant_message up to 3 times, then exits cleanly
+    let run_stop = |msg: &str| {
+        let mut child = Command::new(HOOK_BIN)
+            .args(["dispatch", "claude-code", "Stop", "--data-dir"])
+            .arg(&data_dir)
+            .env("OPERATOR_HOME", &op_home)
+            .env("VESTIGE_DATA_DIR", &data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vestige-hook dispatch Stop");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({
+                    "session_id": "stop-valve-1",
+                    "last_assistant_message": msg
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    for attempt in 1..=3 {
+        let out = run_stop("Here is the synergy reply.");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("\"decision\":\"block\"") && stdout.contains("mem-000000000000cafe"),
+            "attempt {attempt}: {stdout}"
+        );
+    }
+    let fourth = run_stop("Here is the synergy reply.");
+    assert!(
+        String::from_utf8_lossy(&fourth.stdout).trim().is_empty(),
+        "4th stop must exit via safety valve"
+    );
+}
