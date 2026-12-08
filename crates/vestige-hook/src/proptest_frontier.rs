@@ -588,6 +588,10 @@ fn unit_mutant_killers_for_gate_predicates_and_dialects() {
         req.file_path = Some(dir.path().to_string_lossy().to_string());
         req.read_limit = Some(999);
         let v = evaluate_gate(&req);
-        assert!(!v.deny, "search tool {safe_search} must not trip read bloat: {:?}", v.reason);
+        assert!(
+            !v.deny,
+            "search tool {safe_search} must not trip read bloat: {:?}",
+            v.reason
+        );
     }
 }

@@ -1341,6 +1341,7 @@ fn extract_subject_terms(clause: &str) -> Vec<String> {
     terms
 }
 
+// hardcode-scan: protocol (Vestige fixed 6-tool MCP protocol surface)
 const KNOWN_VESTIGE_ORDER_TOOLS: &[(&str, &str)] = &[
     ("causal_walk", "causal_walk"),
     ("causal walk", "causal_walk"),

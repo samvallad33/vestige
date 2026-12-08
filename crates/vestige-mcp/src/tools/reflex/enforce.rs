@@ -1569,18 +1569,17 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             && g.p.open.iter().any(|o| o.d16 == d16)
         {
             let node = super::lookup(&g.p.done, &d16).cloned().unwrap_or_default();
-            let rule_meta = g
-                .p
-                .recent
-                .iter()
-                .find(|r| r.d16 == d16)
-                .map(|r| (r.rule.clone(), r.ts.clone()))
-                .or_else(|| {
-                    g.p.open
-                        .iter()
-                        .find(|o| o.d16 == d16)
-                        .map(|o| (o.rule.clone(), o.ts.clone()))
-                });
+            let rule_meta =
+                g.p.recent
+                    .iter()
+                    .find(|r| r.d16 == d16)
+                    .map(|r| (r.rule.clone(), r.ts.clone()))
+                    .or_else(|| {
+                        g.p.open
+                            .iter()
+                            .find(|o| o.d16 == d16)
+                            .map(|o| (o.rule.clone(), o.ts.clone()))
+                    });
             let (rule, ts) = rule_meta.unwrap_or_default();
             let when = if rule.is_empty() {
                 String::new()
