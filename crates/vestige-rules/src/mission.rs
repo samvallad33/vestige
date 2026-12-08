@@ -222,7 +222,7 @@ pub fn prompt_requires_net_loc_shrink(prompt: &str, has_concrete_targets: bool) 
     ];
 
     let trimmed = prompt.trim();
-    if trimmed.is_empty() || (trimmed.ends_with('?') && !has_concrete_targets) {
+    if trimmed.ends_with('?') && !has_concrete_targets {
         return false;
     }
 
@@ -454,8 +454,8 @@ pub fn capture_mission_from_prompt(
     prompt: &str,
     created_at: impl Into<String>,
 ) -> Option<MissionContract> {
-    let cwd_path = Path::new(cwd);
-    if cwd.trim().is_empty() || !cwd_path.is_dir() {
+    let cwd_path = Path::new(cwd.trim());
+    if !cwd_path.is_dir() {
         return None;
     }
     let targets = extract_deletion_targets(prompt, cwd_path);
@@ -781,6 +781,10 @@ mod tests {
             "Shrink token cost and remove it",
             true
         ));
+        assert!(!prompt_requires_net_loc_shrink(
+            "Should we consolidate the crate and delete dead lines of code?",
+            false
+        ));
     }
 
     #[test]
@@ -795,7 +799,8 @@ mod tests {
             assert!(status.success(), "git {args:?} failed");
         };
 
-        // Initial AGENTS.md has manual lines above and below an existing projection block.
+        // Initial AGENTS.md has asymmetric manual lines above (1 deleted) and below (2 deleted)
+        // an existing 3-rule projection block so boundary mutations cannot cancel out.
         let initial_agents = [
             "# Agent Guidance",
             "Header two",
@@ -803,10 +808,11 @@ mod tests {
             "<!-- vestige:projection:begin scope=user -->",
             "- old projected rule 1",
             "- old projected rule 2",
+            "- old projected rule 3",
             "<!-- vestige:projection:end -->",
-            "Footer eight",
             "Footer nine",
             "Footer ten",
+            "Footer eleven",
             "",
         ]
         .join("\n");
@@ -825,15 +831,16 @@ mod tests {
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "init"]);
 
-        // Edit AGENTS.md:
-        // - Delete Header two & Header three (2 manual dels above projection)
+        // Edit AGENTS.md with a contiguous hunk spanning manual line 3 across projection lines 4..7:
+        // - Delete Header three (1 manual del above projection) + old projection begin & 3 rules (+0/-0)
         // - Add Manual top 1, blank, Manual top 2, blank, Manual top 3 (+5 manual adds)
         // - Add blank immediately before projection begin (adjacent -> +0)
-        // - Replace 2 old projected lines with 2 new projected lines + 1 blank inside projection (+0/-0)
+        // - Add 2 new projected lines + 1 blank inside projection (+0/-0)
         // - Add blank immediately after projection end (adjacent -> +0)
-        // - Delete Footer nine & Footer ten (2 manual dels below projection -> total 4 manual dels)
+        // - Delete Footer ten & Footer eleven (2 manual dels below projection -> total 3 manual dels)
         let updated_agents = [
             "# Agent Guidance",
+            "Header two",
             "Manual top 1",
             "",
             "Manual top 2",
@@ -846,15 +853,15 @@ mod tests {
             "- new projected rule 2",
             "<!-- vestige:projection:end -->",
             "",
-            "Footer eight",
+            "Footer nine",
             "",
         ]
         .join("\n");
         fs::write(repo.path().join("AGENTS.md"), &updated_agents).expect("update AGENTS.md");
-        // Verify AGENTS.md exact non-projection delta: +5 (3 non-blank + 2 non-adjacent blanks) / -4 (2 above + 2 below).
+        // Verify AGENTS.md exact non-projection delta: +5 (3 non-blank + 2 non-adjacent blanks) / -3 (1 above + 2 below).
         assert_eq!(
             non_projection_hunk_delta(repo.path(), "AGENTS.md"),
-            Some((5, 4))
+            Some((5, 3))
         );
 
         // Edit CLAUDE.md (+2/-2 manual), lib.rs (+3/-2), other.rs (+2/-3) so every += accumulates from >0.
@@ -863,8 +870,8 @@ mod tests {
         fs::write(repo.path().join("lib.rs"), "a\nb\nc\nn1\nn2\nn3\n").expect("update lib.rs");
         fs::write(repo.path().join("other.rs"), "x\nm1\nm2\n").expect("update other.rs");
 
-        // Total expected: added = 5 + 2 + 3 + 2 = 12, deleted = 4 + 2 + 2 + 3 = 11.
-        assert_eq!(git_net_loc_delta(repo.path()), Some((12, 11)));
+        // Total expected: added = 5 + 2 + 3 + 2 = 12, deleted = 3 + 2 + 2 + 3 = 10.
+        assert_eq!(git_net_loc_delta(repo.path()), Some((12, 10)));
     }
 
     #[test]
@@ -890,9 +897,16 @@ mod tests {
 
         let cwd = repo.path().to_str().expect("utf8");
 
-        // Reject blank cwd, missing cwd, and non-mission prompts.
+        // Reject blank cwd, missing cwd (even on shrink-only prompts), and non-mission prompts.
         assert!(
-            capture_mission_from_prompt(missions.path(), "s0", "", "delete dead.rs", "t").is_none()
+            capture_mission_from_prompt(
+                missions.path(),
+                "s0",
+                "",
+                "Consolidate the crate and delete dead lines of code",
+                "t"
+            )
+            .is_none()
         );
         let missing_dir = repo.path().join("does-not-exist");
         assert!(
@@ -900,7 +914,7 @@ mod tests {
                 missions.path(),
                 "s0",
                 missing_dir.to_str().expect("utf8"),
-                "delete dead.rs",
+                "Consolidate the crate and delete dead lines of code",
                 "t"
             )
             .is_none()
