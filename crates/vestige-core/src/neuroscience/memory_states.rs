@@ -223,6 +223,14 @@ pub enum StateTransitionReason {
     },
     /// Competition resolved, interference no longer blocking
     InterferenceResolved,
+    /// Gendlin Felt Shift: a stopped or unclear referent was carried forward into a
+    /// verified resolution without overwriting earlier bytes.
+    FeltShift {
+        /// Handle whose blockage/impurity triggered the shift
+        resolved_handle: String,
+        /// New carried-forward memory ID anchoring the explication
+        carried_forward_id: String,
+    },
     /// User explicitly suppressed the memory
     UserSuppression {
         /// Optional reason provided by user
@@ -257,6 +265,10 @@ impl StateTransitionReason {
             StateTransitionReason::InterferenceResolved => {
                 "Interference from competing memories resolved".to_string()
             }
+            StateTransitionReason::FeltShift {
+                resolved_handle,
+                carried_forward_id,
+            } => format!("Felt shift carried {resolved_handle} forward into {carried_forward_id}"),
             StateTransitionReason::UserSuppression { reason } => match reason {
                 Some(r) => format!("User suppressed: {r}"),
                 None => "User suppressed memory".to_string(),
@@ -1720,5 +1732,16 @@ mod tests {
 
         assert_eq!(parsed.state, lifecycle.state);
         assert_eq!(parsed.access_count, lifecycle.access_count);
+    }
+
+    #[test]
+    fn felt_shift_reason_describes_carrying_forward() {
+        let reason = StateTransitionReason::FeltShift {
+            resolved_handle: "fail-12".into(),
+            carried_forward_id: "mem-99".into(),
+        };
+        let desc = reason.description();
+        assert!(desc.contains("fail-12"));
+        assert!(desc.contains("mem-99"));
     }
 }

@@ -150,6 +150,7 @@ struct KernelState {
     vector_clock: CausalVectorClock,
     due_intentions: Vec<(String, String)>,
     announced_due: HashSet<String>,
+    conflict_holds: HashMap<String, String>,
 }
 
 impl Default for KernelState {
@@ -170,6 +171,7 @@ impl Default for KernelState {
             vector_clock: CausalVectorClock::default(),
             due_intentions: Vec::new(),
             announced_due: HashSet::new(),
+            conflict_holds: HashMap::new(),
         }
     }
 }
@@ -371,6 +373,7 @@ pub fn compile_ingest_write(
                         node_id.to_string(),
                         ProvenanceRecord::new(node_id, scope, voice),
                     );
+                    k.conflict_holds.remove(&prev_id);
                     let edge = make_edge(node_id, &prev_id, "supersedes", 1.0);
                     if storage.save_connection(&edge).is_ok() {
                         auto_superseded_ids.push(prev_id);
@@ -382,6 +385,8 @@ pub fn compile_ingest_write(
                         (node_id.to_string(), false),
                     ]);
                     if matches!(admit, Some(PacketAdmission::HoldConflict { .. })) {
+                        k.conflict_holds
+                            .insert(node_id.to_string(), prev_id.clone());
                         conflict_holds.push(format!("{slot_label}:{prev_id}({reason})"));
                         let edge = make_edge(node_id, &prev_id, "corrects", 0.9);
                         let _ = storage.save_connection(&edge);
@@ -1195,6 +1200,287 @@ pub fn induce_standing_laws(
     }
 
     Ok(proposals)
+}
+
+/// Deterministic Gendlin Focusing inventory & EXP 1-7 structural audit.
+///
+/// Zero vectors, zero embeddings, zero fuzzy content matching: inspects only
+/// recorded graph edges (`closed_by`, `closes`, `derived_from`, `evidence_of`,
+/// `contradicts`), exact failure/conflict/hypothesis/file tags, in-memory
+/// labile anchors, and unfulfilled intentions to execute *Clearing a Space*
+/// and flag stopped processes or premature closure candidates.
+pub fn build_focusing_inventory(
+    storage: &Storage,
+    scope: Option<&str>,
+    titration_cap: usize,
+) -> Result<Value, String> {
+    use vestige_core::focusing::{
+        ConcernKind, FOCUSING_CLAIM_BOUNDARY, FOCUSING_PROTOCOL_VERSION, SpaceCandidate,
+        StructuralProcessEvidence, assess_exp_stage, clear_a_space,
+    };
+
+    let nodes = match scope {
+        Some(s) if !s.trim().is_empty() => storage
+            .get_all_nodes_in_scope(s.trim(), i32::MAX, 0)
+            .map_err(|e| e.to_string())?,
+        _ => storage
+            .get_all_nodes(i32::MAX, 0)
+            .map_err(|e| e.to_string())?,
+    };
+    let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
+
+    let dir = storage.data_dir().to_path_buf();
+    let (labile_ids, conflict_hold_partners): (HashSet<String>, HashMap<String, String>) = {
+        let reg = kernel_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.get(&dir).map_or_default(|k| {
+            (
+                k.labile_anchors.keys().cloned().collect(),
+                k.conflict_holds.clone(),
+            )
+        })
+    };
+
+    // Group unclosed repeated failures by exact `fail-*` tag signature to surface
+    // Gendlin stopped-process ("leafing") loops deterministically.
+    let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut live_nodes = Vec::new();
+    for node in nodes {
+        if retired.contains(&node.id) {
+            continue;
+        }
+        let edges = storage
+            .get_connections_for_memory(&node.id)
+            .unwrap_or_default();
+        let is_closed = edges.iter().any(|e| {
+            (e.source_id == node.id && e.link_type == "closed_by")
+                || (e.target_id == node.id
+                    && (e.link_type == "closes" || e.link_type == "supersedes"))
+        });
+        if !is_closed {
+            for tag in &node.tags {
+                if tag.starts_with("fail-") {
+                    *fail_sig_counts.entry(tag.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        live_nodes.push((node, edges, is_closed));
+    }
+
+    let mut space_candidates: Vec<SpaceCandidate> = Vec::new();
+    let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut premature_closure_count: usize = 0;
+    let mut structure_bound_loop_count: usize = 0;
+    let mut focusing_alpha_count: usize = 0;
+    let mut audited_records: usize = 0;
+    let mut deepening_queue: Vec<Value> = Vec::new();
+
+    // Sort newest first deterministically so EXP summary covers recent frontier decisions/failures.
+    live_nodes.sort_by(|a, b| {
+        b.0.created_at
+            .cmp(&a.0.created_at)
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+
+    for (node, edges, is_closed) in &live_nodes {
+        let anchors: Vec<String> = node
+            .tags
+            .iter()
+            .filter(|t| t.starts_with("file:") || t.starts_with("symbol:"))
+            .cloned()
+            .collect();
+
+        let is_failure = node.tags.iter().any(|t| {
+            t == "reflex-failure"
+                || t == "operator-stop"
+                || t == "failure"
+                || t == "regression"
+                || t.starts_with("fail-")
+        });
+        let repeat_count = node
+            .tags
+            .iter()
+            .filter(|t| t.starts_with("fail-"))
+            .filter_map(|t| fail_sig_counts.get(t).copied())
+            .max()
+            .unwrap_or(1);
+
+        let contradiction_partner = conflict_hold_partners
+            .get(&node.id)
+            .filter(|other| !retired.contains(*other))
+            .cloned()
+            .or_else(|| {
+                edges.iter().find_map(|e| {
+                    if e.link_type == "contradicts" {
+                        if e.source_id == node.id {
+                            Some(e.target_id.clone())
+                        } else {
+                            Some(e.source_id.clone())
+                        }
+                    } else {
+                        None
+                    }
+                })
+            });
+        let is_tangle = contradiction_partner.is_some()
+            || node
+                .tags
+                .iter()
+                .any(|t| t == "hold-conflict" || t.starts_with("conflict:"));
+        let is_open_hypothesis = (node.node_type == "hypothesis"
+            || node.tags.iter().any(|t| t == "ghostlink-hypothesis"))
+            && !*is_closed;
+        let is_labile = labile_ids.contains(&node.id);
+
+        let anchors_len = anchors.len();
+        if is_failure && !*is_closed {
+            space_candidates.push(SpaceCandidate {
+                handle: node.id.clone(),
+                kind: ConcernKind::StoppedProcess,
+                label: node.content.clone(),
+                repeat_count,
+                anchors,
+                counterpart_handle: None,
+            });
+        } else if is_tangle && !*is_closed {
+            space_candidates.push(SpaceCandidate {
+                handle: node.id.clone(),
+                kind: ConcernKind::TangleConflict,
+                label: node.content.clone(),
+                repeat_count: 1,
+                anchors,
+                counterpart_handle: contradiction_partner,
+            });
+        } else if is_labile || is_open_hypothesis {
+            space_candidates.push(SpaceCandidate {
+                handle: node.id.clone(),
+                kind: ConcernKind::OpenFeltCrux,
+                label: node.content.clone(),
+                repeat_count: 1,
+                anchors,
+                counterpart_handle: None,
+            });
+        }
+
+        let is_auditable_process = is_failure
+            || is_tangle
+            || is_open_hypothesis
+            || is_labile
+            || node.node_type == "decision"
+            || node.node_type == "rule";
+        if is_auditable_process && audited_records < 20 {
+            audited_records += 1;
+            let has_receipt = node.tags.iter().any(|t| {
+                t.starts_with("commit:")
+                    || t.starts_with("fix-")
+                    || t == "commit-receipt"
+                    || t == "verified"
+            }) || edges
+                .iter()
+                .any(|e| e.link_type == "evidence_of" || e.link_type == "closes");
+            let supporting_facets = edges
+                .iter()
+                .filter(|e| {
+                    e.link_type == "derived_from"
+                        || e.link_type == "evidence_of"
+                        || (e.source_id == node.id
+                            && (e.link_type == "closes" || e.link_type == "supersedes"))
+                })
+                .count();
+            let has_causal_crux_link = edges.iter().any(|e| {
+                e.link_type == "closes"
+                    || e.link_type == "derived_from"
+                    || e.link_type == "supersedes"
+            });
+            let anchored_handles = anchors_len.saturating_add(edges.len());
+
+            let assessment = assess_exp_stage(&StructuralProcessEvidence {
+                handle: Some(node.id.clone()),
+                anchored_handles_count: anchored_handles,
+                failure_handles_count: usize::from(is_failure),
+                crux_defined: is_open_hypothesis || is_tangle || is_labile || has_causal_crux_link,
+                rejected_formulations_count: usize::from(
+                    node.tags.iter().any(|t| t == "rejected-handle"),
+                ),
+                facets_checked: supporting_facets,
+                talk_back_resolved: (!is_tangle || *is_closed)
+                    && !is_labile
+                    && (*is_closed || has_receipt),
+                stopped_repeat_count: if *is_closed { 0 } else { repeat_count },
+                felt_shift_verified: (*is_closed || node.node_type == "decision") && has_receipt,
+                execution_receipt_present: has_receipt,
+                cross_domain_generalized: node
+                    .tags
+                    .iter()
+                    .any(|t| t == "law-proposal" || t == "dream-compiled"),
+                audit_verdict_ignored: false,
+            });
+
+            *stage_counts
+                .entry(assessment.stage.as_str().to_string())
+                .or_insert(0) += 1;
+            if assessment.premature_closure_risk {
+                premature_closure_count += 1;
+            }
+            if assessment.structure_bound_loop {
+                structure_bound_loop_count += 1;
+            }
+            if assessment.focusing_alpha_present {
+                focusing_alpha_count += 1;
+            }
+            if (assessment.premature_closure_risk || assessment.structure_bound_loop)
+                && deepening_queue.len() < 5
+            {
+                deepening_queue.push(json!({
+                    "handle": node.id,
+                    "nodeType": node.node_type,
+                    "expStage": assessment.stage.as_str(),
+                    "expLevel": assessment.stage_level,
+                    "prematureClosureRisk": assessment.premature_closure_risk,
+                    "structureBoundLoop": assessment.structure_bound_loop,
+                    "nextDeepeningMove": assessment.next_deepening_move,
+                }));
+            }
+        }
+    }
+
+    if let Ok(intentions) = storage.get_active_intentions() {
+        for intention in intentions {
+            let scope_matches = scope
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|s| intention.effective_scope() == s);
+            if scope_matches {
+                space_candidates.push(SpaceCandidate {
+                    handle: intention.id,
+                    kind: ConcernKind::DormantIntention,
+                    label: intention.content,
+                    repeat_count: 1,
+                    anchors: intention.related_memories,
+                    counterpart_handle: None,
+                });
+            }
+        }
+    }
+
+    let clearing_space = clear_a_space(&space_candidates, titration_cap);
+
+    Ok(json!({
+        "view": "focusing",
+        "protocol": FOCUSING_PROTOCOL_VERSION,
+        "scope": scope,
+        "clearingSpace": clearing_space,
+        "expSummary": {
+            "auditedRecords": audited_records,
+            "stageCounts": stage_counts,
+            "prematureClosureCount": premature_closure_count,
+            "structureBoundLoopCount": structure_bound_loop_count,
+            "focusingAlphaCount": focusing_alpha_count,
+            "deepeningQueue": deepening_queue,
+        },
+        "claimBoundary": FOCUSING_CLAIM_BOUNDARY,
+    }))
 }
 
 /// Inspect live kernel telemetry (for health/status/tests).
