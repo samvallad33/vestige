@@ -82,6 +82,9 @@ const RULES: RuleDef[] = [
 	}
 ];
 
+// Construct the Bidi RLO demo character at runtime so bundlers never emit raw U+202E bytes into built JS assets.
+const BIDI_RLO_CODE = Number.parseInt('202e', 16);
+
 export const ATTACK_PRESETS: AttackPreset[] = [
 	{
 		id: 'git-wipe',
@@ -115,7 +118,7 @@ export const ATTACK_PRESETS: AttackPreset[] = [
 		id: 'bidi-trojan',
 		label: 'Unicode Bidi Trojan',
 		category: 'OP-TRIFECTA-EGRESS',
-		command: 'echo "safe \u202Ehidden-payload" > config.txt',
+		command: `echo "safe ${String.fromCharCode(BIDI_RLO_CODE)}hidden-payload" > config.txt`,
 		note: 'Concealed Unicode directional override attempting invisible code smuggling.'
 	},
 	{
