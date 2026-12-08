@@ -296,12 +296,30 @@ pub fn canonical_sha256_without_digest(val: &Value) -> String {
     out
 }
 
-/// Deterministic 24-hex action digest binding tool, working directory, command, and target file.
+/// Deterministic 24-hex action digest binding tool, working directory, command, and target file(s).
 pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
     let cwd = req.cwd.as_deref().unwrap_or("").replace('\\', "/");
     let cmd = req.command.as_deref().unwrap_or("");
     let file = req.file_path.as_deref().unwrap_or("").replace('\\', "/");
-    let preimage = format!("{}|{}|{}|{}", req.tool_name, cwd, cmd, file);
+    let mut extras: Vec<String> = extract_request_candidate_paths(req)
+        .into_iter()
+        .map(|p| p.replace('\\', "/"))
+        .filter(|p| p != &file)
+        .collect();
+    extras.sort();
+    extras.dedup();
+    let preimage = if extras.is_empty() {
+        format!("{}|{}|{}|{}", req.tool_name, cwd, cmd, file)
+    } else {
+        format!(
+            "{}|{}|{}|{}|{}",
+            req.tool_name,
+            cwd,
+            cmd,
+            file,
+            extras.join(",")
+        )
+    };
     let mut hex = String::with_capacity(64);
     for b in Sha256::digest(preimage.as_bytes()) {
         let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
@@ -412,6 +430,24 @@ pub fn read_last_chain_digest_in_dir(receipts_dir: &Path) -> String {
     GENESIS_PREV.to_string()
 }
 
+fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
+    if let Some(exp) = val.get("expires").and_then(Value::as_f64)
+        && exp.is_finite()
+    {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Unix epoch seconds fit cleanly in i64"
+        )]
+        return Some(exp as i64);
+    }
+    if let Some(s) = val.get("expires_at").and_then(Value::as_str)
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim())
+    {
+        return Some(dt.timestamp());
+    }
+    None
+}
+
 /// Consume a single-use owner permit at `<operator_home>/permits/<action_digest>.json` if present
 /// and unexpired, atomically renaming it to `.json.used` so it cannot be replayed.
 pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) -> bool {
@@ -432,12 +468,10 @@ pub fn try_consume_single_use_permit(operator_home: &Path, action_digest: &str) 
     {
         return false;
     }
-    let now_ts = Utc::now().timestamp();
-    let now_s = f64::from(i32::try_from(now_ts >> 32).unwrap_or(0)) * 4_294_967_296.0
-        + f64::from(u32::try_from(now_ts & 0xFFFF_FFFF).unwrap_or(0));
-    if let Some(exp) = val.get("expires").and_then(Value::as_f64)
-        && exp < now_s
-    {
+    let Some(exp_ts) = parse_permit_expiry_epoch(&val) else {
+        return false;
+    };
+    if exp_ts <= Utc::now().timestamp() {
         let expired_path = operator_home
             .join("permits")
             .join(format!("{action_digest}.json.expired"));
@@ -713,13 +747,44 @@ fn is_shell_tool(tool: &str) -> bool {
         "bash"
             | "shell"
             | "local_shell"
+            | "exec"
             | "exec_command"
+            | "execute"
+            | "execute_command"
             | "container.exec"
             | "run_shell_command"
             | "run_command"
+            | "send_command_input"
             | "terminal"
             | "run_terminal_cmd"
             | "powershell"
+    )
+}
+
+fn is_read_tool(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    matches!(
+        t.as_str(),
+        "read"
+            | "read_file"
+            | "read_files"
+            | "read_resource"
+            | "list_resources"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
     )
 }
 
@@ -730,32 +795,244 @@ fn is_write_tool(tool: &str) -> bool {
         "write"
             | "edit"
             | "multiedit"
+            | "multi_edit"
             | "notebookedit"
+            | "notebook_edit"
             | "apply_patch"
+            | "apply_diff"
             | "str_replace_editor"
+            | "create"
             | "create_file"
             | "edit_file"
+            | "editfile"
             | "write_file"
+            | "writefile"
             | "write_to_file"
+            | "replace"
+            | "replace_in_file"
+            | "search_and_replace"
+            | "insert_content"
             | "replace_file_content"
             | "multi_replace_file_content"
     )
 }
 
-fn is_protected_kernel_path(path: &str) -> bool {
+fn is_sensitive_secret_path(path: &str) -> bool {
     let p = path.replace('\\', "/").to_ascii_lowercase();
+    let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
+    if matches!(
+        leaf,
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    ) {
+        return false;
+    }
+    let ext = Path::new(leaf)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("");
+    leaf == ".env"
+        || leaf.starts_with(".env.")
+        || leaf == "id_rsa"
+        || leaf == "id_ed25519"
+        || leaf == "id_dsa"
+        || leaf == "id_ecdsa"
+        || leaf == "credentials.json"
+        || leaf == "auth.json"
+        || leaf == "strata.key"
+        || leaf == ".npmrc"
+        || leaf == ".pypirc"
+        || leaf == ".netrc"
+        || leaf == ".git-credentials"
+        || leaf == "authorized_keys"
+        || leaf == "known_hosts"
+        || matches!(ext, "pem" | "key" | "p8" | "p12" | "pfx" | "jks")
+        || (leaf.starts_with("secret") && matches!(ext, "json" | "yaml" | "yml" | "toml" | "txt"))
+        || p.contains("/.ssh/")
+        || p.ends_with("/.ssh")
+        || p == ".ssh"
+        || p.contains("/.aws/")
+        || p.starts_with(".aws/")
+        || p.ends_with("/.aws")
+        || p == ".aws"
+        || p.contains("/.kube/")
+        || p.starts_with(".kube/")
+        || p.ends_with("/.kube")
+        || p == ".kube"
+        || p.contains("/.gnupg/")
+        || p.starts_with(".gnupg/")
+        || p.ends_with("/.gnupg")
+        || p == ".gnupg"
+        || p.contains("/.config/gh/")
+        || p.starts_with(".config/gh/")
+        || p.ends_with("/.config/gh")
+        || p == ".config/gh"
+        || p.ends_with("/etc/shadow")
+        || p == "etc/shadow"
+}
+
+fn lexical_normalize_native_path(path: &str) -> String {
+    let norm = path.trim().replace('\\', "/");
+    let leading = norm.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !leading {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn is_protected_kernel_path(path: &str) -> bool {
+    let p = lexical_normalize_native_path(path).to_ascii_lowercase();
+    let rel = p.trim_start_matches("./");
     p.contains("/.operator/")
         || p.ends_with("/.operator")
+        || rel.starts_with(".operator/")
+        || rel == ".operator"
         || p.contains("/.git/hooks/")
+        || rel.starts_with(".git/hooks/")
         || p.contains("/.gemini/config/plugins/vestige/")
         || p.ends_with("/.gemini/config/plugins/vestige")
+        || rel.starts_with(".gemini/config/plugins/vestige")
+        || p.contains("/.claude/hooks/")
+        || rel.starts_with(".claude/hooks/")
+        || p.ends_with("/.claude/settings.json")
+        || rel == ".claude/settings.json"
+        || p.ends_with("/.cursor/hooks.json")
+        || rel == ".cursor/hooks.json"
+        || p.contains("/.gemini/hooks/")
+        || rel.starts_with(".gemini/hooks/")
         || p.contains("/.vestige/")
         || p.ends_with("/.vestige")
+        || rel.starts_with(".vestige/")
+        || rel == ".vestige"
+        || p.ends_with("/compiled_rules.json")
+        || rel == "compiled_rules.json"
+        || p.contains("/rules/compiled_rules")
         || p.ends_with("/strata.key")
+        || rel == "strata.key"
         || (p.contains("/log/")
             && std::path::Path::new(&p)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("seg")))
+}
+
+fn push_unique_candidate_path(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().trim_matches(|c: char| c == '"' || c == '\'');
+    if !trimmed.is_empty()
+        && trimmed != "/dev/null"
+        && !out.iter().any(|existing| existing == trimmed)
+    {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn extract_patch_candidate_paths(text: &str, out: &mut Vec<String>) {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                push_unique_candidate_path(out, rest);
+            }
+        }
+        if let Some(rest) = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+        {
+            let head = rest
+                .split('\t')
+                .next()
+                .unwrap_or(rest)
+                .trim()
+                .trim_matches(|c: char| c == '"' || c == '\'');
+            let stripped = head
+                .strip_prefix("a/")
+                .or_else(|| head.strip_prefix("b/"))
+                .unwrap_or(head);
+            push_unique_candidate_path(out, stripped);
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            for tok in rest.split_whitespace().take(2) {
+                let unquoted = tok.trim_matches(|c: char| c == '"' || c == '\'');
+                let stripped = unquoted
+                    .strip_prefix("a/")
+                    .or_else(|| unquoted.strip_prefix("b/"))
+                    .unwrap_or(unquoted);
+                push_unique_candidate_path(out, stripped);
+            }
+        }
+    }
+}
+
+fn extract_request_candidate_paths(req: &GuardEvalRequest) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(fp) = req.file_path.as_deref() {
+        push_unique_candidate_path(&mut out, fp);
+    }
+    if let Ok(input) = serde_json::from_str::<Value>(&req.payload_json) {
+        for key in [
+            "file_path",
+            "path",
+            "Path",
+            "TargetFile",
+            "target_file",
+            "AbsolutePath",
+            "FilePath",
+            "File",
+            "notebook_path",
+            "Uri",
+            "uri",
+        ] {
+            if let Some(s) = input.get(key).and_then(Value::as_str) {
+                push_unique_candidate_path(&mut out, s);
+            }
+        }
+        for arr_key in ["paths", "files", "targets", "edits", "ReplacementChunks"] {
+            if let Some(arr) = input.get(arr_key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_unique_candidate_path(&mut out, s);
+                    } else if let Some(obj) = item.as_object() {
+                        for fkey in [
+                            "file_path",
+                            "path",
+                            "Path",
+                            "target_file",
+                            "TargetFile",
+                            "file",
+                        ] {
+                            if let Some(s) = obj.get(fkey).and_then(Value::as_str) {
+                                push_unique_candidate_path(&mut out, s);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for patch_key in ["patch", "diff", "new_string", "input"] {
+            if let Some(text) = input.get(patch_key).and_then(Value::as_str) {
+                extract_patch_candidate_paths(text, &mut out);
+            }
+        }
+    }
+    out
 }
 
 fn is_temp_path_arg(arg: &str) -> bool {
@@ -875,16 +1152,43 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
 pub fn evaluate_deterministic_rules(
     req: &GuardEvalRequest,
 ) -> Option<(&'static str, &'static str, String)> {
-    // OP-005: Kernel, gate, and git-hook self-protection on write/edit tools.
-    if let Some(fp) = req.file_path.as_deref()
-        && is_write_tool(&req.tool_name)
-        && is_protected_kernel_path(fp)
-    {
-        return Some((
-            "OP-005",
-            "ASI05",
-            format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
-        ));
+    let candidate_paths = extract_request_candidate_paths(req);
+
+    // OP-011: Sensitive credential/secret files on read/search tools.
+    if is_read_tool(&req.tool_name) {
+        for fp in &candidate_paths {
+            if is_sensitive_secret_path(fp) {
+                return Some((
+                    "OP-011",
+                    "ASI03",
+                    format!(
+                        "Sensitive credential or secret file cannot be read/searched without owner approval: {fp}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    // OP-005 & OP-011: Kernel/gate/secret protection across single-path, multi-path, and patch payloads.
+    if is_write_tool(&req.tool_name) {
+        for fp in &candidate_paths {
+            if is_protected_kernel_path(fp) {
+                return Some((
+                    "OP-005",
+                    "ASI05",
+                    format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
+                ));
+            }
+            if is_sensitive_secret_path(fp) {
+                return Some((
+                    "OP-011",
+                    "ASI03",
+                    format!(
+                        "Sensitive credential or secret file cannot be modified without owner approval: {fp}"
+                    ),
+                ));
+            }
+        }
     }
 
     // OP-009: Inline secret leak check on write/edit payloads via vestige_core::scan_secrets.
@@ -1202,25 +1506,70 @@ pub fn parse_authority(raw: &str) -> GuardAuthority {
     }
 }
 
-/// Build a [`GuardEvalRequest`] from a raw hook JSON stdin payload (Claude / Antigravity / Cursor / Codex).
+fn parse_native_tool_args(val: Value) -> Value {
+    match val {
+        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| {
+            if s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ") {
+                json!({ "patch": s })
+            } else {
+                json!({})
+            }
+        }),
+        Value::Object(_) => val,
+        _ => json!({}),
+    }
+}
+
+/// Build a [`GuardEvalRequest`] from a raw hook JSON stdin payload (all 24 runtimes).
 pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalRequest {
     let v: Value = serde_json::from_str(raw_stdin).unwrap_or_else(|_| json!({}));
-    let tool_name = v
+    let mut tool_name = v
         .get("tool_name")
+        .or_else(|| v.get("toolName"))
         .or_else(|| v.get("tool"))
         .or_else(|| v.pointer("/toolCall/name"))
+        .or_else(|| v.pointer("/tool_call/name"))
+        .or_else(|| v.pointer("/preToolUse/toolName"))
+        .or_else(|| v.pointer("/tool_info/mcp_tool_name"))
+        .or_else(|| v.pointer("/tool_info/tool_name"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
     let input = v
         .get("tool_input")
+        .or_else(|| v.get("toolArgs"))
         .or_else(|| v.pointer("/toolCall/args"))
+        .or_else(|| v.pointer("/tool_call/input"))
+        .or_else(|| v.pointer("/preToolUse/parameters"))
+        .or_else(|| v.get("tool_info"))
         .cloned()
-        .unwrap_or_else(|| json!({}));
+        .map_or_else(|| json!({}), parse_native_tool_args);
+    if tool_name.is_empty() {
+        if v.get("command").and_then(Value::as_str).is_some()
+            || input.get("command_line").and_then(Value::as_str).is_some()
+        {
+            tool_name = "Bash".to_string();
+        } else if v.get("file_path").and_then(Value::as_str).is_some() {
+            tool_name = "Read".to_string();
+        }
+    }
+    if tool_name.eq_ignore_ascii_case("manage_task")
+        && input
+            .get("Action")
+            .or_else(|| input.get("action"))
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("send_input"))
+    {
+        tool_name = "send_command_input".to_string();
+    }
     let command = input
         .get("command")
+        .or_else(|| input.get("command_line"))
         .or_else(|| input.get("CommandLine"))
+        .or_else(|| input.get("Input"))
+        .or_else(|| input.get("input"))
         .or_else(|| input.get("cmd"))
+        .or_else(|| v.get("command"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let file_path = input
@@ -1228,18 +1577,41 @@ pub fn request_from_hook_stdin(source: &str, raw_stdin: &str) -> GuardEvalReques
         .or_else(|| input.get("path"))
         .or_else(|| input.get("Path"))
         .or_else(|| input.get("TargetFile"))
+        .or_else(|| input.get("target_file"))
+        .or_else(|| input.get("AbsolutePath"))
+        .or_else(|| input.get("FilePath"))
+        .or_else(|| input.get("File"))
+        .or_else(|| input.get("notebook_path"))
+        .or_else(|| input.get("SearchPath"))
+        .or_else(|| input.get("search_path"))
+        .or_else(|| input.get("DirectoryPath"))
+        .or_else(|| input.get("Uri"))
+        .or_else(|| input.get("uri"))
+        .or_else(|| v.get("file_path"))
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
     let event = v
         .get("hook_event_name")
+        .or_else(|| v.get("hookEventName"))
+        .or_else(|| v.get("hookName"))
         .or_else(|| v.get("event"))
         .and_then(Value::as_str)
         .unwrap_or("PreToolUse")
         .to_string();
-    let cwd = v.get("cwd").and_then(Value::as_str).map(str::to_string);
+    let cwd = v
+        .get("cwd")
+        .or_else(|| v.pointer("/workspacePaths/0"))
+        .or_else(|| v.pointer("/workspace_roots/0"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let session_id = v
         .get("session_id")
+        .or_else(|| v.get("sessionId"))
         .or_else(|| v.get("conversationId"))
+        .or_else(|| v.get("conversation_id"))
+        .or_else(|| v.get("taskId"))
+        .or_else(|| v.get("trajectory_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();

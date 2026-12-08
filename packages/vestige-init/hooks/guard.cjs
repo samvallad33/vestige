@@ -4,7 +4,7 @@
 const fs = require('fs');
 const { spawnSync } = require('child_process');
 const args = process.argv.slice(2);
-const value = flag => args[args.indexOf(flag) + 1];
+const value = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
 const client = value('--client');
 const MESSAGE_CAP = 1200;
 
@@ -78,14 +78,15 @@ try {
   let nativeBin = config.vestigeBin;
   let nativeArgs = ['gate', 'hook', '--source', client];
   if (useNativeRust) {
+    const dataDirArgs = config.dataDir ? ['--data-dir', config.dataDir] : [];
     if (config.hookBin && fs.existsSync(config.hookBin)) {
       nativeBin = config.hookBin;
-      nativeArgs = ['gate', '--source', client];
+      nativeArgs = ['gate', '--source', client, ...dataDirArgs];
     } else if (config.vestigeBin) {
       const fastHook = path.join(path.dirname(config.vestigeBin), process.platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook');
       if (fs.existsSync(fastHook)) {
         nativeBin = fastHook;
-        nativeArgs = ['gate', '--source', client];
+        nativeArgs = ['gate', '--source', client, ...dataDirArgs];
       }
     }
   }

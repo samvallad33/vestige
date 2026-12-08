@@ -346,7 +346,7 @@ pub fn verify_mission_on_stop(
     }
     if contract.required_net_loc_negative
         && let Some((added, deleted)) = git_net_loc_delta(cwd)
-        && added > deleted
+        && added >= deleted
     {
         failures.push(format!(
             "consolidation contract requires negative net LOC, but git diff is +{added}/-{deleted} (net +{})",
@@ -387,11 +387,12 @@ pub fn format_host_response(
 
     // Stop event block format across hosts.
     if event == CanonicalEvent::Stop && is_denied {
-        if rt == "antigravity" {
+        let stop_msg = format!("Vestige mission ({rule}): {reason}");
+        if rt == "antigravity" || rt == "gemini" || rt == "gemini-cli" {
             return HookDispatchResult {
                 stdout_json: json!({
                     "decision": "deny",
-                    "reason": format!("Vestige mission ({rule}): {reason}"),
+                    "reason": stop_msg,
                 }),
                 stderr_message: None,
                 exit_code: 0,
@@ -399,44 +400,89 @@ pub fn format_host_response(
         }
         if matches!(
             rt.as_str(),
-            "cline" | "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
+            "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
+        ) {
+            return HookDispatchResult {
+                stdout_json: json!({ "followup_message": stop_msg }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        if rt == "copilot" {
+            return HookDispatchResult {
+                stdout_json: json!({
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": stop_msg,
+                }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        if rt == "cline" {
+            return HookDispatchResult {
+                stdout_json: json!({
+                    "cancel": true,
+                    "errorMessage": stop_msg,
+                }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        if matches!(
+            rt.as_str(),
+            "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
         ) {
             return HookDispatchResult {
                 stdout_json: json!({}),
-                stderr_message: Some(format!("Vestige mission ({rule}): {reason}")),
+                stderr_message: Some(stop_msg),
                 exit_code: 2,
             };
         }
         return HookDispatchResult {
             stdout_json: json!({
                 "decision": "block",
-                "reason": format!("Vestige mission ({rule}): {reason}"),
+                "reason": stop_msg,
             }),
             stderr_message: None,
             exit_code: 0,
         };
     }
 
-    // Cline uses POSIX exit code 2 + stderr on PreToolUse deny.
-    if rt == "cline" && is_denied {
-        return HookDispatchResult {
-            stdout_json: json!({}),
-            stderr_message: Some(format!("Vestige gate ({rule}): {reason}")),
-            exit_code: 2,
-        };
-    }
-
-    // Cursor / Copilot / Roo / Kilo / Continue / Zed / Amp dialect.
-    if matches!(
-        rt.as_str(),
-        "cursor" | "copilot" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
-    ) {
+    // Cline uses `{ cancel: true, errorMessage }` JSON with exit code 0.
+    if rt == "cline" {
         if is_denied {
             return HookDispatchResult {
                 stdout_json: json!({
-                    "permission": "deny",
-                    "userMessage": format!("Vestige gate ({rule}): {reason}"),
-                    "agentMessage": format!("Blocked by Vestige gate ({rule}): {reason}"),
+                    "cancel": true,
+                    "errorMessage": format!("Vestige gate ({rule}): {reason}"),
+                }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        if let Some(ctx) = additional_context
+            && !ctx.is_empty()
+        {
+            return HookDispatchResult {
+                stdout_json: json!({ "contextModification": ctx }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        return HookDispatchResult {
+            stdout_json: json!({}),
+            stderr_message: None,
+            exit_code: 0,
+        };
+    }
+
+    // Copilot dialect (`permissionDecision` + `permissionDecisionReason`).
+    if rt == "copilot" {
+        if is_denied {
+            return HookDispatchResult {
+                stdout_json: json!({
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": format!("Vestige gate ({rule}): {reason}"),
                 }),
                 stderr_message: None,
                 exit_code: 0,
@@ -458,12 +504,63 @@ pub fn format_host_response(
         };
     }
 
-    // Windsurf dialect.
-    if rt == "windsurf" {
+    // Cursor / Roo / Kilo / Continue / Zed / Amp dialect (snake_case fields).
+    if matches!(
+        rt.as_str(),
+        "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp"
+    ) {
         if is_denied {
             return HookDispatchResult {
                 stdout_json: json!({
-                    "decision": "block",
+                    "permission": "deny",
+                    "user_message": format!("Vestige gate ({rule}): {reason}"),
+                    "agent_message": format!("Blocked by Vestige gate ({rule}): {reason}"),
+                }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        if let Some(ctx) = additional_context
+            && !ctx.is_empty()
+        {
+            return HookDispatchResult {
+                stdout_json: json!({ "additional_context": ctx }),
+                stderr_message: None,
+                exit_code: 0,
+            };
+        }
+        return HookDispatchResult {
+            stdout_json: json!({}),
+            stderr_message: None,
+            exit_code: 0,
+        };
+    }
+
+    // Windsurf / Kiro / Amazon Q / Goose / Crush dialect: exit code 2 + stderr on deny.
+    if matches!(
+        rt.as_str(),
+        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush"
+    ) {
+        if is_denied {
+            return HookDispatchResult {
+                stdout_json: json!({}),
+                stderr_message: Some(format!("Vestige gate ({rule}): {reason}")),
+                exit_code: 2,
+            };
+        }
+        return HookDispatchResult {
+            stdout_json: json!({}),
+            stderr_message: None,
+            exit_code: 0,
+        };
+    }
+
+    // Gemini CLI dialect (`decision: "deny"` / `reason`).
+    if rt == "gemini" || rt == "gemini-cli" {
+        if is_denied {
+            return HookDispatchResult {
+                stdout_json: json!({
+                    "decision": "deny",
                     "reason": format!("Vestige gate ({rule}): {reason}"),
                 }),
                 stderr_message: None,
@@ -474,7 +571,12 @@ pub fn format_host_response(
             && !ctx.is_empty()
         {
             return HookDispatchResult {
-                stdout_json: json!({ "additionalContext": ctx }),
+                stdout_json: json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": event.as_str(),
+                        "additionalContext": ctx,
+                    }
+                }),
                 stderr_message: None,
                 exit_code: 0,
             };
@@ -557,12 +659,17 @@ pub fn dispatch_native_hook(
     let parsed: Value = serde_json::from_str(raw_stdin).unwrap_or_else(|_| json!({}));
     let session_id = parsed
         .get("session_id")
+        .or_else(|| parsed.get("sessionId"))
         .or_else(|| parsed.get("conversationId"))
+        .or_else(|| parsed.get("conversation_id"))
+        .or_else(|| parsed.get("taskId"))
+        .or_else(|| parsed.get("trajectory_id"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let cwd = parsed
         .get("cwd")
         .or_else(|| parsed.pointer("/workspacePaths/0"))
+        .or_else(|| parsed.pointer("/workspace_roots/0"))
         .and_then(Value::as_str)
         .unwrap_or("");
 
@@ -670,14 +777,42 @@ mod tests {
         let cursor = dispatch_native_hook("cursor", "preToolUse", payload, false);
         assert_eq!(cursor.exit_code, 0);
         assert_eq!(cursor.stdout_json["permission"], "deny");
+        assert!(
+            cursor.stdout_json["user_message"]
+                .as_str()
+                .is_some_and(|s| s.contains("OP-004"))
+        );
+        assert!(
+            cursor.stdout_json["agent_message"]
+                .as_str()
+                .is_some_and(|s| s.contains("OP-004"))
+        );
+
+        let copilot = dispatch_native_hook("copilot", "PreToolUse", payload, false);
+        assert_eq!(copilot.exit_code, 0);
+        assert_eq!(copilot.stdout_json["permissionDecision"], "deny");
+        assert!(
+            copilot.stdout_json["permissionDecisionReason"]
+                .as_str()
+                .is_some_and(|s| s.contains("OP-004"))
+        );
 
         let agy = dispatch_native_hook("antigravity", "PreToolUse", payload, false);
         assert_eq!(agy.exit_code, 0);
         assert_eq!(agy.stdout_json["decision"], "deny");
 
         let cline = dispatch_native_hook("cline", "PreToolUse", payload, false);
-        assert_eq!(cline.exit_code, 2);
-        assert!(cline.stderr_message.unwrap().contains("OP-004"));
+        assert_eq!(cline.exit_code, 0);
+        assert_eq!(cline.stdout_json["cancel"], true);
+        assert!(
+            cline.stdout_json["errorMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("OP-004"))
+        );
+
+        let windsurf = dispatch_native_hook("windsurf", "PreToolUse", payload, false);
+        assert_eq!(windsurf.exit_code, 2);
+        assert!(windsurf.stderr_message.unwrap().contains("OP-004"));
     }
 
     #[test]

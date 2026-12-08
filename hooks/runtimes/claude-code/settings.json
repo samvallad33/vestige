@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event SessionStart",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event SessionStart",
             "timeout": 15
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event UserPromptSubmit",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event UserPromptSubmit",
             "timeout": 15
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PreToolUse",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event PreToolUse",
             "timeout": 15,
             "onFailure": "block"
           }
@@ -42,8 +42,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PermissionRequest",
-            "timeout": 15
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event PermissionRequest",
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }
@@ -54,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PostToolUse",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event PostToolUse",
             "timeout": 15
           }
         ]
@@ -66,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PostToolUseFailure",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event PostToolUseFailure",
             "timeout": 15
           }
         ]
@@ -77,7 +78,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PreCompact",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event PreCompact",
             "timeout": 15
           }
         ]
@@ -88,7 +89,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event PostCompact",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event PostCompact",
             "timeout": 15
           }
         ]
@@ -99,7 +100,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event SubagentStart",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event SubagentStart",
             "timeout": 15
           }
         ]
@@ -110,7 +111,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event SubagentStop",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event SubagentStop",
             "timeout": 15
           }
         ]
@@ -121,7 +122,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event Stop",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event Stop",
             "timeout": 15
           }
         ]
@@ -132,7 +133,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime claude-code --event SessionEnd",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime claude-code --event SessionEnd",
             "timeout": 15
           }
         ]

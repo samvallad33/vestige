@@ -137,6 +137,7 @@ struct LabileRecord {
 }
 
 struct KernelState {
+    hydrated: bool,
     seq: u64,
     slots: ExclusiveSlotRegister,
     slot_provenance: HashMap<String, ProvenanceRecord>,
@@ -150,7 +151,8 @@ struct KernelState {
     vector_clock: CausalVectorClock,
     due_intentions: Vec<(String, String)>,
     announced_due: HashSet<String>,
-    conflict_holds: HashMap<String, String>,
+    conflict_holds: HashMap<String, BTreeSet<String>>,
+    focusing_processes: HashMap<String, vestige_core::focusing::FocusingProcess>,
 }
 
 impl Default for KernelState {
@@ -158,6 +160,7 @@ impl Default for KernelState {
         let mut branch_dag = CognitiveBranchDag::default();
         branch_dag.init_main(Vec::new());
         Self {
+            hydrated: false,
             seq: 0,
             slots: ExclusiveSlotRegister::default(),
             slot_provenance: HashMap::new(),
@@ -172,6 +175,7 @@ impl Default for KernelState {
             due_intentions: Vec::new(),
             announced_due: HashSet::new(),
             conflict_holds: HashMap::new(),
+            focusing_processes: HashMap::new(),
         }
     }
 }
@@ -179,6 +183,260 @@ impl Default for KernelState {
 fn kernel_registry() -> &'static Mutex<HashMap<PathBuf, KernelState>> {
     static REG: OnceLock<Mutex<HashMap<PathBuf, KernelState>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_owner_tagged(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| t == "pinned" || t == "owner-directive" || t == "owner")
+}
+
+fn is_non_tangle_node(node: &vestige_core::KnowledgeNode, edges: &[ConnectionRecord]) -> bool {
+    let is_reopened_failure = edges
+        .iter()
+        .any(|e| e.source_id == node.id && e.link_type == "reopened");
+    let is_failure = is_reopened_failure
+        || node.tags.iter().any(|t| {
+            t == "reflex-failure"
+                || t == "operator-stop"
+                || t == "failure"
+                || t == "regression"
+                || t.starts_with("fail-")
+        });
+    let is_commit = node.node_type == "git_commit" || node.tags.iter().any(|t| t == "git-commit");
+    is_failure || is_commit
+}
+
+fn hydrate_kernel_state_locked(storage: &Storage, k: &mut KernelState) {
+    if k.hydrated {
+        return;
+    }
+    k.hydrated = true;
+    let Ok(mut nodes) = storage.get_all_nodes(i32::MAX, 0) else {
+        return;
+    };
+    let retired: HashSet<String> = storage.superseded_node_ids().unwrap_or_default();
+    let edge_index: HashMap<String, Vec<ConnectionRecord>> = storage
+        .get_all_connections()
+        .unwrap_or_default()
+        .into_iter()
+        .fold(HashMap::new(), |mut map, edge| {
+            if edge.source_id != edge.target_id {
+                map.entry(edge.target_id.clone())
+                    .or_default()
+                    .push(edge.clone());
+            }
+            map.entry(edge.source_id.clone()).or_default().push(edge);
+            map
+        });
+    nodes.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut closed_ids: HashSet<String> = HashSet::new();
+    let mut non_tangle_ids: HashSet<String> = HashSet::new();
+    for node in &nodes {
+        if retired.contains(&node.id) {
+            continue;
+        }
+        let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
+        let is_closed = edges.iter().any(|e| {
+            (e.source_id == node.id && e.link_type == "closed_by")
+                || (e.target_id == node.id
+                    && (e.link_type == "closes" || e.link_type == "supersedes"))
+        });
+        if is_closed {
+            closed_ids.insert(node.id.clone());
+        }
+        if is_non_tangle_node(node, edges) {
+            non_tangle_ids.insert(node.id.clone());
+        }
+    }
+
+    for node in &nodes {
+        if retired.contains(&node.id) || closed_ids.contains(&node.id) {
+            continue;
+        }
+        let is_owner = is_owner_tagged(&node.tags);
+        let voice = if is_owner {
+            VoiceRole::Owner
+        } else {
+            VoiceRole::Agent
+        };
+        for (subj, attr, _val, _binding) in extract_exclusive_slots(&node.content) {
+            if let Some(prev_id) = k.slots.current(&subj, &attr).map(str::to_string)
+                && prev_id != node.id
+            {
+                let prev_prov = k.slot_provenance.get(&prev_id).cloned().unwrap_or_else(|| {
+                    ProvenanceRecord::new(prev_id.clone(), "store", VoiceRole::Agent)
+                });
+                if verify_supersession(&prev_prov, voice, is_owner).is_ok() {
+                    k.slots.assign(&subj, &attr, &node.id);
+                    k.slot_provenance.insert(
+                        node.id.clone(),
+                        ProvenanceRecord::new(node.id.clone(), "store", voice),
+                    );
+                } else {
+                    k.conflict_holds
+                        .entry(node.id.clone())
+                        .or_default()
+                        .insert(prev_id);
+                }
+            } else {
+                k.slots.assign(&subj, &attr, &node.id);
+                k.slot_provenance.insert(
+                    node.id.clone(),
+                    ProvenanceRecord::new(node.id.clone(), "store", voice),
+                );
+            }
+        }
+        let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
+        for e in edges {
+            if e.source_id == e.target_id {
+                continue;
+            }
+            if e.link_type == "contradicts" {
+                let partner = if e.source_id == node.id {
+                    &e.target_id
+                } else {
+                    &e.source_id
+                };
+                if !retired.contains(partner) && !closed_ids.contains(partner) {
+                    k.conflict_holds
+                        .entry(node.id.clone())
+                        .or_default()
+                        .insert(partner.clone());
+                }
+            } else if e.link_type == "corrects"
+                && e.source_id == node.id
+                && !non_tangle_ids.contains(&node.id)
+                && !non_tangle_ids.contains(&e.target_id)
+                && !retired.contains(&e.target_id)
+                && !closed_ids.contains(&e.target_id)
+            {
+                k.conflict_holds
+                    .entry(node.id.clone())
+                    .or_default()
+                    .insert(e.target_id.clone());
+            }
+        }
+        for tag in &node.tags {
+            if let Some(partner) = tag.strip_prefix("conflict:")
+                && !partner.is_empty()
+                && !retired.contains(partner)
+                && !closed_ids.contains(partner)
+            {
+                k.conflict_holds
+                    .entry(node.id.clone())
+                    .or_default()
+                    .insert(partner.to_string());
+            }
+        }
+    }
+}
+
+fn collect_active_conflict_holds(
+    storage: &Storage,
+    retired: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let dir = storage.data_dir().to_path_buf();
+    let mut pairs: BTreeSet<(String, String)> = {
+        let mut reg = kernel_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let k = reg.entry(dir).or_default();
+        hydrate_kernel_state_locked(storage, k);
+        let mut set = BTreeSet::new();
+        for (held_id, partners) in &k.conflict_holds {
+            for partner_id in partners {
+                set.insert((held_id.clone(), partner_id.clone()));
+            }
+        }
+        set
+    };
+
+    // Always union persisted Strata tension pairs so writes from sibling processes or
+    // CLI/stdio calls surface immediately on Stop without waiting for a restart.
+    if let Ok(nodes) = storage.get_all_nodes(i32::MAX, 0) {
+        let edge_index: HashMap<String, Vec<ConnectionRecord>> = storage
+            .get_all_connections()
+            .unwrap_or_default()
+            .into_iter()
+            .fold(HashMap::new(), |mut map, edge| {
+                if edge.source_id != edge.target_id {
+                    map.entry(edge.target_id.clone())
+                        .or_default()
+                        .push(edge.clone());
+                }
+                map.entry(edge.source_id.clone()).or_default().push(edge);
+                map
+            });
+        let mut non_tangle_ids: HashSet<String> = HashSet::new();
+        for node in &nodes {
+            let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
+            if is_non_tangle_node(node, edges) {
+                non_tangle_ids.insert(node.id.clone());
+            }
+        }
+        for node in &nodes {
+            if retired.contains(&node.id) {
+                continue;
+            }
+            let edges = edge_index.get(&node.id).map_or(&[][..], Vec::as_slice);
+            for e in edges {
+                if e.source_id == e.target_id {
+                    continue;
+                }
+                if e.link_type == "contradicts" {
+                    let partner = if e.source_id == node.id {
+                        &e.target_id
+                    } else {
+                        &e.source_id
+                    };
+                    if !retired.contains(partner) {
+                        pairs.insert((node.id.clone(), partner.clone()));
+                    }
+                } else if e.link_type == "corrects"
+                    && e.source_id == node.id
+                    && !non_tangle_ids.contains(&node.id)
+                    && !non_tangle_ids.contains(&e.target_id)
+                    && !retired.contains(&e.target_id)
+                {
+                    pairs.insert((node.id.clone(), e.target_id.clone()));
+                }
+            }
+            for tag in &node.tags {
+                if let Some(partner) = tag.strip_prefix("conflict:")
+                    && !partner.is_empty()
+                    && !retired.contains(partner)
+                {
+                    pairs.insert((node.id.clone(), partner.to_string()));
+                }
+            }
+        }
+    }
+
+    let is_pole_closed = |id: &str| {
+        storage
+            .get_connections_for_memory(id)
+            .unwrap_or_default()
+            .iter()
+            .any(|e| {
+                (e.source_id == id && e.link_type == "closed_by")
+                    || (e.target_id == id
+                        && (e.link_type == "closes" || e.link_type == "supersedes"))
+            })
+    };
+    pairs
+        .into_iter()
+        .filter(|(held_id, partner_id)| {
+            !retired.contains(held_id)
+                && !retired.contains(partner_id)
+                && !is_pole_closed(held_id)
+                && !is_pole_closed(partner_id)
+        })
+        .collect()
 }
 
 fn store_root_secret(storage: &Storage) -> [u8; 32] {
@@ -334,11 +592,10 @@ pub fn compile_ingest_write(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir).or_default();
+    hydrate_kernel_state_locked(storage, k);
     k.seq += 1;
 
-    let is_owner = tags
-        .iter()
-        .any(|t| t == "pinned" || t == "owner-directive" || t == "owner");
+    let is_owner = is_owner_tagged(tags);
     let voice = if is_owner {
         VoiceRole::Owner
     } else {
@@ -373,12 +630,29 @@ pub fn compile_ingest_write(
                         node_id.to_string(),
                         ProvenanceRecord::new(node_id, scope, voice),
                     );
-                    k.conflict_holds.retain(|held_id, partner_id| {
-                        held_id != &prev_id
-                            && partner_id != &prev_id
-                            && held_id != node_id
-                            && partner_id != node_id
+                    k.conflict_holds.retain(|held_id, partners| {
+                        partners.remove(&prev_id);
+                        partners.remove(node_id);
+                        held_id != &prev_id && held_id != node_id && !partners.is_empty()
                     });
+                    if let Some(mut proc) = k.focusing_processes.remove(&slot_label) {
+                        proc.attach_facet(vestige_core::focusing::EvidenceFacet {
+                            facet_id: format!("resolve:{node_id}"),
+                            observation: format!(
+                                "Authorized supersession of {prev_id} on {slot_label}"
+                            ),
+                            witness_handles: vec![node_id.to_string(), prev_id.clone()],
+                            supports: true,
+                            reconciled: true,
+                        });
+                        let _ = proc.check_resonance();
+                        let _ = proc.receive_felt_shift(node_id);
+                        let _ = proc.carry_forward(
+                            node_id,
+                            format!("Superseding {prev_id} with {node_id} on {slot_label}"),
+                            vec![prev_id.clone()],
+                        );
+                    }
                     let edge = make_edge(node_id, &prev_id, "supersedes", 1.0);
                     if storage.save_connection(&edge).is_ok() {
                         auto_superseded_ids.push(prev_id);
@@ -391,7 +665,52 @@ pub fn compile_ingest_write(
                     ]);
                     if matches!(admit, Some(PacketAdmission::HoldConflict { .. })) {
                         k.conflict_holds
-                            .insert(node_id.to_string(), prev_id.clone());
+                            .entry(node_id.to_string())
+                            .or_default()
+                            .insert(prev_id.clone());
+                        let mut proc =
+                            k.focusing_processes.remove(&slot_label).unwrap_or_else(|| {
+                                vestige_core::focusing::FocusingProcess::anchor(
+                                    vestige_core::focusing::DirectReferent {
+                                        referent_handle: prev_id.clone(),
+                                        anchor_instance: slot_label.clone(),
+                                        crux_tension: format!(
+                                            "{node_id} collides with {prev_id} ({reason})"
+                                        ),
+                                    },
+                                )
+                            });
+                        let _ = proc.propose_handle(vestige_core::focusing::HandleCandidate {
+                            candidate_id: node_id.to_string(),
+                            phrasing: format!("{slot_label} = {val}"),
+                            rejection_reason: None,
+                        });
+                        let challenger_facet = vestige_core::focusing::EvidenceFacet {
+                            facet_id: format!("challenger:{node_id}"),
+                            observation: format!("Unverified slot write {slot_label} = {val}"),
+                            witness_handles: vec![slot_label.clone(), node_id.to_string()],
+                            supports: false,
+                            reconciled: false,
+                        };
+                        let incumbent_facet = vestige_core::focusing::EvidenceFacet {
+                            facet_id: format!("incumbent:{prev_id}"),
+                            observation: format!("Authoritative slot owner {prev_id}"),
+                            witness_handles: vec![slot_label.clone(), prev_id.clone()],
+                            supports: true,
+                            reconciled: false,
+                        };
+                        let _crossing = vestige_core::focusing::cross_facets(
+                            &challenger_facet,
+                            &incumbent_facet,
+                            format!("Exclusive slot collision on {slot_label}"),
+                            format!(
+                                "Requires Owner scoping or supersession across {node_id} and {prev_id}"
+                            ),
+                        );
+                        proc.attach_facet(challenger_facet);
+                        let _ = proc.check_resonance();
+                        k.focusing_processes.insert(slot_label.clone(), proc);
+
                         conflict_holds.push(format!("{slot_label}:{prev_id}({reason})"));
                         let edge = make_edge(node_id, &prev_id, "corrects", 0.9);
                         let _ = storage.save_connection(&edge);
@@ -933,18 +1252,39 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     passed_gates: &[String],
     last_prompt: &str,
 ) -> Vec<String> {
-    if draft_answer.trim().is_empty() {
-        return Vec::new();
-    }
     let mut reasons = Vec::new();
 
-    let superseded: BTreeSet<String> = storage
+    let retired: BTreeSet<String> = storage
         .superseded_node_ids()
         .unwrap_or_default()
         .into_iter()
         .collect();
+
+    // Focusing / Cornell untangling gate: ALWAYS block Stop when an active, un-superseded
+    // HoldConflict tangle recorded in this store remains unresolved, even when the host
+    // omits `draft_answer` or after process restart. Labile file drift never silences tangles.
+    for (held_id, partner_id) in collect_active_conflict_holds(storage, &retired) {
+        let stance =
+            vestige_core::focusing::untangle_conflict(&vestige_core::focusing::CornellTangle {
+                pole_a_handle: held_id.clone(),
+                protective_concern_a: "unverified challenger slot mutation".to_string(),
+                scope_a: "challenger scope".to_string(),
+                pole_b_handle: partner_id.clone(),
+                protective_concern_b: "existing authoritative slot invariant".to_string(),
+                scope_b: "authoritative scope".to_string(),
+            });
+        reasons.push(format!(
+            "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}) — scope or supersede via curate(...) before stopping.",
+            stance.synthesis_statement
+        ));
+    }
+
+    if draft_answer.trim().is_empty() {
+        return reasons;
+    }
+
     let labile: BTreeSet<String> = labile_memory_ids(storage).into_iter().collect();
-    let mut overruled = superseded;
+    let mut overruled = retired;
     overruled.extend(labile);
 
     // Check if the prompt's terms are already covered by the agent's held manifest.
@@ -1019,59 +1359,6 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
                 "Output Operator blocked: output violated pinned forbid rule(s) [{}] (receipt {}).",
                 verdict.cited_memories.join(", "),
                 &verdict.receipt_blake3[..16]
-            ));
-        }
-    }
-
-    // Focusing / Cornell untangling gate: block Stop when an active, un-superseded
-    // HoldConflict tangle recorded in this store remains unresolved.
-    let active_holds: Vec<(String, String)> = {
-        let dir = storage.data_dir().to_path_buf();
-        let reg = kernel_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.get(&dir).map_or_default(|k| {
-            let mut pairs: Vec<(String, String)> = k
-                .conflict_holds
-                .iter()
-                .map(|(held_id, partner_id)| (held_id.clone(), partner_id.clone()))
-                .collect();
-            pairs.sort();
-            pairs
-        })
-    };
-    if !active_holds.is_empty() {
-        let is_pole_closed = |id: &str| {
-            storage
-                .get_connections_for_memory(id)
-                .unwrap_or_default()
-                .iter()
-                .any(|e| {
-                    (e.source_id == id && e.link_type == "closed_by")
-                        || (e.target_id == id
-                            && (e.link_type == "closes" || e.link_type == "supersedes"))
-                })
-        };
-        for (held_id, partner_id) in active_holds {
-            if overruled.contains(&held_id)
-                || overruled.contains(&partner_id)
-                || is_pole_closed(&held_id)
-                || is_pole_closed(&partner_id)
-            {
-                continue;
-            }
-            let stance =
-                vestige_core::focusing::untangle_conflict(&vestige_core::focusing::CornellTangle {
-                    pole_a_handle: held_id.clone(),
-                    protective_concern_a: "unverified challenger slot mutation".to_string(),
-                    scope_a: "challenger scope".to_string(),
-                    pole_b_handle: partner_id.clone(),
-                    protective_concern_b: "existing authoritative slot invariant".to_string(),
-                    scope_b: "authoritative scope".to_string(),
-                });
-            reasons.push(format!(
-                "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}) — scope or supersede via curate(...) before stopping.",
-                stance.synthesis_statement
             ));
         }
     }
@@ -1288,16 +1575,16 @@ pub fn build_focusing_inventory(
     let retired = storage.superseded_node_ids().map_err(|e| e.to_string())?;
 
     let dir = storage.data_dir().to_path_buf();
-    let (labile_ids, conflict_hold_partners): (HashSet<String>, HashMap<String, String>) = {
-        let reg = kernel_registry()
+    let (labile_ids, conflict_hold_partners): (HashSet<String>, HashMap<String, BTreeSet<String>>) = {
+        let mut reg = kernel_registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.get(&dir).map_or_default(|k| {
-            (
-                k.labile_anchors.keys().cloned().collect(),
-                k.conflict_holds.clone(),
-            )
-        })
+        let k = reg.entry(dir).or_default();
+        hydrate_kernel_state_locked(storage, k);
+        (
+            k.labile_anchors.keys().cloned().collect(),
+            k.conflict_holds.clone(),
+        )
     };
 
     let edge_index: Option<HashMap<String, Vec<ConnectionRecord>>> =
@@ -1422,9 +1709,11 @@ pub fn build_focusing_inventory(
             let is_active_stoppage = (*is_fail && !*closed)
                 || labile_ids.contains(&n.id)
                 || is_reopened_target
-                || conflict_hold_partners
-                    .get(&n.id)
-                    .is_some_and(|other| !retired.contains(other) && !closed_ids.contains(other))
+                || conflict_hold_partners.get(&n.id).is_some_and(|partners| {
+                    partners
+                        .iter()
+                        .any(|other| !retired.contains(other) && !closed_ids.contains(other))
+                })
                 || (!*closed
                     && (has_live_tension_edge
                         || n.node_type == "hypothesis"
@@ -1492,8 +1781,12 @@ pub fn build_focusing_inventory(
 
         let contradiction_partner = conflict_hold_partners
             .get(&node.id)
-            .filter(|other| !retired.contains(*other) && !closed_ids.contains(*other))
-            .cloned()
+            .and_then(|partners| {
+                partners
+                    .iter()
+                    .find(|other| !retired.contains(*other) && !closed_ids.contains(*other))
+                    .cloned()
+            })
             .or_else(|| {
                 edges.iter().find_map(|e| {
                     if e.link_type == "contradicts" && e.source_id != e.target_id {

@@ -268,6 +268,7 @@ pub async fn execute(
     let now_ms = Utc::now().timestamp_millis();
     let mut compiled_rule_ids: Vec<String> = Vec::new();
     let mut intake_reports = Vec::new();
+    let mut all_conflict_holds: Vec<String> = Vec::new();
     let mut auto_superseded_links = Vec::new();
     for nid in &new_node_ids {
         if let Ok(Some(node)) = storage.get_node(nid) {
@@ -306,6 +307,11 @@ pub async fn execute(
                     "source": nid,
                     "target": old_id,
                 }));
+            }
+            for hold in &report.conflict_holds {
+                if !all_conflict_holds.contains(hold) {
+                    all_conflict_holds.push(hold.clone());
+                }
             }
             intake_reports.push(json!({
                 "nodeId": nid,
@@ -445,6 +451,9 @@ pub async fn execute(
     if let Some(obj) = response.as_object_mut() {
         obj.insert("birth_certificate".to_string(), birth_cert_json);
         obj.insert("intake_compile".to_string(), json!(intake_reports));
+        if !all_conflict_holds.is_empty() {
+            obj.insert("conflicts".to_string(), json!(all_conflict_holds));
+        }
         if !auto_superseded_links.is_empty() {
             let links = obj.entry("links".to_string()).or_insert_with(|| json!([]));
             if let Some(arr) = links.as_array_mut() {

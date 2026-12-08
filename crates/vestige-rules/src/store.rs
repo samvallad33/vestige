@@ -219,22 +219,42 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
     }
 
     let mut payloads = Vec::new();
-    let is_gh_publish = tokens.windows(3).any(|w| {
-        let [w0, w1, w2] = w else {
+    let is_gh_publish = tokens.iter().enumerate().any(|(idx, tok)| {
+        if base_name(tok) != "gh" {
             return false;
-        };
-        let exe = base_name(w0);
-        let res = w1.to_ascii_lowercase();
-        let act = w2.to_ascii_lowercase();
-        exe == "gh"
-            && matches!(res.as_str(), "issue" | "pr" | "release")
-            && matches!(act.as_str(), "create" | "edit" | "comment" | "close")
+        }
+        let mut iter = tokens.iter().skip(idx + 1);
+        while let Some(arg) = iter.next() {
+            if matches!(arg.as_str(), "-R" | "--repo" | "--hostname") {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            let res = arg.to_ascii_lowercase();
+            let act = iter.next().map_or_default(|s| s.to_ascii_lowercase());
+            return matches!(res.as_str(), "issue" | "pr" | "release")
+                && matches!(act.as_str(), "create" | "edit" | "comment" | "close");
+        }
+        false
     });
-    let is_git_commit = tokens.windows(2).any(|w| {
-        let [w0, w1] = w else {
+    let is_git_commit = tokens.iter().enumerate().any(|(idx, tok)| {
+        if base_name(tok) != "git" {
             return false;
-        };
-        base_name(w0) == "git" && w1.eq_ignore_ascii_case("commit")
+        }
+        let mut iter = tokens.iter().skip(idx + 1);
+        while let Some(arg) = iter.next() {
+            if matches!(arg.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            return arg.eq_ignore_ascii_case("commit");
+        }
+        false
     });
 
     if !is_gh_publish && !is_git_commit {

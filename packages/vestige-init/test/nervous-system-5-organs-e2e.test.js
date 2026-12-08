@@ -675,8 +675,10 @@ test('ORGAN 5 (Universal Antigravity Plugin Packaging): plan() + apply() install
     for (const ev of ['SessionStart', 'PreToolUse', 'PostToolUse', 'PreInvocation', 'PostInvocation', 'Stop']) {
       assert.ok(Array.isArray(hooksJson.vestige[ev]) && hooksJson.vestige[ev].length > 0, `Missing hook event ${ev} in installed hooks.json`);
     }
-    assert.match(hooksJson.vestige.PreToolUse[0].matcher, /grep_search/);
-    assert.match(hooksJson.vestige.PreToolUse[0].matcher, /read_file/);
+    const preRe = new RegExp(`^(?:${hooksJson.vestige.PreToolUse[0].matcher})$`);
+    assert.equal(preRe.test('grep_search'), true, 'PreToolUse matcher must match grep_search');
+    assert.equal(preRe.test('read_file'), true, 'PreToolUse matcher must match read_file');
+    assert.equal(preRe.test('apply_patch'), true, 'PreToolUse matcher must match apply_patch');
     assert.equal(hooksJson.vestige.PostToolUse[0].matcher.includes('read_file'), false);
 
     // Actually execute the installed plugin's root `hooks.json` command from inside `agyRoot`!

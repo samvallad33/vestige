@@ -66,13 +66,23 @@ export const VestigePlugin = async ({ directory, worktree }) => {
   const cwd = worktree || directory || process.cwd();
   const seenSessions = new Set();
   const callArgsById = new Map();
+  const lastPromptBySession = new Map();
 
   return {
+    "chat.message": async (input, output) => {
+      const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
+      const text = typeof output?.message?.content === "string"
+        ? output.message.content
+        : (Array.isArray(output?.parts) ? output.parts.map(p => (p && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n") : "");
+      if (text) lastPromptBySession.set(sid, text);
+    },
+
     "experimental.chat.system.transform": async (input, output) => {
       const sid = String(input?.sessionID || input?.sessionId || "opencode-default");
       const ev = seenSessions.has(sid) ? "UserPromptSubmit" : "SessionStart";
       seenSessions.add(sid);
-      const ans = callBridge(ev, { session_id: sid, cwd }, cwd);
+      const prompt = lastPromptBySession.get(sid) || "";
+      const ans = callBridge(ev, { session_id: sid, cwd, ...(prompt ? { prompt } : {}) }, cwd);
       if (ans && typeof ans.additionalContext === "string" && ans.additionalContext.trim()) {
         if (Array.isArray(output?.system)) {
           output.system.push(ans.additionalContext);
@@ -118,7 +128,7 @@ export const VestigePlugin = async ({ directory, worktree }) => {
       const cachedArgs = cid && callArgsById.has(cid) ? callArgsById.get(cid) : undefined;
       if (cid) callArgsById.delete(cid);
       const hasErr = Boolean(output?.metadata?.error || (output?.output && /error|failed/i.test(String(output.title || ""))));
-      const ans = callBridge(
+      callBridge(
         hasErr ? "PostToolUseFailure" : "PostToolUse",
         {
           session_id: sid,
@@ -134,8 +144,16 @@ export const VestigePlugin = async ({ directory, worktree }) => {
         },
         cwd
       );
-      if (ans && typeof ans.additionalContext === "string" && ans.additionalContext && output && typeof output.output === "string") {
-        output.output = `${output.output}\n\n[Vestige Reflex]\n${ans.additionalContext}`;
+    },
+
+    event: async ({ event }) => {
+      if (event && (event.type === "session.idle" || event.type === "session.completed")) {
+        const sid = String(event?.properties?.sessionID || event?.sessionID || "opencode-default");
+        const lastMsg = String(event?.properties?.lastAssistantMessage || event?.properties?.text || "");
+        const ans = callBridge("Stop", { session_id: sid, last_assistant_message: lastMsg, cwd }, cwd);
+        if (ans && (ans.decision === "block" || ans.decision === "deny" || ans.deny || ans.followup_message)) {
+          throw new Error(ans.reason || ans.followup_message || "Vestige Stop gate blocked completion.");
+        }
       }
     },
 

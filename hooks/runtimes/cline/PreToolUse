@@ -25,8 +25,17 @@ const res = spawnSync(process.execPath, [bridge, '--runtime', 'cline', '--event'
   windowsHide: true,
 });
 const out = String(res.stdout || '').trim();
-if (res.error || !out) {
-  const errMsg = String(res.stderr || (res.error && res.error.message) || 'Vestige bridge produced no PreToolUse decision. Fail-closed.').trim();
+let validJson = false;
+if (out) {
+  try {
+    const parsed = JSON.parse(out);
+    validJson = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+  } catch {
+    validJson = false;
+  }
+}
+if (res.error || !out || !validJson || (res.status !== 0 && res.status !== 2)) {
+  const errMsg = String(res.stderr || (res.error && res.error.message) || 'Vestige bridge failed or returned malformed JSON on PreToolUse. Fail-closed.').trim();
   process.stdout.write(JSON.stringify({ cancel: true, errorMessage: errMsg }) + '\n');
   process.exit(0);
 }

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime goose --event SessionStart",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime goose --event SessionStart",
             "timeout": 15
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime goose --event UserPromptSubmit",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime goose --event UserPromptSubmit",
             "timeout": 15
           }
         ]
@@ -28,8 +28,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime goose --event PreToolUse",
-            "timeout": 15
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime goose --event PreToolUse",
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }
@@ -40,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime goose --event PostToolUse",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime goose --event PostToolUse",
             "timeout": 15
           }
         ]
@@ -51,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime goose --event Stop",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime goose --event Stop",
             "timeout": 15
           }
         ]

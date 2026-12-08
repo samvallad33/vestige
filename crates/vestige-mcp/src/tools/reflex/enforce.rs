@@ -165,6 +165,9 @@ pub(super) struct TurnLedger {
     /// Transient one-shot owner HALT directive captured in `observe` for `decide`.
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
+    /// Quarantined subagent branch merge error captured on `SubagentStop` to hard-block completion.
+    #[serde(skip)]
+    pub quarantined_subagent_error: Option<String>,
 }
 
 impl TurnLedger {
@@ -192,6 +195,7 @@ impl TurnLedger {
         self.invalid_flag_locks.clear();
         self.completed_tools.clear();
         self.pending_steer_halt = None;
+        self.quarantined_subagent_error = None;
     }
 }
 
@@ -545,15 +549,61 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
                 let _ = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
             }
-            if !inp.agent.is_empty()
-                && is_memory_write(inp)
-                && let Some(nid) = inp
+            if !inp.agent.is_empty() && is_memory_write(inp) {
+                let mut written_ids: Vec<String> = Vec::new();
+                if let Some(nid) = inp
                     .tool_response
                     .get("nodeId")
                     .and_then(Value::as_str)
                     .filter(|id| is_memory_id(id))
-            {
-                crate::cognitive_kernel::stage_subagent_write(storage.as_ref(), &inp.agent, nid);
+                {
+                    written_ids.push(nid.to_string());
+                }
+                if let Some(rows) = inp.tool_response.get("results").and_then(Value::as_array) {
+                    for row in rows {
+                        if let Some(nid) = row
+                            .get("nodeId")
+                            .and_then(Value::as_str)
+                            .filter(|id| is_memory_id(id))
+                            && !written_ids.iter().any(|x| x == nid)
+                        {
+                            written_ids.push(nid.to_string());
+                        }
+                    }
+                }
+                let input_content = inp
+                    .tool_input
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let input_tags_unverified = inp
+                    .tool_input
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| t.eq_ignore_ascii_case("unverified"))
+                    });
+                let input_unverified = input_content.to_ascii_uppercase().contains("UNVERIFIED:")
+                    || input_tags_unverified;
+                for nid in written_ids {
+                    let stored_unverified =
+                        storage.get_node(&nid).ok().flatten().is_some_and(|m| {
+                            m.content.to_ascii_uppercase().contains("UNVERIFIED:")
+                                || m.tags.iter().any(|t| t.eq_ignore_ascii_case("unverified"))
+                        });
+                    let staged_entry = if input_unverified || stored_unverified {
+                        format!("UNVERIFIED:{nid}")
+                    } else {
+                        nid
+                    };
+                    crate::cognitive_kernel::stage_subagent_write(
+                        storage.as_ref(),
+                        &inp.agent,
+                        &staged_entry,
+                    );
+                }
             }
         }
         "PostToolUseFailure" => {
@@ -678,10 +728,12 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         fold.merged_count
                     ));
                 } else if let Some(err) = fold.merge_error {
-                    lines.push(format!(
-                        "SubagentPassport `{}` branch merge quarantined: {err}.",
+                    let msg = format!(
+                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined: {err}. Verify with an execution receipt or suppress via curate(...) before stopping.",
                         fold.passport_id
-                    ));
+                    );
+                    g.session(&inp.session).ledger.quarantined_subagent_error = Some(msg.clone());
+                    lines.push(msg);
                 }
             }
         }
@@ -931,6 +983,18 @@ fn capture_and_surface_directives(
                         Utc::now().timestamp_millis(),
                     )
                     .map_or(0, |v| v.len());
+                    let _ = crate::cognitive_kernel::compile_ingest_write(
+                        storage.as_ref(),
+                        &crate::cognitive_kernel::IntakeWriteRequest {
+                            node_id: &node.id,
+                            content: &node.content,
+                            node_type: &node.node_type,
+                            tags: &node.tags,
+                            scope: "user",
+                            repo_path: (!inp.cwd.is_empty()).then_some(inp.cwd.as_str()),
+                            files: &[],
+                        },
+                    );
                     let s = g.session(&inp.session);
                     if !s.ledger.captured_prompt_hashes.contains(&prompt_hash) {
                         s.ledger.captured_prompt_hashes.push(prompt_hash);
@@ -1164,6 +1228,8 @@ fn note_success(g: &mut Global, inp: &Input) {
     if is_prove(inp) {
         s.ledger.unpaired.retain(|u| u.agent != agent);
     }
+    let mcp_has_error = inp.tool_response.get("error").is_some()
+        || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
     let matches_locked_shell = pairing::is_shell(&inp.tool)
         && !is_cli_help_command(&inp.command)
         && !inp.command.to_ascii_lowercase().contains(" --version")
@@ -1176,12 +1242,17 @@ fn note_success(g: &mut Global, inp: &Input) {
                     .to_ascii_lowercase()
                     .contains(&format!(":{b}"))
             }));
+    let matches_locked_non_shell = !pairing::is_shell(&inp.tool)
+        && !mcp_has_error
+        && !s.ledger.spiral_fail_key.is_empty()
+        && super::lease::failure_key(&inp.tool, &inp.file, &inp.command)
+            == s.ledger.spiral_fail_key;
     if !s
         .ledger
         .unpaired
         .iter()
         .any(|u| u.agent == agent && u.turn == s.turn)
-        && (is_prove(inp) || matches_locked_shell)
+        && (is_prove(inp) || matches_locked_shell || matches_locked_non_shell)
     {
         s.ledger.last_fail_key.clear();
         s.ledger.consecutive_same_fail = 0;
@@ -1326,6 +1397,7 @@ fn note_failure(g: &mut Global, inp: &Input) {
     } else {
         pairing::redact(&inp.command)
     };
+    let current_words = pairing::words_of(&inp.tool, &inp.command);
     let fresh: Vec<Unpaired> = {
         let s = g.session(&inp.session);
         s.open_failures
@@ -1340,10 +1412,13 @@ fn note_failure(g: &mut Global, inp: &Input) {
             .map(|o| Unpaired {
                 sig: o.sig.clone(),
                 agent: agent.clone(),
-                command: if command.is_empty() {
-                    o.words.clone()
-                } else {
+                command: if !command.is_empty()
+                    && !current_words.is_empty()
+                    && o.words == current_words
+                {
                     command.clone()
+                } else {
+                    o.words.clone()
                 },
                 exit_code: exit,
                 turn,
@@ -1648,18 +1723,35 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     if !inp.no_enforce {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = vestige_rules::load_snapshot(storage.data_dir());
+        let snap = load_effective_rules_snapshot(storage.data_dir());
         if !snap.rules.is_empty() {
             let engine = vestige_rules::RuleEngine::new(&snap);
             let write_text = extract_write_payload_text(&inp.tool_input);
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-            let mut violations = engine.evaluate_tool_payload(
-                &inp.tool,
-                (!inp.file.is_empty()).then_some(inp.file.as_str()),
-                write_text.as_deref(),
-                (!inp.command.is_empty()).then_some(inp.command.as_str()),
-                cwd_path,
-            );
+            let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+            let mut violations = Vec::new();
+            if candidate_paths.is_empty() {
+                violations = engine.evaluate_tool_payload(
+                    &inp.tool,
+                    None,
+                    write_text.as_deref(),
+                    (!inp.command.is_empty()).then_some(inp.command.as_str()),
+                    cwd_path,
+                );
+            } else {
+                for p in &candidate_paths {
+                    violations = engine.evaluate_tool_payload(
+                        &inp.tool,
+                        Some(p.as_str()),
+                        write_text.as_deref(),
+                        (!inp.command.is_empty()).then_some(inp.command.as_str()),
+                        cwd_path,
+                    );
+                    if !violations.is_empty() {
+                        break;
+                    }
+                }
+            }
             if violations.is_empty() {
                 let mut completed = g
                     .sessions
@@ -1700,43 +1792,46 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
     // Hard Pre-Edit Gate: block editing files with active Chesterton's Fence or Labile drifted anchors
     // strictly until `causal_walk` has inspected them (recall alone never unlocks a fence).
-    if !inp.no_enforce && is_edit_tool(&inp.tool) && !inp.file.is_empty() {
-        let norm_file = normalize_repo_path(&inp.file, &inp.cwd);
-        let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
-            s.ledger
-                .fenced_files
-                .iter()
-                .any(|f| f == &norm_file || f == &inp.file)
-        });
-        if !already_fenced {
-            let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-            let report = crate::cognitive_kernel::simulate_edit_blast_radius(
-                storage.as_ref(),
-                &inp.file,
-                cwd_path,
-            );
-            let fence_line = crate::tools::causal_frontier::pre_edit_fence_summary(
-                storage.as_ref(),
-                &inp.file,
-                cwd_path,
-            );
-            if !report.labile_drifted_memories.is_empty() || fence_line.is_some() {
-                let mut detail = Vec::new();
-                if let Some(f) = fence_line {
-                    detail.push(f);
-                }
-                if !report.labile_drifted_memories.is_empty() {
-                    detail.push(format!(
-                        "Labile/drifted anchored memories: [{}]",
-                        report.labile_drifted_memories.join(", ")
+    if !inp.no_enforce && is_edit_tool(&inp.tool) {
+        let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+        let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+        for candidate in candidate_paths {
+            let norm_file = normalize_repo_path(&candidate, &inp.cwd);
+            let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
+                s.ledger
+                    .fenced_files
+                    .iter()
+                    .any(|f| f == &norm_file || f == &candidate)
+            });
+            if !already_fenced {
+                let report = crate::cognitive_kernel::simulate_edit_blast_radius(
+                    storage.as_ref(),
+                    &candidate,
+                    cwd_path,
+                );
+                let fence_line = crate::tools::causal_frontier::pre_edit_fence_summary(
+                    storage.as_ref(),
+                    &candidate,
+                    cwd_path,
+                );
+                if !report.labile_drifted_memories.is_empty() || fence_line.is_some() {
+                    let mut detail = Vec::new();
+                    if let Some(f) = fence_line {
+                        detail.push(f);
+                    }
+                    if !report.labile_drifted_memories.is_empty() {
+                        detail.push(format!(
+                            "Labile/drifted anchored memories: [{}]",
+                            report.labile_drifted_memories.join(", ")
+                        ));
+                    }
+                    d.permission_decision = Some("deny".into());
+                    d.permission_reason = Some(format!(
+                        "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
+                        detail.join("; ")
                     ));
+                    return;
                 }
-                d.permission_decision = Some("deny".into());
-                d.permission_reason = Some(format!(
-                    "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
-                    detail.join("; ")
-                ));
-                return;
             }
         }
     }
@@ -1812,12 +1907,15 @@ fn is_vestige_tool_name(tool: &str) -> bool {
 
 fn coach_check_limits(inp: &Input) -> Result<(), String> {
     let leaf = tool_leaf(&inp.tool);
-    if leaf == "invoke_subagent"
-        && let Some(obj) = inp.tool_input.as_object()
+    if matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "invoke_subagent" | "task" | "agent"
+    ) && let Some(obj) = inp.tool_input.as_object()
     {
         let kind = obj
             .get("TypeName")
             .or_else(|| obj.get("type_name"))
+            .or_else(|| obj.get("subagent_type"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
@@ -1896,12 +1994,15 @@ fn coach_check_limits(inp: &Input) -> Result<(), String> {
 }
 
 fn coach_rewrite_input(tool: &str, tool_input: &Value) -> Option<(Value, String)> {
-    if tool_leaf(tool) == "invoke_subagent"
-        && let Some(obj) = tool_input.as_object()
+    if matches!(
+        tool_leaf(tool).to_ascii_lowercase().as_str(),
+        "invoke_subagent" | "task" | "agent"
+    ) && let Some(obj) = tool_input.as_object()
     {
         let kind = obj
             .get("TypeName")
             .or_else(|| obj.get("type_name"))
+            .or_else(|| obj.get("subagent_type"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
@@ -1943,6 +2044,16 @@ fn coach_rewrite_detailed(
     let has =
         |map: &serde_json::Map<String, Value>, k: &str| map.get(k).is_some_and(|v| !v.is_null());
 
+    if leaf == "curate"
+        && next
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("update"))
+    {
+        next.insert("action".into(), Value::String("edit".into()));
+        notes.push("[CC-016] renamed curate action update -> edit".to_string());
+        rules.push("CC-016");
+    }
     if matches!(leaf, "memory" | "curate" | "ghostlink" | "remember") && !has(&next, "memoryId") {
         if let Some(val) = next.remove("memory_id").filter(|v| !v.is_null()) {
             next.insert("memoryId".into(), val);
@@ -2311,31 +2422,147 @@ fn batch_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut H
     d.block_reason = Some(format!("Vestige ledger: parallel edits collide on {path}."));
 }
 
+fn extract_patch_paths_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let mut p = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+        if let Some(rest) = p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")) {
+            p = rest;
+        }
+        p = p.trim();
+        if !p.is_empty() && p != "/dev/null" && !out.iter().any(|existing| existing == p) {
+            out.push(p.to_string());
+        }
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                push(rest);
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("diff --git ") {
+            for tok in rest.split_whitespace().take(2) {
+                push(tok);
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("+++ ")
+            .or_else(|| trimmed.strip_prefix("--- "))
+        {
+            let path_part = rest.split('\t').next().unwrap_or(rest);
+            push(path_part);
+        }
+    }
+    out
+}
+
+fn extract_all_candidate_paths(primary: &str, tool_input: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    push(primary);
+    if let Some(obj) = tool_input.as_object() {
+        for key in [
+            "file_path",
+            "path",
+            "Path",
+            "TargetFile",
+            "target_file",
+            "file",
+            "notebook_path",
+        ] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                push(s);
+            }
+        }
+        for arr_key in ["paths", "files", "targets", "edits", "ReplacementChunks"] {
+            if let Some(arr) = obj.get(arr_key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push(s);
+                    } else if let Some(sub) = item.as_object() {
+                        for k in [
+                            "file_path",
+                            "path",
+                            "Path",
+                            "TargetFile",
+                            "target_file",
+                            "file",
+                        ] {
+                            if let Some(s) = sub.get(k).and_then(Value::as_str) {
+                                push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for patch_key in ["patch", "diff", "input", "new_string", "content"] {
+            if let Some(text) = obj.get(patch_key).and_then(Value::as_str)
+                && (text.contains("*** ") || text.contains("diff --git ") || text.contains("+++ "))
+            {
+                for p in extract_patch_paths_from_text(text) {
+                    push(&p);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
     let obj = tool_input.as_object()?;
+    let mut parts: Vec<String> = Vec::new();
     for key in [
         "new_text",
         "new_string",
         "content",
         "CodeContent",
         "ReplacementContent",
+        "patch",
+        "diff",
+        "input",
     ] {
         if let Some(s) = obj.get(key).and_then(Value::as_str)
             && !s.is_empty()
         {
-            return Some(s.to_string());
+            parts.push(s.to_string());
         }
     }
     if let Some(chunks) = obj.get("ReplacementChunks").and_then(Value::as_array) {
-        let joined: Vec<&str> = chunks
-            .iter()
-            .filter_map(|c| c.get("ReplacementContent").and_then(Value::as_str))
-            .collect();
-        if !joined.is_empty() {
-            return Some(joined.join("\n"));
+        for c in chunks {
+            if let Some(s) = c.get("ReplacementContent").and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                parts.push(s.to_string());
+            }
         }
     }
-    None
+    if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+        for e in edits {
+            for k in ["new_string", "new_text", "content", "ReplacementContent"] {
+                if let Some(s) = e.get(k).and_then(Value::as_str)
+                    && !s.is_empty()
+                {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 /// Cold-start snapshot builder using exact tag index lookups (never a full linear scan).
@@ -2401,11 +2628,41 @@ pub fn ensure_compiled_rules_bootstrapped(storage: &Storage) {
     );
 }
 
+fn load_effective_rules_snapshot(primary_dir: &Path) -> vestige_rules::CompiledRuleSet {
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(raw) = std::env::var("VESTIGE_EXTRA_DATA_DIRS") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for part in raw.split(sep) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let p = std::path::PathBuf::from(trimmed);
+                if p != primary_dir && !extra_dirs.contains(&p) {
+                    extra_dirs.push(p);
+                }
+            }
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()));
+    if let Some(h) = home {
+        for p in vestige_rules::discover_registered_store_dirs(&h) {
+            if p != primary_dir && !extra_dirs.contains(&p) {
+                extra_dirs.push(p);
+            }
+        }
+    }
+    vestige_rules::load_merged_snapshot(primary_dir, &extra_dirs)
+}
+
 fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let mut reasons = Vec::new();
     if !inp.no_enforce && !inp.last_assistant_message.trim().is_empty() {
         ensure_compiled_rules_bootstrapped(storage.as_ref());
-        let snap = vestige_rules::load_snapshot(storage.data_dir());
+        let snap = load_effective_rules_snapshot(storage.data_dir());
         if !snap.rules.is_empty() {
             let engine = vestige_rules::RuleEngine::new(&snap);
             for v in engine.evaluate_stop_message(&inp.last_assistant_message) {
@@ -2442,8 +2699,9 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
         .filter(|u| u.agent == agent && u.turn == turn)
         .cloned()
         .collect();
+    let mut seen_unpaired = HashSet::new();
     for u in unpaired {
-        reasons.push(format!(
+        let line = format!(
             "Turn blocked: {} exited {} and has no passing rerun.",
             if u.command.is_empty() {
                 u.sig
@@ -2451,7 +2709,10 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
                 u.command
             },
             u.exit_code
-        ));
+        );
+        if seen_unpaired.insert(line.clone()) {
+            reasons.push(line);
+        }
     }
     settle_from_store(g, &inp.session, storage);
     let shas = g.session(&inp.session).ledger.unreceipted.clone();
@@ -2472,6 +2733,15 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let edited = g.session(&inp.session).ledger.edited.clone();
     let gates = g.session(&inp.session).ledger.gates.clone();
     let last_prompt = g.session(&inp.session).ledger.last_prompt.clone();
+    if inp.event == "SubagentStop"
+        && let Some(quarantine_err) = g
+            .session(&inp.session)
+            .ledger
+            .quarantined_subagent_error
+            .clone()
+    {
+        reasons.push(quarantine_err);
+    }
     reasons.extend(crate::cognitive_kernel::audit_stop_output(
         storage.as_ref(),
         &inp.last_assistant_message,
@@ -2484,11 +2754,15 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
 }
 
 /// Two blocks, then the turn may end. The count stays at 2.
+/// Invariant-integrity blocks (`[FOCUSING-TANGLE]`, `[COGNITIVE-KERNEL]`) are never auto-released.
 pub(super) fn apply_valve(blocks: u32, reasons: &[String]) -> (Option<String>, u32, bool) {
     if reasons.is_empty() {
         return (None, blocks, false);
     }
-    if blocks >= STOP_BLOCK_CAP {
+    let has_invariant_block = reasons
+        .iter()
+        .any(|r| r.contains("[FOCUSING-TANGLE]") || r.contains("[COGNITIVE-KERNEL]"));
+    if blocks >= STOP_BLOCK_CAP && !has_invariant_block {
         return (None, blocks, true);
     }
     (Some(reasons.join(" ")), blocks + 1, false)
@@ -3213,17 +3487,27 @@ fn normalize_repo_path(raw: &str, cwd: &str) -> String {
 
 fn is_raw_fishing_tool(tool: &str) -> bool {
     matches!(
-        tool_leaf(tool),
-        "Read"
+        tool_leaf(tool).to_ascii_lowercase().as_str(),
+        "read"
             | "read_file"
-            | "Grep"
-            | "grep_search"
-            | "Glob"
-            | "find_by_name"
-            | "list_dir"
+            | "read_files"
+            | "read_resource"
+            | "view"
             | "view_file"
             | "view_file_outline"
             | "view_code_item"
+            | "cat"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "search"
+            | "search_files"
+            | "find_in_files"
+            | "glob"
+            | "find_by_name"
+            | "list_dir"
+            | "list_files"
+            | "list_resources"
     )
 }
 
@@ -3289,23 +3573,29 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
 
 pub(super) fn is_edit_tool(tool: &str) -> bool {
     matches!(
-        tool_leaf(tool),
-        "Edit"
-            | "Write"
-            | "MultiEdit"
-            | "NotebookEdit"
-            | "Replace"
-            | "CreateFile"
-            | "WriteFile"
-            | "EditFile"
-            | "apply_patch"
+        tool_leaf(tool).to_ascii_lowercase().as_str(),
+        "edit"
             | "edit_file"
+            | "editfile"
+            | "write"
             | "write_file"
+            | "writefile"
             | "write_to_file"
+            | "create"
             | "create_file"
-            | "str_replace_editor"
+            | "multiedit"
+            | "multi_edit"
+            | "notebookedit"
+            | "notebook_edit"
+            | "replace"
+            | "replace_in_file"
             | "replace_file_content"
             | "multi_replace_file_content"
+            | "search_and_replace"
+            | "insert_content"
+            | "str_replace_editor"
+            | "apply_patch"
+            | "apply_diff"
     )
 }
 
@@ -5216,5 +5506,57 @@ mod tests {
             g.session(sess).ledger.spiral_escalated,
             "browser subagent must clear Stage-2 external web lock"
         );
+    }
+
+    #[test]
+    fn tool_alias_parity_covers_all_edit_read_and_shell_variants() {
+        for edit in [
+            "Edit",
+            "multi_edit",
+            "MultiEdit",
+            "notebook_edit",
+            "NotebookEdit",
+            "apply_patch",
+            "apply_diff",
+            "str_replace_editor",
+            "create_file",
+            "editfile",
+            "writefile",
+            "replace",
+            "replace_in_file",
+            "search_and_replace",
+            "insert_content",
+        ] {
+            assert!(is_edit_tool(edit), "expected is_edit_tool({edit}) = true");
+        }
+        for read in [
+            "Read",
+            "read_files",
+            "cat",
+            "search_files",
+            "find_in_files",
+            "list_files",
+            "ripgrep",
+            "list_resources",
+        ] {
+            assert!(
+                is_raw_fishing_tool(read),
+                "expected is_raw_fishing_tool({read}) = true"
+            );
+        }
+        for sh in [
+            "Bash",
+            "execute_command",
+            "local_shell",
+            "exec_command",
+            "run_shell_command",
+            "run_terminal_cmd",
+            "execute",
+        ] {
+            assert!(
+                pairing::is_shell(sh),
+                "expected pairing::is_shell({sh}) = true"
+            );
+        }
     }
 }

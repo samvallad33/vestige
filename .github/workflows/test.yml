@@ -107,7 +107,9 @@ jobs:
             --test strata_stdio_receipt_project \
             --test unavailable_stdio \
             --test attach_stdio \
-            --test v3_dispatch
+            --test v3_dispatch \
+            --test six_tool_surface \
+            --test unified_hook_surface
 
   journey-tests:
     name: User Journey Tests
@@ -132,7 +134,10 @@ jobs:
             --test reviewed_at_stdio \
             --test cli_strata \
             --test cli_sandwich_install \
-            --test rules_hook_cli
+            --test rules_hook_cli \
+            --test closed_loop_cognitive_kernel \
+            --test gendlin_focusing_stdio \
+            --test prove_stdio
           cargo test -p vestige-upgrade
 
   antigravity-hooks-e2e:
@@ -159,7 +164,7 @@ jobs:
         run: |
           cargo build -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bins
-      - name: Run ALL 10 live-binary hook E2E suites (zero unexpected skips)
+      - name: Run ALL 11 live-binary hook E2E suites (zero unexpected skips)
         shell: bash
         run: |
           ext=""
@@ -186,6 +191,7 @@ jobs:
             packages/vestige-init/test/active-memory-rules-e2e.test.js \
             packages/vestige-init/test/vestige-organs-e2e.test.js \
             packages/vestige-init/test/frontier-hook-hardening-e2e.test.js \
+            packages/vestige-init/test/hard-gate-compliance-gauntlet.test.js \
             packages/vestige-init/test/memory-native.test.js \
             packages/vestige-init/test/memory-edge.test.js
 
@@ -193,7 +199,9 @@ jobs:
     name: PR-Diff Mutation Gate (vestige-hook & vestige-rules)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -221,11 +229,13 @@ jobs:
       - if: steps.diff.outputs.changed == 'true'
         name: Run PR-diff mutation testing on modified hook & rule lines
         shell: bash
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
           cargo mutants \
             --no-shuffle \
-            -j 2 \
-            --timeout 20 \
+            -j 4 \
+            --timeout 30 \
             -vV \
             --in-diff pr-hooks.diff \
             --test-tool nextest \
