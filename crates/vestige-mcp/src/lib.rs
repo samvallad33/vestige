@@ -31,6 +31,7 @@ pub mod provenance_log;
 pub mod resources;
 pub mod rulebook;
 pub mod rules_hook;
+pub mod seed_provider;
 pub mod server;
 pub mod store_registry;
 pub mod strata_memory;
