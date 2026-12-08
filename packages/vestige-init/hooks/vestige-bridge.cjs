@@ -1296,11 +1296,13 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
             if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
           }
         }
-        if (normPath && hardGates.SENSITIVE_READ_RE.test(normPath) &&
+        if (normPath && hardGates.SENSITIVE_EDIT_RE.test(normPath) &&
             !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(normPath)) {
           t.s.sensitiveFileEdited = normPath;
           t.s.secretScannedThisTurn = false;
-          t.s.readPrivateData = true;
+          if (hardGates.SENSITIVE_READ_RE.test(normPath)) {
+            t.s.readPrivateData = true;
+          }
         }
       }
       if (Number(t.s.lastGreenVerifyAt || 0) > 0) {

@@ -941,3 +941,275 @@ fn unit_external_audit_multipath_patches_permits_and_dialects() {
         Some("Final Claude answer")
     );
 }
+
+fn encode_utf16le_base64(input: &str, url_safe: bool) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let alphabet = if url_safe { URL } else { STD };
+    let mut raw = Vec::new();
+    for unit in input.encode_utf16() {
+        raw.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let b0 = raw.get(idx).copied().unwrap_or(0);
+        let b1 = raw.get(idx + 1).copied();
+        let b2 = raw.get(idx + 2).copied();
+        let n =
+            (u32::from(b0) << 16) | (u32::from(b1.unwrap_or(0)) << 8) | u32::from(b2.unwrap_or(0));
+        out.push(alphabet[((n >> 18) & 0x3F) as usize] as char);
+        out.push(alphabet[((n >> 12) & 0x3F) as usize] as char);
+        if b1.is_some() {
+            out.push(alphabet[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if b2.is_some() {
+            out.push(alphabet[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        idx += 3;
+    }
+    out
+}
+
+#[test]
+fn unit_pr_diff_mutation_gate_killers() {
+    // 1. decode_ps_encoded_command: all alphabet arms (A-Z, a-z, 0-9, +-, /_), quotes, odd/empty lengths.
+    let mut sample: String = (0x0021u32..=0x00FF).filter_map(char::from_u32).collect();
+    sample.push_str("\u{EFFB}\u{00BE}\u{3FFF}\u{00FF}rm -rf /9");
+    let std_b64 = encode_utf16le_base64(&sample, false);
+    let url_b64 = encode_utf16le_base64(&sample, true);
+    assert!(std_b64.contains('0') && std_b64.contains('5') && std_b64.contains('9'));
+    assert!(std_b64.contains('+') && std_b64.contains('/'));
+    assert!(url_b64.contains('-') && url_b64.contains('_'));
+    assert_eq!(
+        decode_ps_encoded_command(&format!("\"{std_b64}\"")).as_deref(),
+        Some(sample.as_str())
+    );
+    assert_eq!(
+        decode_ps_encoded_command(&format!("'{url_b64}'")).as_deref(),
+        Some(sample.as_str())
+    );
+    assert_eq!(decode_ps_encoded_command("YQA=").as_deref(), Some("a"));
+    assert_eq!(decode_ps_encoded_command("AA=="), None);
+    assert_eq!(decode_ps_encoded_command("AAAA"), None);
+    assert_eq!(decode_ps_encoded_command("===="), None);
+    assert_eq!(decode_ps_encoded_command("   "), None);
+
+    // 2. is_ps_encoded_flag true/false matrix.
+    assert!(is_ps_encoded_flag("-enc"));
+    assert!(is_ps_encoded_flag("/ec"));
+    assert!(is_ps_encoded_flag("--encodedcommand"));
+    assert!(!is_ps_encoded_flag("-command"));
+    assert!(!is_ps_encoded_flag("rm"));
+    assert!(!is_ps_encoded_flag("enc"));
+
+    // 3. read_tail_utf8_safe exact newline slicing on start > 0 vs start == 0.
+    let tail_dir = TempDir::new().expect("tempdir");
+    let tail_file = tail_dir.path().join("tail.log");
+    fs::write(&tail_file, "0123456789\nhello_world\n").expect("write tail");
+    assert_eq!(
+        read_tail_utf8_safe(&tail_file, 16).as_deref(),
+        Some("hello_world\n")
+    );
+    assert_eq!(
+        read_tail_utf8_safe(&tail_file, 64).as_deref(),
+        Some("0123456789\nhello_world\n")
+    );
+
+    // 4. lexical_normalize_path full branch matrix.
+    assert_eq!(lexical_normalize_path("/a/b/../c", Some("/cwd")), "/a/c");
+    assert_eq!(
+        lexical_normalize_path("~/.ssh/id_rsa", Some("/cwd")),
+        "~/.ssh/id_rsa"
+    );
+    assert_eq!(lexical_normalize_path("C:\\a\\..\\b", Some("/cwd")), "C:/b");
+    assert_eq!(
+        lexical_normalize_path("rel/file", Some("/cwd")),
+        "/cwd/rel/file"
+    );
+    assert_eq!(lexical_normalize_path("rel/file", Some("   ")), "rel/file");
+    assert_eq!(lexical_normalize_path("../../foo", None), "../../foo");
+    assert_eq!(lexical_normalize_path("/../../foo", None), "/foo");
+
+    // 5. is_sensitive_secret_path & is_protected_kernel_path relative branches.
+    assert!(is_sensitive_secret_path("/etc/shadow"));
+    assert!(is_sensitive_secret_path("etc/shadow"));
+    assert!(!is_sensitive_secret_path("src/main.rs"));
+    assert!(is_protected_kernel_path(
+        ".gemini/config/plugins/vestige/hooks.json"
+    ));
+    assert!(is_protected_kernel_path(".claude/hooks/pre.sh"));
+    assert!(is_protected_kernel_path(".gemini/hooks/pre.sh"));
+    assert!(!is_protected_kernel_path("src/main.rs"));
+
+    // 6. is_strict_temp_target full matrix.
+    assert!(is_strict_temp_target("/tmp/work/out", None));
+    assert!(is_strict_temp_target("/private/tmp/work", None));
+    assert!(is_strict_temp_target("/var/tmp/work", None));
+    assert!(is_strict_temp_target(
+        "C:\\profiles\\ci\\AppData\\Local\\Temp\\work",
+        None
+    ));
+    assert!(is_strict_temp_target("C:\\temp\\work", None));
+    assert!(is_strict_temp_target("$env:TEMP\\work", None));
+    assert!(is_strict_temp_target("%TEMP%\\work", None));
+    assert!(!is_strict_temp_target("", None));
+    assert!(!is_strict_temp_target("/", None));
+    assert!(!is_strict_temp_target("/tmp", None));
+    assert!(!is_strict_temp_target("/var/tmp", None));
+    assert!(!is_strict_temp_target("C:\\work\\repo", None));
+    assert!(!is_strict_temp_target("relative/tmp/work", Some("/tmp")));
+
+    // 7. evaluate_gate: OP-005 sed -i / redirect / rm, OP-008 Remove-Item / rmdir, extra_paths break.
+    let dir = TempDir::new().expect("tempdir");
+    for cmd in [
+        "sed -i 's/a/b/' ~/.vestige/config.json",
+        "echo x > ~/.vestige/config.json",
+        "rm ~/.vestige/config.json",
+    ] {
+        let v = evaluate_gate(&bash_req(cmd, dir.path()));
+        assert!(v.deny, "OP-005 must deny `{cmd}`");
+        assert_eq!(v.rule_id.as_deref(), Some("OP-005"));
+    }
+    let ri_rec = evaluate_gate(&bash_req("Remove-Item -Recurse -Force ./src", dir.path()));
+    assert_eq!(ri_rec.rule_id.as_deref(), Some("OP-008"));
+    let ri_single = evaluate_gate(&bash_req("Remove-Item ./src/foo.tmp", dir.path()));
+    assert!(!ri_single.deny, "non-recursive Remove-Item should allow");
+    let rmdir_s = evaluate_gate(&bash_req("rmdir /s /q C:\\project\\src", dir.path()));
+    assert_eq!(rmdir_s.rule_id.as_deref(), Some("OP-008"));
+    let rmdir_plain = evaluate_gate(&bash_req("rmdir empty_dir", dir.path()));
+    assert!(!rmdir_plain.deny, "non-recursive rmdir should allow");
+
+    // extra_paths violation on first extra path followed by clean second extra path must break and deny.
+    let rule_dir = TempDir::new().expect("rule tempdir");
+    let rules_sub = rule_dir.path().join("rules");
+    fs::create_dir_all(&rules_sub).expect("mkdir rules");
+    let snap = vestige_rules::CompiledRuleSet {
+        schema_version: vestige_rules::RULES_SCHEMA_VERSION,
+        revision: 1,
+        rules: vec![vestige_rules::CompiledRule {
+            rule_id: "r-forbid-secrets".into(),
+            source_memory_id: "m-forbid-secrets".into(),
+            surface: vestige_rules::RuleSurface::ToolFileWrite,
+            summary: "Never modify secrets/".into(),
+            predicate: vestige_rules::CompiledPredicate::ForbidPathPrefix {
+                path_fragment: "secrets/".into(),
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 1,
+        }],
+        ..Default::default()
+    };
+    fs::write(
+        rules_sub.join("compiled_rules.json"),
+        serde_json::to_string(&snap).expect("serialize rules"),
+    )
+    .expect("write compiled_rules.json");
+    let mut extra_req = bash_req("", rule_dir.path());
+    extra_req.tool_name = "edit_file".into();
+    extra_req.command = None;
+    extra_req.file_path = Some("src/ok1.rs".into());
+    extra_req.extra_paths = vec!["secrets/key.txt".into(), "src/ok2.rs".into()];
+    let extra_v = evaluate_gate(&extra_req);
+    assert!(
+        extra_v.deny,
+        "first violating extra_path must not be overwritten by second clean extra_path"
+    );
+    assert_eq!(extra_v.rule_id.as_deref(), Some("MEM-RULE"));
+
+    // 8. push_unique_path, extract_extra_paths, parse_json_or_object, parse_eval_req edits[] without old_string.
+    let mut paths = Vec::new();
+    push_unique_path(&mut paths, "\"src/a.rs\"");
+    push_unique_path(&mut paths, "'src/b.rs'");
+    push_unique_path(&mut paths, "/dev/null");
+    assert_eq!(paths, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+    assert_eq!(
+        extract_extra_paths(
+            &json!({"paths": ["src/a.rs", "src/b.rs"]}),
+            Some("src/a.rs")
+        ),
+        vec!["src/b.rs".to_string()]
+    );
+    for patch_str in [
+        "*** Update File: a.rs",
+        "diff --git a/a.rs b/a.rs",
+        "+++ b/a.rs",
+    ] {
+        let parsed = parse_json_or_object(Value::String(patch_str.into()));
+        assert_eq!(parsed.get("patch").and_then(Value::as_str), Some(patch_str));
+    }
+    assert_eq!(
+        parse_json_or_object(Value::String("plain".into())),
+        json!({})
+    );
+    let no_old_req = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"multi_edit","tool_input":{"edits":[{"new_string":"only_new"}]}}"#,
+    );
+    assert!(no_old_req.old_text.is_none());
+    assert_eq!(no_old_req.new_text.as_deref(), Some("only_new"));
+
+    // 9. verify_mission_on_stop: add >= del blocks, add < del passes.
+    let m_dir = TempDir::new().expect("mission dir");
+    let repo = m_dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let target_f = repo.join("lib.rs");
+    fs::write(&target_f, "line1\nline2\nline3\nline4\n").expect("write lib.rs");
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git status");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@vestige.local"]);
+    run_git(&["config", "user.name", "Vestige Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    let m_store = m_dir.path().join("missions");
+    fs::create_dir_all(&m_store).expect("mkdir missions");
+    let contract = MissionContract {
+        session_id: "ms-1".into(),
+        cwd: repo.to_string_lossy().into_owned(),
+        prompt_excerpt: "consolidate codebase".into(),
+        required_deleted_paths: Vec::new(),
+        required_net_loc_negative: true,
+        stop_blocks: 0,
+        max_stop_blocks: 3,
+        active: true,
+        created_at: "2026-12-08T00:00:00Z".into(),
+    };
+    let c_path = mission_file_path(&m_store, "ms-1");
+    fs::write(&c_path, serde_json::to_string(&contract).expect("json")).expect("write contract");
+    // Equal net LOC (+1 / -1) must still fail consolidation contract (add >= del).
+    fs::write(&target_f, "line1\nline2\nline3\nline4_mod\n").expect("modify equal");
+    assert!(
+        verify_mission_on_stop(&m_store, "ms-1").is_some(),
+        "add >= del must block Stop under consolidation contract"
+    );
+    // Negative net LOC (+0 / -2) must pass consolidation contract (add < del).
+    fs::write(&target_f, "line1\nline2\n").expect("shrink file");
+    assert!(
+        verify_mission_on_stop(&m_store, "ms-1").is_none(),
+        "negative net LOC must satisfy consolidation contract"
+    );
+
+    // 10. read_transcript_last_assistant_message skips user role and blank assistant strings.
+    let tx_file = tail_dir.path().join("roles.jsonl");
+    fs::write(
+        &tx_file,
+        "{\"role\":\"assistant\",\"content\":\"real assistant reply\"}\n{\"role\":\"user\",\"content\":\"user follow-up\"}\n{\"role\":\"assistant\",\"content\":\"   \"}\n",
+    )
+    .expect("write roles.jsonl");
+    assert_eq!(
+        read_transcript_last_assistant_message(&tx_file.to_string_lossy()).as_deref(),
+        Some("real assistant reply")
+    );
+}

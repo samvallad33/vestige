@@ -135,7 +135,6 @@ pub struct RuleViolation {
 #[derive(Debug, Clone)]
 struct AcPatternEntry {
     rule_idx: usize,
-    case_sensitive: bool,
     word_boundary: bool,
     code_exempt: bool,
 }
@@ -191,7 +190,6 @@ impl RuleEngine {
                     let plen = bytes.len();
                     let entry = AcPatternEntry {
                         rule_idx,
-                        case_sensitive: *case_sensitive,
                         word_boundary: *word_boundary,
                         code_exempt: *code_exempt,
                     };
@@ -217,7 +215,6 @@ impl RuleEngine {
                         lower_bytes.push(bytes);
                         lower_entries.push(AcPatternEntry {
                             rule_idx,
-                            case_sensitive: false,
                             word_boundary: true,
                             code_exempt: true,
                         });
@@ -362,7 +359,7 @@ impl RuleEngine {
                         let Some(entry) = self.ac_exact_entries.get(m.pattern_idx) else {
                             return true;
                         };
-                        if !entry.case_sensitive || entry.code_exempt != want_code_exempt {
+                        if entry.code_exempt != want_code_exempt {
                             return true;
                         }
                         let Some(rule) = self.rules.get(entry.rule_idx) else {
@@ -373,13 +370,11 @@ impl RuleEngine {
                         {
                             return true;
                         }
-                        if m.end <= hay.len()
-                            && hay.is_char_boundary(m.start)
-                            && hay.is_char_boundary(m.end)
-                            && (!entry.word_boundary || is_word_boundary(hay, m.start, m.end))
-                        {
+                        let Some(matched_exact) = hay.get(m.start..m.end) else {
+                            return true;
+                        };
+                        if !entry.word_boundary || is_word_boundary(hay, m.start, m.end) {
                             hit_rules.push(entry.rule_idx);
-                            let matched_exact = hay.get(m.start..m.end).unwrap_or_default();
                             violations.push(RuleViolation {
                                 rule_id: rule.rule_id.clone(),
                                 source_memory_id: rule.source_memory_id.clone(),
@@ -1911,5 +1906,182 @@ mod tests {
 
         let long_cmd = format!("{} rg foo", "echo ok; ".repeat(35));
         assert_eq!(find_matching_shell_verb(&long_cmd, &rg), None);
+
+        // Mutant-killer tests for case-sensitive exact pass, lexical_normalize_path,
+        // shell wrapper extraction, and shell copy extraction.
+        let mut exact_multi = CompiledRuleSet::default();
+        exact_multi.rules.push(CompiledRule {
+            rule_id: "r-cs-pub".into(),
+            source_memory_id: "m-cs-pub".into(),
+            surface: RuleSurface::PublicCopy,
+            summary: "Never output SecretToken in public copy".into(),
+            predicate: CompiledPredicate::ForbidLiteral {
+                needle: "SecretToken".into(),
+                case_sensitive: true,
+                word_boundary: true,
+                code_exempt: true,
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 1,
+        });
+        exact_multi.rules.push(CompiledRule {
+            rule_id: "r-cs-sub".into(),
+            source_memory_id: "m-cs-sub".into(),
+            surface: RuleSurface::AllOutput,
+            summary: "Never output NoBound anywhere".into(),
+            predicate: CompiledPredicate::ForbidLiteral {
+                needle: "NoBound".into(),
+                case_sensitive: true,
+                word_boundary: false,
+                code_exempt: false,
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 2,
+        });
+        let multi_engine = RuleEngine::new(&exact_multi);
+        // Surface filter: PublicCopy rule must NOT fire on ToolFileWrite surface
+        assert!(
+            multi_engine
+                .evaluate_text("SecretToken", RuleSurface::ToolFileWrite)
+                .is_empty()
+        );
+        // Duplicate occurrence must emit exactly 1 violation (hit_rules dedup)
+        assert_eq!(
+            multi_engine
+                .evaluate_text("SecretToken and SecretToken", RuleSurface::PublicCopy)
+                .len(),
+            1
+        );
+        // Word boundary=true must NOT match inside larger identifier
+        assert!(
+            multi_engine
+                .evaluate_text("mySecretTokenVar", RuleSurface::PublicCopy)
+                .is_empty()
+        );
+        // Word boundary=false MUST match inside larger identifier
+        assert_eq!(
+            multi_engine
+                .evaluate_text("xxNoBoundyy and zzNoBoundww", RuleSurface::AllOutput)
+                .len(),
+            1
+        );
+
+        // lexical_normalize_path full branch matrix
+        assert_eq!(
+            lexical_normalize_path("/a/b/../c", Some(Path::new("/cwd"))),
+            "/a/c"
+        );
+        assert_eq!(
+            lexical_normalize_path("~/secret/key", Some(Path::new("/cwd"))),
+            "~/secret/key"
+        );
+        assert_eq!(
+            lexical_normalize_path("C:\\a\\..\\b", Some(Path::new("/cwd"))),
+            "C:/b"
+        );
+        assert_eq!(
+            lexical_normalize_path("rel/file.rs", Some(Path::new("/cwd"))),
+            "/cwd/rel/file.rs"
+        );
+        assert_eq!(lexical_normalize_path("../../up.rs", None), "../../up.rs");
+        assert_eq!(lexical_normalize_path("/../../root.rs", None), "/root.rs");
+
+        // extract_shell_wrapper_bodies & find_matching_shell_verb full branch matrix
+        let deploy = vec!["deploy".to_string()];
+        assert!(find_matching_shell_verb("pwsh -Command 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("bash -lc 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("sh -c 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("cmd /c deploy prod", &deploy).is_some());
+        assert!(find_matching_shell_verb("env -S 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("env --split-string 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("eval 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("EVAL 'deploy prod'", &deploy).is_some());
+        assert!(find_matching_shell_verb("echo $(echo $(deploy))", &deploy).is_some());
+        assert!(find_matching_shell_verb("echo $(ok) $(deploy)", &deploy).is_some());
+        assert!(find_matching_shell_verb("echo `deploy`", &deploy).is_some());
+        // Direct extract_shell_wrapper_bodies assertions so mutants cannot hide behind top-4 token scan
+        assert_eq!(
+            extract_shell_wrapper_bodies("pwsh -Command \"deploy prod\""),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("bash -lc 'deploy prod'"),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("sh -c 'deploy prod'"),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("cmd /c deploy prod"),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("env -S 'deploy prod'"),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("env --split-string 'deploy prod'"),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("eval \"deploy prod\""),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("EVAL 'deploy prod'"),
+            vec!["deploy prod".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("echo $(echo $(deploy))"),
+            vec!["echo $(deploy)".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("echo $(first) $(second)"),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("echo `first` `second`"),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert!(extract_shell_wrapper_bodies("echo $(   ) `   `").is_empty());
+        assert!(extract_shell_wrapper_bodies("echo $(unclosed deploy").is_empty());
+        assert!(extract_shell_wrapper_bodies("bash -c ''").is_empty());
+        assert!(extract_shell_wrapper_bodies("eval ''").is_empty());
+        assert!(find_matching_shell_verb("deploy.sh now", &deploy).is_some());
+        assert!(find_matching_shell_verb("deploy.exe now", &deploy).is_some());
+        let git_push = vec!["git push".to_string()];
+        assert!(find_matching_shell_verb("/usr/bin/git push origin main", &git_push).is_some());
+        assert!(find_matching_shell_verb("git status", &git_push).is_none());
+
+        // extract_shell_copy_payloads global flag & non-publish branches (each flag tested individually)
+        assert!(extract_shell_copy_payloads("git status", None).is_empty());
+        assert!(extract_shell_copy_payloads("gh pr list", None).is_empty());
+        for gh_cmd in [
+            r#"gh -R owner/repo issue create --body "pub1""#,
+            r#"gh --repo owner/repo pr edit --body "pub2""#,
+            r#"gh --hostname github.com release create --body "pub3""#,
+            r#"gh -q issue comment --body "pub4""#,
+            r#"gh pr close --body "pub5""#,
+        ] {
+            assert!(
+                !extract_shell_copy_payloads(gh_cmd, None).is_empty(),
+                "expected payload for `{gh_cmd}`"
+            );
+        }
+        for git_cmd in [
+            r#"git -C repo commit -m "m1""#,
+            r#"git -c user.name=a commit -m "m2""#,
+            r#"git --git-dir .git commit -m "m3""#,
+            r#"git --work-tree . commit -m "m4""#,
+            r#"git --no-pager commit -m "m5""#,
+        ] {
+            assert!(
+                !extract_shell_copy_payloads(git_cmd, None).is_empty(),
+                "expected payload for `{git_cmd}`"
+            );
+        }
     }
 }

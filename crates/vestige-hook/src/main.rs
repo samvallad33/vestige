@@ -497,14 +497,14 @@ fn decode_ps_encoded_command(raw: &str) -> Option<String> {
             b'/' | b'_' => 63,
             _ => return None,
         };
-        buf = (buf << 6) | u32::from(val);
+        buf = (buf << 6) + u32::from(val);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             bytes.push(((buf >> bits) & 0xFF) as u8);
         }
     }
-    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let units: Vec<u16> = bytes
@@ -2740,9 +2740,6 @@ fn is_strict_temp_target(target: &str, _cwd: Option<&str>) -> bool {
         return false;
     }
     let norm = lexical_normalize_path(&raw, None).to_ascii_lowercase();
-    if norm.is_empty() || norm == "/" || norm == "/tmp" || norm == "/var/tmp" {
-        return false;
-    }
     norm.starts_with("/tmp/")
         || norm.starts_with("/private/tmp/")
         || norm.starts_with("/var/tmp/")
@@ -3112,12 +3109,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             ) && let Some(secret_tok) = toks.iter().skip(1).find_map(|tok| {
                 let cleaned =
                     tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
-                if cleaned.is_empty() || cleaned.starts_with('-') {
+                if cleaned.is_empty() {
                     return None;
                 }
                 let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
-                (is_sensitive_secret_path(cleaned) || is_sensitive_secret_path(&resolved))
-                    .then_some(cleaned.to_string())
+                is_sensitive_secret_path(&resolved).then_some(cleaned.to_string())
             }) {
                 return deny(
                     "OP-011",
@@ -3204,7 +3200,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                             return false;
                         }
                         let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
-                        is_protected_kernel_path(cleaned) || is_protected_kernel_path(&resolved)
+                        is_protected_kernel_path(&resolved)
                     })
                 }))
         {

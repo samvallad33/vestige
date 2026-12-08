@@ -1425,6 +1425,7 @@ function checkCargoFastPath(cmd, cfg) {
 
 const {
   SENSITIVE_READ_RE,
+  SENSITIVE_EDIT_RE,
   STEGO_INJECTION_RE,
   VERIFY_CMD_RE,
 } = hardGates;
@@ -1844,11 +1845,13 @@ async function postToolUse(cfg, input) {
             if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
           }
         }
-        if (normPath && SENSITIVE_READ_RE.test(normPath) &&
+        if (normPath && SENSITIVE_EDIT_RE.test(normPath) &&
             !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(normPath)) {
           t.s.sensitiveFileEdited = normPath;
           t.s.secretScannedThisTurn = false;
-          t.s.readPrivateData = true;
+          if (SENSITIVE_READ_RE.test(normPath)) {
+            t.s.readPrivateData = true;
+          }
         }
       }
       if (Number(t.s.lastGreenVerifyAt || 0) > 0) {

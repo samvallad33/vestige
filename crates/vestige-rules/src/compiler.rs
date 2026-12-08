@@ -2014,5 +2014,49 @@ mod compiler_mutant_tests {
                 .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
             "3-char .ab triggers has_path_fragment guard: {len3_dot:?}"
         );
+        // Non-prohibition must NOT trigger ForbidToolUse, while URL token must NOT be misclassified as path fragment.
+        let positive =
+            compile_memory_to_rules("m-pos", "Always grep first", "rule", &tags, "user", 52);
+        assert!(
+            !positive
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. }))
+        );
+        let url_forbid = compile_memory_to_rules(
+            "m-url",
+            "Never deploy to https://example.com/prod",
+            "rule",
+            &tags,
+            "user",
+            53,
+        );
+        assert!(
+            url_forbid
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "URL must not be treated as local path fragment: {url_forbid:?}"
+        );
+        let empty_tail = compile_memory_to_rules("m-empty", "Never ", "rule", &tags, "user", 54);
+        assert!(empty_tail.is_empty());
+        let rg_ban =
+            compile_memory_to_rules("m-rg", "Never rg in this repo", "rule", &tags, "user", 55);
+        assert!(rg_ban.iter().any(|r| matches!(
+            &r.predicate,
+            CompiledPredicate::ForbidToolUse { shell_verbs, .. }
+                if shell_verbs.iter().any(|v| v == "rg") && shell_verbs.iter().any(|v| v == "findstr")
+        )));
+        let edit_ban = compile_memory_to_rules(
+            "m-edit",
+            "Never edit_file directly",
+            "rule",
+            &tags,
+            "user",
+            56,
+        );
+        assert!(edit_ban.iter().any(|r| matches!(
+            &r.predicate,
+            CompiledPredicate::ForbidToolUse { tool_names, shell_verbs }
+                if !tool_names.is_empty() && shell_verbs.is_empty()
+        )));
     }
 }

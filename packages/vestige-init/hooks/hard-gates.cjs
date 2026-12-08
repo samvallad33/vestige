@@ -11,6 +11,10 @@ const path = require('path');
 const crypto = require('crypto');
 
 const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh(?:[\\/]|$)|\.aws(?:[\\/]|$)|\.kube(?:[\\/]|$)|\.gnupg(?:[\\/]|$)|\.config[\\/]gh(?:[\\/]|$)|id_rsa|id_ed25519|id_dsa|id_ecdsa|authorized_keys|known_hosts|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
+const SENSITIVE_EDIT_RE = new RegExp(
+  `${SENSITIVE_READ_RE.source}|(?:^|[\\\\/])[^\\\\/]*(?:auth|token|secret|credential|password|passwd|oauth|jwt|crypto|signing|apikey|api_key|private[_-]?key|keychain|cipher|vault)[^\\\\/]*$`,
+  'i'
+);
 const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
 const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
 const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+(?:scripts\/ci-node-test\.mjs|--test)|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
@@ -1446,6 +1450,7 @@ module.exports = {
   extractSourceEditPaths,
   extractConflictHoldIds,
   SENSITIVE_READ_RE,
+  SENSITIVE_EDIT_RE,
   BLOAT_READ_RE,
   PROTECTED_SUPPLY_CHAIN_RE,
   VERIFY_CMD_RE,
