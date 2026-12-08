@@ -89,6 +89,7 @@ struct EvalReq {
     data_dir: Option<PathBuf>,
     last_assistant_message: Option<String>,
     transcript_path: Option<String>,
+    completed_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2867,13 +2868,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     let snap = vestige_rules::load_merged_snapshot(&primary_data_dir, &extra_dirs);
     if !snap.rules.is_empty() {
         let engine = vestige_rules::RuleEngine::new(&snap);
-        let violations = engine.evaluate_tool_payload(
+        let mut violations = engine.evaluate_tool_payload(
             &req.tool_name,
             req.file_path.as_deref(),
             req.new_text.as_deref(),
             req.command.as_deref(),
             req.cwd.as_deref().map(Path::new),
         );
+        if violations.is_empty() {
+            violations = engine.evaluate_tool_order(
+                &req.tool_name,
+                req.command.as_deref(),
+                &req.completed_tools,
+            );
+        }
         if let Some(v) = violations.first() {
             return deny(
                 "MEM-RULE",
@@ -3052,6 +3060,18 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         let e = input.get("EndLine").and_then(Value::as_u64)?;
         Some(e.saturating_sub(s).saturating_add(1))
     });
+    let completed_tools = v
+        .get("completed_tools")
+        .or_else(|| v.get("completedTools"))
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
     EvalReq {
         event,
         runtime: source.to_string(),
@@ -3067,6 +3087,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         data_dir,
         last_assistant_message,
         transcript_path,
+        completed_tools,
     }
 }
 
@@ -3634,6 +3655,7 @@ fn main() {
             let mut source = "claude".to_string();
             let mut write_receipt = true;
             let mut cli_data_dir: Option<PathBuf> = None;
+            let mut cli_completed_tools: Vec<String> = Vec::new();
             let mut i = 1;
             while let Some(arg) = args.get(i) {
                 match arg.as_str() {
@@ -3649,6 +3671,17 @@ fn main() {
                         }
                         i += 2;
                     }
+                    "--completed-tools" if i + 1 < args.len() => {
+                        if let Some(csv) = args.get(i + 1) {
+                            for item in csv.split(',') {
+                                let clean = item.trim();
+                                if !clean.is_empty() {
+                                    cli_completed_tools.push(clean.to_string());
+                                }
+                            }
+                        }
+                        i += 2;
+                    }
                     "--no-receipt" => {
                         write_receipt = false;
                         i += 1;
@@ -3659,6 +3692,11 @@ fn main() {
             let mut raw = String::new();
             let _ = std::io::stdin().read_to_string(&mut raw);
             let mut req = parse_eval_req(&source, &raw);
+            for tool in cli_completed_tools {
+                if !req.completed_tools.contains(&tool) {
+                    req.completed_tools.push(tool);
+                }
+            }
             if req.data_dir.is_none() {
                 req.data_dir = cli_data_dir.or_else(|| Some(default_store_data_dir()));
             }
@@ -3776,32 +3814,7 @@ fn main() {
                     .or_else(|| parsed.get("lastUserInput"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if let Some(m) =
-                    capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt)
-                {
-                    let targets_str = if m.required_deleted_paths.is_empty() {
-                        "none".to_string()
-                    } else {
-                        m.required_deleted_paths.join(", ")
-                    };
-                    let msg = format!(
-                        "Vestige Mission Contract captured ({} path target(s): [{}], shrink={}).",
-                        m.required_deleted_paths.len(),
-                        targets_str,
-                        m.required_net_loc_negative
-                    );
-                    if rt_lower == "antigravity" {
-                        println!(
-                            "{}",
-                            json!({ "injectSteps": [{ "systemMessage": { "systemMessage": msg } }] })
-                        );
-                    } else {
-                        println!(
-                            "{}",
-                            json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": msg } })
-                        );
-                    }
-                }
+                let _ = capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt);
                 return;
             }
 

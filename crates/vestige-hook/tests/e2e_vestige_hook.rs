@@ -288,10 +288,10 @@ fn mission_contract_v2_blocks_up_to_3_times_even_with_stop_hook_active_then_allo
         Some(&prompt_payload),
     );
     assert_eq!(cap.status.code(), Some(0));
-    let cap_json: Value = serde_json::from_slice(&cap.stdout).unwrap();
     assert!(
-        cap_json.to_string().contains("legacy_python_bloat"),
-        "expected captured target in {cap_json}"
+        String::from_utf8_lossy(&cap.stdout).trim().is_empty(),
+        "UserPromptSubmit must capture mission contract silently without passive systemMessage whisper: {}",
+        String::from_utf8_lossy(&cap.stdout)
     );
 
     // 2. Stop blocks 1st, 2nd, and 3rd attempts EVEN when stop_hook_active=true!
@@ -1150,5 +1150,55 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
     assert!(
         String::from_utf8_lossy(&fourth.stdout).trim().is_empty(),
         "4th stop must exit via safety valve"
+    );
+
+    // 5. Compiled ToolOrder rules block Grep and shell Select-String before causal_walk,
+    // remain blocked after recall alone, and allow once causal_walk completed.
+    vestige_rules::upsert_memory_rules(
+        &data_dir,
+        "mem-000000000000beef",
+        "ALWAYS call causal_walk before grep or file exploration.",
+        "rule",
+        &["owner-directive".into()],
+        "user",
+        1_700_000_000_999,
+    )
+    .expect("compile tool-order rule");
+
+    let grep_before_walk = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Grep",
+        "tool_input": { "pattern": "evaluate_gate" },
+        "completed_tools": [],
+        "session_id": "mem-rule-order"
+    }));
+    assert_eq!(grep_before_walk.status.code(), Some(2));
+    let grep_err = String::from_utf8_lossy(&grep_before_walk.stderr);
+    assert!(grep_err.contains("MEM-RULE") && grep_err.contains("mem-000000000000beef"));
+
+    let ps_select_after_recall = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "powershell -Command \"Select-String -Path src/lib.rs -Pattern foo\"" },
+        "completed_tools": ["mcp__vestige__recall"],
+        "session_id": "mem-rule-order"
+    }));
+    assert_eq!(
+        ps_select_after_recall.status.code(),
+        Some(2),
+        "recall alone must never unlock causal_walk ToolOrder rule"
+    );
+
+    let grep_after_walk = run_gate(json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Grep",
+        "tool_input": { "pattern": "evaluate_gate" },
+        "completed_tools": ["mcp__vestige__causal_walk"],
+        "session_id": "mem-rule-order"
+    }));
+    assert!(
+        grep_after_walk.status.success(),
+        "causal_walk completion must unlock gated Grep: stderr={}",
+        String::from_utf8_lossy(&grep_after_walk.stderr)
     );
 }

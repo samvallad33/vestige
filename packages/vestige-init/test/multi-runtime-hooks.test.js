@@ -68,7 +68,7 @@ function createTempBridgeEnv({ requireGate = true } = {}) {
   for (const d of [dataDir, gateDir, hooksCopyDir, libCopyDir]) fs.mkdirSync(d, { recursive: true });
 
   fs.writeFileSync(path.join(opHome, 'mode'), 'enforce\n');
-  for (const f of ['vestige-bridge.cjs', 'agy-bridge.cjs', 'memory.cjs', 'reflex.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+  for (const f of ['vestige-bridge.cjs', 'agy-bridge.cjs', 'memory.cjs', 'reflex.cjs', 'hard-gates.cjs', 'guard.cjs', 'stop-memory.cjs']) {
     fs.copyFileSync(path.join(HOOKS_DIR, f), path.join(hooksCopyDir, f));
   }
   fs.copyFileSync(path.join(LIB_DIR, 'memory-triggers.cjs'), path.join(libCopyDir, 'memory-triggers.cjs'));

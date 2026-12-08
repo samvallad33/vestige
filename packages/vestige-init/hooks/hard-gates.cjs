@@ -1,0 +1,1198 @@
+'use strict';
+// Vestige Shared Deterministic Hard-Gate Policy Engine.
+//
+// Consumed identically by both `agy-bridge.cjs` (Antigravity) and
+// `vestige-bridge.cjs` (23+ IDE/CLI runtimes) so there is zero behavioral drift,
+// zero fail-open blind-read bypasses, and zero passive nudges anywhere.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|id_dsa|id_ecdsa|\.aws[\\/]credentials|\.kube[\\/]config|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
+const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
+const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
+const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+(?:scripts\/ci-node-test\.mjs|--test)|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
+const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat|git\s+push|gh\s+(?:issue|pr)\s+(?:create|comment|edit))\b/i;
+const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
+const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\bdocs\.rs\b|\bnpmjs\b|\bgoogle\b|\blocalhost\b|\bbrowse\b|\bonline\b|\bfetch\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
+const SEARCH_TOOL_RE = /^(?:grep|grep_search|glob|find_by_name|list_dir|list_resources|find_in_files)$/i;
+const SHELL_SEARCH_VERB_RE = /^(?:rg|ripgrep|grep|egrep|fgrep|select-string|findstr|fd|find)$/i;
+
+function logDiag(scope, err) {
+  if (process.env.VESTIGE_DEBUG_HOOK === '1' && err) {
+    process.stderr.write(`[vestige-hard-gates:${scope}] ${err.message || err}\n`);
+  }
+}
+
+function resolveHome(p) {
+  return typeof p === 'string' ? p.replace(/^~(?=$|[\\/])/, os.homedir()) : p;
+}
+
+function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (attempt < 7 && e && (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY')) {
+        const until = Date.now() + 5 + attempt * 5;
+        while (Date.now() < until) {}
+        continue;
+      }
+      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
+}
+
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch (err) {
+    logDiag('deepEqualJson', err);
+    return false;
+  }
+}
+
+function safeReadJsonFile(file) {
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    logDiag('safeReadJsonFile', err);
+    return null;
+  }
+}
+
+function createTurnState(stateRootDir, session) {
+  const safeSession = session || 'default';
+  const file = path.join(
+    stateRootDir,
+    'turns',
+    crypto.createHash('sha256').update(safeSession).digest('hex').slice(0, 24) + '.json'
+  );
+  const lockFile = `${file}.lock`;
+  const s = safeReadJsonFile(file) || {};
+  const orig = JSON.parse(JSON.stringify(s));
+
+  function withLock(fn) {
+    let locked = false;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      for (let i = 0; i < 80; i += 1) {
+        try {
+          const fd = fs.openSync(lockFile, 'wx');
+          fs.closeSync(fd);
+          locked = true;
+          break;
+        } catch (lockErr) {
+          if (lockErr && lockErr.code === 'EEXIST' && fs.existsSync(lockFile)) {
+            try {
+              if (Date.now() - fs.statSync(lockFile).mtimeMs > 3000) fs.rmSync(lockFile, { force: true });
+            } catch (statErr) {
+              logDiag('lockStat', statErr);
+              if (statErr && statErr.code !== 'ENOENT') break;
+            }
+          }
+          const until = Date.now() + 5 + (i % 5);
+          while (Date.now() < until) {}
+        }
+      }
+      return fn();
+    } finally {
+      if (locked && fs.existsSync(lockFile)) {
+        fs.rmSync(lockFile, { force: true });
+      }
+    }
+  }
+
+  const MERGE_SETS = [
+    'fencedFiles',
+    'editedFiles',
+    'readFiles',
+    'shownMemoryIds',
+    'unresolvedContradictions',
+    'completedToolsThisTurn',
+  ];
+
+  return {
+    file,
+    s,
+    update: (mutator) => withLock(() => {
+      const latest = safeReadJsonFile(file) || {};
+      const before = JSON.parse(JSON.stringify(latest));
+      const res = mutator(latest);
+      if (res && res.write !== false) {
+        writeJsonAtomic(file, latest);
+      }
+      for (const k of new Set([...Object.keys(before), ...Object.keys(latest)])) {
+        if (!deepEqualJson(before[k], latest[k])) {
+          if (Object.prototype.hasOwnProperty.call(latest, k)) {
+            s[k] = latest[k];
+            orig[k] = JSON.parse(JSON.stringify(latest[k]));
+          } else {
+            delete s[k];
+            delete orig[k];
+          }
+        }
+      }
+      return res;
+    }),
+    save: (v) => withLock(() => {
+      try {
+        const latest = safeReadJsonFile(file);
+        const merged = latest && typeof latest === 'object' ? { ...latest } : { ...v };
+        if (latest && typeof latest === 'object') {
+          const sameTurn = Boolean(latest.promptKey && v.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true);
+          const allKeys = new Set([...Object.keys(orig), ...Object.keys(v)]);
+          for (const k of allKeys) {
+            if (!Object.prototype.hasOwnProperty.call(v, k)) {
+              if (Object.prototype.hasOwnProperty.call(orig, k)) delete merged[k];
+              continue;
+            }
+            if (deepEqualJson(v[k], orig[k])) continue;
+            if (k === 'blindReadsThisTurn' && sameTurn) {
+              const origN = Number(orig.blindReadsThisTurn || 0);
+              const nextN = Number(v.blindReadsThisTurn || 0);
+              const latestN = Number(latest.blindReadsThisTurn || 0);
+              if (nextN === 0) {
+                merged.blindReadsThisTurn = 0;
+              } else if (latest.causalWalkedThisTurn && !v.causalWalkedThisTurn) {
+                merged.causalWalkedThisTurn = true;
+                merged.blindReadsThisTurn = 0;
+              } else if (nextN > origN) {
+                merged.blindReadsThisTurn = latestN + (nextN - origN);
+              } else {
+                merged.blindReadsThisTurn = Math.max(latestN, nextN);
+              }
+              continue;
+            }
+            if (MERGE_SETS.includes(k)) {
+              const cur = Array.isArray(v[k]) ? v[k] : [];
+              const prev = Array.isArray(orig[k]) ? orig[k] : [];
+              const lat = Array.isArray(latest[k]) ? latest[k] : [];
+              if (cur.length === 0 && prev.length > 0) {
+                merged[k] = [];
+              } else {
+                merged[k] = [...new Set([...lat, ...cur])].slice(-64);
+              }
+              continue;
+            }
+            merged[k] = v[k];
+          }
+          if (sameTurn) {
+            if (latest.causalWalkedThisTurn && !merged.causalWalkedThisTurn) {
+              merged.causalWalkedThisTurn = true;
+              merged.blindReadsThisTurn = 0;
+            }
+            if (latest.recalledThisTurn && !merged.recalledThisTurn) merged.recalledThisTurn = true;
+            if (latest.sessionBooted && !merged.sessionBooted) merged.sessionBooted = true;
+            if (latest.hasActiveIntention && !merged.hasActiveIntention) merged.hasActiveIntention = true;
+            if (latest.untrustedTainted && !merged.untrustedTainted) merged.untrustedTainted = true;
+            if (latest.readPrivateData && !merged.readPrivateData) merged.readPrivateData = true;
+            if (latest.stegoHalted && !merged.stegoHalted) merged.stegoHalted = true;
+          }
+        }
+        writeJsonAtomic(file, merged);
+      } catch (saveErr) {
+        logDiag('turnStateSave', saveErr);
+      }
+    }),
+  };
+}
+
+function resetTurnStateForNewPrompt(turnStateOrObj, promptKey) {
+  const s = (turnStateOrObj && turnStateOrObj.s && typeof turnStateOrObj.s === 'object')
+    ? turnStateOrObj.s
+    : turnStateOrObj;
+  if (!s || typeof s !== 'object') return;
+  s.promptKey = promptKey;
+  s.turnCompleted = false;
+  s.rememberedThisTurn = false;
+  s.unanchoredSourceEdits = false;
+  s.causalWalkedThisTurn = false;
+  s.recalledThisTurn = false;
+  s.completedToolsThisTurn = [];
+  s.blindReadsThisTurn = 0;
+  s.readRangeCache = {};
+  s.stopBlockCount = 0;
+  s.recentInjectHashes = [];
+  s.stegoHalted = false;
+}
+
+function isGitCommitCommand(cmd) {
+  return /(?:^|[;&|]\s*|&&\s*)git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+)|\s+--git-dir(?:=|\s+)\S+|\s+--work-tree(?:=|\s+)\S+)*\s+commit\b/.test(String(cmd || ''));
+}
+
+function extractGitRepoFromCommand(cmd, fallbackCwd) {
+  const m = /\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(String(cmd || ''));
+  const raw = m ? (m[1] || m[2] || m[3]) : '';
+  if (raw) {
+    return path.isAbsolute(raw) ? raw : path.resolve(fallbackCwd || process.cwd(), raw);
+  }
+  return fallbackCwd || process.cwd();
+}
+
+function findGitRootForPath(absFile) {
+  try {
+    let dir = path.dirname(absFile);
+    for (let depth = 0; depth < 16; depth += 1) {
+      if (fs.existsSync(path.join(dir, '.git'))) return dir;
+      const parent = path.dirname(dir);
+      if (!parent || parent === dir) break;
+      dir = parent;
+    }
+  } catch (err) {
+    logDiag('findGitRootForPath', err);
+  }
+  return null;
+}
+
+function normalizePathForReflex(rawPath, cwd) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  const stripped = rawPath.trim().replace(/#.*$/, '').replace(/:(\d+(?:-\d+)?)$/, '');
+  const slash = (p) => p.replace(/\\/g, '/').replace(/^\.\//, '');
+  try {
+    if (path.isAbsolute(stripped)) {
+      const absFile = path.normalize(stripped);
+      const gitRoot = findGitRootForPath(absFile);
+      if (gitRoot) {
+        const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
+        const cmpRoot = process.platform === 'win32' ? gitRoot.toLowerCase() : gitRoot;
+        const prefix = cmpRoot.endsWith(path.sep) ? cmpRoot : cmpRoot + path.sep;
+        if (cmpFile.startsWith(prefix)) {
+          return slash(absFile.slice(prefix.length));
+        }
+      }
+    }
+    if (cwd) {
+      const absFile = path.isAbsolute(stripped) ? path.normalize(stripped) : path.resolve(cwd, stripped);
+      const absCwd = path.resolve(cwd);
+      const cmpFile = process.platform === 'win32' ? absFile.toLowerCase() : absFile;
+      const cmpCwd = process.platform === 'win32' ? absCwd.toLowerCase() : absCwd;
+      const prefix = cmpCwd.endsWith(path.sep) ? cmpCwd : cmpCwd + path.sep;
+      if (cmpFile.startsWith(prefix)) {
+        return slash(absFile.slice(prefix.length));
+      }
+    }
+  } catch (err) {
+    logDiag('normalizePathForReflex', err);
+  }
+  return slash(stripped);
+}
+
+function isScratchOrArtifactEdit(filePath, artifactDir) {
+  if (!filePath) return false;
+  const norm = String(filePath).replace(/\\/g, '/').toLowerCase();
+  if (artifactDir) {
+    const normArt = String(artifactDir).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+    if (normArt && (norm === normArt || norm.startsWith(normArt + '/'))) return true;
+  }
+  if (norm.includes('/.gemini/antigravity/brain/')) return true;
+  return false;
+}
+
+function baseExeName(tok) {
+  const s = String(tok || '').replace(/^['"`]+|['"`]+$/g, '');
+  const base = s.split(/[\\/]/).pop().toLowerCase();
+  return base.endsWith('.exe') ? base.slice(0, -4) : base;
+}
+
+function stripShellComment(cmd) {
+  return String(cmd || '').split(/\r?\n/).map((line) => {
+    let out = '';
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i];
+      if (c === '\\' && !inSingle && i + 1 < line.length) {
+        out += c + line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (c === '\'' && !inDouble) { inSingle = !inSingle; out += c; continue; }
+      if (c === '"' && !inSingle) { inDouble = !inDouble; out += c; continue; }
+      if (c === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+        break;
+      }
+      out += c;
+    }
+    return out;
+  }).join('\n');
+}
+
+function tokenizeShellSegment(seg) {
+  const toks = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg[i];
+    if (c === '\\' && !inSingle && i + 1 < seg.length) {
+      const nxt = seg[i + 1];
+      if (!inDouble || nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
+        cur += nxt;
+        i += 1;
+        continue;
+      }
+    }
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (/\s/.test(c) && !inSingle && !inDouble) {
+      if (cur) { toks.push(cur); cur = ''; }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) toks.push(cur);
+  return toks;
+}
+
+function stripShellWrappers(toks) {
+  let idx = 0;
+  while (idx < toks.length) {
+    const tok = toks[idx];
+    const low = tok.toLowerCase();
+    const exe = baseExeName(tok);
+    if (/^(?:env|time|nice|command|builtin|nohup|sudo|stdbuf|exec|&|export|set)$/.test(exe)) {
+      idx += 1;
+      while (idx < toks.length) {
+        const arg = toks[idx];
+        if (arg === '--') { idx += 1; break; }
+        if (arg.startsWith('-')) {
+          const takesVal = (exe === 'nice' && arg === '-n')
+            || (exe === 'sudo' && /^-(?:u|g|C)$/.test(arg))
+            || (exe === 'env' && /^-(?:u|C|S)$/.test(arg))
+            || (exe === 'stdbuf' && /^-(?:i|o|e)$/.test(arg));
+          idx += takesVal ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (exe === 'timeout') {
+      idx += 1;
+      while (idx < toks.length && toks[idx].startsWith('-')) {
+        idx += /^-(?:k|s|-kill-after|-signal)$/.test(toks[idx]) ? 2 : 1;
+      }
+      if (idx < toks.length) idx += 1;
+      continue;
+    }
+    if (low === '{' || low === '(') { idx += 1; continue; }
+    if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(tok)) {
+      idx += 1;
+      if (toks[idx] === '=') idx += 2;
+      continue;
+    }
+    break;
+  }
+  return toks.slice(idx);
+}
+
+function extractEmbeddedShellFragments(seg) {
+  const frags = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg[i];
+    if (c === '\\' && !inSingle && i + 1 < seg.length) { i += 1; continue; }
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (c === '`' && !inSingle) {
+      let j = i + 1;
+      let inner = '';
+      while (j < seg.length && seg[j] !== '`') {
+        if (seg[j] === '\\' && j + 1 < seg.length) { inner += seg[j + 1]; j += 2; continue; }
+        inner += seg[j];
+        j += 1;
+      }
+      if (inner.trim()) frags.push(inner.trim());
+      i = j;
+      continue;
+    }
+    const isDollarSub = !inSingle && c === '$' && seg[i + 1] === '(';
+    const isProcSub = !inSingle && !inDouble && (c === '<' || c === '>') && seg[i + 1] === '(';
+    const isBareSub = !inSingle && !inDouble && c === '(';
+    if (isDollarSub || isProcSub || isBareSub) {
+      let j = isBareSub ? i + 1 : i + 2;
+      let pDepth = 1;
+      let subSingle = false;
+      let subDouble = false;
+      let inner = '';
+      while (j < seg.length) {
+        const ch = seg[j];
+        if (ch === '\\' && !subSingle && j + 1 < seg.length) { inner += ch + seg[j + 1]; j += 2; continue; }
+        if (ch === '\'' && !subDouble) { subSingle = !subSingle; inner += ch; j += 1; continue; }
+        if (ch === '"' && !subSingle) { subDouble = !subDouble; inner += ch; j += 1; continue; }
+        if (!subSingle && !subDouble) {
+          if (ch === '(') pDepth += 1;
+          else if (ch === ')') {
+            pDepth -= 1;
+            if (pDepth === 0) break;
+          }
+        }
+        inner += ch;
+        j += 1;
+      }
+      if (inner.trim()) frags.push(inner.trim());
+      i = j;
+    }
+  }
+  return frags;
+}
+
+function splitShellSegments(cmd, depth = 0) {
+  const MAX_EXPANDED = 256;
+  const out = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const c = cmd[i];
+    if (c === '\\' && !inSingle && i + 1 < cmd.length) {
+      cur += c + cmd[i + 1];
+      i += 1;
+      continue;
+    }
+    if (c === '\'' && !inDouble) { inSingle = !inSingle; cur += c; continue; }
+    if (c === '"' && !inSingle) { inDouble = !inDouble; cur += c; continue; }
+    if (!inSingle && !inDouble) {
+      if (c === '(') { parenDepth += 1; cur += c; continue; }
+      if (c === ')' && parenDepth > 0) { parenDepth -= 1; cur += c; continue; }
+      if (c === '{') { braceDepth += 1; cur += c; continue; }
+      if (c === '}' && braceDepth > 0) { braceDepth -= 1; cur += c; continue; }
+      if (parenDepth === 0 && braceDepth === 0) {
+        if (c === '\n' || c === '\r' || c === ';') {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          continue;
+        }
+        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          i += 1;
+          continue;
+        }
+        if (c === '|' || c === '&') {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          continue;
+        }
+      }
+    }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  const expanded = [];
+  for (const seg of out) {
+    if (expanded.length >= MAX_EXPANDED) break;
+    expanded.push(seg);
+    if (depth >= 4) continue;
+    for (const frag of extractEmbeddedShellFragments(seg)) {
+      if (expanded.length >= MAX_EXPANDED) break;
+      if (frag !== seg) {
+        for (const sub of splitShellSegments(frag, depth + 1)) {
+          if (expanded.length >= MAX_EXPANDED) break;
+          expanded.push(sub);
+        }
+      }
+    }
+    const toks = stripShellWrappers(tokenizeShellSegment(seg));
+    if (toks.length >= 2) {
+      const exe = baseExeName(toks[0]);
+      if (exe === 'eval') {
+        for (const sub of splitShellSegments(toks.slice(1).join(' '), depth + 1)) {
+          if (expanded.length >= MAX_EXPANDED) break;
+          expanded.push(sub);
+        }
+      } else if (toks.length >= 3 && /^(?:bash|sh|zsh|dash|pwsh|powershell|cmd)$/.test(exe)) {
+        for (let idx = 1; idx < toks.length - 1; idx += 1) {
+          const fl = toks[idx].toLowerCase();
+          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc' || fl === '-ic' || fl === '-xc') {
+            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '), depth + 1)) {
+              if (expanded.length >= MAX_EXPANDED) break;
+              expanded.push(sub);
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
+function isShellSourceMutation(cmd) {
+  const s = String(cmd || '');
+  return /\bsed\s+-i\b|\bperl\s+-[a-z]*i|\bruby\s+-[a-z]*i|\bset-content\b|\bout-file\b|\badd-content\b|\btee\s+[^|&;\s]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|json|toml|md|sh|ps1)\b|python(?:3)?\s+-c\b[^;\n]*(?:write_text|write_bytes|open\([^)]*['"][wa])|node\s+(?:-e|--eval)\b[^;\n]*(?:writeFileSync|appendFileSync|writeFile)|(?:\bcp|\bmv)\s+[^|&;\n]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml)\b|>\s*[^\s&|;]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml)\b/i.test(s);
+}
+
+function isShellSearchCommand(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s || isShellSourceMutation(s)) return false;
+  for (const seg of splitShellSegments(stripShellComment(s))) {
+    const toks = stripShellWrappers(tokenizeShellSegment(seg));
+    if (!toks.length) continue;
+    const exe = baseExeName(toks[0]);
+    if (SHELL_SEARCH_VERB_RE.test(exe)) return true;
+    if (exe === 'git' && String(toks[1] || '').toLowerCase() === 'grep') return true;
+  }
+  return false;
+}
+
+function isShellBlindRead(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s || isShellSourceMutation(s)) return false;
+  if (isShellSearchCommand(s)) return true;
+  for (const seg of splitShellSegments(s)) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    if (SHELL_SEARCH_VERB_RE.test(baseExeName(trimmed.split(/\s+/)[0]))) return true;
+    if (/^(?:cat|get-content|gc|type|head|tail|sed\s+-n|awk|less|more)\b/i.test(trimmed)
+      && /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|json|go|java|cpp|c|h|md)\b/i.test(trimmed)) {
+      return true;
+    }
+    if (/^(?:python|python3|py)\s+-c\b/i.test(trimmed)
+      && /(?:open\(|read_text\(|read_bytes\()/i.test(trimmed)) {
+      return true;
+    }
+    if (/^node\s+(?:-e|--eval)\b/i.test(trimmed)
+      && /readFile(?:Sync)?\(/i.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasFreshSlowBuildPermit(cfg) {
+  const candidates = [];
+  const dataBase = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR;
+  if (dataBase) candidates.push(path.join(dataBase, 'permits', 'slow-build.permit'));
+  const defaultPermit = path.join(os.homedir(), '.vestige', 'permits', 'slow-build.permit');
+  if (!candidates.includes(defaultPermit)) candidates.push(defaultPermit);
+  for (const permit of candidates) {
+    try {
+      const st = fs.statSync(permit);
+      if (st.isFile() && (Date.now() - st.mtimeMs) <= 7200 * 1000) return true;
+    } catch (err) {
+      logDiag('permitStat', err);
+    }
+  }
+  return false;
+}
+
+function checkCargoFastPath(cmd, cfg) {
+  const raw = stripShellComment(cmd);
+  if (!raw.trim()) return null;
+  const segments = splitShellSegments(raw);
+  const cargoArgsList = [];
+  for (const seg of segments) {
+    const toks = stripShellWrappers(tokenizeShellSegment(seg));
+    if (toks.length > 0 && baseExeName(toks[0]) === 'cargo') {
+      cargoArgsList.push(toks.slice(1));
+    }
+  }
+  if (cargoArgsList.length === 0) return null;
+  if (hasFreshSlowBuildPermit(cfg)) return null;
+
+  const compact = raw.toLowerCase().replace(/\s+/g, '');
+  if (/cargo_incremental=['"]?0['"]?/.test(compact)) {
+    return 'Slow build blocked (OP-FAST-PATH): setting CARGO_INCREMENTAL=0 disables incremental compilation. Keep incremental enabled on fast paths.';
+  }
+  if (/rustc_wrapper=(?:''|""|[;&]|$)/.test(compact)) {
+    return 'Slow build blocked (OP-FAST-PATH): clearing RUSTC_WRAPPER disables sccache. Keep sccache active on fast paths.';
+  }
+
+  for (const args of cargoArgsList) {
+    if (args.length === 0) {
+      return 'Default-deny (OP-FAST-PATH): bare `cargo` is blocked. Use an explicit scoped fast path: `cargo check -p <crate>`, `cargo clippy -p <crate>`, `cargo test -p <crate>`, or `cargo build --profile bench-fast -p <crate> --bin <single>`.';
+    }
+    let subIdx = 0;
+    while (subIdx < args.length) {
+      const a = args[subIdx];
+      if (a.startsWith('+')) { subIdx += 1; continue; }
+      if (a === '--version' || a === '-V' || a === '--help' || a === '-h') { subIdx = -1; break; }
+      if (a.startsWith('-')) {
+        subIdx += (a === '--color' || a === '-C' || a === '-Z' || a === '--config') ? 2 : 1;
+        continue;
+      }
+      break;
+    }
+    if (subIdx === -1) continue;
+    const sub = String(args[subIdx] || '').toLowerCase();
+    const rest = args.slice(subIdx + 1);
+    if (/^(?:metadata|pkgid|locate-project|tree|version|help|fmt|verify-project)$/.test(sub)) continue;
+
+    let hasPackage = false;
+    let hasManifest = false;
+    let hasWorkspace = false;
+    let hasAllTargets = false;
+    let hasReleaseOrDist = false;
+    let hasDocFlag = false;
+    const binTargets = [];
+    for (let i = 0; i < rest.length; i += 1) {
+      const tok = rest[i];
+      if (tok === '--') break;
+      const low = tok.toLowerCase();
+      if (low === '-p' || low === '--package') { hasPackage = true; i += 1; continue; }
+      if (low.startsWith('--package=') || (low.startsWith('-p') && low.length > 2)) { hasPackage = true; continue; }
+      if (low === '--manifest-path') { hasManifest = true; i += 1; continue; }
+      if (low.startsWith('--manifest-path=')) { hasManifest = true; continue; }
+      if (low === '--workspace' || low === '--all') hasWorkspace = true;
+      if (low === '--all-targets' || low === '--bins' || low === '--tests' || low === '--examples') hasAllTargets = true;
+      if (low === '--doc') hasDocFlag = true;
+      if (low === '--release' || low === '-r') hasReleaseOrDist = true;
+      if (low === '--profile') {
+        const pl = String(rest[i + 1] || '').toLowerCase();
+        if (pl === 'release' || pl === 'dist') hasReleaseOrDist = true;
+        i += 1;
+        continue;
+      }
+      if (low === '--profile=release' || low === '--profile=dist') hasReleaseOrDist = true;
+      if (low === '--bin') {
+        if (rest[i + 1]) binTargets.push(rest[i + 1].toLowerCase());
+        i += 1;
+        continue;
+      }
+      if (low.startsWith('--bin=')) binTargets.push(low.slice(6));
+      if (low === '-j' || low === '--jobs') {
+        const n = Number(rest[i + 1]);
+        if (Number.isFinite(n) && n > 4) {
+          return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --jobs ${n}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+        }
+        i += 1;
+        continue;
+      }
+      const jm = /^(?:--jobs=|-j)(\d+)$/.exec(low);
+      if (jm && Number(jm[1]) > 4) {
+        return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} -j ${jm[1]}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
+      }
+    }
+
+    if (sub === 'clean') {
+      if (hasPackage) continue;
+      return 'Slow build blocked (OP-FAST-PATH): bare `cargo clean` wipes all compiled caches and forces a 20+ minute rebuild. Use `cargo clean -p <crate>`.';
+    }
+    const isCheckOrTest = /^(?:check|c|clippy|test|t|nextest)$/.test(sub);
+    const isBuildOrRun = /^(?:build|b|run)$/.test(sub);
+    if (!isCheckOrTest && !isBuildOrRun) {
+      return `Default-deny (OP-FAST-PATH): \`cargo ${sub}\` is not on the fast-path allowlist.`;
+    }
+    if (hasReleaseOrDist) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --release/--profile release|dist\` requires an owner permit at \`~/.vestige/permits/slow-build.permit\`.`;
+    }
+    if (hasWorkspace) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --workspace/--all\` compiles all crates. Scope to \`-p <crate>\`.`;
+    }
+    if (hasAllTargets || hasDocFlag) {
+      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --all-targets/--bins/--tests/--doc\` builds extra targets.`;
+    }
+    if (!hasPackage && !hasManifest && !(isBuildOrRun && binTargets.length === 1)) {
+      return `Default-deny (OP-FAST-PATH): unscoped \`cargo ${sub}\` is blocked. Pass \`-p <crate>\`.`;
+    }
+    if (isBuildOrRun && binTargets.includes('vestige-mcp') && binTargets.includes('vestige')) {
+      return 'Slow build blocked (OP-FAST-PATH): building both `--bin vestige-mcp --bin vestige` together doubles link time.';
+    }
+  }
+  return null;
+}
+
+function readCompiledRulesSnapshot(cfg) {
+  const dirs = [];
+  if (cfg && cfg.dataDir) dirs.push(cfg.dataDir);
+  if (cfg && Array.isArray(cfg.extraDataDirs)) dirs.push(...cfg.extraDataDirs);
+  const envExtras = process.env.VESTIGE_EXTRA_DATA_DIRS
+    ? process.env.VESTIGE_EXTRA_DATA_DIRS.split(process.platform === 'win32' ? ';' : ':').filter(Boolean)
+    : [];
+  for (const d of envExtras) {
+    if (!dirs.includes(d)) dirs.push(d);
+  }
+  const merged = [];
+  const seenRuleIds = new Set();
+  const ruleMemoryIds = new Set();
+  let revision = 0;
+  for (const dir of dirs) {
+    const snapFile = path.join(dir, 'rules', 'compiled_rules.json');
+    if (!fs.existsSync(snapFile)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
+      revision += Number(parsed.revision || 0);
+      for (const r of Array.isArray(parsed.rules) ? parsed.rules : []) {
+        if (!r || !r.rule_id || seenRuleIds.has(r.rule_id)) continue;
+        seenRuleIds.add(r.rule_id);
+        merged.push(r);
+        if (r.source_memory_id) ruleMemoryIds.add(r.source_memory_id);
+      }
+    } catch (err) {
+      logDiag('readCompiledRulesSnapshot', err);
+    }
+  }
+  return { revision, rules: merged, ruleMemoryIds };
+}
+
+function normalizeToolToken(raw) {
+  let s = String(raw || '').trim().toLowerCase().replace(/-/g, '_');
+  if (s.startsWith('mcp__')) {
+    const rest = s.slice(5);
+    const idx = rest.indexOf('__');
+    if (idx >= 0) s = rest.slice(idx + 2);
+  }
+  return s;
+}
+
+function canonicalToolFamily(raw) {
+  const tok = normalizeToolToken(raw);
+  if (['grep', 'grep_search', 'ripgrep', 'search', 'find_in_files'].includes(tok)) return 'grep';
+  if (['glob', 'find_by_name', 'list_dir'].includes(tok)) return 'glob';
+  if (['read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item'].includes(tok)) return 'read';
+  if (['edit', 'edit_file', 'multiedit', 'replace_file_content', 'multi_replace_file_content'].includes(tok)) return 'edit';
+  if (['write', 'write_file', 'write_to_file', 'notebookedit'].includes(tok)) return 'write';
+  if (['bash', 'shell', 'run_command', 'execute', 'terminal'].includes(tok)) return 'shell';
+  if (tok === 'causal_walk' || tok === 'prove') return 'causal_walk';
+  if (tok === 'session' || tok === 'session_start') return 'session';
+  if (tok === 'recall' || tok === 'smart_recall') return 'recall';
+  if (tok === 'curate') return 'curate';
+  if (tok === 'precedent') return 'precedent';
+  if (tok === 'remember') return 'remember';
+  return '';
+}
+
+function toolMatchesSpec(actual, spec) {
+  const aNorm = normalizeToolToken(actual);
+  const sNorm = normalizeToolToken(spec);
+  if (!aNorm || !sNorm) return false;
+  if (aNorm === sNorm) return true;
+  const aFam = canonicalToolFamily(actual);
+  const sFam = canonicalToolFamily(spec);
+  return Boolean(aFam && aFam === sFam);
+}
+
+function findMatchingShellVerb(cmd, verbs) {
+  if (!cmd || !Array.isArray(verbs) || verbs.length === 0) return null;
+  for (const seg of splitShellSegments(stripShellComment(cmd))) {
+    const toks = stripShellWrappers(tokenizeShellSegment(seg))
+      .map((t) => String(t).replace(/^['"`,;]+|['"`,;]+$/g, '').toLowerCase())
+      .filter(Boolean);
+    if (!toks.length) continue;
+    const headBase = baseExeName(toks[0]);
+    const headStem = headBase.endsWith('.sh') ? headBase.slice(0, -3) : headBase;
+    for (const verb of verbs) {
+      const vWords = String(verb || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (!vWords.length) continue;
+      if (vWords.length === 1) {
+        const target = vWords[0];
+        if (headBase === target || headStem === target || toks.slice(0, 4).some((t) => {
+          const tb = baseExeName(t);
+          return tb === target || tb === `${target}.sh`;
+        })) {
+          return verb;
+        }
+      } else {
+        for (let i = 0; i <= toks.length - vWords.length; i += 1) {
+          if (vWords.every((w, j) => baseExeName(toks[i + j]) === w)) {
+            return verb;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function evaluateCompiledToolOrder(snap, toolName, command, completedTools) {
+  const rules = (snap && Array.isArray(snap.rules)) ? snap.rules : [];
+  if (!rules.length) return null;
+  const isShell = canonicalToolFamily(toolName) === 'shell';
+  const doneList = Array.isArray(completedTools) ? completedTools : [];
+  for (const rule of rules) {
+    const pred = rule && rule.predicate;
+    if (!pred) continue;
+    if (pred.kind === 'require_tool_before') {
+      const reqTool = String(pred.required_tool || '');
+      if (!reqTool || toolMatchesSpec(toolName, reqTool)) continue;
+      if (doneList.some((done) => toolMatchesSpec(done, reqTool))) continue;
+      const gatedTools = Array.isArray(pred.gated_tools) ? pred.gated_tools : [];
+      const gatedVerbs = Array.isArray(pred.gated_shell_verbs) ? pred.gated_shell_verbs : [];
+      const toolHit = gatedTools.some((spec) => toolMatchesSpec(toolName, spec));
+      const verbHit = isShell ? findMatchingShellVerb(command, gatedVerbs) : null;
+      if (toolHit || verbHit) {
+        return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`). Call \`${reqTool}\` before \`${toolName}\`.`;
+      }
+    } else if (pred.kind === 'forbid_tool_use') {
+      const toolNames = Array.isArray(pred.tool_names) ? pred.tool_names : [];
+      const shellVerbs = Array.isArray(pred.shell_verbs) ? pred.shell_verbs : [];
+      const toolHit = toolNames.some((spec) => toolMatchesSpec(toolName, spec));
+      const verbHit = isShell ? findMatchingShellVerb(command, shellVerbs) : null;
+      if (toolHit || verbHit) {
+        return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`).`;
+      }
+    }
+  }
+  return null;
+}
+
+function effectiveReadLimit(ti) {
+  if (!ti || typeof ti !== 'object') return 0;
+  if (Number.isFinite(Number(ti.limit)) && Number(ti.limit) > 0) return Number(ti.limit);
+  const start = Number(ti.StartLine);
+  const end = Number(ti.EndLine);
+  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+    return end - start + 1;
+  }
+  return 0;
+}
+
+function evaluatePreToolHardGates({
+  cfg,
+  sessionState,
+  toolName,
+  toolInput,
+  command,
+  filePath,
+  cwd,
+  artifactDir,
+  compiledSnap,
+}) {
+  const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
+  const bashCmd = toolName === 'Bash' ? String(command || ti.command || '') : '';
+  const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
+  const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn))
+    ? sessionState.s.completedToolsThisTurn
+    : [];
+
+  // 0. Compiled Strata ToolOrder enforcement runs before Read/Grep/Glob fast-paths.
+  const snap = compiledSnap || readCompiledRulesSnapshot(cfg);
+  const toolOrderDeny = evaluateCompiledToolOrder(snap, toolName, bashCmd, completedTools);
+  if (toolOrderDeny) {
+    return { deny: true, reason: toolOrderDeny };
+  }
+
+  // 1. Stego & Lethal Trifecta outbound confinement before anything else.
+  if (sessionState && toolName === 'Bash' && bashCmd && sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
+    return {
+      deny: true,
+      reason: 'OPERATOR: STOPPED (OP-TRIFECTA-EGRESS ASI03): Lethal Trifecta active (session touched private data AND untrusted external input). Outbound network egress is blocked.',
+    };
+  }
+  if (sessionState && sessionState.s.stegoHalted) {
+    const isStegoMutOrEgress = toolName === 'Edit' || toolName === 'Write'
+      || (toolName === 'Bash' && (OUTBOUND_NET_CMD_RE.test(bashCmd) || isShellSourceMutation(bashCmd)));
+    if (isStegoMutOrEgress) {
+      return {
+        deny: true,
+        reason: 'Vestige Hard Gate [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi steganography detected this turn. Egress and workspace mutations are blocked.',
+      };
+    }
+  }
+
+  // 2. Hard Gate [CAUSAL-FIRST] + [OP-NO-POLL-OR-BLOAT] on search/glob/read.
+  const targetPath = String(filePath || ti.file_path || ti.path || '');
+  if (toolName === 'Read' && targetPath && SENSITIVE_READ_RE.test(targetPath) && sessionState) {
+    sessionState.s.readPrivateData = true;
+    sessionState.save(sessionState.s);
+  }
+  const isSearchTool = SEARCH_TOOL_RE.test(String(toolName || ''));
+  if (isSearchTool && !hasFailLock && (!targetPath || !SENSITIVE_READ_RE.test(targetPath))) {
+    if (sessionState && !sessionState.s.causalWalkedThisTurn) {
+      return {
+        deny: true,
+        reason: `Vestige Hard Gate [CAUSAL-FIRST]: Search tool \`${toolName}\` is blocked before causal_walk. Call causal_walk(...) first (recall alone never unlocks code search).`,
+      };
+    }
+    return { fastAllow: true };
+  }
+
+  if (toolName === 'Read' && !hasFailLock) {
+    if (targetPath && !SENSITIVE_READ_RE.test(targetPath)) {
+      const readLimit = effectiveReadLimit(ti);
+      if (BLOAT_READ_RE.test(targetPath) && (readLimit <= 0 || readLimit > 120)) {
+        return {
+          deny: true,
+          reason: `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Reading lockfile/minified/build artifact (${path.basename(targetPath)}) floods context. Use a bounded slice (<=120 lines).`,
+        };
+      }
+      const isScratch = isScratchOrArtifactEdit(targetPath, artifactDir);
+      if (sessionState && !isScratch) {
+        const normRead = normalizePathForReflex(targetPath, cwd);
+        if (normRead) {
+          const rangeKey = `${normRead}:${Number(ti.offset || 0)}:${readLimit || 0}:${Number(ti.byte_offset || 0)}`;
+          let mtimeMs = 0;
+          try { mtimeMs = Math.floor(fs.statSync(targetPath).mtimeMs); } catch (err) { logDiag('statRead', err); }
+          sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
+          if (mtimeMs > 0 && sessionState.s.readRangeCache[rangeKey] === mtimeMs) {
+            return {
+              deny: true,
+              reason: `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normRead}\` (same line range, file unmodified this turn). Act on the content already in context.`,
+            };
+          }
+          if (mtimeMs > 0) {
+            sessionState.s.readRangeCache[rangeKey] = mtimeMs;
+          }
+        }
+        const decision = sessionState.update((latest) => {
+          if (!latest.sessionBooted && !latest.everCalledVestige) {
+            const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
+            if (sessionReads >= 2) {
+              return {
+                write: false,
+                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call session(action="start") or causal_walk(...) before inspecting more files.`,
+              };
+            }
+            latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
+          }
+          if (!latest.causalWalkedThisTurn) {
+            const blindReads = Number(latest.blindReadsThisTurn || 0);
+            if (blindReads >= 1) {
+              return {
+                write: false,
+                denyReason: 'Vestige Hard Gate [CAUSAL-FIRST]: Pre-walk read limit (1) reached without calling causal_walk. Call causal_walk(...) before reading additional files (recall alone never unlocks reads).',
+              };
+            }
+            latest.blindReadsThisTurn = blindReads + 1;
+          }
+          return { write: true, denyReason: null };
+        });
+        if (decision && decision.denyReason) {
+          return { deny: true, reason: decision.denyReason };
+        }
+        if (normRead) {
+          sessionState.s.readFiles = Array.isArray(sessionState.s.readFiles) ? sessionState.s.readFiles : [];
+          if (!sessionState.s.readFiles.includes(normRead)) {
+            sessionState.s.readFiles.push(normRead);
+            if (sessionState.s.readFiles.length > 16) sessionState.s.readFiles.shift();
+          }
+          sessionState.save(sessionState.s);
+        }
+      }
+      return { fastAllow: true };
+    }
+  }
+
+  return { fastAllow: false };
+}
+
+function evaluatePostGateBridgePolicy({
+  cfg,
+  sessionState,
+  toolName,
+  toolInput,
+  command,
+  filePath,
+  artifactDir,
+  hasFailLock,
+}) {
+  const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
+  const bashCmd = toolName === 'Bash' ? String(command || ti.command || '') : '';
+
+  // 1. Precedent inspection required after Operator stop before further mutating tools.
+  if (sessionState && /^(?:Bash|Edit|Write)$/i.test(String(toolName || ''))) {
+    if (sessionState.s.pendingOperatorStop) {
+      const st = sessionState.s.pendingOperatorStop;
+      return {
+        deny: true,
+        reason: `Vestige Hard Gate [PRECEDENT] (Precedent Required): Operator stopped a previous call (${st.rule}) this turn. Call precedent(query="stops") to inspect the receipt before running ${toolName}.`,
+      };
+    }
+  }
+
+  // 2. Shell OP-FAST-PATH & CAUSAL-FIRST search/read checks.
+  if (toolName === 'Bash' && bashCmd) {
+    const fastPathDeny = checkCargoFastPath(bashCmd, cfg);
+    if (fastPathDeny) {
+      if (sessionState) {
+        sessionState.s.pendingOperatorStop = { rule: 'OP-FAST-PATH', tool: toolName, ts: Date.now() };
+        sessionState.save(sessionState.s);
+      }
+      return {
+        deny: true,
+        reason: `OPERATOR: STOPPED (OP-FAST-PATH ASI08): ${fastPathDeny}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant fast-path command.`,
+      };
+    }
+    if (sessionState && !hasFailLock) {
+      if (isShellSearchCommand(bashCmd) && !sessionState.s.causalWalkedThisTurn) {
+        return {
+          deny: true,
+          reason: 'Vestige Hard Gate [CAUSAL-FIRST]: Shell search command (rg/grep/Select-String/findstr/fd/find) is blocked before causal_walk. Call causal_walk(...) first.',
+        };
+      }
+      if (isShellBlindRead(bashCmd)) {
+        const decision = sessionState.update((latest) => {
+          if (!latest.sessionBooted && !latest.everCalledVestige) {
+            const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
+            if (sessionReads >= 2) {
+              return {
+                write: false,
+                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call session(action="start") or causal_walk(...) before reading via shell.`,
+              };
+            }
+            latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
+          }
+          if (!latest.causalWalkedThisTurn) {
+            const blindReads = Number(latest.blindReadsThisTurn || 0);
+            if (blindReads >= 1) {
+              return {
+                write: false,
+                denyReason: 'Vestige Hard Gate [CAUSAL-FIRST]: Pre-walk read limit (1) reached without calling causal_walk. Call causal_walk(...) before inspecting more files via shell.',
+              };
+            }
+            latest.blindReadsThisTurn = blindReads + 1;
+          }
+          return { write: true, denyReason: null };
+        });
+        if (decision && decision.denyReason) {
+          return { deny: true, reason: decision.denyReason };
+        }
+      }
+    }
+  }
+
+  // 3. OP-SUPPLY-CHAIN: lockfiles / CI workflows require active intention.
+  if ((toolName === 'Edit' || toolName === 'Write') && sessionState && !sessionState.s.hasActiveIntention) {
+    const editTarget = String(filePath || ti.file_path || '');
+    if (editTarget && PROTECTED_SUPPLY_CHAIN_RE.test(editTarget)) {
+      return {
+        deny: true,
+        reason: `Vestige Hard Gate [OP-SUPPLY-CHAIN]: Unscoped edit to lockfile or CI workflow (\`${path.basename(editTarget)}\`) blocked without an active intention. Call session(action="intention", params={action:"set", description:"..."}) first.`,
+      };
+    }
+  }
+
+  // 4. Deterministic subagent routing (CC-014/CC-015).
+  let subagentOverwrite = null;
+  if (toolName === 'invoke_subagent' && ti) {
+    const kind = String(ti.TypeName || ti.type_name || '').trim().toLowerCase();
+    const promptTxt = String(ti.Prompt || ti.prompt || '');
+    if (kind === 'research' && RESEARCH_WEB_INTENT_RE.test(promptTxt)) {
+      return {
+        deny: true,
+        reason: 'Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName="browser"` and `Model="flash"`.',
+      };
+    }
+    if (kind === 'browser') {
+      const model = String(ti.Model || ti.model || '').trim();
+      if (!model || /^inherit$/i.test(model)) {
+        subagentOverwrite = { Model: 'flash' };
+      }
+    }
+  }
+
+  const isShellMutation = toolName === 'Bash' && isShellSourceMutation(bashCmd);
+  const editPath = String(filePath || ti.file_path || '');
+  const isSourceEdit = ((toolName === 'Edit' || toolName === 'Write') && !isScratchOrArtifactEdit(editPath, artifactDir)) || isShellMutation;
+
+  // 5. CURATE debt blocks edits and git commits until resolved.
+  if (sessionState && (isSourceEdit || (toolName === 'Bash' && isGitCommitCommand(bashCmd)))) {
+    const pendingCurate = Array.isArray(sessionState.s.unresolvedContradictions) ? sessionState.s.unresolvedContradictions : [];
+    if (pendingCurate.length > 0) {
+      return {
+        deny: true,
+        reason: `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${pendingCurate.slice(0, 4).join(', ')}]. Call curate(...) to resolve or supersede stale beliefs before mutating.`,
+      };
+    }
+  }
+
+  return { deny: false, isSourceEdit, subagentOverwrite };
+}
+
+function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, command, filePath, cwd, isSourceEdit }) {
+  const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
+  const bashCmd = toolName === 'Bash' ? String(command || ti.command || '') : '';
+  if (sessionState && sessionState.s.activeFailLock && !sessionState.s.causalWalkedThisTurn && (toolName === 'Read' || SEARCH_TOOL_RE.test(String(toolName || '')))) {
+    return {
+      deny: true,
+      reason: 'Vestige Hard Gate [CAUSAL-FIRST]: 0 blind reads or searches allowed while an active failure lock is open. Call causal_walk(...) first.',
+    };
+  }
+  if (sessionState && isSourceEdit && !sessionState.s.sessionBooted) {
+    return {
+      deny: true,
+      reason: 'Vestige Hard Gate [BOOT]: Session is not booted. Call session(action="start") first to hydrate repo invariants and active intentions before editing files.',
+    };
+  }
+  if (sessionState && isSourceEdit) {
+    const editedCount = Array.isArray(sessionState.s.editedFiles) ? sessionState.s.editedFiles.length : 0;
+    const editPath = String(filePath || ti.file_path || '');
+    const normPath = normalizePathForReflex(editPath, cwd) || editPath;
+    const isNewFile = normPath && (!Array.isArray(sessionState.s.editedFiles) || !sessionState.s.editedFiles.includes(normPath));
+    if (editedCount >= 3 && isNewFile && !sessionState.s.hasActiveIntention) {
+      return {
+        deny: true,
+        reason: `Vestige Hard Gate [INTENTION]: ${editedCount} source files edited with no active intention. Call session(action="intention", params={action:"set", description:"..."}) before editing additional files.`,
+      };
+    }
+  }
+  if (sessionState && toolName === 'Bash' && isGitCommitCommand(bashCmd)) {
+    if (sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
+      return {
+        deny: true,
+        reason: `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call precedent(query="scan_secrets") before committing.`,
+      };
+    }
+  }
+  return { deny: false };
+}
+
+function evaluateStopHardGates({ sessionState, missionBlock, rfxBlock, rfxOut }) {
+  if (missionBlock) return missionBlock;
+  if (sessionState && sessionState.s.dirtyAfterGreenVerify === true && Number(sessionState.s.staleGreenBlocks || 0) < 2) {
+    return 'Vestige Hard Gate [STALE-GREEN]: Source file(s) were modified AFTER your last passing build/test run. Re-run verification before claiming done.';
+  }
+  const unresolvedCurate = (sessionState && Array.isArray(sessionState.s.unresolvedContradictions))
+    ? sessionState.s.unresolvedContradictions
+    : [];
+  if (unresolvedCurate.length > 0) {
+    return `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${unresolvedCurate.slice(0, 4).join(', ')}]. Call curate(...) before stopping.`;
+  }
+  if (rfxBlock) return rfxBlock;
+  if (rfxOut && rfxOut._reflexFailed && sessionState && sessionState.s.unanchoredSourceEdits) {
+    return 'Vestige Stop Gate [FAIL-CLOSED]: Source files were edited this turn without a verified remember(...) receipt (and Reflex timed out). Call remember(action="save", ...) before stopping.';
+  }
+  return '';
+}
+
+module.exports = {
+  SENSITIVE_READ_RE,
+  BLOAT_READ_RE,
+  PROTECTED_SUPPLY_CHAIN_RE,
+  VERIFY_CMD_RE,
+  OUTBOUND_NET_CMD_RE,
+  STEGO_INJECTION_RE,
+  RESEARCH_WEB_INTENT_RE,
+  SEARCH_TOOL_RE,
+  SHELL_SEARCH_VERB_RE,
+  resolveHome,
+  writeJsonAtomic,
+  createTurnState,
+  resetTurnStateForNewPrompt,
+  isGitCommitCommand,
+  extractGitRepoFromCommand,
+  findGitRootForPath,
+  normalizePathForReflex,
+  isScratchOrArtifactEdit,
+  baseExeName,
+  stripShellComment,
+  tokenizeShellSegment,
+  stripShellWrappers,
+  extractEmbeddedShellFragments,
+  splitShellSegments,
+  isShellSourceMutation,
+  isShellSearchCommand,
+  isShellBlindRead,
+  hasFreshSlowBuildPermit,
+  checkCargoFastPath,
+  readCompiledRulesSnapshot,
+  evaluateCompiledToolOrder,
+  evaluatePreToolHardGates,
+  evaluatePostGateBridgePolicy,
+  evaluatePostReflexMutationGates,
+  evaluateStopHardGates,
+};

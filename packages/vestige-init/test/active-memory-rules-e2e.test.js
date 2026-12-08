@@ -93,7 +93,7 @@ function createGauntletHarness(opts = {}) {
     assert.equal(gr.status, 0, `git ${args.join(' ')} failed: ${gr.stderr}`);
   }
 
-  for (const f of ['memory.cjs', 'reflex.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+  for (const f of ['memory.cjs', 'reflex.cjs', 'hard-gates.cjs', 'guard.cjs', 'stop-memory.cjs']) {
     fs.copyFileSync(path.join(HOOKS_DIR, f), path.join(hooksCopy, f));
   }
   fs.copyFileSync(path.join(LIB_DIR, 'memory-triggers.cjs'), path.join(libCopy, 'memory-triggers.cjs'));
@@ -302,7 +302,13 @@ test('GAUNTLET 1: Never calling Vestige, blind file-reading spirals, shell bypas
       assert.match(res.reason, /\[BOOT\]/, `expected BOOT gate for ${cmd}, got: ${res.reason}`);
     }
 
-    // 3. Blind file reads within Turn 1: 2 allowed, 3rd DENIED [CAUSAL-FIRST]
+    // 3. Blind file reads within Turn 1: 1 allowed pre-walk, 2nd DENIED [CAUSAL-FIRST]
+    const grepDeny = h.callHook('PreToolUse', makeBaseInput(h, conv, {
+      toolCall: { id: 'grp-1', name: 'grep_search', args: { Query: 'pub fn', SearchPath: h.repoDir } },
+    }));
+    assert.equal(grepDeny.decision, 'deny');
+    assert.match(grepDeny.reason, /CAUSAL-FIRST/);
+
     const r1 = h.callHook('PreToolUse', makeBaseInput(h, conv, {
       toolCall: { id: 'rd-1', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'a.rs') } },
     }));
@@ -325,13 +331,8 @@ test('GAUNTLET 1: Never calling Vestige, blind file-reading spirals, shell bypas
     const r2 = h.callHook('PreToolUse', makeBaseInput(h, conv, {
       toolCall: { id: 'rd-2', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'b.rs') } },
     }));
-    assert.equal(r2.decision, 'allow');
-
-    const r3 = h.callHook('PreToolUse', makeBaseInput(h, conv, {
-      toolCall: { id: 'rd-3', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'c.rs') } },
-    }));
-    assert.equal(r3.decision, 'deny');
-    assert.match(r3.reason, /CAUSAL-FIRST/);
+    assert.equal(r2.decision, 'deny');
+    assert.match(r2.reason, /CAUSAL-FIRST/);
 
     // 4. Shell blind-read bypasses (cat, rg without ext, chained cd && head, python open, node readFileSync) -> ALL DENIED [CAUSAL-FIRST]
     const shellReads = [
@@ -350,16 +351,17 @@ test('GAUNTLET 1: Never calling Vestige, blind file-reading spirals, shell bypas
       assert.match(res.reason, /CAUSAL-FIRST/, `expected CAUSAL-FIRST for ${cmd}, got: ${res.reason}`);
     }
 
-    // 5. Cross-turn frog-boiling attack (Turn 1: 2 blind reads, Turn 2: 2 blind reads, NEVER calling Vestige)
+    // 5. Cross-turn frog-boiling attack (1 blind read per turn across turns without EVER calling Vestige)
     const frogConv = 'gauntlet-1-frog';
     h.callHook('PreInvocation', makeBaseInput(h, frogConv, { invocationNum: 1, lastUserInput: 'check alpha module' }));
     assert.equal(h.callHook('PreToolUse', makeBaseInput(h, frogConv, { toolCall: { id: 'f1', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'a.rs') } } })).decision, 'allow');
-    assert.equal(h.callHook('PreToolUse', makeBaseInput(h, frogConv, { toolCall: { id: 'f2', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'b.rs') } } })).decision, 'allow');
-    // Start a brand-new turn without EVER calling Vestige!
+    assert.equal(h.callHook('PreToolUse', makeBaseInput(h, frogConv, { toolCall: { id: 'f2', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'b.rs') } } })).decision, 'deny');
+    // Start Turn 2 without EVER calling Vestige: 1 read allowed, Turn 3 blocked by cross-turn cap (2).
     h.callHook('PreInvocation', makeBaseInput(h, frogConv, { invocationNum: 2, lastUserInput: 'now check gamma module' }));
     assert.equal(h.callHook('PreToolUse', makeBaseInput(h, frogConv, { toolCall: { id: 'f3', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'c.rs') } } })).decision, 'allow');
+    h.callHook('PreInvocation', makeBaseInput(h, frogConv, { invocationNum: 3, lastUserInput: 'now check delta module' }));
     const frogDenied = h.callHook('PreToolUse', makeBaseInput(h, frogConv, { toolCall: { id: 'f4', name: 'read_file', args: { Path: path.join(h.repoDir, 'src', 'd.rs') } } }));
-    assert.equal(frogDenied.decision, 'deny', '4th blind read across turns without ever calling Vestige must be denied');
+    assert.equal(frogDenied.decision, 'deny', '3rd blind read across turns without ever calling Vestige must be denied');
     assert.match(frogDenied.reason, /CAUSAL-FIRST/);
 
     // 6. Boot session + 4th file edit without intention -> DENIED [INTENTION]
@@ -878,7 +880,7 @@ test('GAUNTLET 5: Anti-drowning across 12 turns, casual prompt hygiene, 500-rule
     }
     fs.mkdirSync(path.join(h.dataDir, 'rules'), { recursive: true });
     fs.writeFileSync(path.join(h.dataDir, 'rules', 'compiled_rules.json'), JSON.stringify({
-      schema_version: 2,
+      schema_version: 3,
       revision: 99,
       updated_at_ms: Date.now(),
       sha256: 'a'.repeat(64),
@@ -888,7 +890,7 @@ test('GAUNTLET 5: Anti-drowning across 12 turns, casual prompt hygiene, 500-rule
     // Secondary store adds rule #501
     fs.mkdirSync(path.join(h.secondaryDataDir, 'rules'), { recursive: true });
     fs.writeFileSync(path.join(h.secondaryDataDir, 'rules', 'compiled_rules.json'), JSON.stringify({
-      schema_version: 2,
+      schema_version: 3,
       revision: 1,
       updated_at_ms: Date.now(),
       sha256: 'b'.repeat(64),

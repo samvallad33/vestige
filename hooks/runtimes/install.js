@@ -608,7 +608,7 @@ function installSharedRuntime(home, { guard = false, dryRun = false } = {}) {
   if (!dryRun) {
     fs.mkdirSync(baseHooksDir, { recursive: true });
     fs.mkdirSync(libDir, { recursive: true });
-    for (const file of ['vestige-bridge.cjs', 'agy-bridge.cjs', 'agy-hooks.json', 'reflex.cjs', 'memory.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+    for (const file of ['vestige-bridge.cjs', 'agy-bridge.cjs', 'agy-hooks.json', 'hard-gates.cjs', 'reflex.cjs', 'memory.cjs', 'guard.cjs', 'stop-memory.cjs']) {
       const src = path.join(INIT_HOOKS, file);
       if (fs.existsSync(src)) fs.copyFileSync(src, path.join(baseHooksDir, file));
     }

@@ -28,7 +28,8 @@ test('Call Coach (#520) rewrites aliases/defaults, preserves explicit agent valu
     action: 'demote',
     memoryId: 'mem-0000000000000042',
   });
-  assert.match(aliasOut.hookSpecificOutput.additionalContext, /CC-001/);
+  assert.equal(aliasOut.hookSpecificOutput.additionalContext, undefined);
+  assert.equal(aliasOut.hookSpecificOutput.permissionDecisionReason, undefined);
 
   // CC-001 also handles curate node_id -> memoryId
   const nodeIdCoach = reflex.coachPreToolUse('mcp__vestige__curate', {

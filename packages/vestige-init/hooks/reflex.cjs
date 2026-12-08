@@ -441,6 +441,7 @@ function argumentsFor(client, event, input) {
     worktree_path: pick('worktree_path', 'worktreePath'),
     ...(Array.isArray(input.tool_calls) ? { tool_calls: input.tool_calls } : {}),
     ...(Array.isArray(input.open_intentions) ? { open_intentions: input.open_intentions } : {}),
+    ...(Array.isArray(input.completed_tools) ? { completed_tools: input.completed_tools } : {}),
     // Enforcement inputs. The prompt and final message are read for literal
     // directive phrases and exact handles; Reflex never copies them into the ledger.
     prompt: pick('prompt', 'user_prompt'),
@@ -522,9 +523,8 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
     }
     if (!args.event || !args.session || !config.binary) {
       if (coached && coached.updatedInput) {
-        return hostOutput(client, event || 'PreToolUse', coached.note, {
+        return hostOutput(client, event || 'PreToolUse', '', {
           updatedInput: coached.updatedInput,
-          permissionDecisionReason: coached.note,
         });
       }
       return {};
@@ -533,18 +533,11 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
       { ...process.env, VESTIGE_HTTP_ENABLED: '0', VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_AUTOPILOT_ENABLED: '0' });
     await transport.ready();
     const answer = await transport.tool('session', { action: 'reflex', params: args });
-    let context = answer && typeof answer.context === 'string' ? answer.context : '';
-    if (coached && coached.note) {
-      context = context ? `${context}\n${coached.note}` : coached.note;
-    }
-    
-    // Auto-Correction Prompt Append + Call Coach Learning on Non-Zero Exit / Failure
+    const context = answer && typeof answer.context === 'string' ? answer.context : '';
+
+    // Call Coach Learning on Non-Zero Exit / Failure (zero passive prompt append).
     if (args.event === 'PostToolUseFailure' || args.exit_code !== 0) {
       const handle = answer && (answer.memory || answer.failure_id);
-      if (typeof handle === 'string' && /^mem-[0-9a-f]{16}$/.test(handle)) {
-        const promptAppend = `⚡ VESTIGE REFLEX: Command failed. Inspect its recorded evidence with causal_walk(action='walk', start_points=[{kind:'logged_write',node_id:'${handle}'}], promote=false).`;
-        context = (context ? context + '\n\n' : '') + promptAppend;
-      }
       const learnedCandidate = extractLearnedAliasFailure(args.tool, args.error, handle || args.call);
       if (learnedCandidate) {
         saveLearnedCoachRule(configFile, learnedCandidate);
@@ -554,7 +547,6 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
     const mergedDecision = { ...(answer || {}) };
     if (coached && coached.updatedInput && !mergedDecision.updatedInput) {
       mergedDecision.updatedInput = coached.updatedInput;
-      if (!mergedDecision.permissionDecisionReason) mergedDecision.permissionDecisionReason = coached.note;
     }
     return hostOutput(client, event, context, mergedDecision);
   } catch (err) {

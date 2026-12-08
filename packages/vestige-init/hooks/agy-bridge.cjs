@@ -26,6 +26,15 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawnSync, spawn } = require('child_process');
+const hardGates = require(
+  fs.existsSync(path.join(__dirname, 'hard-gates.cjs'))
+    ? path.join(__dirname, 'hard-gates.cjs')
+    : path.join(__dirname, 'hooks', 'hard-gates.cjs')
+);
+const {
+  isGitCommitCommand,
+  extractGitRepoFromCommand,
+} = hardGates;
 
 const argv = process.argv.slice(2);
 const flag = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] ? argv[i + 1] : dflt; };
@@ -310,50 +319,17 @@ async function reflexRun(cfg, payload, event) {
     }) || {};
     if (out && out._reflexError) {
       logError(cfg, `reflex-${event}`, out._reflexError);
-      if (!['UserPromptSubmit', 'SessionStart', 'PreToolUse'].includes(event)) {
-        return { _reflexFailed: true, _reflexError: out._reflexError };
-      }
-      return {
-        _reflexFailed: true,
-        _reflexError: out._reflexError,
-        hookSpecificOutput: {
-          hookEventName: event,
-          additionalContext: `Vestige Reflex alert (${event}): ${out._reflexError}.`,
-        },
-      };
+      return { _reflexFailed: true, _reflexError: out._reflexError };
     }
     return out;
   } catch (e) {
     const msg = String((e && e.message) || e);
     logError(cfg, `reflex-${event}`, msg);
-    if (!['UserPromptSubmit', 'SessionStart', 'PreToolUse'].includes(event)) {
-      return { _reflexFailed: true, _reflexError: msg };
-    }
-    return {
-      _reflexFailed: true,
-      _reflexError: msg,
-      hookSpecificOutput: {
-        hookEventName: event,
-        additionalContext: `Vestige Reflex alert (${event}): ${msg}.`,
-      },
-    };
+    return { _reflexFailed: true, _reflexError: msg };
   } finally {
     if (prevSurface === undefined) delete process.env.VESTIGE_REFLEX_SURFACE_ERROR;
     else process.env.VESTIGE_REFLEX_SURFACE_ERROR = prevSurface;
   }
-}
-
-function isGitCommitCommand(cmd) {
-  return /(?:^|[;&|]\s*|&&\s*)git(?:\s+-C\s+(?:"[^"]+"|'[^']+'|\S+)|\s+--git-dir(?:=|\s+)\S+|\s+--work-tree(?:=|\s+)\S+)*\s+commit\b/.test(String(cmd || ''));
-}
-
-function extractGitRepoFromCommand(cmd, fallbackCwd) {
-  const m = /\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(String(cmd || ''));
-  const raw = m ? (m[1] || m[2] || m[3]) : '';
-  if (raw) {
-    return path.isAbsolute(raw) ? raw : path.resolve(fallbackCwd || process.cwd(), raw);
-  }
-  return fallbackCwd || process.cwd();
 }
 
 function postCommitReceiptRun(cfg, payload) {
@@ -1000,7 +976,7 @@ async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds 
         if (Date.now() - st.mtimeMs < 3000) {
           const tail = fs.readFileSync(errPath, 'utf8').trim().split(/\r?\n/).pop() || '';
           if (tail && tail.includes(` ${hookEvent}:`)) {
-            return `Vestige memory hook alert (${hookEvent}): ${tail.slice(-180)}`;
+            logError(cfg, `memory-${hookEvent}`, tail.slice(-180));
           }
         }
       }
@@ -1009,165 +985,12 @@ async function memoryContext(cfg, payload, hookEvent, maxChars = 1500, shownIds 
   } catch (e) {
     const msg = String((e && e.message) || e);
     logError(cfg, `memory-${hookEvent}`, msg);
-    return `Vestige memory hook alert (${hookEvent}): ${msg}`;
-  }
-}
-
-function writeJsonAtomic(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    try {
-      fs.renameSync(tmp, file);
-      return;
-    } catch (e) {
-      if (attempt < 7 && e && (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY')) {
-        const until = Date.now() + 5 + attempt * 5;
-        while (Date.now() < until) {}
-        continue;
-      }
-      if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-      throw e;
-    }
-  }
-}
-
-function deepEqualJson(a, b) {
-  if (a === b) return true;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch (err) {
-    return err === null;
-  }
-}
-
-function safeReadJsonFile(file) {
-  if (!fs.existsSync(file)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (err) {
-    return err ? null : null;
+    return '';
   }
 }
 
 function turnState(session) {
-  const safeSession = session || 'default';
-  const file = path.join(STATE_DIR, 'turns', crypto.createHash('sha256').update(safeSession).digest('hex').slice(0, 24) + '.json');
-  const lockFile = `${file}.lock`;
-  const s = safeReadJsonFile(file) || {};
-  const orig = JSON.parse(JSON.stringify(s));
-  function withLock(fn) {
-    let locked = false;
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      for (let i = 0; i < 80; i += 1) {
-        try {
-          const fd = fs.openSync(lockFile, 'wx');
-          fs.closeSync(fd);
-          locked = true;
-          break;
-        } catch (lockErr) {
-          if (lockErr && lockErr.code === 'EEXIST' && fs.existsSync(lockFile)) {
-            try {
-              if (Date.now() - fs.statSync(lockFile).mtimeMs > 3000) fs.rmSync(lockFile, { force: true });
-            } catch (statErr) {
-              if (statErr && statErr.code !== 'ENOENT') break;
-            }
-          }
-          const until = Date.now() + 5 + (i % 5);
-          while (Date.now() < until) {}
-        }
-      }
-      return fn();
-    } finally {
-      if (locked && fs.existsSync(lockFile)) {
-        fs.rmSync(lockFile, { force: true });
-      }
-    }
-  }
-  return {
-    s,
-    update: (mutator) => withLock(() => {
-      const latest = safeReadJsonFile(file) || {};
-      const before = JSON.parse(JSON.stringify(latest));
-      const res = mutator(latest);
-      if (res && res.write !== false) {
-        writeJsonAtomic(file, latest);
-      }
-      for (const k of new Set([...Object.keys(before), ...Object.keys(latest)])) {
-        if (!deepEqualJson(before[k], latest[k])) {
-          if (Object.prototype.hasOwnProperty.call(latest, k)) {
-            s[k] = latest[k];
-            orig[k] = JSON.parse(JSON.stringify(latest[k]));
-          } else {
-            delete s[k];
-            delete orig[k];
-          }
-        }
-      }
-      return res;
-    }),
-    save: (v) => withLock(() => {
-      try {
-        // 3-way locked merge against latest on disk so parallel PreToolUse/PostToolUse bursts never lose counters or taint flags.
-        const latest = safeReadJsonFile(file);
-        let merged = latest && typeof latest === 'object' ? { ...latest } : { ...v };
-        if (latest && typeof latest === 'object') {
-          const sameTurn = Boolean(latest.promptKey && v.promptKey && latest.promptKey === v.promptKey && v.turnCompleted !== true);
-          const allKeys = new Set([...Object.keys(orig), ...Object.keys(v)]);
-          for (const k of allKeys) {
-            if (!Object.prototype.hasOwnProperty.call(v, k)) {
-              if (Object.prototype.hasOwnProperty.call(orig, k)) delete merged[k];
-              continue;
-            }
-            if (deepEqualJson(v[k], orig[k])) continue;
-            if (k === 'blindReadsThisTurn' && sameTurn) {
-              const origN = Number(orig.blindReadsThisTurn || 0);
-              const nextN = Number(v.blindReadsThisTurn || 0);
-              const latestN = Number(latest.blindReadsThisTurn || 0);
-              if (nextN === 0) {
-                merged.blindReadsThisTurn = 0;
-              } else if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn) {
-                merged.causalCheckedThisTurn = true;
-                merged.blindReadsThisTurn = 0;
-              } else if (nextN > origN) {
-                merged.blindReadsThisTurn = latestN + (nextN - origN);
-              } else {
-                merged.blindReadsThisTurn = Math.max(latestN, nextN);
-              }
-              continue;
-            }
-            if (['fencedFiles', 'editedFiles', 'readFiles', 'shownMemoryIds', 'unresolvedContradictions'].includes(k)) {
-              const cur = Array.isArray(v[k]) ? v[k] : [];
-              const prev = Array.isArray(orig[k]) ? orig[k] : [];
-              const lat = Array.isArray(latest[k]) ? latest[k] : [];
-              if (cur.length === 0 && prev.length > 0) {
-                merged[k] = [];
-              } else {
-                merged[k] = [...new Set([...lat, ...cur])].slice(-64);
-              }
-              continue;
-            }
-            merged[k] = v[k];
-          }
-          if (sameTurn) {
-            if (latest.causalCheckedThisTurn && !v.causalCheckedThisTurn && Number(merged.blindReadsThisTurn || 0) > 0) {
-              merged.causalCheckedThisTurn = true;
-              merged.blindReadsThisTurn = 0;
-            }
-            if (latest.sessionBooted && !merged.sessionBooted) merged.sessionBooted = true;
-            if (latest.hasActiveIntention && !merged.hasActiveIntention) merged.hasActiveIntention = true;
-          }
-        }
-        writeJsonAtomic(file, merged);
-      } catch (saveErr) {
-        if (process.env.VESTIGE_DEBUG_HOOK === '1') {
-          process.stderr.write(`turnState save error: ${saveErr && saveErr.message}\n`);
-        }
-      }
-    }),
-  };
+  return hardGates.createTurnState(STATE_DIR, session);
 }
 
 function readServerToolEvent(cfg, toolShort, lastConsumedTs = 0) {
@@ -1193,42 +1016,20 @@ function readServerToolEvent(cfg, toolShort, lastConsumedTs = 0) {
       if (Number(obj.ts_ms || 0) <= minTs) break;
       return obj;
     }
-  } catch {}
+  } catch (evErr) {
+    if (process.env.VESTIGE_DEBUG_HOOK === '1' && evErr) {
+      log(cfg, { toolEvErr: evErr.message || String(evErr) });
+    }
+  }
   return null;
 }
 
 function isShellSourceMutation(cmd) {
-  const s = String(cmd || '');
-  return /\bsed\s+-i\b|\bperl\s+-[a-z]*i|\bruby\s+-[a-z]*i|\bset-content\b|\bout-file\b|\badd-content\b|\btee\s+[^|&;\s]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|json|toml|md|sh|ps1)\b|python(?:3)?\s+-c\b[^;\n]*(?:write_text|write_bytes|open\([^)]*['"][wa])|node\s+(?:-e|--eval)\b[^;\n]*(?:writeFileSync|appendFileSync|writeFile)|(?:\bcp|\bmv)\s+[^|&;\n]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml)\b|>\s*[^\s&|;]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml)\b/i.test(s);
+  return hardGates.isShellSourceMutation(cmd);
 }
 
 function isShellBlindRead(cmd) {
-  const s = String(cmd || '').trim();
-  if (!s || isShellSourceMutation(s)) return false;
-  const segments = splitShellSegments(s);
-  for (const seg of segments) {
-    const trimmed = seg.trim();
-    if (!trimmed) continue;
-    // Directory or repo-wide search tools even without an explicit file extension
-    if (/^(?:rg|ripgrep|grep|egrep|fgrep|select-string|findstr|fd|find)\b/i.test(trimmed)) {
-      return true;
-    }
-    // Direct file-reading commands on source/config files
-    if (/^(?:cat|get-content|gc|type|head|tail|sed\s+-n|awk|less|more)\b/i.test(trimmed)
-      && /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|json|go|java|cpp|c|h|md)\b/i.test(trimmed)) {
-      return true;
-    }
-    // Interpreter-based file-reading bypass (`python -c "...open(..."`, `node -e "...readFileSync(..."`)
-    if (/^(?:python|python3|py)\s+-c\b/i.test(trimmed)
-      && /(?:open\(|read_text\(|read_bytes\()/i.test(trimmed)) {
-      return true;
-    }
-    if (/^node\s+(?:-e|--eval)\b/i.test(trimmed)
-      && /readFile(?:Sync)?\(/i.test(trimmed)) {
-      return true;
-    }
-  }
-  return false;
+  return hardGates.isShellBlindRead(cmd);
 }
 
 function hasFreshSlowBuildPermit(cfg) {
@@ -1595,31 +1396,11 @@ function checkCargoFastPath(cmd, cfg) {
   return null;
 }
 
-function queuePending(session, ctx) {
-  if (!ctx || !session) return;
-  const t = turnState(session);
-  const seen = new Set();
-  const merged = [];
-  for (const raw of `${t.s.pending || ''}\n${ctx}`.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || seen.has(line)) continue;
-    seen.add(line);
-    merged.push(line);
-  }
-  let out = merged.join('\n');
-  if (out.length > 4000) out = out.slice(-4000);
-  t.s.pending = out;
-  t.save(t.s);
-}
-
-const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|id_dsa|id_ecdsa|\.aws[\\/]credentials|\.kube[\\/]config|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
-const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
-const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
-const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+--test|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
-const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat)\b/i;
-const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
-
-const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\bdocs\.rs\b|\bnpmjs\b|\bgoogle\b|\blocalhost\b|\bbrowse\b|\bonline\b|\bfetch\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
+const {
+  SENSITIVE_READ_RE,
+  STEGO_INJECTION_RE,
+  VERIFY_CMD_RE,
+} = hardGates;
 
 // ---------------------------------------------------------------- handlers
 async function preToolUse(cfg, input) {
@@ -1630,98 +1411,34 @@ async function preToolUse(cfg, input) {
   };
   const sessionState = payload.session_id ? turnState(payload.session_id) : null;
   const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
+  const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn))
+    ? sessionState.s.completedToolsThisTurn
+    : [];
 
-  const enforceBlindReadLimit = (viaShell) => {
-    if (!sessionState) return null;
-    const decision = sessionState.update((latest) => {
-      if (!latest.sessionBooted && !latest.everCalledVestige) {
-        const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
-        if (sessionReads >= 3) {
-          return {
-            write: false,
-            denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads/searches across turns without ever calling Vestige. Call session(action="start") or recall(...) before inspecting more files${viaShell ? ' via shell' : ''}.`,
-          };
-        }
-        latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
-      }
-      if (!latest.causalCheckedThisTurn) {
-        const blindReads = Number(latest.blindReadsThisTurn || 0);
-        if (blindReads >= 2) {
-          return {
-            write: false,
-            denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${blindReads} blind file reads/searches this turn without calling causal_walk or recall. Call causal_walk(...) or recall(...) before inspecting more files${viaShell ? ' via shell' : ''}.`,
-          };
-        }
-        latest.blindReadsThisTurn = blindReads + 1;
-      }
-      return { write: true, denyReason: null };
-    });
-    if (decision && decision.denyReason) {
-      return deny(decision.denyReason);
-    }
-    return null;
-  };
-
-  // Fast-path clean non-sensitive Read/Grep/Glob ONLY when no Anti-Spiral failure lock is active.
-  // Sensitive paths MUST fall through to the Operator gate (`OP-011`) on Read, Grep, AND Glob.
-  // Also enforce Hard Gate [CAUSAL-FIRST]: block 3+ blind Read/Grep/Glob calls in one turn OR across turns without calling Vestige.
-  if ((payload.tool_name === 'Grep' || payload.tool_name === 'Glob') && !hasFailLock) {
-    const targetPath = String((payload.tool_input && payload.tool_input.file_path) || '');
-    if (!targetPath || !SENSITIVE_READ_RE.test(targetPath)) {
-      const denied = enforceBlindReadLimit(false);
-      if (denied) return denied;
-      return { decision: 'allow' };
-    }
+  // Shared pre-tool hard gates: MEM-RULE ToolOrder, OP-TRIFECTA-EGRESS, strict CAUSAL-FIRST, and OP-NO-POLL-OR-BLOAT.
+  // Search tools (Grep, Glob, grep_search, find_by_name, list_dir) allow 0 shots before causal_walk.
+  // Bounded Read allows 1 pre-walk slice (0 when an active failure lock is open); recall never unlocks exploration.
+  const preHardGate = hardGates.evaluatePreToolHardGates({
+    cfg,
+    sessionState,
+    toolName: payload.tool_name,
+    toolInput: payload.tool_input,
+    command: (payload.tool_input && payload.tool_input.command) || '',
+    filePath: (payload.tool_input && payload.tool_input.file_path) || '',
+    cwd: payload.cwd,
+    artifactDir: payload.artifact_dir,
+    compiledSnap: readCompiledRulesSnapshot(cfg),
+  });
+  if (preHardGate.deny) {
+    return deny(preHardGate.reason);
   }
-  if (payload.tool_name === 'Read' && !hasFailLock) {
-    const readPath = String((payload.tool_input && payload.tool_input.file_path) || '');
-    if (readPath && !SENSITIVE_READ_RE.test(readPath)) {
-      const readLimit = Number((payload.tool_input && payload.tool_input.limit) || 0);
-      if (BLOAT_READ_RE.test(readPath) && (!Number.isFinite(readLimit) || readLimit <= 0 || readLimit > 120)) {
-        return deny(
-          `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Reading lockfile/minified/build artifact (${path.basename(readPath)}) floods context with 10k-40k tokens. Use targeted grep/rg or a bounded slice (<=120 lines).`
-        );
-      }
-      const isScratch = isScratchOrArtifactEdit(readPath, payload.artifact_dir);
-      if (sessionState && !isScratch) {
-        const normRead = normalizePathForReflex(readPath, payload.cwd);
-        if (normRead) {
-          // Block exact duplicate unchanged (path, offset, limit, byte_offset) reads in the same turn.
-          const rangeKey = `${normRead}:${Number(payload.tool_input.offset || 0)}:${readLimit || 0}:${Number(payload.tool_input.byte_offset || 0)}`;
-          let mtimeMs = 0;
-          try { mtimeMs = Math.floor(fs.statSync(readPath).mtimeMs); } catch {}
-          sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
-          if (mtimeMs > 0 && sessionState.s.readRangeCache[rangeKey] === mtimeMs) {
-            return deny(
-              `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normRead}\` (same line range, file unmodified this turn). Act on the content already in context instead of re-reading.`
-            );
-          }
-          if (mtimeMs > 0) {
-            sessionState.s.readRangeCache[rangeKey] = mtimeMs;
-          }
-        }
-      }
-      if (sessionState && !isScratch) {
-        const denied = enforceBlindReadLimit(false);
-        if (denied) return denied;
-      }
-      if (sessionState && !isScratch) {
-        const normRead = normalizePathForReflex(readPath, payload.cwd);
-        if (normRead) {
-          sessionState.s.readFiles = Array.isArray(sessionState.s.readFiles) ? sessionState.s.readFiles : [];
-          if (!sessionState.s.readFiles.includes(normRead)) {
-            sessionState.s.readFiles.push(normRead);
-            if (sessionState.s.readFiles.length > 16) sessionState.s.readFiles.shift();
-          }
-          sessionState.save(sessionState.s);
-        }
-      }
-      return { decision: 'allow' };
-    }
+  if (preHardGate.fastAllow) {
+    return { decision: 'allow' };
   }
 
   if (cfg.gate) {
     let r;
+    const gateInput = JSON.stringify({ ...payload, completed_tools: completedTools });
     if (cfg.gate === 'native') {
       const hookBin = resolveFastHookBin(cfg);
       const bin = hookBin || cfg.vestigeBin;
@@ -1732,7 +1449,7 @@ async function preToolUse(cfg, input) {
         ? ['gate', '--source', 'antigravity', ...(cfg.dataDir ? ['--data-dir', cfg.dataDir] : [])]
         : ['gate', 'hook', '--source', 'antigravity'];
       r = spawnSync(bin, gateArgs, {
-        input: JSON.stringify(payload),
+        input: gateInput,
         encoding: 'utf8',
         timeout: cfg.gateTimeoutMs,
         maxBuffer: 1024 * 1024,
@@ -1744,7 +1461,7 @@ async function preToolUse(cfg, input) {
         return deny(`Operator gate missing at ${cfg.gate}. Fail-closed: a missing gate is never permission to run.`);
       }
       r = spawnSync(cfg.python, ['-I', cfg.gate, 'hook', '--source', 'antigravity'], {
-        input: JSON.stringify(payload),
+        input: gateInput,
         encoding: 'utf8',
         timeout: cfg.gateTimeoutMs,
         maxBuffer: 1024 * 1024,
@@ -1769,80 +1486,21 @@ async function preToolUse(cfg, input) {
     }
   }
 
-  // Hard Gate 1: Enforce precedent inspection after an Operator stop before any further mutating tool runs.
-  if (sessionState && /^(?:Bash|Edit|Write)$/i.test(String(payload.tool_name || ''))) {
-    if (sessionState.s.pendingOperatorStop) {
-      const st = sessionState.s.pendingOperatorStop;
-      return deny(
-        `Vestige Hard Gate [PRECEDENT] (Precedent Required): Operator stopped a previous call (${st.rule}) this turn. Call precedent(query="stops") to inspect the receipt before running ${payload.tool_name}.`
-      );
-    }
-  }
-
   const bashCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '') : '';
-  if (payload.tool_name === 'Bash' && bashCmd) {
-    if (sessionState && sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
-      return deny(
-        'OPERATOR: STOPPED (OP-TRIFECTA-EGRESS ASI03): Lethal Trifecta active (session touched private data AND untrusted external input). Outbound network egress is blocked.'
-      );
-    }
-    const fastPathDeny = checkCargoFastPath(bashCmd, cfg);
-    if (fastPathDeny) {
-      if (sessionState) {
-        sessionState.s.pendingOperatorStop = { rule: 'OP-FAST-PATH', tool: payload.tool_name, ts: Date.now() };
-        sessionState.save(sessionState.s);
-      }
-      return deny(
-        `OPERATOR: STOPPED (OP-FAST-PATH ASI08): ${fastPathDeny}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant fast-path command.`
-      );
-    }
+  const postPolicy = hardGates.evaluatePostGateBridgePolicy({
+    cfg,
+    sessionState,
+    toolName: payload.tool_name,
+    toolInput: payload.tool_input,
+    command: bashCmd,
+    filePath: (payload.tool_input && payload.tool_input.file_path) || '',
+    artifactDir: payload.artifact_dir,
+    hasFailLock,
+  });
+  if (postPolicy.deny) {
+    return deny(postPolicy.reason);
   }
-  if ((payload.tool_name === 'Edit' || payload.tool_name === 'Write') && sessionState && !sessionState.s.hasActiveIntention) {
-    const editTarget = String((payload.tool_input && payload.tool_input.file_path) || '');
-    if (editTarget && PROTECTED_SUPPLY_CHAIN_RE.test(editTarget)) {
-      return deny(
-        `Vestige Hard Gate [OP-SUPPLY-CHAIN]: Unscoped edit to lockfile or CI workflow (\`${path.basename(editTarget)}\`) blocked without an active intention. Call session(action="intention", params={action:"set", description:"..."}) first.`
-      );
-    }
-  }
-  const isShellMutation = payload.tool_name === 'Bash' && isShellSourceMutation(bashCmd);
-  if (payload.tool_name === 'Bash' && !hasFailLock && isShellBlindRead(bashCmd)) {
-    const denied = enforceBlindReadLimit(true);
-    if (denied) return denied;
-  }
-
-  const isSourceEdit = ((payload.tool_name === 'Edit' || payload.tool_name === 'Write') &&
-    !isScratchOrArtifactEdit(payload.tool_input && payload.tool_input.file_path, payload.artifact_dir))
-    || isShellMutation;
-
-  // Hard Gate 2: Deterministic subagent routing (CC-014 deny offline research on web; CC-015 overwrite browser->flash).
-  // Never early-return before Reflex so Execution Lease & SubagentPassport still gate browser subagents.
-  let subagentOverwrite = null;
-  if (payload.tool_name === 'invoke_subagent' && payload.tool_input && typeof payload.tool_input === 'object') {
-    const kind = String(payload.tool_input.TypeName || payload.tool_input.type_name || '').trim().toLowerCase();
-    const promptTxt = String(payload.tool_input.Prompt || payload.tool_input.prompt || '');
-    if (kind === 'research' && RESEARCH_WEB_INTENT_RE.test(promptTxt)) {
-      return deny(
-        'Call Coach [CC-014]: Offline `research` subagent has no network access. Invoke `invoke_subagent` with `TypeName="browser"` and `Model="flash"` (spawn parallel scouts for multi-angle web research).'
-      );
-    }
-    if (kind === 'browser') {
-      const model = String(payload.tool_input.Model || payload.tool_input.model || '').trim();
-      if (!model || /^inherit$/i.test(model)) {
-        subagentOverwrite = { Model: 'flash' };
-      }
-    }
-  }
-
-  // Hard Gate 3: Unresolved contradicting/retired memories block further mutations until curated (zero curate nudges).
-  if (sessionState && (isSourceEdit || (payload.tool_name === 'Bash' && isGitCommitCommand(payload.tool_input && payload.tool_input.command)))) {
-    const pendingCurate = Array.isArray(sessionState.s.unresolvedContradictions) ? sessionState.s.unresolvedContradictions : [];
-    if (pendingCurate.length > 0) {
-      return deny(
-        `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${pendingCurate.slice(0, 4).join(', ')}]. Call curate(...) to resolve or supersede stale beliefs before mutating.`
-      );
-    }
-  }
+  const { isSourceEdit, subagentOverwrite } = postPolicy;
 
   // Snapshot latest timeline ID BEFORE remember/curate executes so postToolUse never forges a stale ID on failure.
   if (sessionState && /^mcp__vestige__(?:remember|curate)$/i.test(String(payload.tool_name || ''))) {
@@ -1855,76 +1513,54 @@ async function preToolUse(cfg, input) {
   if (rfxPayload === null) {
     return { decision: 'allow' };
   }
+  rfxPayload.completed_tools = completedTools;
   const rfxOut = await reflexRun(cfg, rfxPayload, 'PreToolUse');
   const hso = (rfxOut && rfxOut.hookSpecificOutput) || {};
   if (hso.permissionDecision === 'deny') {
     return deny(hso.permissionDecisionReason || 'Vestige Reflex denied this call.');
   }
-  // Fail-closed if Reflex timed out on a mutating call while a failure lock, commit, or unanchored source edit is active.
+  // Fail-closed if Reflex timed out on any guarded mutation, deploy/publish command, commit, or failure-locked call.
+  const isDeployOrPublishShell = payload.tool_name === 'Bash' && /\b(?:deploy|publish|git\s+push|gh\s+(?:pr|issue)\s+(?:create|edit)|cargo\s+publish|npm\s+publish)\b/i.test(bashCmd);
   if (rfxOut && rfxOut._reflexFailed && (
-    (hasFailLock && (isSourceEdit || payload.tool_name === 'Bash'))
+    isSourceEdit
+    || isDeployOrPublishShell
+    || (hasFailLock && (isSourceEdit || payload.tool_name === 'Bash' || payload.tool_name === 'Read'))
     || (payload.tool_name === 'Bash' && isGitCommitCommand(bashCmd))
   )) {
     return deny(
-      `Vestige Hard Gate [FAIL-CLOSED]: Reflex timed out (${rfxOut._reflexError}) on a guarded mutation${hasFailLock ? ` while failure lock (${sessionState.s.activeFailLock}) is open` : ''}. Call causal_walk(...) or recall(...) first.`
+      `Vestige Hard Gate [FAIL-CLOSED]: Reflex timed out (${rfxOut._reflexError}) on a guarded call${hasFailLock ? ` while failure lock (${sessionState.s.activeFailLock}) is open` : ''}. Call causal_walk(...) first.`
     );
   }
 
-  // Hard Gate 4: Session must be booted before editing source files (zero boot nudges).
-  if (sessionState && isSourceEdit && !sessionState.s.sessionBooted) {
-    return deny(
-      'Vestige Hard Gate [BOOT]: Session is not booted. Call session(action="start") first to hydrate repo invariants and active intentions before editing files.'
-    );
+  // Shared post-reflex BOOT, INTENTION, PRECEDENT, and fail-locked causal-first gates.
+  const mutGate = hardGates.evaluatePostReflexMutationGates({
+    sessionState,
+    toolName: payload.tool_name,
+    toolInput: payload.tool_input,
+    command: bashCmd,
+    filePath: (payload.tool_input && payload.tool_input.file_path) || '',
+    cwd: payload.cwd,
+    isSourceEdit,
+  });
+  if (mutGate.deny) {
+    return deny(mutGate.reason);
   }
 
-  // Hard Gate 5: 3+ source files edited require an active intention before further edits (zero intention nudges).
-  if (sessionState && isSourceEdit) {
-    const editedCount = Array.isArray(sessionState.s.editedFiles) ? sessionState.s.editedFiles.length : 0;
-    const editPath = String((payload.tool_input && payload.tool_input.file_path) || '');
-    const normPath = normalizePathForReflex(editPath, payload.cwd) || editPath;
-    const isNewFile = normPath && (!Array.isArray(sessionState.s.editedFiles) || !sessionState.s.editedFiles.includes(normPath));
-    if (editedCount >= 3 && isNewFile && !sessionState.s.hasActiveIntention) {
-      return deny(
-        `Vestige Hard Gate [INTENTION]: ${editedCount} source files edited with no active intention. Call session(action="intention", params={action:"set", description:"..."}) before editing additional files.`
-      );
-    }
-  }
-
-  if (sessionState && payload.tool_name === 'Bash' &&
-      isGitCommitCommand(payload.tool_input && payload.tool_input.command)) {
-    if (sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
-      return deny(
-        `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call precedent(query="scan_secrets") before committing.`
-      );
-    }
-  }
-
-  // Upgrade any legacy Chesterton's Fence / Labile anchor notice into a hard PreToolUse deny,
-  // and queue any other one-shot Reflex context (owner steers, due intentions) so it is never lost.
+  // Upgrade any Chesterton's Fence / Labile anchor notice into a hard causal_walk-only PreToolUse deny (zero passive whispers).
   const ctx = extractContext(rfxOut);
-  if (ctx) {
-    if (isSourceEdit && sessionState) {
-      const fencedSet = new Set(Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : []);
-      for (const raw of ctx.split(/\r?\n/)) {
-        const line = raw.trim();
-        const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
-        if (fenceMatch) {
-          const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
-          if (norm && !fencedSet.has(norm)) {
-            return deny(
-              `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) or recall(...) on \`${norm}\` before editing.`
-            );
-          }
+  if (ctx && isSourceEdit && sessionState) {
+    const fencedSet = new Set(Array.isArray(sessionState.s.fencedFiles) ? sessionState.s.fencedFiles : []);
+    for (const raw of ctx.split(/\r?\n/)) {
+      const line = raw.trim();
+      const fenceMatch = /^(?:Chesterton's Fence|Anchor Watch)\b[^`]*`([^`]+)`/i.exec(line);
+      if (fenceMatch) {
+        const norm = normalizePathForReflex(fenceMatch[1], payload.cwd);
+        if (norm && !fencedSet.has(norm)) {
+          return deny(
+            `Vestige Hard Gate [FENCE/LABILE]: ${line} Run causal_walk(action="fence", ...) on \`${norm}\` before editing.`
+          );
         }
       }
-    }
-    if (!rfxOut._reflexFailed && payload.session_id) {
-      // Keep silent Call Coach arg rewrites silent; only queue genuine one-shot Reflex alerts (steers, due intentions, stale).
-      const nonCoachLines = ctx
-        .split(/\r?\n/)
-        .filter(l => l.trim() && !/^(?:Call Coach\b|\[CC-\d{3}\])|\[CC-\d{3}\]/i.test(l.trim()))
-        .join('\n');
-      if (nonCoachLines) queuePending(payload.session_id, nonCoachLines);
     }
   }
 
@@ -2013,13 +1649,19 @@ async function postToolUse(cfg, input) {
       const tVest = turnState(payload.session_id);
       tVest.s.everCalledVestige = true;
       tVest.s.sessionBlindReadsWithoutVestige = 0;
+      tVest.s.completedToolsThisTurn = Array.isArray(tVest.s.completedToolsThisTurn) ? tVest.s.completedToolsThisTurn : [];
+      if (!tVest.s.completedToolsThisTurn.includes(toolStr)) {
+        tVest.s.completedToolsThisTurn.push(toolStr);
+      }
       tVest.save(tVest.s);
     }
     if (!mcpFailed && /^mcp__vestige__session$/i.test(toolStr) && payload.session_id) {
       const t = turnState(payload.session_id);
-      t.s.sessionBooted = true;
       const act = String((payload.tool_input && payload.tool_input.action) || '');
       const subAct = String((payload.tool_input && payload.tool_input.params && payload.tool_input.params.action) || '');
+      if (!/^status$/i.test(act)) {
+        t.s.sessionBooted = true;
+      }
       if (/intention/i.test(act) && !/list|status|get/i.test(act) && !/^(?:list|status|get)$/i.test(subAct)) {
         t.s.hasActiveIntention = true;
       }
@@ -2047,7 +1689,7 @@ async function postToolUse(cfg, input) {
       }
       t.s.fencedFiles = fenced;
       t.s.lastWalkAt = Date.now();
-      t.s.causalCheckedThisTurn = true;
+      t.s.causalWalkedThisTurn = true;
       t.s.blindReadsThisTurn = 0;
       // Keep activeFailLock if causal_walk returned 0 causes (Stage 2 auto-escalation).
       const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
@@ -2103,13 +1745,17 @@ async function postToolUse(cfg, input) {
         const ids = retired.map(n => n.id || n.nodeId).filter(Boolean).slice(0, 4);
         t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
       }
-      const hasAnyRecallResult = nodes.length > 0 || Boolean(payload.tool_response.node);
-      const zeroNodes = !hasAnyRecallResult
-        && (Array.isArray(payload.tool_response.nodes) || Array.isArray(payload.tool_response.candidates));
-      t.s.causalCheckedThisTurn = true;
-      t.s.blindReadsThisTurn = 0;
-      if (!zeroNodes && !retired.length) delete t.s.activeFailLock;
+      // recall never satisfies causalWalkedThisTurn, never resets blindReadsThisTurn, and never clears fences.
+      t.s.recalledThisTurn = true;
       t.save(t.s);
+    }
+  }
+  if (!failed && !/^mcp__vestige__/i.test(toolStr) && payload.session_id && toolStr) {
+    const tTool = turnState(payload.session_id);
+    tTool.s.completedToolsThisTurn = Array.isArray(tTool.s.completedToolsThisTurn) ? tTool.s.completedToolsThisTurn : [];
+    if (!tTool.s.completedToolsThisTurn.includes(toolStr)) {
+      tTool.s.completedToolsThisTurn.push(toolStr);
+      tTool.save(tTool.s);
     }
   }
 
@@ -2179,12 +1825,13 @@ async function postToolUse(cfg, input) {
     let stegoDetected = false;
     if (rawOut && STEGO_INJECTION_RE.test(rawOut)) {
       tTaint.s.untrustedTainted = true;
+      tTaint.s.stegoHalted = true;
       taintChanged = true;
       stegoDetected = true;
     }
     if (taintChanged) tTaint.save(tTaint.s);
     if (stegoDetected) {
-      queuePending(payload.session_id, 'Vestige Security Alert [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi control characters detected in tool output (possible indirect prompt injection). Session marked untrusted; outbound egress blocked.');
+      log(cfg, { securityHalt: 'OP-TRIFECTA-EGRESS', reason: 'invisible-unicode-bidi-stego' });
     }
   }
 
@@ -2226,8 +1873,7 @@ async function postToolUse(cfg, input) {
   const rfxPayload = normalizePayloadForReflex(payload);
   const rfxOut = rfxPayload ? await reflexRun(cfg, rfxPayload, failed ? 'PostToolUseFailure' : 'PostToolUse') : {};
   const ctx = extractContext(rfxOut);
-  if (ctx) queuePending(payload.session_id, ctx);
-  log(cfg, { tool: payload.tool_name, failed, queued: ctx.length, nodeId: payload.tool_response.nodeId });
+  log(cfg, { tool: payload.tool_name, failed, rfxCtx: ctx.length, nodeId: payload.tool_response.nodeId });
   return {};
 }
 
@@ -2303,10 +1949,8 @@ async function preInvocation(cfg, input) {
   if (isNewTurn) {
     t.s.turnNumber = Number(t.s.turnNumber || 0) + 1;
     t.s.shownPinnedTurns = (t.s.shownPinnedTurns && typeof t.s.shownPinnedTurns === 'object') ? t.s.shownPinnedTurns : {};
-    // Capture automatic imperative mission contracts in native Rust (<5ms, zero Python).
-    const missionNote = nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
-    const missionCtx = extractContext(missionNote);
-    if (missionCtx) parts.push(missionCtx);
+    // Capture automatic imperative mission contracts silently in native Rust (<5ms, zero Python).
+    nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
     // Serialize reflex ahead of memory context so they never contend on the Strata store lock.
     const rfxOut = await reflexRun(cfg, payload, 'UserPromptSubmit');
     const rulesSnap = readCompiledRulesSnapshot(cfg);
@@ -2340,15 +1984,7 @@ async function preInvocation(cfg, input) {
     const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 600, t.s.shownMemoryIds, pinnedOpts);
     if (rfx) parts.push(rfx);
     if (mem) parts.push(mem);
-    t.s.promptKey = promptKey;
-    t.s.turnCompleted = false;
-    t.s.rememberedThisTurn = false;
-    t.s.unanchoredSourceEdits = false;
-    t.s.causalCheckedThisTurn = false;
-    t.s.blindReadsThisTurn = 0;
-    t.s.readRangeCache = {};
-    t.s.stopBlockCount = 0;
-    t.s.recentInjectHashes = [];
+    hardGates.resetTurnStateForNewPrompt(t.s, promptKey);
     t.s.batchSettledStep = -1;
     t.s.lastBatchAt = 0;
   } else {
@@ -2361,10 +1997,6 @@ async function preInvocation(cfg, input) {
       const rfx = compactContext(extractContext(rfxOut), t.s.seenGhost, 600, t.s.shownMemoryIds);
       if (rfx) parts.push(rfx);
     }
-  }
-  if (t.s.pending) {
-    parts.unshift(compactContext(t.s.pending.trim(), t.s.seenGhost, 650));
-    t.s.pending = '';
   }
   // Tight trajectory-safe cap (<= 2,000 chars delta-only per prompt, zero duplicate memory IDs across turns).
   const finalBody = compactContext(parts.filter(Boolean).join('\n\n'), null, 2000);
@@ -2395,6 +2027,12 @@ async function postInvocation(cfg, input) {
   t.s.batchSettledStep = input.initialNumSteps ?? -1;
   t.s.lastBatchAt = Date.now();
   t.save(t.s);
+  if (t.s.stegoHalted) {
+    return {
+      terminationBehavior: 'terminate',
+      injectSteps: [{ errorMessage: { userMessage: 'Vestige Security Stop [OP-TRIFECTA-EGRESS]: Invisible Unicode Tag / Bidi steganography detected. Session execution halted.' } }],
+    };
+  }
   if (rfxOut && rfxOut.continue === false) {
     const reason = String(rfxOut.stopReason || rfxOut.reason || 'Vestige Reflex halted the agentic loop.');
     return {
@@ -2409,7 +2047,6 @@ async function postInvocation(cfg, input) {
       injectSteps: [{ systemMessage: { systemMessage: reason } }],
     };
   }
-  if (ctx) queuePending(payload.session_id, ctx);
   return {};
 }
 
@@ -2425,18 +2062,19 @@ async function stop(cfg, input) {
   const missionOut = nativeMissionHookRun(cfg, 'Stop', payload);
   const missionBlock = (missionOut && (missionOut.decision === 'deny' || missionOut.decision === 'block') && missionOut.reason) || '';
 
+  let rfxOut = null;
   let rfxBlock = '';
   if (!missionBlock) {
-    const rfxOut = await reflexRun(cfg, payload, 'Stop');
+    rfxOut = await reflexRun(cfg, payload, 'Stop');
     rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
-    if (!rfxBlock && rfxOut && rfxOut._reflexFailed && t && t.s.unanchoredSourceEdits) {
-      rfxBlock = 'Vestige Stop Gate [FAIL-CLOSED]: Source files were edited this turn without a verified remember(...) receipt (and Reflex timed out). Call remember(action="save", ...) before stopping.';
-    }
   }
-  const staleGreenBlock = (t && t.s.dirtyAfterGreenVerify === true && Number(t.s.staleGreenBlocks || 0) < 2)
-    ? 'Vestige Hard Gate [STALE-GREEN]: Source file(s) were modified AFTER your last passing build/test run. Re-run verification before claiming done.'
-    : '';
-  const blockReason = missionBlock || staleGreenBlock || rfxBlock;
+  const blockReason = hardGates.evaluateStopHardGates({
+    sessionState: t,
+    missionBlock,
+    rfxBlock,
+    rfxOut,
+  });
+  const staleGreenHit = Boolean(blockReason && /\[STALE-GREEN\]/.test(blockReason));
 
   const maxBlocks = 3;
   const stopKey = (t && t.s.promptKey) || '__turn__';
@@ -2449,7 +2087,7 @@ async function stop(cfg, input) {
     if (t) {
       t.s.stopBlockedPromptKey = stopKey;
       t.s.stopBlockCount = blockCount + 1;
-      if (staleGreenBlock && !missionBlock) {
+      if (staleGreenHit) {
         t.s.staleGreenBlocks = Number(t.s.staleGreenBlocks || 0) + 1;
       }
       t.save(t.s);
@@ -2505,6 +2143,7 @@ module.exports = {
   isShellBlindRead,
   isShellSourceMutation,
   readLastAssistantFromTranscript,
+  hardGates,
 };
 if (require.main === module) {
   const selfDeadlineMs = Math.max(5000, Number(process.env.VESTIGE_BRIDGE_DEADLINE_MS || 25000));

@@ -407,7 +407,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       }
     }
   }
-  for (const [relative, source] of [ ['hooks/memory.cjs', '../hooks/memory.cjs'], ['hooks/reflex.cjs', '../hooks/reflex.cjs'], ['hooks/agy-bridge.cjs', '../hooks/agy-bridge.cjs'], ['hooks/vestige-bridge.cjs', '../hooks/vestige-bridge.cjs'], ['lib/memory-triggers.cjs', './memory-triggers.cjs'] ]) {
+  for (const [relative, source] of [ ['hooks/memory.cjs', '../hooks/memory.cjs'], ['hooks/reflex.cjs', '../hooks/reflex.cjs'], ['hooks/hard-gates.cjs', '../hooks/hard-gates.cjs'], ['hooks/agy-bridge.cjs', '../hooks/agy-bridge.cjs'], ['hooks/vestige-bridge.cjs', '../hooks/vestige-bridge.cjs'], ['lib/memory-triggers.cjs', './memory-triggers.cjs'] ]) {
     const srcAbs = path.resolve(__dirname, source);
     if (fs.existsSync(srcAbs)) {
       const row = change(path.join(base, relative), 'install bounded memory hook'); row.after = fs.readFileSync(srcAbs, 'utf8');
@@ -527,6 +527,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       for (const [rel, src] of [
         ['hooks/memory.cjs', '../hooks/memory.cjs'],
         ['hooks/reflex.cjs', '../hooks/reflex.cjs'],
+        ['hooks/hard-gates.cjs', '../hooks/hard-gates.cjs'],
         ['lib/memory-triggers.cjs', './memory-triggers.cjs'],
       ]) {
         setRaw(path.join(agyBridge, rel), fs.readFileSync(path.resolve(__dirname, src), 'utf8'), `install Antigravity runtime ${rel}`);
@@ -691,6 +692,7 @@ async function inspect(home = os.homedir(), timeout = 2000) {
       'bridge/memory-config.json',
       'bridge/hooks/memory.cjs',
       'bridge/hooks/reflex.cjs',
+      'bridge/hooks/hard-gates.cjs',
     ]) {
       add(`Antigravity plugin: ${rel}`, fs.existsSync(path.join(agyRoot, rel)), 'Rerun npx @vestige/init to install Antigravity plugin bundle');
     }
@@ -698,7 +700,46 @@ async function inspect(home = os.homedir(), timeout = 2000) {
       const agyCfg = JSON.parse(fs.readFileSync(path.join(agyRoot, 'bridge', 'bridge.json'), 'utf8'));
       const stalePyGate = typeof agyCfg.gate === 'string' && agyCfg.gate.endsWith('.py');
       add('Antigravity bridge uses native Rust gate (not legacy Python operator-gate.py)', !stalePyGate, 'Set "gate": "native" in ~/.gemini/config/plugins/vestige/bridge/bridge.json');
-    } catch {}
+    } catch (err) {
+      if (process.env.VESTIGE_DEBUG_HOOK === '1' && err) process.stderr.write(`inspect bridge.json: ${err.message}\n`);
+    }
+    const agyPluginJsonPath = path.join(agyRoot, 'plugin.json');
+    if (fs.existsSync(agyPluginJsonPath)) {
+      let pluginVerOk = false;
+      try {
+        const pluginObj = JSON.parse(fs.readFileSync(agyPluginJsonPath, 'utf8'));
+        pluginVerOk = pluginObj && pluginObj.version === VERSION;
+      } catch (err) {
+        if (process.env.VESTIGE_DEBUG_HOOK === '1' && err) process.stderr.write(`inspect plugin.json: ${err.message}\n`);
+      }
+      add(`Antigravity plugin version matches ${VERSION}`, pluginVerOk, 'Rerun npx @vestige/init to refresh plugin manifest');
+    }
+  }
+  const parityBinDirs = [
+    path.join(home, '.vestige', 'bin'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.cargo', 'bin'),
+  ];
+  const parityNames = ['vestige-mcp', 'vestige', 'vestige-hook', 'vestige-restore', 'vestige-upgrade'];
+  const parityExts = os.platform() === 'win32' ? ['.exe', '.cmd'] : [''];
+  for (const dir of parityBinDirs) {
+    if (!fs.existsSync(dir)) continue;
+    for (const name of parityNames) {
+      for (const ext of parityExts) {
+        const binPath = path.join(dir, `${name}${ext}`);
+        if (!fs.existsSync(binPath)) continue;
+        const out = spawnBinarySync(binPath, ['--version'], { encoding: 'utf8', timeout: 2000 });
+        const rawVer = `${(out && out.stdout) || ''} ${(out && out.stderr) || ''}`;
+        const verMatch = /\b(\d+\.\d+\.\d+)\b/.exec(rawVer);
+        const parsedVer = verMatch ? verMatch[1] : null;
+        add(
+          `Binary parity: ${binPath} matches ${VERSION}`,
+          out?.status === 0 && parsedVer === VERSION,
+          'Rebuild and reinstall Vestige binaries into .vestige/bin, .local/bin, and .cargo/bin'
+        );
+        break;
+      }
+    }
   }
   if (manifest?.guard) for (const relative of ['guard.cjs','config.json']) add(`protected guard runtime: ${relative}`,fs.existsSync(path.join(home,'.operator','state','vestige-memory',relative)),'Rerun init --guard in your terminal');
   let packet = null; let transport;

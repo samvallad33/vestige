@@ -19,6 +19,7 @@ fn bash_req(cmd: &str, data_dir: &Path) -> EvalReq {
         data_dir: Some(data_dir.to_path_buf()),
         last_assistant_message: None,
         transcript_path: None,
+        completed_tools: Vec::new(),
     }
 }
 

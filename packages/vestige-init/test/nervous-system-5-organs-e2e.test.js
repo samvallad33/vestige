@@ -90,7 +90,7 @@ function createRealHarness() {
     assert.equal(gr.status, 0, `git ${args.join(' ')} failed: ${gr.stderr}`);
   }
 
-  for (const f of ['memory.cjs', 'reflex.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+  for (const f of ['memory.cjs', 'reflex.cjs', 'hard-gates.cjs', 'guard.cjs', 'stop-memory.cjs']) {
     fs.copyFileSync(path.join(HOOKS_DIR, f), path.join(hooksCopy, f));
   }
   fs.copyFileSync(path.join(LIB_DIR, 'memory-triggers.cjs'), path.join(libCopy, 'memory-triggers.cjs'));
@@ -473,14 +473,20 @@ test('ORGAN 3 (Hard Reflexes — ZERO Nudges): BOOT, INTENTION, FENCE/LABILE, CU
     assert.equal(browserOverwrite.decision, 'allow', JSON.stringify(browserOverwrite));
     assert.equal(browserOverwrite.overwrite?.Model, 'flash', JSON.stringify(browserOverwrite));
 
-    // 4b. [CAUSAL-FIRST] 3rd blind file read in one turn without causal_walk/recall MUST be hard-denied, then unlock after causal_walk!
+    // 4b. [CAUSAL-FIRST] 2nd blind file read in one turn without causal_walk MUST be hard-denied (recall alone does not unlock), then unlock after causal_walk!
     const fishSid = `org3-fish-${Date.now()}`;
     h.callHook('SessionStart', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
     h.callHook('PreInvocation', { conversationId: fishSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, lastUserInput: 'Check settlement.rs issue' });
     assert.equal(h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 1, toolCall: { id: 'f1', name: 'read_file', args: { Path: fileA } } }).decision, 'allow');
-    assert.equal(h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 2, toolCall: { id: 'f2', name: 'read_file', args: { Path: fileB } } }).decision, 'allow');
-    const fishDeny = h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 3, toolCall: { id: 'f3', name: 'read_file', args: { Path: fileC } } });
-    assert.equal(fishDeny.decision, 'deny', `3rd blind read must be hard-denied by [CAUSAL-FIRST]: ${JSON.stringify(fishDeny)}`);
+    h.callHook('PostToolUse', {
+      conversationId: fishSid,
+      workspacePaths: [h.repoDir],
+      cwd: h.repoDir,
+      stepIdx: 2,
+      toolCall: { id: 'f-rec', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'recall', Arguments: { handle: 'settlement' } } },
+    });
+    const fishDeny = h.callHook('PreToolUse', { conversationId: fishSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 3, toolCall: { id: 'f2', name: 'read_file', args: { Path: fileB } } });
+    assert.equal(fishDeny.decision, 'deny', `2nd blind read must be hard-denied by [CAUSAL-FIRST] even after recall: ${JSON.stringify(fishDeny)}`);
     assert.match(fishDeny.reason || '', /Hard Gate \[CAUSAL-FIRST\]/);
     h.callHook('PostToolUse', {
       conversationId: fishSid,
@@ -656,6 +662,7 @@ test('ORGAN 5 (Universal Antigravity Plugin Packaging): plan() + apply() install
       'bridge/memory-config.json',
       'bridge/hooks/memory.cjs',
       'bridge/hooks/reflex.cjs',
+      'bridge/hooks/hard-gates.cjs',
       'bridge/lib/memory-triggers.cjs',
     ]) {
       assert.ok(fs.existsSync(path.join(agyRoot, rel)), `Missing installed plugin file: ${rel}`);
@@ -866,7 +873,7 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
     assert.equal(bgDeny.decision, 'deny', `Background task failure failed to arm Anti-Spiral: ${JSON.stringify(bgDeny)}`);
     assert.match(bgDeny.reason || '', /causal_walk|recall|Anti-Spiral|FAIL/i);
 
-    // 9. Shell blind-read (`cat` / `rg`) trips [CAUSAL-FIRST] on 3rd read without causal_walk/recall!
+    // 9. Shell search (`rg`) blocked at 0 free shots, and 2nd shell blind-read (`cat`) blocked by [CAUSAL-FIRST]!
     const shSid = `adv-sh-${Date.now()}`;
     h.callHook('SessionStart', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath });
     h.callHook('PreInvocation', { conversationId: shSid, invocationNum: 1, workspacePaths: [h.repoDir], cwd: h.repoDir, transcriptPath: h.txPath, lastUserInput: 'inspect src/a.rs' });
@@ -874,8 +881,9 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
     const sh2 = h.callHook('PreToolUse', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 2, toolCall: { id: 'sh-2', name: 'run_command', args: { CommandLine: 'rg fn src/b.rs' } } });
     const sh3 = h.callHook('PreToolUse', { conversationId: shSid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 3, toolCall: { id: 'sh-3', name: 'run_command', args: { CommandLine: 'cat src/c.rs' } } });
     assert.equal(sh1.decision, 'allow');
-    assert.equal(sh2.decision, 'allow');
-    assert.equal(sh3.decision, 'deny', `3rd shell blind read bypassed [CAUSAL-FIRST]: ${JSON.stringify(sh3)}`);
+    assert.equal(sh2.decision, 'deny', `Shell search must be denied at 0 free shots: ${JSON.stringify(sh2)}`);
+    assert.match(sh2.reason || '', /CAUSAL-FIRST/i);
+    assert.equal(sh3.decision, 'deny', `2nd shell blind read bypassed [CAUSAL-FIRST]: ${JSON.stringify(sh3)}`);
     assert.match(sh3.reason || '', /CAUSAL-FIRST/i);
 
     // 10. Repeated identical prompt ("continue") after Stop resets per-turn gates cleanly!

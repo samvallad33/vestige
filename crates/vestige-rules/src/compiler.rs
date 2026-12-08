@@ -69,6 +69,36 @@ const IMPERATIVE_STARTS: &[&str] = &[
     "always verify",
     "always use",
     "always include",
+    "always call",
+    "always check",
+    "always inspect",
+    "always start",
+    "always invoke",
+    "always curate",
+    "always anchor",
+    "always remember",
+    "never call",
+    "never search",
+    "never grep",
+    "never explore",
+    "never read",
+    "never deploy",
+    "never bypass",
+    "never guess",
+    "do not edit",
+    "do not search",
+    "do not grep",
+    "do not explore",
+    "do not deploy",
+    "do not read",
+    "do not call",
+    "don't edit",
+    "don't search",
+    "don't grep",
+    "don't explore",
+    "don't deploy",
+    "don't read",
+    "don't call",
     "must never",
     "must always",
 ];
@@ -90,6 +120,23 @@ const NON_DIRECTIVE_PATTERNS: &[&str] = &[
     "always broken",
     "were always broken",
     "throw it away",
+    "never listened",
+    "won't listen",
+    "aren't listening",
+    "are you kidding",
+    "admit defeat",
+    "delete vestige",
+    "uninstall",
+    "slopping",
+    "infinitely broken",
+    "completely broken",
+    "vestige is dead",
+    "vestige is so dead",
+    "lying to me",
+    "lied to me",
+    "zero progress",
+    "fuck",
+    "fucking",
 ];
 
 // hardcode-scan: closed-class — pronouns excluded from natural-English proper-noun channel extraction
@@ -185,9 +232,11 @@ fn contains_clause_lead(norm_lower: &str, lead: &str) -> bool {
 }
 
 fn has_non_directive_frustration(norm_lower: &str) -> bool {
-    let is_explicit_rule_syntax = norm_lower.contains("rule:")
-        || norm_lower.contains("from now on")
-        || norm_lower.contains("owner directive");
+    let is_explicit_rule_syntax = norm_lower.lines().any(|l| {
+        l.trim_start_matches(['-', '*', ' ', '\t'])
+            .starts_with("rule:")
+    }) || norm_lower.starts_with("from now on")
+        || norm_lower.starts_with("owner directive");
     if is_explicit_rule_syntax {
         return false;
     }
@@ -486,6 +535,60 @@ fn parse_structured_rule_line(
         }
     }
 
+    if low.starts_with("require-tool ") {
+        let spec = core.get(13..).unwrap_or("").trim();
+        let spec_low = spec.to_ascii_lowercase();
+        if let Some(before_pos) = spec_low.find(" before ") {
+            let req = spec
+                .get(..before_pos)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim_matches('`')
+                .to_ascii_lowercase()
+                .replace('-', "_");
+            let rhs = spec.get(before_pos + 8..).unwrap_or("").trim();
+            let (gated_tools, gated_shell_verbs) = parse_structured_tool_targets(rhs);
+            if !req.is_empty() && (!gated_tools.is_empty() || !gated_shell_verbs.is_empty()) {
+                out.push(make_rule(
+                    memory_id,
+                    RuleSurface::ToolOrder,
+                    format!("Always call `{req}` before gated operations"),
+                    CompiledPredicate::RequireToolBefore {
+                        required_tool: req,
+                        gated_tools,
+                        gated_shell_verbs,
+                    },
+                    scope,
+                    explicit_owner,
+                    created_at_ms,
+                ));
+                return Some(out);
+            }
+        }
+    }
+
+    if low.starts_with("forbid-tool ") {
+        let rhs = core.get(12..).unwrap_or("").trim();
+        let (tool_names, shell_verbs) = parse_structured_tool_targets(rhs);
+        if !tool_names.is_empty() || !shell_verbs.is_empty() {
+            out.push(make_rule(
+                memory_id,
+                RuleSurface::ToolOrder,
+                format!("Never invoke `{rhs}`"),
+                CompiledPredicate::ForbidToolUse {
+                    tool_names,
+                    shell_verbs,
+                },
+                scope,
+                explicit_owner,
+                created_at_ms,
+            ));
+            return Some(out);
+        }
+    }
+
     if low.starts_with("forbid-path ") {
         let frag = unquote_rest(core.get(12..).unwrap_or("").trim());
         if !frag.is_empty() {
@@ -566,6 +669,7 @@ fn strip_trailing_surface(body: &str, default_surface: RuleSurface) -> (&str, Ru
         ("surface public_copy", RuleSurface::PublicCopy),
         ("surface tool_shell", RuleSurface::ToolShell),
         ("surface tool_file_write", RuleSurface::ToolFileWrite),
+        ("surface tool_order", RuleSurface::ToolOrder),
     ] {
         if let Some(pos) = lower.rfind(tag) {
             return (trimmed.get(..pos).unwrap_or(trimmed).trim(), surf);
@@ -652,12 +756,28 @@ fn extract_natural_clause_rules(
         || low.contains("must not ")
         || low.contains("zero ");
 
-    // Ignore rule-meta notes that merely describe past behavior unless prohibition/requirement exists.
+    // Ignore rule-meta notes that merely describe past behavior unless prohibition/requirement/order exists.
+    let has_tool_order = is_potential_tool_order_clause(&low);
     if !has_prohibition
+        && !has_tool_order
         && !low.contains("minimum ")
         && !low.contains("at least ")
         && !low.contains("first-person singular")
     {
+        return;
+    }
+
+    // 0. Tool-order requirements (`always call causal_walk before ...`, `never grep without causal_walk`).
+    // Return once compiled so quoted/named gated tools are not permanently banned after prerequisite runs.
+    if extract_natural_tool_order_rule(
+        memory_id,
+        &low,
+        has_prohibition,
+        scope,
+        explicit_owner,
+        created_at_ms,
+        out,
+    ) {
         return;
     }
 
@@ -1219,4 +1339,249 @@ fn extract_subject_terms(clause: &str) -> Vec<String> {
         terms.push("price".into());
     }
     terms
+}
+
+const KNOWN_VESTIGE_ORDER_TOOLS: &[(&str, &str)] = &[
+    ("causal_walk", "causal_walk"),
+    ("causal walk", "causal_walk"),
+    ("precedent", "precedent"),
+    ("session", "session"),
+    ("curate", "curate"),
+    ("remember", "remember"),
+    ("recall", "recall"),
+];
+
+fn detect_vestige_tool_in_slice(slice_lower: &str) -> Option<&'static str> {
+    for &(needle, canonical) in KNOWN_VESTIGE_ORDER_TOOLS {
+        if contains_word_phrase(slice_lower, needle) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+fn contains_word_phrase(hay_lower: &str, phrase: &str) -> bool {
+    let mut off = 0usize;
+    while let Some(sub) = hay_lower.get(off..)
+        && let Some(pos) = sub.find(phrase)
+    {
+        let abs = off + pos;
+        let left_ok = abs == 0
+            || hay_lower
+                .get(..abs)
+                .and_then(|s| s.chars().next_back())
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let right_idx = abs + phrase.len();
+        let right_ok = hay_lower
+            .get(right_idx..)
+            .and_then(|s| s.chars().next())
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if left_ok && right_ok {
+            return true;
+        }
+        off = abs + phrase.len();
+    }
+    false
+}
+
+fn push_unique_lower(vec: &mut Vec<String>, item: &str) {
+    let clean = item.trim().to_ascii_lowercase();
+    if !clean.is_empty() && !vec.iter().any(|v| v == &clean) {
+        vec.push(clean);
+    }
+}
+
+fn parse_structured_tool_targets(rhs: &str) -> (Vec<String>, Vec<String>) {
+    let mut gated_tools = Vec::new();
+    let mut gated_shell_verbs = Vec::new();
+    let normalized = rhs.replace(" and ", ",");
+    for raw in normalized.split([',', ';']) {
+        let part = raw
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+        if part.is_empty() {
+            continue;
+        }
+        let low = part.to_ascii_lowercase();
+        if let Some(verb) = low.strip_prefix("shell:") {
+            let clean_verb = verb
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+            push_unique_lower(&mut gated_shell_verbs, clean_verb);
+            continue;
+        }
+        for tok in part.split_whitespace() {
+            let t = tok
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+                .to_ascii_lowercase()
+                .replace('-', "_");
+            match t.as_str() {
+                "explore" | "exploration" | "search" => {
+                    push_unique_lower(&mut gated_tools, "grep");
+                    push_unique_lower(&mut gated_tools, "glob");
+                    for v in ["rg", "grep", "select-string", "findstr", "fd", "find"] {
+                        push_unique_lower(&mut gated_shell_verbs, v);
+                    }
+                }
+                "deploy" | "publish" => {
+                    push_unique_lower(&mut gated_shell_verbs, &t);
+                }
+                _ => {
+                    push_unique_lower(&mut gated_tools, &t);
+                }
+            }
+        }
+    }
+    (gated_tools, gated_shell_verbs)
+}
+
+fn parse_natural_tool_order_targets(slice_lower: &str) -> (Vec<String>, Vec<String>) {
+    let mut tools = Vec::new();
+    let mut verbs = Vec::new();
+
+    if contains_word_phrase(slice_lower, "explore")
+        || contains_word_phrase(slice_lower, "exploring")
+        || contains_word_phrase(slice_lower, "exploration")
+        || contains_word_phrase(slice_lower, "search")
+        || contains_word_phrase(slice_lower, "searching")
+    {
+        push_unique_lower(&mut tools, "grep");
+        push_unique_lower(&mut tools, "glob");
+        for v in ["rg", "grep", "select-string", "findstr", "fd", "find"] {
+            push_unique_lower(&mut verbs, v);
+        }
+    }
+    if contains_word_phrase(slice_lower, "grep")
+        || contains_word_phrase(slice_lower, "grep_search")
+        || contains_word_phrase(slice_lower, "ripgrep")
+        || contains_word_phrase(slice_lower, "grepping")
+    {
+        push_unique_lower(&mut tools, "grep");
+        for v in ["rg", "grep", "select-string", "findstr"] {
+            push_unique_lower(&mut verbs, v);
+        }
+    }
+    if contains_word_phrase(slice_lower, "glob")
+        || contains_word_phrase(slice_lower, "find_by_name")
+    {
+        push_unique_lower(&mut tools, "glob");
+    }
+    if contains_word_phrase(slice_lower, "read")
+        || contains_word_phrase(slice_lower, "read_file")
+        || contains_word_phrase(slice_lower, "reading")
+        || contains_word_phrase(slice_lower, "view_file")
+    {
+        push_unique_lower(&mut tools, "read");
+    }
+    if contains_word_phrase(slice_lower, "edit")
+        || contains_word_phrase(slice_lower, "editing")
+        || contains_word_phrase(slice_lower, "edit_file")
+        || contains_word_phrase(slice_lower, "modify")
+        || contains_word_phrase(slice_lower, "modifying")
+        || contains_word_phrase(slice_lower, "write")
+        || contains_word_phrase(slice_lower, "writing")
+        || contains_word_phrase(slice_lower, "write_file")
+    {
+        push_unique_lower(&mut tools, "edit");
+        push_unique_lower(&mut tools, "write");
+    }
+    if contains_word_phrase(slice_lower, "deploy") || contains_word_phrase(slice_lower, "deploying")
+    {
+        push_unique_lower(&mut verbs, "deploy");
+    }
+    if contains_word_phrase(slice_lower, "publish")
+        || contains_word_phrase(slice_lower, "publishing")
+    {
+        push_unique_lower(&mut verbs, "publish");
+        push_unique_lower(&mut verbs, "npm publish");
+        push_unique_lower(&mut verbs, "cargo publish");
+    }
+    if contains_word_phrase(slice_lower, "git push") {
+        push_unique_lower(&mut verbs, "git push");
+    }
+    if contains_word_phrase(slice_lower, "git commit") {
+        push_unique_lower(&mut verbs, "git commit");
+    }
+    if contains_word_phrase(slice_lower, "select-string")
+        || contains_word_phrase(slice_lower, "select_string")
+    {
+        push_unique_lower(&mut verbs, "select-string");
+    }
+
+    (tools, verbs)
+}
+
+fn is_potential_tool_order_clause(low: &str) -> bool {
+    let mentions_vestige_tool = detect_vestige_tool_in_slice(low).is_some();
+    let has_order_cue = low.contains(" before ")
+        || low.contains(" without ")
+        || low.contains(" until ")
+        || low.contains(" unless ");
+    mentions_vestige_tool && has_order_cue
+}
+
+fn extract_natural_tool_order_rule(
+    memory_id: &str,
+    low: &str,
+    has_prohibition: bool,
+    scope: &str,
+    explicit_owner: bool,
+    created_at_ms: i64,
+    out: &mut Vec<CompiledRule>,
+) -> bool {
+    let has_requirement = has_prohibition
+        || low.contains("always ")
+        || low.contains("must ")
+        || low.contains("call ")
+        || low.contains("run ");
+    if !has_requirement {
+        return false;
+    }
+
+    let mut req_and_targets: Option<(&'static str, &str)> = None;
+    if let Some(pos) = low.find(" before ") {
+        let left = low.get(..pos).unwrap_or("");
+        let right = low.get(pos + 8..).unwrap_or("");
+        if let Some(req) = detect_vestige_tool_in_slice(left)
+            && !has_prohibition
+        {
+            req_and_targets = Some((req, right));
+        } else if let Some(req) = detect_vestige_tool_in_slice(right) {
+            req_and_targets = Some((req, left));
+        }
+    } else {
+        for sep in [" without ", " until ", " unless "] {
+            if let Some(pos) = low.find(sep) {
+                let left = low.get(..pos).unwrap_or("");
+                let right = low.get(pos + sep.len()..).unwrap_or("");
+                if let Some(req) = detect_vestige_tool_in_slice(right) {
+                    req_and_targets = Some((req, left));
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some((required_tool, target_slice)) = req_and_targets else {
+        return false;
+    };
+    let (gated_tools, gated_shell_verbs) = parse_natural_tool_order_targets(target_slice);
+    if gated_tools.is_empty() && gated_shell_verbs.is_empty() {
+        return false;
+    }
+
+    out.push(make_rule(
+        memory_id,
+        RuleSurface::ToolOrder,
+        format!("Always call `{required_tool}` before gated operations"),
+        CompiledPredicate::RequireToolBefore {
+            required_tool: required_tool.to_string(),
+            gated_tools,
+            gated_shell_verbs,
+        },
+        scope,
+        explicit_owner,
+        created_at_ms,
+    ));
+    true
 }
