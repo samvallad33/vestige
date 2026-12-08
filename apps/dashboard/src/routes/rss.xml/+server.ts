@@ -13,6 +13,13 @@ function escapeXml(value: string): string {
 
 const ITEMS = [
 	{
+		title: 'Vestige v7.2.0: Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing & Local Vestige-SEED Guard',
+		link: `${SITE_URL}/playground/`,
+		pubDate: 'Tue, 08 Dec 2026 17:30:00 GMT',
+		description:
+			'Vestige v7.2.0 ships single-source zero-nudge hard gates across 24 coding-agent runtimes, closes 9 external audit bypass vectors at 0 missed PR-diff mutants, adds Swarm OS SubagentStop quarantine, Gendlin Focusing protocol, optional local loopback Vestige-SEED v3.0 guard provider, RocketRide tool_vestige node, and the interactive Firewall Playground.'
+	},
+	{
 		title: 'Vestige v7.1.1: Active Memory-Compiled Rule Enforcement, Lightspeed O(1) Engine & Linux Build Fix',
 		link: `${SITE_URL}/hooks/`,
 		pubDate: 'Thu, 03 Dec 2026 19:45:00 GMT',

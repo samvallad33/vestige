@@ -5,7 +5,7 @@ Stateless Cloudflare Worker exposing Vestige's deterministic safety rules, verif
 ## Tools
 
 - `check_command`: Dry-run Vestige's deterministic guardrails on any shell command.
-- `query_benchmarks`: Inspect verified `v7.1.1` CPU retrieval and security scores.
+- `query_benchmarks`: Inspect verified `v7.2.0` CPU retrieval and security scores.
 - `owasp_audit`: Map coding-agent workflows to OWASP Agentic Top 10 controls.
 
 ## Deploy to Cloudflare Workers

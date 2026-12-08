@@ -15,7 +15,7 @@ variable "agent_id" {
 
 variable "vestige_version" {
   type        = string
-  default     = "7.1.1"
+  default     = "7.2.0"
   description = "Vestige GitHub release version to install."
 }
 

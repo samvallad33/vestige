@@ -2,8 +2,8 @@ publiccodeYmlVersion: '0.4'
 name: Vestige
 url: https://github.com/samvallad33/vestige
 landingURL: https://samvallad33.github.io/vestige/
-softwareVersion: 7.1.1
-releaseDate: '2026-12-03'
+softwareVersion: 7.2.0
+releaseDate: '2026-12-08'
 platforms:
   - linux
   - macos

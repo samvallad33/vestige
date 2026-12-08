@@ -153,5 +153,14 @@ export const TIME_TRAVEL_SNAPSHOTS: TimeTravelSnapshot[] = [
 		activeRules: ['OP-004 Git Safety', '102 Native Rust Rules', 'Active O(1) Memory-Compiled Rules', 'Ed25519 DSSE PR Proofs'],
 		superseded: ['Legacy JS shim hook', 'Passive-only directive reminders'],
 		receiptRoot: 'blake3-d37b6d46f912'
+	},
+	{
+		id: 'v720',
+		label: 'v7.2.0 Zero-Nudge OS',
+		commit: 'b28e523d',
+		date: '2026-12-08',
+		activeRules: ['Zero-Nudge Hard Gates Across 24 Runtimes', 'Gendlin Focusing Protocol', 'Swarm OS SubagentStop Quarantine', 'Local Vestige-SEED v3.0 Guard', '0-Missed PR-Diff Mutation Gate'],
+		superseded: ['Legacy JS shim hook', 'Passive behavioral prompt whispers', '9 external audit bypass vectors'],
+		receiptRoot: 'blake3-b28e523d9bdb'
 	}
 ];

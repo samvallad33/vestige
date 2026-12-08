@@ -1,5 +1,5 @@
 # =============================================================================
-# RocketRide Engine - tool_vestige Instance (6 Canonical Vestige v7.1.1 Tools)
+# RocketRide Engine - tool_vestige Instance (6 Canonical Vestige v7.2.0 Tools)
 # =============================================================================
 """Exposes Vestige's 6 canonical MCP tools to RocketRide agents and ledger slot.
 

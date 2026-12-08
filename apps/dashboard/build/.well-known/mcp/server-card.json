@@ -1,0 +1,69 @@
+{
+  "schemaVersion": "1.0",
+  "name": "io.github.samvallad33/vestige",
+  "title": "Vestige",
+  "version": "7.2.0",
+  "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic cross-session memory for AI coding agents.",
+  "homepage": "https://samvallad33.github.io/vestige/",
+  "repository": "https://github.com/samvallad33/vestige",
+  "license": "AGPL-3.0-only",
+  "install": {
+    "quickStart": "npx @vestige/init",
+    "homebrew": "brew install samvallad33/tap/vestige",
+    "skills": "npx skills add samvallad33/vestige",
+    "autonomousGuide": "https://raw.githubusercontent.com/samvallad33/vestige/main/llms-install.md"
+  },
+  "transport": {
+    "type": "stdio",
+    "command": "npx",
+    "args": ["-y", "vestige-mcp-server"]
+  },
+  "differentiators": [
+    "Runs 100% locally in Rust on CPU at $0.00 API cost without vector databases or cloud keys",
+    "Blocks 102 destructive shell, git, cloud, supply-chain, and secret-leak patterns in under 10 ms before execution",
+    "Appends every decision, commit, and safety stop to a tamper-evident BLAKE3 ledger called Strata",
+    "Traces regressions backward to exact commits via causal_walk and signs offline Ed25519 in-toto DSSE Proof-Carrying PRs",
+    "Verified CPU benchmarks: 97.6% InMind, 97.66% LongMemEval-S Any@5, 93.95% LoCoMo-10 Sess@5, 80.56% BEAM 100K Any@5, 0.0% ASR AgentDojo"
+  ],
+  "tools": [
+    {
+      "name": "session",
+      "description": "Boots session invariants, active intentions, and live Reflex guard state"
+    },
+    {
+      "name": "remember",
+      "description": "Saves code-anchored architectural decisions, rules, and verified fixes into Strata"
+    },
+    {
+      "name": "recall",
+      "description": "Retrieves records deterministically by exact handle or exact-token BM25"
+    },
+    {
+      "name": "causal_walk",
+      "description": "Traces failures backward to root-cause commits and enforces Chesterton Fence before edits"
+    },
+    {
+      "name": "curate",
+      "description": "Supersedes, demotes, or bridges outdated decisions so agents avoid stale assumptions"
+    },
+    {
+      "name": "precedent",
+      "description": "Inspects signed BLAKE3 safety stop receipts and runs local secret scanning"
+    }
+  ],
+  "standards": [
+    "MCP",
+    "in-toto Statement v1",
+    "DSSE Ed25519",
+    "OWASP Agentic Top 10 ASI01-ASI06",
+    "SOC 2",
+    "EU AI Act"
+  ],
+  "links": {
+    "llmsTxt": "https://samvallad33.github.io/vestige/llms.txt",
+    "benchmarks": "https://samvallad33.github.io/vestige/benchmarks/",
+    "comparisons": "https://samvallad33.github.io/vestige/vs/",
+    "auditLog": "https://samvallad33.github.io/vestige/audit-log/",
+    "proofCarryingPr": "https://samvallad33.github.io/vestige/proof-carrying-pr/"
+  }
+}

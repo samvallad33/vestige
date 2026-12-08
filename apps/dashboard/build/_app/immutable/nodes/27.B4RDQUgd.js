@@ -1,1 +1,0 @@
-import{pt as e}from"../chunks/C30ycVZ-.js";import{t}from"../chunks/BJ7K_k2Z.js";var n=e({load:()=>r}),r=({url:e})=>t(`/reasoning`,e);export{n as universal};

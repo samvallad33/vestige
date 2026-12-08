@@ -1,6 +1,6 @@
 [package]
 name = "strata-store"
-version = "7.1.1"
+version = "7.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "AGPL-3.0-only"

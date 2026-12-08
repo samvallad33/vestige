@@ -29,7 +29,7 @@ Execute the matching steps below and run the final verification check.
     ```bash
     curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh
     ```
-  - Windows prebuilt binaries: download `vestige-v7.1.1-x86_64-pc-windows-msvc.zip` from `https://github.com/samvallad33/vestige/releases/latest` and place `vestige-mcp.exe` and `vestige-hook.exe` on `PATH`.
+  - Windows prebuilt binaries: download `vestige-mcp-x86_64-pc-windows-msvc.zip` from `https://github.com/samvallad33/vestige/releases/latest` and place `vestige-mcp.exe` and `vestige-hook.exe` on `PATH`.
 
 - [ ] **Step 2: Configure the MCP server for the active editor or agent**
 

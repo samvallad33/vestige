@@ -12,7 +12,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
         vestigePkg = pkgs.rustPlatform.buildRustPackage {
           pname = "vestige";
-          version = "7.1.1";
+          version = "7.2.0";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "vestige-mcp" "--bin" "vestige" ];

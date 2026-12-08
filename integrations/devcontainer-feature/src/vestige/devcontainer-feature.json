@@ -1,6 +1,6 @@
 {
   "id": "vestige",
-  "version": "7.1.1",
+  "version": "7.2.0",
   "name": "Vestige MCP & Safety Kernel",
   "documentationURL": "https://samvallad33.github.io/vestige/",
   "licenseURL": "https://github.com/samvallad33/vestige/blob/main/LICENSE",
@@ -10,9 +10,9 @@
       "type": "string",
       "proposals": [
         "latest",
-        "7.1.1"
+        "7.2.0"
       ],
-      "default": "7.1.1",
+      "default": "7.2.0",
       "description": "Vestige release version to install from GitHub Releases."
     }
   },

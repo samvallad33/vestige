@@ -2,37 +2,72 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://samvallad33.github.io/vestige/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/playground/</loc>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
   <url>
     <loc>https://samvallad33.github.io/vestige/benchmarks/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/vs/</loc>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
   <url>
     <loc>https://samvallad33.github.io/vestige/vs/mem0/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
   <url>
     <loc>https://samvallad33.github.io/vestige/vs/zep/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/vs/cognee/</loc>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/vs/claude-mem/</loc>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/vs/supermemory/</loc>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/vs/letta/</loc>
+    <lastmod>2026-12-08</lastmod>
+    <changefreq>weekly</changefreq>
+  </url>
+  <url>
+    <loc>https://samvallad33.github.io/vestige/vs/mcp-security/</loc>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
   <url>
     <loc>https://samvallad33.github.io/vestige/hooks/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
   <url>
     <loc>https://samvallad33.github.io/vestige/proof-carrying-pr/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
   <url>
     <loc>https://samvallad33.github.io/vestige/audit-log/</loc>
-    <lastmod>2026-12-03</lastmod>
+    <lastmod>2026-12-08</lastmod>
     <changefreq>weekly</changefreq>
   </url>
 </urlset>

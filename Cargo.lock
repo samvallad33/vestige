@@ -3802,7 +3802,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "strata"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "strata-causal-math"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "serde",
@@ -3822,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "strata-crypto"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "strata-episodic"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "serde",
@@ -3844,7 +3844,7 @@ dependencies = [
 
 [[package]]
 name = "strata-gate"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3852,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "strata-import"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3863,7 +3863,7 @@ dependencies = [
 
 [[package]]
 name = "strata-kernel"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "strata-mesh"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "strata-migrate"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "strata-passport"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3924,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "strata-runtime"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "serde",
@@ -3933,14 +3933,14 @@ dependencies = [
 
 [[package]]
 name = "strata-simd"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
 name = "strata-store"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -3956,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "strata-verify"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "blake3",
  "borsh",
@@ -4616,7 +4616,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vestige-core"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -4643,7 +4643,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-hook"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "chrono",
  "mimalloc",
@@ -4657,14 +4657,14 @@ dependencies = [
 
 [[package]]
 name = "vestige-lexicons"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "sha2 0.11.2",
 ]
 
 [[package]]
 name = "vestige-mcp"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4719,7 +4719,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-proof"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4733,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-rules"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4743,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "vestige-upgrade"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "directories",
  "libc",

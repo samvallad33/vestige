@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION="${VERSION:-7.1.1}"
+VERSION="${VERSION:-7.2.0}"
 ARCH="$(uname -m)"
 
 case "${ARCH}" in
