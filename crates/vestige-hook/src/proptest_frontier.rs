@@ -1063,6 +1063,11 @@ fn unit_pr_diff_mutation_gate_killers() {
     assert!(!is_strict_temp_target("/var/tmp", None));
     assert!(!is_strict_temp_target("C:\\work\\repo", None));
     assert!(!is_strict_temp_target("relative/tmp/work", Some("/tmp")));
+    assert!(!is_strict_temp_target(
+        "relative/appdata/local/temp/work",
+        None
+    ));
+    assert!(!is_strict_temp_target("1:/temp/work", None));
 
     // 7. evaluate_gate: OP-005 sed -i / redirect / rm, OP-008 Remove-Item / rmdir, extra_paths break.
     let dir = TempDir::new().expect("tempdir");

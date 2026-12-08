@@ -2058,5 +2058,15 @@ mod compiler_mutant_tests {
             CompiledPredicate::ForbidToolUse { tool_names, shell_verbs }
                 if !tool_names.is_empty() && shell_verbs.is_empty()
         )));
+        for slash_clause in ["Never grep src/foo.rs", "Never grep src\\foo.rs"] {
+            let path_guarded =
+                compile_memory_to_rules("m-pathguard", slash_clause, "rule", &tags, "user", 57);
+            assert!(
+                !path_guarded
+                    .iter()
+                    .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+                "path fragment `{slash_clause}` must not compile ForbidToolUse: {path_guarded:?}"
+            );
+        }
     }
 }

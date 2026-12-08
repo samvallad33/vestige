@@ -1073,7 +1073,10 @@ fn extract_shell_wrapper_bodies(seg: &str) -> Vec<String> {
         if !inner.is_empty() {
             bodies.push(inner.to_string());
         }
-        rest = after.get(end_idx + 1..).unwrap_or("");
+        rest = after
+            .get(end_idx..)
+            .and_then(|s| s.strip_prefix(')'))
+            .unwrap_or("");
     }
     // Extract backtick `` `...` `` subshells
     let mut bt = seg.split('`');
@@ -2059,6 +2062,11 @@ mod tests {
         // extract_shell_copy_payloads global flag & non-publish branches (each flag tested individually)
         assert!(extract_shell_copy_payloads("git status", None).is_empty());
         assert!(extract_shell_copy_payloads("gh pr list", None).is_empty());
+        assert!(extract_shell_copy_payloads(r#"gh pr list --body "not publish""#, None).is_empty());
+        assert!(
+            extract_shell_copy_payloads(r#"gh auth create --body "not issue""#, None).is_empty()
+        );
+        assert!(extract_shell_copy_payloads(r#"echo commit -m "not git""#, None).is_empty());
         for gh_cmd in [
             r#"gh -R owner/repo issue create --body "pub1""#,
             r#"gh --repo owner/repo pr edit --body "pub2""#,
