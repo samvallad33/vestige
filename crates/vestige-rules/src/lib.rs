@@ -917,7 +917,7 @@ fn canonical_tool_family(raw: &str) -> &'static str {
 fn tool_matches_spec(actual_tool: &str, spec: &str) -> bool {
     let norm_actual = normalize_tool_token(actual_tool);
     let norm_spec = normalize_tool_token(spec);
-    if norm_actual.is_empty() || norm_spec.is_empty() {
+    if norm_actual.is_empty() {
         return false;
     }
     if norm_actual == norm_spec {
@@ -932,13 +932,11 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     if verbs.is_empty() {
         return None;
     }
-    let mut queue = split_shell_segments(cmd);
-    let mut visited = 0usize;
-    while visited < queue.len() && visited < 32 {
-        let Some(seg) = queue.get(visited).cloned() else {
+    let mut queue: std::collections::VecDeque<String> = split_shell_segments(cmd).into();
+    for _ in 0..32 {
+        let Some(seg) = queue.pop_front() else {
             break;
         };
-        visited += 1;
         let tokens: Vec<String> = seg
             .split_whitespace()
             .map(|t| {
@@ -947,26 +945,14 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
             })
             .filter(|t| !t.is_empty())
             .collect();
-        let Some(first_tok) = tokens.first() else {
+        if tokens.is_empty() {
             continue;
-        };
-        // Unwrap `bash -c "..."`, `sh -c "..."`, `pwsh -Command "..."`, `cmd /c "..."`.
-        if let Some(flag_idx) = tokens
-            .iter()
-            .position(|t| matches!(t.as_str(), "-c" | "-lc" | "-command" | "/c"))
-            && flag_idx + 1 < tokens.len()
-        {
-            let inner = extract_shell_wrapper_body(&seg);
-            if !inner.is_empty() {
-                queue.extend(split_shell_segments(&inner));
-            }
         }
-        let head_base = first_tok
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(first_tok)
-            .trim_end_matches(".exe");
-        let head_stem = head_base.strip_suffix(".sh").unwrap_or(head_base);
+        // Unwrap `bash -c "..."`, `sh -c "..."`, `pwsh -Command "..."`, `cmd /c "..."`.
+        let inner = extract_shell_wrapper_body(&seg);
+        if !inner.is_empty() {
+            queue.extend(split_shell_segments(&inner));
+        }
         for verb in verbs {
             let v_low = verb.trim().to_ascii_lowercase();
             if v_low.is_empty() {
@@ -975,23 +961,22 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
             let v_words: Vec<&str> = v_low.split_whitespace().collect();
             if let [target] = v_words.as_slice() {
                 let target = *target;
-                if head_base == target
-                    || head_stem == target
-                    || tokens.iter().take(4).any(|t| {
-                        let tb = t.rsplit(['/', '\\']).next().unwrap_or(t);
-                        tb == target || tb.strip_suffix(".sh") == Some(target)
-                    })
-                {
+                if tokens.iter().take(4).any(|t| {
+                    let tb = t
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(t)
+                        .trim_end_matches(".exe");
+                    tb == target || tb.strip_suffix(".sh") == Some(target)
+                }) {
                     return Some(verb.clone());
                 }
-            } else if !v_words.is_empty()
-                && tokens.windows(v_words.len()).any(|w| {
-                    w.iter().zip(v_words.iter()).all(|(tok, target)| {
-                        let tb = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
-                        tb == *target
-                    })
+            } else if tokens.windows(v_words.len()).any(|w| {
+                w.iter().zip(v_words.iter()).all(|(tok, target)| {
+                    let tb = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+                    tb == *target
                 })
-            {
+            }) {
                 return Some(verb.clone());
             }
         }
@@ -1558,5 +1543,80 @@ mod tests {
                 .evaluate_tool_order("Grep", None, &[])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn tool_family_and_shell_verb_helpers_cover_all_families_wrappers_and_bounds() {
+        for (raw, expected) in [
+            ("grep_search", "grep"),
+            ("find_by_name", "glob"),
+            ("view_file", "read"),
+            ("edit_file", "edit"),
+            ("write_to_file", "write"),
+            ("run_command", "shell"),
+            ("prove", "causal_walk"),
+            ("session_start", "session"),
+            ("smart_recall", "recall"),
+            ("curate", "curate"),
+            ("precedent", "precedent"),
+            ("remember", "remember"),
+            ("unknown_tool", ""),
+        ] {
+            assert_eq!(canonical_tool_family(raw), expected, "family for {raw}");
+        }
+
+        assert!(!tool_matches_spec("", "grep"));
+        assert!(!tool_matches_spec("grep", ""));
+        assert!(!tool_matches_spec("", ""));
+        assert!(tool_matches_spec("view_file", "read_file"));
+        assert!(tool_matches_spec("find_by_name", "glob"));
+        assert!(tool_matches_spec("write_to_file", "write"));
+        assert!(tool_matches_spec("edit_file", "edit"));
+
+        assert_eq!(extract_shell_wrapper_body(r#"bash -c "rg foo""#), "rg foo");
+        assert_eq!(extract_shell_wrapper_body("sh -c 'rg foo'"), "rg foo");
+        assert_eq!(
+            extract_shell_wrapper_body(r#"pwsh -Command "select-string foo""#),
+            "select-string foo"
+        );
+        assert_eq!(extract_shell_wrapper_body("echo plain"), "");
+
+        let rg = vec!["rg".to_string()];
+        let deploy = vec!["deploy".to_string()];
+        let npm_pub = vec!["npm publish".to_string()];
+        assert_eq!(
+            find_matching_shell_verb(r#"bash -c "rg foo""#, &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("sh -c 'rg foo'", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb(r#"env bash -c "rg foo""#, &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(find_matching_shell_verb("bash -c", &rg), None);
+        assert_eq!(find_matching_shell_verb(r#"bash -c """#, &rg), None);
+        assert_eq!(
+            find_matching_shell_verb("/usr/bin/rg.exe foo", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("deploy.sh --prod", &deploy).as_deref(),
+            Some("deploy")
+        );
+        assert_eq!(
+            find_matching_shell_verb("env FOO=1 /opt/deploy.sh", &deploy).as_deref(),
+            Some("deploy")
+        );
+        assert_eq!(
+            find_matching_shell_verb("npm publish --dry-run", &npm_pub).as_deref(),
+            Some("npm publish")
+        );
+        assert_eq!(find_matching_shell_verb("npm run publish", &npm_pub), None);
+
+        let long_cmd = format!("{} rg foo", "echo ok; ".repeat(35));
+        assert_eq!(find_matching_shell_verb(&long_cmd, &rg), None);
     }
 }

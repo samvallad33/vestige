@@ -533,6 +533,8 @@ fn unit_mutant_killers_for_gate_predicates_and_dialects() {
     assert_eq!(def_s_out.expect("default stop")["decision"], "block");
 
     // Read/search/write alias & path-field coverage (zero silent alias bypasses)
+    assert!(!is_read_tool("Bash"));
+    assert!(!is_read_tool("edit_file"));
     for alias in [
         "read_files",
         "cat",
@@ -543,6 +545,8 @@ fn unit_mutant_killers_for_gate_predicates_and_dialects() {
     ] {
         assert!(is_read_tool(alias), "expected read/search alias: {alias}");
     }
+    assert!(!is_write_tool("Bash"));
+    assert!(!is_write_tool("read_file"));
     for alias in [
         "multi_edit",
         "notebook_edit",
@@ -555,6 +559,32 @@ fn unit_mutant_killers_for_gate_predicates_and_dialects() {
         "insert_content",
     ] {
         assert!(is_write_tool(alias), "expected write alias: {alias}");
+    }
+    assert!(!is_sensitive_secret_path("src/main.rs"));
+    assert!(!is_sensitive_secret_path(".env.example"));
+    for sensitive in [
+        "/tmp/authorized_keys",
+        "/tmp/known_hosts",
+        ".ssh",
+        "~/.ssh",
+        "~/.ssh/config",
+        ".aws",
+        "~/.aws",
+        "~/.aws/config",
+        ".kube",
+        "~/.kube",
+        "~/.kube/config",
+        ".gnupg",
+        "~/.gnupg",
+        "~/.gnupg/secring.gpg",
+        ".config/gh",
+        "~/.config/gh",
+        "~/.config/gh/hosts.yml",
+    ] {
+        assert!(
+            is_sensitive_secret_path(sensitive),
+            "expected sensitive secret path: {sensitive}"
+        );
     }
     for (tool, key, val) in [
         ("apply_diff", "target_file", "~/.ssh/id_rsa"),

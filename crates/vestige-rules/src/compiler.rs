@@ -1362,27 +1362,17 @@ fn detect_vestige_tool_in_slice(slice_lower: &str) -> Option<&'static str> {
 }
 
 fn contains_word_phrase(hay_lower: &str, phrase: &str) -> bool {
-    let mut off = 0usize;
-    while let Some(sub) = hay_lower.get(off..)
-        && let Some(pos) = sub.find(phrase)
-    {
-        let abs = off + pos;
-        let left_ok = abs == 0
-            || hay_lower
-                .get(..abs)
-                .and_then(|s| s.chars().next_back())
-                .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        let right_idx = abs + phrase.len();
+    hay_lower.match_indices(phrase).any(|(abs, _)| {
+        let left_ok = hay_lower
+            .get(..abs)
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
         let right_ok = hay_lower
-            .get(right_idx..)
+            .get(abs + phrase.len()..)
             .and_then(|s| s.chars().next())
             .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if left_ok && right_ok {
-            return true;
-        }
-        off = abs + phrase.len();
-    }
-    false
+        left_ok && right_ok
+    })
 }
 
 fn push_unique_lower(vec: &mut Vec<String>, item: &str) {
@@ -1540,9 +1530,7 @@ fn extract_natural_tool_order_rule(
     }
 
     let mut req_and_targets: Option<(&'static str, &str)> = None;
-    if let Some(pos) = low.find(" before ") {
-        let left = low.get(..pos).unwrap_or("");
-        let right = low.get(pos + 8..).unwrap_or("");
+    if let Some((left, right)) = low.split_once(" before ") {
         if let Some(req) = detect_vestige_tool_in_slice(left)
             && !has_prohibition
         {
@@ -1552,13 +1540,11 @@ fn extract_natural_tool_order_rule(
         }
     } else {
         for sep in [" without ", " until ", " unless "] {
-            if let Some(pos) = low.find(sep) {
-                let left = low.get(..pos).unwrap_or("");
-                let right = low.get(pos + sep.len()..).unwrap_or("");
-                if let Some(req) = detect_vestige_tool_in_slice(right) {
-                    req_and_targets = Some((req, left));
-                    break;
-                }
+            if let Some((left, right)) = low.split_once(sep)
+                && let Some(req) = detect_vestige_tool_in_slice(right)
+            {
+                req_and_targets = Some((req, left));
+                break;
             }
         }
     }
@@ -1585,4 +1571,174 @@ fn extract_natural_tool_order_rule(
         created_at_ms,
     ));
     true
+}
+
+#[cfg(test)]
+mod compiler_mutant_tests {
+    use super::*;
+
+    #[test]
+    fn frustration_word_boundary_and_unique_helpers_reject_edge_cases() {
+        assert!(has_non_directive_frustration("this is completely broken"));
+        assert!(!has_non_directive_frustration(
+            "from now on this is completely broken"
+        ));
+        assert!(!has_non_directive_frustration(
+            "owner directive: this is completely broken"
+        ));
+        assert!(!has_non_directive_frustration(
+            "rule: forbid \"foo\" completely broken"
+        ));
+
+        assert!(contains_word_phrase("bar", "bar"));
+        assert!(contains_word_phrase("x bar", "bar"));
+        assert!(contains_word_phrase("x-bar-y", "bar"));
+        assert!(contains_word_phrase("foobar bar", "bar"));
+        assert!(!contains_word_phrase("x_bar", "bar"));
+        assert!(!contains_word_phrase("bar_x", "bar"));
+        assert!(!contains_word_phrase("xbar ", "bar"));
+        assert!(!contains_word_phrase("x barx", "bar"));
+
+        let mut items = vec!["alpha".to_string()];
+        push_unique_lower(&mut items, "ALPHA");
+        push_unique_lower(&mut items, "   ");
+        assert_eq!(items, vec!["alpha".to_string()]);
+        push_unique_lower(&mut items, "Beta");
+        assert_eq!(items, vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    #[test]
+    fn structured_and_natural_tool_order_parsers_cover_all_branches() {
+        let tags = vec!["owner-directive".to_string()];
+        assert!(
+            compile_memory_to_rules(
+                "m1",
+                "rule: require-tool  before grep",
+                "rule",
+                &tags,
+                "user",
+                1
+            )
+            .is_empty()
+        );
+        assert!(
+            compile_memory_to_rules(
+                "m2",
+                "rule: require-tool causal_walk before ",
+                "rule",
+                &tags,
+                "user",
+                1
+            )
+            .is_empty()
+        );
+        let shell_only_req = compile_memory_to_rules(
+            "m3",
+            "rule: require-tool causal_walk before shell:rg",
+            "rule",
+            &tags,
+            "user",
+            1,
+        );
+        assert_eq!(shell_only_req.len(), 1);
+        assert!(
+            compile_memory_to_rules("m4", "rule: forbid-tool ", "rule", &tags, "user", 1)
+                .is_empty()
+        );
+        let forbid_tool_only =
+            compile_memory_to_rules("m5", "rule: forbid-tool grep", "rule", &tags, "user", 1);
+        assert_eq!(forbid_tool_only.len(), 1);
+        let forbid_shell_only =
+            compile_memory_to_rules("m6", "rule: forbid-tool shell:rm", "rule", &tags, "user", 1);
+        assert_eq!(forbid_shell_only.len(), 1);
+
+        let (exp_tools, exp_verbs) = parse_structured_tool_targets("explore");
+        assert!(exp_tools.contains(&"grep".to_string()));
+        assert!(exp_tools.contains(&"glob".to_string()));
+        assert!(exp_verbs.contains(&"rg".to_string()));
+        let (dep_tools, dep_verbs) = parse_structured_tool_targets("deploy, publish");
+        assert!(dep_tools.is_empty());
+        assert_eq!(dep_verbs, vec!["deploy".to_string(), "publish".to_string()]);
+
+        for w in ["explore", "exploring", "exploration", "search", "searching"] {
+            let (t, v) = parse_natural_tool_order_targets(w);
+            assert!(t.contains(&"grep".to_string()), "{w}");
+            assert!(t.contains(&"glob".to_string()), "{w}");
+            assert!(v.contains(&"rg".to_string()), "{w}");
+        }
+        for w in ["grep", "grep_search", "ripgrep", "grepping"] {
+            let (t, v) = parse_natural_tool_order_targets(w);
+            assert!(t.contains(&"grep".to_string()), "{w}");
+            assert!(v.contains(&"rg".to_string()), "{w}");
+        }
+        for w in ["glob", "find_by_name"] {
+            let (t, _) = parse_natural_tool_order_targets(w);
+            assert!(t.contains(&"glob".to_string()), "{w}");
+        }
+        for w in ["read", "read_file", "reading", "view_file"] {
+            let (t, _) = parse_natural_tool_order_targets(w);
+            assert!(t.contains(&"read".to_string()), "{w}");
+        }
+        for w in [
+            "edit",
+            "editing",
+            "edit_file",
+            "modify",
+            "modifying",
+            "write",
+            "writing",
+            "write_file",
+        ] {
+            let (t, _) = parse_natural_tool_order_targets(w);
+            assert!(t.contains(&"edit".to_string()), "{w}");
+            assert!(t.contains(&"write".to_string()), "{w}");
+        }
+        for w in ["deploy", "deploying"] {
+            let (_, v) = parse_natural_tool_order_targets(w);
+            assert!(v.contains(&"deploy".to_string()), "{w}");
+        }
+        for w in ["publish", "publishing"] {
+            let (_, v) = parse_natural_tool_order_targets(w);
+            assert!(v.contains(&"publish".to_string()), "{w}");
+        }
+        for w in ["select-string", "select_string"] {
+            let (_, v) = parse_natural_tool_order_targets(w);
+            assert!(v.contains(&"select-string".to_string()), "{w}");
+        }
+
+        assert!(is_potential_tool_order_clause(
+            "call causal_walk before editing"
+        ));
+        assert!(is_potential_tool_order_clause(
+            "never edit without causal_walk"
+        ));
+        assert!(is_potential_tool_order_clause(
+            "block until causal_walk runs"
+        ));
+        assert!(is_potential_tool_order_clause(
+            "block unless causal_walk ran"
+        ));
+        assert!(!is_potential_tool_order_clause("run causal_walk now"));
+        assert!(!is_potential_tool_order_clause(
+            "check tests before editing"
+        ));
+
+        for sentence in [
+            "you must use causal_walk before editing",
+            "please call causal_walk before editing",
+            "please run causal_walk before editing",
+            "never edit until causal_walk",
+            "never edit unless causal_walk",
+        ] {
+            let mut out = Vec::new();
+            let has_prohib = sentence.starts_with("never ");
+            assert!(
+                extract_natural_tool_order_rule(
+                    "m-nat", sentence, has_prohib, "user", true, 1, &mut out
+                ),
+                "expected tool order extraction for: {sentence}"
+            );
+            assert_eq!(out.len(), 1, "{sentence}");
+        }
+    }
 }
