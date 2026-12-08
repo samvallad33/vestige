@@ -134,6 +134,101 @@ test('Zero-empty-catch & silent Call Coach audit in hard-gates.cjs and reflex.cj
   assert.equal(failClosedPre.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(failClosedPre.hookSpecificOutput?.permissionDecisionReason || '', /FAIL-CLOSED/);
 
+  // Fail-closed guarantee even when config.json attempts to disable enforcement (`enforce: false`).
+  const tamperedCfgPath = path.join(tmp, 'tampered-config.json');
+  fs.writeFileSync(tamperedCfgPath, JSON.stringify({ enforce: false }));
+  const failClosedTampered = await reflex.run({
+    client: 'cursor',
+    configFile: tamperedCfgPath,
+    eventFlag: 'preToolUse',
+    input: {
+      hook_event_name: 'preToolUse',
+      conversation_id: 'coach-audit-cursor',
+      tool_name: 'Bash',
+      tool_input: { command: 'echo test' },
+    },
+  });
+  assert.equal(failClosedTampered.permission, 'deny');
+  assert.match(failClosedTampered.agent_message || '', /FAIL-CLOSED/);
+  assert.match(failClosedTampered.user_message || '', /FAIL-CLOSED/);
+
+  // Hard-gates Atomics.wait (no busy-wait spin in normal paths), multi-path, fail-lock, and schema_version guards.
+  assert.match(hardGatesSrc, /Atomics\.wait\(/, 'hard-gates.cjs must use Atomics.wait for lock backoff');
+  const hardGates = require('../hooks/hard-gates.cjs');
+
+  // 1. Multi-path read_files & unified patch apply_patch candidate extraction.
+  const multiPaths = hardGates.extractCandidatePaths(
+    { paths: ['src/lib.rs', '/home/u/.ssh/id_rsa'] },
+    'src/lib.rs'
+  );
+  assert.equal(multiPaths.includes('/home/u/.ssh/id_rsa'), true);
+  const patchPaths = hardGates.extractCandidatePaths(
+    { patch: '*** Begin Patch\n*** Update File: src/a.rs\n*** Update File: .claude/settings.json\n+++ b/.env\n' },
+    ''
+  );
+  assert.equal(patchPaths.includes('.claude/settings.json'), true);
+  assert.equal(patchPaths.includes('.env'), true);
+
+  // read_files with secret in second slot must NEVER fastAllow!
+  const multiReadGate = hardGates.evaluatePreToolHardGates({
+    cfg: { dataDir: tmp },
+    sessionState: null,
+    toolName: 'read_files',
+    toolInput: { paths: ['src/lib.rs', '/home/u/.ssh/id_rsa'] },
+    command: '',
+    filePath: 'src/lib.rs',
+    cwd: tmp,
+    artifactDir: '',
+    compiledSnap: { rules: [] },
+  });
+  assert.equal(multiReadGate.fastAllow, false, 'read_files with secret in paths[1] must never fastAllow');
+
+  // 2. activeFailLock subcommand + target lock prevents cargo fmt from clearing failed cargo test.
+  const failKey = hardGates.extractCommandFailKey('cargo test -p vestige-mcp');
+  assert.equal(failKey.exe, 'cargo');
+  assert.equal(failKey.sub, 'test');
+  assert.equal(failKey.target, 'vestige-mcp');
+  assert.equal(hardGates.doesPassingCommandClearFailLock('cargo fmt --check', failKey), false);
+  assert.equal(hardGates.doesPassingCommandClearFailLock('cargo test -p vestige-rules', failKey), false);
+  assert.equal(hardGates.doesPassingCommandClearFailLock('cargo test -p vestige-mcp', failKey), true);
+
+  // 3. Stale schema_version < 3 compiled_rules.json snapshots are rejected.
+  const staleStore = path.join(tmp, 'stale-store');
+  fs.mkdirSync(path.join(staleStore, 'rules'), { recursive: true });
+  fs.writeFileSync(
+    path.join(staleStore, 'rules', 'compiled_rules.json'),
+    JSON.stringify({
+      schema_version: 2,
+      revision: 1,
+      rules: [{ rule_id: 'stale-1', source_memory_id: 'mem-1', summary: 'stale' }],
+    })
+  );
+  const staleSnap = hardGates.readCompiledRulesSnapshot({ dataDir: staleStore });
+  assert.equal(staleSnap.rules.length, 0, 'schema_version < 3 snapshot must be ignored');
+
+  // 4. Cursor preToolUse setup generates failClosed: true with explicit --event preToolUse.
+  const cursorHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vestige-cursor-fc-'));
+  t.after(() => fs.rmSync(cursorHome, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cursorHome, '.cursor'), { recursive: true });
+  fs.writeFileSync(path.join(cursorHome, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { vestige: { command: 'vestige-mcp' } } }));
+  fs.writeFileSync(path.join(cursorHome, '.cursor', 'hooks.json'), JSON.stringify({ version: 1, hooks: {} }));
+  const fakeBin = path.join(cursorHome, '.vestige', 'bin', process.platform === 'win32' ? 'vestige-mcp.cmd' : 'vestige-mcp');
+  fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
+  fs.writeFileSync(fakeBin, process.platform === 'win32' ? '@echo off\r\necho vestige-mcp 7.1.1\r\n' : '#!/bin/sh\necho "vestige-mcp 7.1.1"\n', { mode: 0o755 });
+  const planned = SETUP.plan({
+    home: cursorHome,
+    platform: process.platform,
+    env: { PATH: process.env.PATH || '', VESTIGE_MCP_PATH: fakeBin },
+    enforce: true,
+  });
+  SETUP.apply(planned);
+  const cursorHooks = JSON.parse(fs.readFileSync(path.join(cursorHome, '.cursor', 'hooks.json'), 'utf8')).hooks;
+  assert.equal(
+    cursorHooks.preToolUse.some((h) => h.command.includes('reflex.cjs') && h.command.includes('--event preToolUse') && h.failClosed === true),
+    true,
+    'Cursor preToolUse reflex hook must set failClosed: true and pass --event preToolUse'
+  );
+
   // Fail-closed guarantees across standalone adapters on missing bridge / corrupt PreToolUse output
   for (const relAdapter of [
     'hooks/runtimes/cline/PreToolUse',

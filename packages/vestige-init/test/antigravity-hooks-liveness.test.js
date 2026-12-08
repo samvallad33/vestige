@@ -789,7 +789,8 @@ test('10. Silent Watcher: benign Read fast path, sensitive Read fails closed, mi
   const preMatcher = hooksJson.vestige.PreToolUse[0].matcher;
   assert.equal(/\bread_file\b/.test(postMatcher), false, 'PostToolUse matcher must exclude read_file');
   assert.equal(/\bview_file\b/.test(postMatcher), false, 'PostToolUse matcher must exclude view_file');
-  assert.equal(/\bgrep_search\b/.test(preMatcher), true, 'PreToolUse matcher must cover grep_search for Anti-Spiral raw-fishing locks');
+  assert.equal(new RegExp(`^(?:${preMatcher})$`).test('grep_search'), true, 'PreToolUse matcher must cover grep_search for Anti-Spiral raw-fishing locks');
+  assert.equal(new RegExp(`^(?:${preMatcher})$`).test('apply_patch'), true, 'PreToolUse matcher must cover apply_patch');
 
   const env = createIsolatedBridgeEnv();
   try {

@@ -260,12 +260,39 @@ pub async fn execute(
                 max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
             };
             let context = crate::rules_hook::render_context(&resolved, "startup", limits);
-            Ok(json!({
+            let focusing_space =
+                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), None, 4)
+                    .ok()
+                    .map(|inv| {
+                        json!({
+                            "clear_space_ratio_bps": inv
+                                .pointer("/clearingSpace/clear_space_ratio_bps")
+                                .cloned()
+                                .unwrap_or_else(|| json!(10000)),
+                            "space_saturated": inv
+                                .pointer("/clearingSpace/space_saturated")
+                                .cloned()
+                                .unwrap_or(Value::Bool(false)),
+                            "total_unresolved": inv
+                                .pointer("/clearingSpace/total_unresolved")
+                                .cloned()
+                                .unwrap_or_else(|| json!(0)),
+                            "lead_crux": inv
+                                .pointer("/clearingSpace/lead_crux")
+                                .cloned()
+                                .unwrap_or(Value::Null),
+                        })
+                    });
+            let mut out = json!({
                 "action": "start",
                 "cwd": effective_cwd.display().to_string(),
                 "resolved_tags": tags,
                 "context": context,
-            }))
+            });
+            if let (Some(obj), Some(fs)) = (out.as_object_mut(), focusing_space) {
+                obj.insert("focusing_space".to_string(), fs);
+            }
+            Ok(out)
         }
         "status" => {
             let view = args
@@ -309,6 +336,28 @@ pub async fn execute(
                 storage,
                 cognitive,
                 Some(json!({ "action": "update", "status": "complete", "id": id })),
+            )
+            .await
+        }
+        "intention" => {
+            let params = raw_args
+                .as_ref()
+                .and_then(|v| v.get("params"))
+                .cloned()
+                .or(raw_args);
+            tools::intention_unified::execute(storage, cognitive, params).await
+        }
+        "codebase" => {
+            let params = raw_args
+                .as_ref()
+                .and_then(|v| v.get("params"))
+                .cloned()
+                .or(raw_args);
+            tools::codebase_unified::execute(
+                storage,
+                cognitive,
+                &vestige_core::OutputConfig::default(),
+                params,
             )
             .await
         }

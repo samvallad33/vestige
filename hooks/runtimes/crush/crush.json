@@ -5,7 +5,7 @@
       {
         "name": "vestige-pre-tool",
         "matcher": ".*",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime crush --event PreToolUse",
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime crush --event PreToolUse",
         "timeout": 12
       }
     ],
@@ -13,7 +13,7 @@
       {
         "name": "vestige-post-tool",
         "matcher": ".*",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime crush --event PostToolUse",
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime crush --event PostToolUse",
         "timeout": 10
       }
     ]

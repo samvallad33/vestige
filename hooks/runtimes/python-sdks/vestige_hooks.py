@@ -3,8 +3,8 @@ Vestige Universal Python SDK Hook Adapters (CrewAI, OpenAI Agents SDK, LangChain
 
 Delegates every pre-tool, post-tool, session, and prompt check through Vestige's
 unified Node bridge (`vestige-bridge.cjs`), giving Python agent frameworks:
-  - Operator STOP rules + precedent enforcement
-  - Call Coach (CC-001..CC-013) argument rewriting
+  - Operator STOP rules (114 native Rust rules) + precedent enforcement
+  - Call Coach (CC-001..CC-016) argument rewriting
   - Zero-Prompt Recall + Anti-Spiral escalation
   - Secret-scan commit gate + Stop proof-carrying finish
 """
@@ -39,14 +39,19 @@ def run_vestige_hook(event: str, payload: dict[str, Any], runtime: str = "python
         if is_pre:
             raise VestigeBlockedError("Vestige bridge missing. Fail-closed.")
         return {}
-    proc = subprocess.run(
-        [os.environ.get("NODE_BIN", "node"), str(bridge), "--runtime", runtime, "--event", event],
-        input=json.dumps({**payload, "hook_event_name": event}),
-        text=True,
-        capture_output=True,
-        timeout=12,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [os.environ.get("NODE_BIN", "node"), str(bridge), "--runtime", runtime, "--event", event],
+            input=json.dumps({**payload, "hook_event_name": event}),
+            text=True,
+            capture_output=True,
+            timeout=12,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        if is_pre:
+            raise VestigeBlockedError(f"Vestige bridge failed on PreToolUse ({exc}). Fail-closed.") from exc
+        return {}
     if proc.returncode != 0:
         reason = (proc.stderr or "").strip() or f"Vestige blocked call (exit {proc.returncode})"
         raise VestigeBlockedError(reason)
@@ -61,9 +66,26 @@ def run_vestige_hook(event: str, payload: dict[str, Any], runtime: str = "python
         if is_pre:
             raise VestigeBlockedError("Vestige bridge returned malformed JSON on PreToolUse. Fail-closed.") from exc
         return {}
-    if isinstance(parsed, dict) and (parsed.get("deny") or parsed.get("permission") == "deny" or parsed.get("permissionDecision") == "deny"):
-        raise VestigeBlockedError(str(parsed.get("reason") or "Vestige denied tool call."))
+    if isinstance(parsed, dict) and (
+        parsed.get("deny")
+        or parsed.get("permission") == "deny"
+        or parsed.get("permissionDecision") == "deny"
+        or parsed.get("decision") in ("deny", "block")
+    ):
+        raise VestigeBlockedError(str(parsed.get("reason") or parsed.get("permissionDecisionReason") or "Vestige denied call."))
     return parsed if isinstance(parsed, dict) else {}
+
+
+def vestige_session_start(session_id: str, cwd: str | None = None, runtime: str = "python-sdks") -> dict[str, Any]:
+    return run_vestige_hook("SessionStart", {"session_id": session_id, "cwd": cwd or os.getcwd()}, runtime=runtime)
+
+
+def vestige_prompt_submit(session_id: str, prompt: str, cwd: str | None = None, runtime: str = "python-sdks") -> dict[str, Any]:
+    return run_vestige_hook("UserPromptSubmit", {"session_id": session_id, "prompt": prompt, "cwd": cwd or os.getcwd()}, runtime=runtime)
+
+
+def vestige_stop_check(session_id: str, last_assistant_message: str = "", cwd: str | None = None, runtime: str = "python-sdks") -> dict[str, Any]:
+    return run_vestige_hook("Stop", {"session_id": session_id, "last_assistant_message": last_assistant_message, "cwd": cwd or os.getcwd()}, runtime=runtime)
 
 
 def register_crewai_hooks(session_id: str = "crewai-default") -> None:
@@ -101,18 +123,26 @@ def langchain_wrap_tool_call(session_id: str = "langchain-default") -> Callable[
         tool_call = getattr(request, "tool_call", None) or {}
         name = tool_call.get("name", "") if isinstance(tool_call, dict) else getattr(request, "name", "")
         args = tool_call.get("args", {}) if isinstance(tool_call, dict) else getattr(request, "args", {})
+        ans = run_vestige_hook("PreToolUse", {
+            "session_id": session_id,
+            "tool_name": name,
+            "tool_input": args if isinstance(args, dict) else {},
+            "cwd": os.getcwd(),
+        }, runtime="langchain")
+        if isinstance(ans.get("updatedInput"), dict) and isinstance(tool_call, dict):
+            tool_call["args"] = ans["updatedInput"]
         try:
-            ans = run_vestige_hook("PreToolUse", {
+            result = handler(request)
+        except Exception as exc:
+            run_vestige_hook("PostToolUseFailure", {
                 "session_id": session_id,
                 "tool_name": name,
                 "tool_input": args if isinstance(args, dict) else {},
+                "error": str(exc),
+                "tool_response": {"exit_code": 1, "stderr": str(exc)[:2000]},
                 "cwd": os.getcwd(),
             }, runtime="langchain")
-        except VestigeBlockedError as exc:
-            return {"error": str(exc), "blocked_by": "vestige"}
-        if isinstance(ans.get("updatedInput"), dict) and isinstance(tool_call, dict):
-            tool_call["args"] = ans["updatedInput"]
-        result = handler(request)
+            raise
         run_vestige_hook("PostToolUse", {
             "session_id": session_id,
             "tool_name": name,

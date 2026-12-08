@@ -38,7 +38,7 @@ pub const PINNED_TAG: &str = "pinned";
 pub const RULES_FILE: &str = ".vestige-rules";
 
 /// Node types a session gets reminded of.
-pub const RULE_TYPES: [&str; 2] = ["decision", "correction"];
+pub const RULE_TYPES: [&str; 3] = ["rule", "decision", "correction"];
 
 /// Most tags read from a rules file.
 const MAX_FILE_TAGS: usize = 32;
@@ -391,7 +391,10 @@ pub fn render_context(
     let mut by_id: BTreeMap<String, (RuleNode, Vec<String>)> = BTreeMap::new();
     for (tag, nodes) in resolved {
         for node in nodes {
-            if !RULE_TYPES.contains(&node.node_type.as_str()) {
+            if !RULE_TYPES
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&node.node_type))
+            {
                 continue;
             }
             let entry = by_id

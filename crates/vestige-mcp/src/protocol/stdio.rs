@@ -304,6 +304,11 @@ where
     let mut input_pending = false;
     loop {
         tokio::select! {
+            // Poll `tx.reserve()` first: when a one-shot client pipes `initialize\n`
+            // and closes stdin immediately, both `tx.reserve()` (empty queue) and
+            // `fill_buf()` (EOF) are immediately ready. Without `biased;`, tokio
+            // randomly picks the EOF arm ~50% of the time and drops the handshake reply.
+            biased;
             reserved = tx.reserve() => {
                 return match reserved {
                     Ok(permit) => {

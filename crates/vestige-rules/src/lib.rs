@@ -354,49 +354,47 @@ impl RuleEngine {
             }
         }
 
-        // 2. Case-sensitive Aho-Corasick pass
+        // 2. Case-sensitive Aho-Corasick pass (separate prose vs raw haystacks so offsets always match)
         if !self.ac_exact.is_empty() {
-            self.ac_exact
-                .scan_with(prose_exact.as_bytes(), &self.ac_exact_lens, |m| {
-                    let Some(entry) = self.ac_exact_entries.get(m.pattern_idx) else {
-                        return true;
-                    };
-                    if !entry.case_sensitive {
-                        return true;
-                    }
-                    let hay = if entry.code_exempt {
-                        &prose_exact
-                    } else {
-                        &raw_norm_exact
-                    };
-                    let Some(rule) = self.rules.get(entry.rule_idx) else {
-                        return true;
-                    };
-                    if !rule.surface.matches_surface(surface) || hit_rules.contains(&entry.rule_idx)
-                    {
-                        return true;
-                    }
-                    if m.end <= hay.len()
-                        && hay.is_char_boundary(m.start)
-                        && hay.is_char_boundary(m.end)
-                        && (!entry.word_boundary || is_word_boundary(hay, m.start, m.end))
-                    {
-                        hit_rules.push(entry.rule_idx);
-                        let matched_exact = hay.get(m.start..m.end).unwrap_or_default();
-                        violations.push(RuleViolation {
-                            rule_id: rule.rule_id.clone(),
-                            source_memory_id: rule.source_memory_id.clone(),
-                            surface: rule.surface,
-                            summary: rule.summary.clone(),
-                            matched_snippet: matched_exact.to_string(),
-                            remediation: format!(
-                                "Remove exact match `{matched_exact}` per rule {}.",
-                                rule.source_memory_id
-                            ),
-                        });
-                    }
-                    true
-                });
+            for (want_code_exempt, hay) in [(true, &prose_exact), (false, &raw_norm_exact)] {
+                self.ac_exact
+                    .scan_with(hay.as_bytes(), &self.ac_exact_lens, |m| {
+                        let Some(entry) = self.ac_exact_entries.get(m.pattern_idx) else {
+                            return true;
+                        };
+                        if !entry.case_sensitive || entry.code_exempt != want_code_exempt {
+                            return true;
+                        }
+                        let Some(rule) = self.rules.get(entry.rule_idx) else {
+                            return true;
+                        };
+                        if !rule.surface.matches_surface(surface)
+                            || hit_rules.contains(&entry.rule_idx)
+                        {
+                            return true;
+                        }
+                        if m.end <= hay.len()
+                            && hay.is_char_boundary(m.start)
+                            && hay.is_char_boundary(m.end)
+                            && (!entry.word_boundary || is_word_boundary(hay, m.start, m.end))
+                        {
+                            hit_rules.push(entry.rule_idx);
+                            let matched_exact = hay.get(m.start..m.end).unwrap_or_default();
+                            violations.push(RuleViolation {
+                                rule_id: rule.rule_id.clone(),
+                                source_memory_id: rule.source_memory_id.clone(),
+                                surface: rule.surface,
+                                summary: rule.summary.clone(),
+                                matched_snippet: matched_exact.to_string(),
+                                remediation: format!(
+                                    "Remove exact match `{matched_exact}` per rule {}.",
+                                    rule.source_memory_id
+                                ),
+                            });
+                        }
+                        true
+                    });
+            }
         }
 
         // 3. Punctuation checks
@@ -550,30 +548,18 @@ impl RuleEngine {
             return Vec::new();
         }
         let mut violations = Vec::new();
-        let low_tool = tool_name.to_ascii_lowercase();
-
         // File write / edit evaluation
-        let is_write = matches!(
-            low_tool.as_str(),
-            "write"
-                | "edit"
-                | "multiedit"
-                | "write_file"
-                | "write_to_file"
-                | "edit_file"
-                | "replace_file_content"
-                | "multi_replace_file_content"
-                | "notebookedit"
-        );
+        let family = canonical_tool_family(tool_name);
+        let is_write = matches!(family, "edit" | "write");
         if is_write {
             if let Some(fp) = file_path {
-                let norm_fp = fp.replace('\\', "/").to_ascii_lowercase();
+                let norm_fp = lexical_normalize_path(fp, cwd).to_ascii_lowercase();
                 for &idx in &self.path_indices {
                     let Some(rule) = self.rules.get(idx) else {
                         continue;
                     };
                     if let CompiledPredicate::ForbidPathPrefix { path_fragment } = &rule.predicate {
-                        let frag = path_fragment.replace('\\', "/").to_ascii_lowercase();
+                        let frag = lexical_normalize_path(path_fragment, None).to_ascii_lowercase();
                         if !frag.is_empty() && norm_fp.contains(&frag) {
                             violations.push(RuleViolation {
                                 rule_id: rule.rule_id.clone(),
@@ -609,10 +595,7 @@ impl RuleEngine {
         }
 
         // Shell command & outbound copy (`gh issue`, `gh pr`, `git commit`) evaluation
-        let is_shell = matches!(
-            low_tool.as_str(),
-            "bash" | "shell" | "run_command" | "execute" | "terminal"
-        );
+        let is_shell = family == "shell";
         if is_shell && let Some(cmd) = command {
             let norm_cmd = normalize_for_scan(cmd, true);
             for &idx in &self.command_indices {
@@ -894,16 +877,29 @@ fn normalize_tool_token(raw: &str) -> String {
 
 fn canonical_tool_family(raw: &str) -> &'static str {
     match normalize_tool_token(raw).as_str() {
-        "grep" | "grep_search" | "ripgrep" | "search" => "grep",
-        "glob" | "find_by_name" | "list_dir" => "glob",
-        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => "read",
+        "grep" | "grep_search" | "ripgrep" | "search" | "search_files" | "find_in_files" => "grep",
+        "glob" | "find_by_name" | "list_dir" | "list_files" | "list_resources" => "glob",
+        "read" | "read_file" | "read_files" | "read_resource" | "view" | "view_file"
+        | "view_file_outline" | "view_code_item" | "cat" => "read",
         "edit"
         | "edit_file"
+        | "editfile"
         | "multiedit"
+        | "multi_edit"
+        | "replace"
+        | "replace_in_file"
         | "replace_file_content"
-        | "multi_replace_file_content" => "edit",
-        "write" | "write_file" | "write_to_file" | "notebookedit" => "write",
-        "bash" | "shell" | "run_command" | "execute" | "terminal" => "shell",
+        | "multi_replace_file_content"
+        | "search_and_replace"
+        | "insert_content"
+        | "str_replace_editor"
+        | "apply_patch"
+        | "apply_diff" => "edit",
+        "write" | "write_file" | "writefile" | "write_to_file" | "create" | "create_file"
+        | "notebookedit" | "notebook_edit" => "write",
+        "bash" | "shell" | "local_shell" | "run_command" | "run_shell_command"
+        | "run_terminal_cmd" | "execute" | "execute_command" | "exec" | "exec_command"
+        | "terminal" | "powershell" | "send_command_input" | "container.exec" => "shell",
         "causal_walk" | "prove" => "causal_walk",
         "session" | "session_start" => "session",
         "recall" | "smart_recall" => "recall",
@@ -928,6 +924,44 @@ fn tool_matches_spec(actual_tool: &str, spec: &str) -> bool {
     !fam_actual.is_empty() && fam_actual == fam_spec
 }
 
+fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let combined = if trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || (trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && trimmed.as_bytes().get(1) == Some(&b':'))
+    {
+        trimmed
+    } else if let Some(base) = cwd {
+        format!("{}/{}", base.to_string_lossy().replace('\\', "/"), trimmed)
+    } else {
+        trimmed
+    };
+    let leading_slash = combined.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !leading_slash {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
 fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     if verbs.is_empty() {
         return None;
@@ -940,17 +974,21 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
         let tokens: Vec<String> = seg
             .split_whitespace()
             .map(|t| {
-                t.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ','))
-                    .to_ascii_lowercase()
+                t.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '"' | '\'' | ';' | ',' | '(' | ')' | '{' | '}' | '`' | '$'
+                    )
+                })
+                .to_ascii_lowercase()
             })
             .filter(|t| !t.is_empty())
             .collect();
         if tokens.is_empty() {
             continue;
         }
-        // Unwrap `bash -c "..."`, `sh -c "..."`, `pwsh -Command "..."`, `cmd /c "..."`.
-        let inner = extract_shell_wrapper_body(&seg);
-        if !inner.is_empty() {
+        // Unwrap `bash -c`, `pwsh -Command`, `eval`, `env -S`, `$(...)`, and backtick subshells.
+        for inner in extract_shell_wrapper_bodies(&seg) {
             queue.extend(split_shell_segments(&inner));
         }
         for verb in verbs {
@@ -984,17 +1022,75 @@ fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
     None
 }
 
-fn extract_shell_wrapper_body(seg: &str) -> String {
+fn extract_shell_wrapper_bodies(seg: &str) -> Vec<String> {
+    let mut bodies = Vec::new();
     let low = seg.to_ascii_lowercase();
-    for marker in [" -command ", " -lc ", " -c ", " /c "] {
+    for marker in [
+        " -command ",
+        " -lc ",
+        " -c ",
+        " /c ",
+        " -s ",
+        " --split-string ",
+    ] {
         if let Some(pos) = low.find(marker) {
             let tail = seg.get(pos + marker.len()..).unwrap_or("").trim();
-            return tail
-                .trim_matches(|c: char| c == '"' || c == '\'')
-                .to_string();
+            let clean = tail.trim_matches(|c: char| c == '"' || c == '\'');
+            if !clean.is_empty() {
+                bodies.push(clean.to_string());
+            }
         }
     }
-    String::new()
+    let trimmed = seg.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("eval ")
+        .or_else(|| trimmed.strip_prefix("EVAL "))
+    {
+        let clean = rest.trim().trim_matches(|c: char| c == '"' || c == '\'');
+        if !clean.is_empty() {
+            bodies.push(clean.to_string());
+        }
+    }
+    // Extract `$(...)` subshells with a bounded forward scan (immune to cursor-mutation hangs)
+    let mut rest = seg;
+    for _ in 0..16 {
+        let Some(pos) = rest.find("$(") else {
+            break;
+        };
+        let after = rest.get(pos + 2..).unwrap_or("");
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, b) in after.bytes().enumerate() {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(end_idx) = end else {
+            break;
+        };
+        let inner = after.get(..end_idx).unwrap_or("").trim();
+        if !inner.is_empty() {
+            bodies.push(inner.to_string());
+        }
+        rest = after.get(end_idx + 1..).unwrap_or("");
+    }
+    // Extract backtick `` `...` `` subshells
+    let mut bt = seg.split('`');
+    let _ = bt.next();
+    while let Some(inner) = bt.next() {
+        let _after = bt.next();
+        let clean = inner.trim();
+        if !clean.is_empty() {
+            bodies.push(clean.to_string());
+        }
+    }
+    bodies
 }
 
 #[cfg(test)]
@@ -1549,11 +1645,44 @@ mod tests {
     fn tool_family_and_shell_verb_helpers_cover_all_families_wrappers_and_bounds() {
         for (raw, expected) in [
             ("grep_search", "grep"),
+            ("search_files", "grep"),
+            ("find_in_files", "grep"),
+            ("ripgrep", "grep"),
             ("find_by_name", "glob"),
+            ("list_files", "glob"),
+            ("list_resources", "glob"),
             ("view_file", "read"),
+            ("read_files", "read"),
+            ("read_resource", "read"),
+            ("view", "read"),
+            ("cat", "read"),
             ("edit_file", "edit"),
+            ("editfile", "edit"),
+            ("multi_edit", "edit"),
+            ("multiedit", "edit"),
+            ("apply_patch", "edit"),
+            ("apply_diff", "edit"),
+            ("str_replace_editor", "edit"),
+            ("replace", "edit"),
+            ("replace_in_file", "edit"),
+            ("search_and_replace", "edit"),
+            ("insert_content", "edit"),
             ("write_to_file", "write"),
+            ("writefile", "write"),
+            ("create", "write"),
+            ("create_file", "write"),
+            ("notebook_edit", "write"),
+            ("notebookedit", "write"),
             ("run_command", "shell"),
+            ("execute_command", "shell"),
+            ("local_shell", "shell"),
+            ("exec", "shell"),
+            ("exec_command", "shell"),
+            ("run_shell_command", "shell"),
+            ("run_terminal_cmd", "shell"),
+            ("powershell", "shell"),
+            ("send_command_input", "shell"),
+            ("container.exec", "shell"),
             ("prove", "causal_walk"),
             ("session_start", "session"),
             ("smart_recall", "recall"),
@@ -1565,6 +1694,49 @@ mod tests {
             assert_eq!(canonical_tool_family(raw), expected, "family for {raw}");
         }
 
+        // Verify evaluate_tool_payload uses canonical_tool_family across all edit/write/shell aliases.
+        let dir = tempdir().unwrap();
+        let tags = vec!["owner-directive".into()];
+        upsert_memory_rules(
+            dir.path(),
+            "mem-alias-1",
+            "RULE: forbid-path \"Cargo.lock\"\nRULE: forbid-command \"git push --force\"",
+            "rule",
+            &tags,
+            "user",
+            5000,
+        )
+        .unwrap();
+        let engine = RuleEngine::new(&load_snapshot(dir.path()));
+        for alias in [
+            "apply_patch",
+            "multi_edit",
+            "create_file",
+            "replace_in_file",
+            "notebook_edit",
+        ] {
+            assert!(
+                !engine
+                    .evaluate_tool_payload(alias, Some("Cargo.lock"), None, None, None)
+                    .is_empty(),
+                "{alias} must enforce ForbidPathPrefix"
+            );
+        }
+        for sh_alias in [
+            "execute_command",
+            "local_shell",
+            "exec_command",
+            "run_shell_command",
+            "run_terminal_cmd",
+        ] {
+            assert!(
+                !engine
+                    .evaluate_tool_payload(sh_alias, None, None, Some("git push --force"), None)
+                    .is_empty(),
+                "{sh_alias} must enforce ForbidCommandPattern"
+            );
+        }
+
         assert!(!tool_matches_spec("", "grep"));
         assert!(!tool_matches_spec("grep", ""));
         assert!(!tool_matches_spec("", ""));
@@ -1573,19 +1745,57 @@ mod tests {
         assert!(tool_matches_spec("write_to_file", "write"));
         assert!(tool_matches_spec("edit_file", "edit"));
 
-        assert_eq!(extract_shell_wrapper_body(r#"bash -c "rg foo""#), "rg foo");
-        assert_eq!(extract_shell_wrapper_body("sh -c 'rg foo'"), "rg foo");
         assert_eq!(
-            extract_shell_wrapper_body(r#"pwsh -Command "select-string foo""#),
-            "select-string foo"
+            extract_shell_wrapper_bodies(r#"bash -c "rg foo""#),
+            vec!["rg foo".to_string()]
         );
-        assert_eq!(extract_shell_wrapper_body("echo plain"), "");
+        assert_eq!(
+            extract_shell_wrapper_bodies("sh -c 'rg foo'"),
+            vec!["rg foo".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies(r#"pwsh -Command "select-string foo""#),
+            vec!["select-string foo".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies(r#"env -S "rg foo""#),
+            vec!["rg foo".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies(r#"eval "rg foo""#),
+            vec!["rg foo".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("echo $(rg foo)"),
+            vec!["rg foo".to_string()]
+        );
+        assert_eq!(
+            extract_shell_wrapper_bodies("echo `rg foo`"),
+            vec!["rg foo".to_string()]
+        );
+        assert!(extract_shell_wrapper_bodies("echo plain").is_empty());
 
         let rg = vec!["rg".to_string()];
         let deploy = vec!["deploy".to_string()];
         let npm_pub = vec!["npm publish".to_string()];
         assert_eq!(
             find_matching_shell_verb(r#"bash -c "rg foo""#, &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("echo $(rg foo)", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("echo `rg foo`", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("(rg foo)", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb(r#"eval "rg foo""#, &rg).as_deref(),
             Some("rg")
         );
         assert_eq!(
@@ -1620,6 +1830,84 @@ mod tests {
             Some("npm publish")
         );
         assert_eq!(find_matching_shell_verb("npm run publish", &npm_pub), None);
+
+        // Lexical path normalization blocks `..` traversal bypass of ForbidPathPrefix.
+        assert_eq!(
+            lexical_normalize_path("secrets/sub/../prod.toml", None),
+            "secrets/prod.toml"
+        );
+        assert_eq!(lexical_normalize_path("/a/b/../c/./d", None), "/a/c/d");
+        let mut trav_set = CompiledRuleSet::default();
+        trav_set.rules.push(CompiledRule {
+            rule_id: "r-trav".into(),
+            source_memory_id: "m-trav".into(),
+            surface: RuleSurface::ToolFileWrite,
+            summary: "Never write secrets/prod.toml".into(),
+            predicate: CompiledPredicate::ForbidPathPrefix {
+                path_fragment: "secrets/prod.toml".into(),
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 1,
+        });
+        let trav_engine = RuleEngine::new(&trav_set);
+        assert!(
+            !trav_engine
+                .evaluate_tool_payload(
+                    "edit_file",
+                    Some("secrets/sub/../prod.toml"),
+                    None,
+                    None,
+                    None
+                )
+                .is_empty(),
+            "dot-dot traversal must still trigger ForbidPathPrefix"
+        );
+
+        // Case-sensitive `!code_exempt` rule must match inside backticks without offset drift.
+        let mut exact_set = CompiledRuleSet::default();
+        exact_set.rules.push(CompiledRule {
+            rule_id: "r-exact-raw".into(),
+            source_memory_id: "m-exact-raw".into(),
+            surface: RuleSurface::AllOutput,
+            summary: "Never output SecretToken".into(),
+            predicate: CompiledPredicate::ForbidLiteral {
+                needle: "SecretToken".into(),
+                case_sensitive: true,
+                word_boundary: true,
+                code_exempt: false,
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 1,
+        });
+        let exact_engine = RuleEngine::new(&exact_set);
+        assert!(
+            !exact_engine
+                .evaluate_stop_message("Look at `SecretToken` in code")
+                .is_empty(),
+            "case-sensitive non-code-exempt literal must match inside backticks"
+        );
+        assert!(
+            exact_engine
+                .evaluate_stop_message("Look at `secrettoken` in code")
+                .is_empty(),
+            "case-sensitive rule must not match wrong case"
+        );
+
+        // Shell copy extraction handles global flags before git commit and gh issue create.
+        let git_payloads = extract_shell_copy_payloads(
+            r#"git -C repo --no-pager commit -m "Forbidden copy""#,
+            None,
+        );
+        assert_eq!(git_payloads.len(), 1);
+        assert_eq!(git_payloads[0].1, "Forbidden copy");
+        let gh_payloads = extract_shell_copy_payloads(
+            r#"gh -R owner/repo issue create --body "Forbidden body""#,
+            None,
+        );
+        assert_eq!(gh_payloads.len(), 1);
+        assert_eq!(gh_payloads[0].1, "Forbidden body");
 
         let long_cmd = format!("{} rg foo", "echo ok; ".repeat(35));
         assert_eq!(find_matching_shell_verb(&long_cmd, &rg), None);

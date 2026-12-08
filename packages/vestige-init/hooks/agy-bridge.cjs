@@ -125,10 +125,10 @@ function toClaudeTool(call) {
   }
   if (
     typeof a.CommandLine === 'string'
-    || /^(run_command|run_shell_command|send_command_input|command)$/.test(lname)
+    || /^(run_command|run_shell_command|run_terminal_cmd|execute_command|exec_command|local_shell|shell|bash|powershell|send_command_input|command)$/.test(lname)
     || (lname === 'manage_task' && String(a.Action || '').toLowerCase() === 'send_input')
   ) {
-    const tool_input = { command: String(a.CommandLine || a.Input || a.command || '') };
+    const tool_input = { command: String(a.CommandLine || a.Input || a.command || a.cmd || '') };
     if (a.Cwd) tool_input.cwd = a.Cwd;
     if (a.IsDaemon === true || (a.WaitMsBeforeAsync !== undefined && Number(a.WaitMsBeforeAsync) <= 500)) {
       tool_input.run_in_background = true;
@@ -148,7 +148,14 @@ function toClaudeTool(call) {
       if (chunkOld) oldStr = oldStr ? `${oldStr}\n${chunkOld}` : chunkOld;
       if (chunkNew) newStr = newStr ? `${newStr}\n${chunkNew}` : chunkNew;
     }
-    return { tool_name: 'Edit', tool_input: { file_path: pathArg || '', old_string: oldStr, new_string: newStr } };
+    const candidatePaths = hardGates.extractCandidatePaths(a, pathArg || '');
+    const tool_input = {
+      ...a,
+      file_path: pathArg || candidatePaths[0] || '',
+      old_string: oldStr,
+      new_string: newStr,
+    };
+    return { tool_name: 'Edit', tool_input };
   }
   if ((typeof a.Content === 'string' || typeof a.CodeContent === 'string') && pathArg) {
     const content = typeof a.Content === 'string' ? a.Content : a.CodeContent;
@@ -158,8 +165,15 @@ function toClaudeTool(call) {
   if (/^(?:write_(?:to_)?file|writefile|create_file)$/i.test(lname) && pathArg) {
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content: String(a.CodeContent || a.Content || a.content || '') } };
   }
-  if (/^(read_file|read_files|view_file|view_file_outline|view_code_item|read_resource|cat)$/i.test(lname) && (pathArg || a.Uri || a.uri)) {
-    const tool_input = { file_path: pathArg || String(a.Uri || a.uri || '') };
+  const multiReadCandidates = (Array.isArray(a.paths) || Array.isArray(a.files))
+    ? hardGates.extractCandidatePaths(a, pathArg || '')
+    : [];
+  if (/^(read_file|read_files|view_file|view_file_outline|view_code_item|read_resource|cat)$/i.test(lname) && (pathArg || a.Uri || a.uri || multiReadCandidates.length > 0)) {
+    const tool_input = {
+      ...(Array.isArray(a.paths) ? { paths: a.paths } : {}),
+      ...(Array.isArray(a.files) ? { files: a.files } : {}),
+      file_path: pathArg || String(a.Uri || a.uri || multiReadCandidates[0] || ''),
+    };
     const startLine = Number(a.StartLine ?? a.offset);
     const endLine = Number(a.EndLine);
     if (Number.isFinite(startLine) && startLine > 0) tool_input.offset = startLine;
@@ -283,16 +297,24 @@ function normalizePayloadForReflex(payload) {
   const copy = { ...payload };
   const ti = (copy.tool_input && typeof copy.tool_input === 'object') ? { ...copy.tool_input } : {};
   const cwd = copy.cwd || '';
-  if ((copy.tool_name === 'Edit' || copy.tool_name === 'Write') && typeof ti.file_path === 'string') {
-    if (isScratchOrArtifactEdit(ti.file_path, copy.artifact_dir)) {
+  if (copy.tool_name === 'Edit' || copy.tool_name === 'Write') {
+    const primary = typeof ti.file_path === 'string' ? ti.file_path : '';
+    const { all, nonScratch } = hardGates.extractSourceEditPaths(ti, primary, copy.artifact_dir, cwd);
+    if (all.length > 0 && nonScratch.length === 0) {
       if (copy.session_id) {
         const ts = turnState(copy.session_id);
         if (ts.s.stegoHalted || ts.s.pendingOperatorStop) return copy;
       }
       return null;
     }
-    ti.file_path = normalizePathForReflex(ti.file_path, cwd);
-    copy.tool_input = ti;
+    if (nonScratch.length > 0) {
+      ti.file_path = nonScratch[0];
+      if (nonScratch.length > 1) ti.files = nonScratch;
+      copy.tool_input = ti;
+    } else if (primary) {
+      ti.file_path = normalizePathForReflex(primary, cwd);
+      copy.tool_input = ti;
+    }
   } else if (/^mcp__vestige__(?:remember|curate)$/i.test(String(copy.tool_name || '')) && Array.isArray(ti.files)) {
     ti.files = ti.files.map(f => normalizePathForReflex(String(f), cwd)).filter(Boolean);
     copy.tool_input = ti;
@@ -739,6 +761,7 @@ function readCompiledRulesSnapshot(cfg) {
       const p = path.join(dir, 'rules', 'compiled_rules.json');
       if (!fs.existsSync(p)) continue;
       const snap = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (Number(snap.schema_version || 0) < hardGates.MIN_RULES_SCHEMA_VERSION) continue;
       revisionSig += `${snap.revision || 0}:${(snap.sha256 || '').slice(0, 8)}|`;
       for (const r of Array.isArray(snap.rules) ? snap.rules : []) {
         if (!r || !r.rule_id || seenRuleIds.has(r.rule_id)) continue;
@@ -1632,6 +1655,16 @@ async function postToolUse(cfg, input) {
       };
     } else {
       mcpObj = extractMcpResponseFromTranscript(input.transcriptPath);
+      if (!mcpObj && resultText && resultText.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(resultText.trim());
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            mcpObj = parsed;
+          }
+        } catch (err) {
+          logError(cfg, 'post-tool-json', err.message);
+        }
+      }
     }
     const mcpFailed = Boolean(
       mcpObj && (
@@ -1718,12 +1751,14 @@ async function postToolUse(cfg, input) {
         }
         if (nodeId) t.s.preWriteId = nodeId;
         if (/^mcp__vestige__curate$/i.test(toolStr)) {
-          t.s.unresolvedContradictions = [];
+          const curAct = String((payload.tool_input && payload.tool_input.action) || '').toLowerCase();
+          if (!curAct || /^(?:supersede|suppress|demote|edit|update|link|bridge|weave|connect_identities)$/i.test(curAct)) {
+            t.s.unresolvedContradictions = [];
+          }
         }
-        const contradictions = payload.tool_response.contradictions || payload.tool_response.conflicts;
-        if (/^mcp__vestige__remember$/i.test(toolStr) && Array.isArray(contradictions) && contradictions.length > 0) {
-          const ids = contradictions.map(c => (c && (c.id || c.nodeId || c.memory_id)) || String(c)).filter(Boolean);
-          t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`contradiction:${contradictions.length}`])])].slice(0, 16);
+        const conflictIds = hardGates.extractConflictHoldIds(payload.tool_response);
+        if (/^mcp__vestige__remember$/i.test(toolStr) && conflictIds.length > 0) {
+          t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...conflictIds])].slice(0, 16);
         }
         t.save(t.s);
       }
@@ -1766,56 +1801,62 @@ async function postToolUse(cfg, input) {
   if (payload.session_id) {
     const tFail = turnState(payload.session_id);
     if (failed) {
-      const failCmd = payload.tool_name === 'Bash' ? String((payload.tool_input && payload.tool_input.command) || '').trim().split(/\s+/)[0] || 'bash' : payload.tool_name;
+      const failKey = payload.tool_name === 'Bash'
+        ? hardGates.extractCommandFailKey((payload.tool_input && payload.tool_input.command) || '')
+        : { exe: String(payload.tool_name || '').toLowerCase(), sub: '', target: '', fullKey: String(payload.tool_name || '').toLowerCase() };
       tFail.s.activeFailLock = `${payload.tool_name}: ${String(payload.error || 'failed').slice(0, 120)}`;
-      tFail.s.activeFailStem = failCmd.toLowerCase();
+      tFail.s.activeFailStem = failKey.fullKey || failKey.exe || 'bash';
+      tFail.s.activeFailKey = failKey;
       tFail.save(tFail.s);
     } else if (/^(?:search_web|read_url_content|invoke_subagent|swarm|run_workflow|browser_.*)$/i.test(payload.tool_name)) {
       const kind = String((payload.tool_input && (payload.tool_input.TypeName || payload.tool_input.type_name)) || '').toLowerCase();
       if (payload.tool_name !== 'invoke_subagent' || kind !== 'research') {
         delete tFail.s.activeFailLock;
         delete tFail.s.activeFailStem;
+        delete tFail.s.activeFailKey;
         tFail.save(tFail.s);
       }
     } else if (payload.tool_name === 'Bash' && tFail.s.activeFailLock) {
-      const cmdRaw = String((payload.tool_input && payload.tool_input.command) || '').trim().toLowerCase();
-      const isHelpOrProbe = /\s--help\b|\s-h\b|\s--version\b|^echo\b|^git\s+status\b|^pwd\b|^ls\b/.test(cmdRaw);
-      const stem = tFail.s.activeFailStem || '';
-      if (!isHelpOrProbe && (!stem || cmdRaw.includes(stem))) {
+      const cmdRaw = String((payload.tool_input && payload.tool_input.command) || '');
+      const failKey = tFail.s.activeFailKey || tFail.s.activeFailStem || '';
+      if (hardGates.doesPassingCommandClearFailLock(cmdRaw, failKey)) {
         delete tFail.s.activeFailLock;
         delete tFail.s.activeFailStem;
+        delete tFail.s.activeFailKey;
         tFail.save(tFail.s);
       }
     }
   }
 
-  if (!failed && (payload.tool_name === 'Edit' || payload.tool_name === 'Write') &&
-      !isScratchOrArtifactEdit(payload.tool_input && payload.tool_input.file_path, payload.artifact_dir) &&
-      payload.session_id) {
-    const t = turnState(payload.session_id);
-    const editPath = String((payload.tool_input && payload.tool_input.file_path) || '');
-    const normPath = normalizePathForReflex(editPath, payload.cwd) || editPath;
-    t.s.editedFiles = Array.isArray(t.s.editedFiles) ? t.s.editedFiles : [];
-    if (normPath && !t.s.editedFiles.includes(normPath)) {
-      t.s.editedFiles.push(normPath);
-      if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
-    }
-    if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
-      for (const k of Object.keys(t.s.readRangeCache)) {
-        if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
+  if (!failed && (payload.tool_name === 'Edit' || payload.tool_name === 'Write') && payload.session_id) {
+    const primaryEdit = String((payload.tool_input && payload.tool_input.file_path) || '');
+    const { all: allEdits, nonScratch: sourceEdits } = hardGates.extractSourceEditPaths(payload.tool_input || {}, primaryEdit, payload.artifact_dir, payload.cwd);
+    if (allEdits.length === 0 || sourceEdits.length > 0) {
+      const t = turnState(payload.session_id);
+      t.s.editedFiles = Array.isArray(t.s.editedFiles) ? t.s.editedFiles : [];
+      for (const normPath of sourceEdits) {
+        if (normPath && !t.s.editedFiles.includes(normPath)) {
+          t.s.editedFiles.push(normPath);
+          if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
+        }
+        if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
+          for (const k of Object.keys(t.s.readRangeCache)) {
+            if (k.startsWith(`${normPath}:`)) delete t.s.readRangeCache[k];
+          }
+        }
+        if (normPath && SENSITIVE_READ_RE.test(normPath) &&
+            !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(normPath)) {
+          t.s.sensitiveFileEdited = normPath;
+          t.s.secretScannedThisTurn = false;
+          t.s.readPrivateData = true;
+        }
       }
+      if (Number(t.s.lastGreenVerifyAt || 0) > 0) {
+        t.s.dirtyAfterGreenVerify = true;
+      }
+      t.s.unanchoredSourceEdits = true;
+      t.save(t.s);
     }
-    if (editPath && SENSITIVE_READ_RE.test(editPath) &&
-        !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(editPath)) {
-      t.s.sensitiveFileEdited = normPath;
-      t.s.secretScannedThisTurn = false;
-      t.s.readPrivateData = true;
-    }
-    if (Number(t.s.lastGreenVerifyAt || 0) > 0) {
-      t.s.dirtyAfterGreenVerify = true;
-    }
-    t.s.unanchoredSourceEdits = true;
-    t.save(t.s);
   }
 
   // Lethal Trifecta taint & invisible Unicode steganography / Bidi prompt-injection detection.
@@ -1848,6 +1889,13 @@ async function postToolUse(cfg, input) {
       tVer.s.dirtyAfterGreenVerify = false;
       tVer.s.staleGreenBlocks = 0;
       tVer.save(tVer.s);
+    } else if (payload.session_id && hardGates.isShellSourceMutation(bashCmdDone)) {
+      const tMut = turnState(payload.session_id);
+      tMut.s.unanchoredSourceEdits = true;
+      if (Number(tMut.s.lastGreenVerifyAt || 0) > 0) {
+        tMut.s.dirtyAfterGreenVerify = true;
+      }
+      tMut.save(tMut.s);
     }
     if (payload.session_id && isGitCommitCommand(bashCmdDone)) {
       const t = turnState(payload.session_id);
@@ -2110,7 +2158,21 @@ async function stop(cfg, input) {
 
 async function main() {
   const raw = readStdin();
-  let input = {}; try { input = JSON.parse(raw || '{}'); } catch {}
+  let input = {};
+  if (raw && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        if (EVENT === 'PreToolUse') return { decision: 'deny', reason: 'Vestige bridge stdin payload must be a JSON object. Fail-closed.' };
+        input = {};
+      } else {
+        input = parsed;
+      }
+    } catch (e) {
+      if (EVENT === 'PreToolUse') return { decision: 'deny', reason: `Vestige bridge stdin JSON unreadable (${e.message}). Fail-closed.` };
+      input = {};
+    }
+  }
   let cfg = null;
   try { cfg = loadConfig(); } catch (e) {
     if (EVENT === 'PreToolUse') return { decision: 'deny', reason: `Vestige bridge config unreadable (${e.message}). Fail-closed.` };

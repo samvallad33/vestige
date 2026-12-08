@@ -68,10 +68,11 @@ const REFLEX_EVENTS = {
 // (onFailure: "block" denies the request when Vestige cannot answer).
 // Recall and injection events stay fail-open so a slow store never blocks
 // typing. `--no-enforce` keeps the records and drops every block.
-const CURSOR_FAIL_CLOSED = new Set(['stop']);
+const CURSOR_FAIL_CLOSED = new Set(['preToolUse', 'stop']);
 function reflexHooks(dialect, shimCommand, { enforce = true, vestigeCommand = 'vestige' } = {}) {
-  const shim = (event, matcher) => dialect === 'cursor' ? { command: shimCommand, timeout: 2, failClosed: enforce && CURSOR_FAIL_CLOSED.has(event) }
-    : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: shimCommand, timeout: 2 }] };
+  const shimForEvent = (event) => `${shimCommand} --event ${event}`;
+  const shim = (event, matcher) => dialect === 'cursor' ? { command: shimForEvent(event), timeout: 2, failClosed: enforce && CURSOR_FAIL_CLOSED.has(event) }
+    : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: shimForEvent(event), timeout: dialect === 'gemini' ? 15000 : 2 }] };
   const params = enforce ? REFLEX_INPUT : { ...REFLEX_INPUT, enforce: 'off' };
   const mcp = (matcher, extra = {}) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'mcp_tool', server: 'vestige', tool: 'session', input: { action: 'reflex', params }, ...extra }] });
   const rows = (REFLEX_EVENTS[dialect] || []).map(([event, matcher]) => [event, dialect === 'claude' ? mcp(matcher) : shim(event, matcher)]);

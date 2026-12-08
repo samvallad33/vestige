@@ -781,6 +781,21 @@ fn extract_natural_clause_rules(
         return;
     }
 
+    // 0b. Unconditional natural-English tool/verb bans (`never grep in this repo`, `never deploy`, `do not publish`).
+    if has_prohibition
+        && extract_natural_forbid_tool_rule(
+            memory_id,
+            clause,
+            &low,
+            scope,
+            explicit_owner,
+            created_at_ms,
+            out,
+        )
+    {
+        return;
+    }
+
     // 1. Punctuation rules
     if has_prohibition
         && (low.contains("em-dash") || low.contains("em dash") || low.contains("mdash"))
@@ -1573,6 +1588,108 @@ fn extract_natural_tool_order_rule(
     true
 }
 
+fn extract_natural_forbid_tool_rule(
+    memory_id: &str,
+    clause: &str,
+    low: &str,
+    scope: &str,
+    explicit_owner: bool,
+    created_at_ms: i64,
+    out: &mut Vec<CompiledRule>,
+) -> bool {
+    // Do not hijack quoted literal/command rules, path-prefix edit rules, or prose style rules.
+    if !extract_quoted_spans(clause).is_empty() {
+        return false;
+    }
+    let has_path_fragment = clause.split_whitespace().any(|tok| {
+        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+        (clean.contains('/') || clean.contains('\\') || clean.starts_with('.'))
+            && clean.len() >= 3
+            && !clean.starts_with("http")
+    });
+    if has_path_fragment {
+        return false;
+    }
+    // Extract target slice immediately after the direct prohibition phrase.
+    let mut target_slice: Option<&str> = None;
+    for lead in [
+        "never use ",
+        "do not use ",
+        "don't use ",
+        "never call ",
+        "do not call ",
+        "don't call ",
+        "never ",
+        "do not ",
+        "don't ",
+        "must never ",
+        "must not ",
+        "forbid ",
+        "ban ",
+    ] {
+        if let Some(pos) = low.find(lead) {
+            let tail = low.get(pos + lead.len()..).unwrap_or("").trim();
+            if !tail.is_empty() {
+                target_slice = Some(tail);
+                break;
+            }
+        }
+    }
+    let Some(tail) = target_slice else {
+        return false;
+    };
+    let head = tail.split_whitespace().next().unwrap_or("");
+    let head_clean = head.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let is_direct_tool_target = matches!(
+        head_clean,
+        "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "rg"
+            | "glob"
+            | "find_by_name"
+            | "search"
+            | "explore"
+            | "deploy"
+            | "publish"
+            | "read_file"
+            | "edit_file"
+            | "write_file"
+    );
+    if !is_direct_tool_target {
+        return false;
+    }
+    let (tool_names, shell_verbs) = if head_clean == "rg" {
+        (
+            vec!["grep".to_string()],
+            vec![
+                "rg".to_string(),
+                "grep".to_string(),
+                "select-string".to_string(),
+                "findstr".to_string(),
+            ],
+        )
+    } else {
+        parse_natural_tool_order_targets(head_clean)
+    };
+    if tool_names.is_empty() && shell_verbs.is_empty() {
+        return false;
+    }
+    out.push(make_rule(
+        memory_id,
+        RuleSurface::ToolOrder,
+        format!("Never invoke `{head_clean}`"),
+        CompiledPredicate::ForbidToolUse {
+            tool_names,
+            shell_verbs,
+        },
+        scope,
+        explicit_owner,
+        created_at_ms,
+    ));
+    true
+}
+
 #[cfg(test)]
 mod compiler_mutant_tests {
     use super::*;
@@ -1740,5 +1857,162 @@ mod compiler_mutant_tests {
             );
             assert_eq!(out.len(), 1, "{sentence}");
         }
+    }
+
+    #[test]
+    fn natural_english_forbid_tool_use_compiles_without_ordering_cue_and_preserves_paths_and_literals()
+     {
+        let tags = vec!["owner-directive".to_string()];
+
+        for (prompt, expected_tool, expected_verb) in [
+            (
+                "From now on, never grep in this repo",
+                Some("grep"),
+                Some("rg"),
+            ),
+            ("Do not grep anywhere here", Some("grep"), Some("grep")),
+            ("Don't use rg in this project", Some("grep"), Some("rg")),
+            (
+                "Never search raw files directly",
+                Some("grep"),
+                Some("find"),
+            ),
+            ("Do not explore raw source files", Some("glob"), Some("fd")),
+            ("Never deploy from a local laptop", None, Some("deploy")),
+            ("Do not publish packages manually", None, Some("publish")),
+            ("Never call glob in this workspace", Some("glob"), None),
+            (
+                "Forbid grep_search on this codebase",
+                Some("grep"),
+                Some("rg"),
+            ),
+            ("Ban ripgrep on this repo", Some("grep"), Some("rg")),
+            ("Must never edit_file directly here", Some("edit"), None),
+            ("Must not read_file blindly here", Some("read"), None),
+            ("Never write_file directly here", Some("write"), None),
+        ] {
+            let compiled = compile_memory_to_rules("m-forbid", prompt, "rule", &tags, "user", 42);
+            assert!(
+                compiled.iter().any(|r| {
+                    matches!(
+                        &r.predicate,
+                        CompiledPredicate::ForbidToolUse {
+                            tool_names,
+                            shell_verbs,
+                        } if expected_tool.is_none_or(|t| tool_names.iter().any(|x| x == t))
+                            && expected_verb.is_none_or(|v| shell_verbs.iter().any(|x| x == v))
+                    )
+                }),
+                "expected ForbidToolUse for `{prompt}`, got: {compiled:?}"
+            );
+        }
+
+        // Must NOT hijack path-prefix edit bans or quoted literal bans!
+        let path_rule = compile_memory_to_rules(
+            "m-path",
+            "Never edit Cargo.lock or src/secret.rs directly",
+            "rule",
+            &tags,
+            "user",
+            43,
+        );
+        assert!(
+            path_rule
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidPathPrefix { .. })),
+            "path ban must remain ForbidPathPrefix: {path_rule:?}"
+        );
+        assert!(
+            !path_rule
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "path ban must not compile into blanket ForbidToolUse: {path_rule:?}"
+        );
+
+        let quoted_rule = compile_memory_to_rules(
+            "m-quoted",
+            "Never use the word \"grep\" in marketing copy",
+            "rule",
+            &tags,
+            "user",
+            44,
+        );
+        assert!(
+            quoted_rule
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidLiteral { .. })),
+            "quoted literal ban must remain ForbidLiteral: {quoted_rule:?}"
+        );
+
+        // Non-tool target after prohibition must not compile a bogus ForbidToolUse.
+        let non_tool = compile_memory_to_rules(
+            "m-nontool",
+            "Never apologize to the user",
+            "rule",
+            &tags,
+            "user",
+            45,
+        );
+        assert!(
+            !non_tool
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "non-tool prohibition must not compile ForbidToolUse: {non_tool:?}"
+        );
+
+        // Mutant Cluster 12 killers: trailing punctuation, underscores, backslash paths, dotfiles, len boundary.
+        let punct = compile_memory_to_rules("m-punct", "Never grep!", "rule", &tags, "user", 46);
+        assert!(
+            punct
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "trailing punctuation must trim cleanly: {punct:?}"
+        );
+        let underscore_only =
+            compile_memory_to_rules("m-us", "Never _grep_ here", "rule", &tags, "user", 47);
+        assert!(
+            !underscore_only
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "leading/trailing underscores must not silently match grep: {underscore_only:?}"
+        );
+        let win_path = compile_memory_to_rules(
+            "m-win",
+            "Never edit src\\secret.rs",
+            "rule",
+            &tags,
+            "user",
+            48,
+        );
+        assert!(
+            win_path
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidPathPrefix { .. })),
+            "backslash path must stay ForbidPathPrefix: {win_path:?}"
+        );
+        let dotfile =
+            compile_memory_to_rules("m-dot", "Never touch .env", "rule", &tags, "user", 49);
+        assert!(
+            dotfile
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidPathPrefix { .. })),
+            "dotfile must stay ForbidPathPrefix: {dotfile:?}"
+        );
+        let short_dot =
+            compile_memory_to_rules("m-shortdot", "Never grep .a", "rule", &tags, "user", 50);
+        assert!(
+            short_dot
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "2-char .a is below path len>=3 so grep still compiles: {short_dot:?}"
+        );
+        let len3_dot =
+            compile_memory_to_rules("m-len3dot", "Never grep .ab", "rule", &tags, "user", 51);
+        assert!(
+            !len3_dot
+                .iter()
+                .any(|r| matches!(r.predicate, CompiledPredicate::ForbidToolUse { .. })),
+            "3-char .ab triggers has_path_fragment guard: {len3_dot:?}"
+        );
     }
 }

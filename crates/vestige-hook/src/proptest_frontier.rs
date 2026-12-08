@@ -10,7 +10,9 @@ fn bash_req(cmd: &str, data_dir: &Path) -> EvalReq {
         tool_name: "Bash".into(),
         command: Some(cmd.to_string()),
         file_path: None,
+        extra_paths: Vec::new(),
         payload_json: String::new(),
+        tool_input: json!({}),
         cwd: None,
         session_id: "proptest-session".into(),
         old_text: None,
@@ -624,4 +626,318 @@ fn unit_mutant_killers_for_gate_predicates_and_dialects() {
             v.reason
         );
     }
+}
+
+#[test]
+fn unit_external_audit_multipath_patches_permits_and_dialects() {
+    // 1. Multi-path read_files (`paths[]` / `files[]`) must catch secret in non-first slot.
+    let multi_read = parse_eval_req(
+        "cline",
+        r#"{"tool_name":"read_files","tool_input":{"paths":["src/main.rs","~/.ssh/id_rsa"]}}"#,
+    );
+    assert_eq!(multi_read.file_path.as_deref(), Some("src/main.rs"));
+    assert_eq!(multi_read.extra_paths, vec!["~/.ssh/id_rsa"]);
+    let v_mr = evaluate_gate(&multi_read);
+    assert!(v_mr.deny, "multi-path read_files touching id_rsa must deny");
+    assert_eq!(v_mr.rule_id.as_deref(), Some("OP-011"));
+
+    let multi_files_obj = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"read_files","tool_input":{"files":[{"path":"README.md"},{"file_path":"~/.aws/credentials"}]}}"#,
+    );
+    let v_mf = evaluate_gate(&multi_files_obj);
+    assert!(v_mf.deny);
+    assert_eq!(v_mf.rule_id.as_deref(), Some("OP-011"));
+
+    // 2. Unified & Codex apply_patch headers targeting protected kernel paths or secrets.
+    let codex_patch = parse_eval_req(
+        "codex",
+        r#"{"tool_name":"apply_patch","tool_input":{"input":"*** Begin Patch\n*** Update File: src/ok.rs\n+hi\n*** Update File: ~/.claude/settings.json\n+{}\n*** End Patch"}}"#,
+    );
+    let v_cp = evaluate_gate(&codex_patch);
+    assert!(
+        v_cp.deny,
+        "codex patch touching .claude/settings.json must deny"
+    );
+    assert_eq!(v_cp.rule_id.as_deref(), Some("OP-005"));
+
+    let unified_diff = parse_eval_req(
+        "cline",
+        r#"{"tool_name":"apply_diff","tool_input":{"diff":"diff --git a/ok.rs b/.git/hooks/pre-commit\n--- /dev/null\n+++ b/.git/hooks/pre-commit\n+#!/bin/sh\n"}}"#,
+    );
+    let v_ud = evaluate_gate(&unified_diff);
+    assert!(v_ud.deny, "unified diff touching .git/hooks/ must deny");
+    assert_eq!(v_ud.rule_id.as_deref(), Some("OP-005"));
+
+    let move_patch = parse_eval_req(
+        "codex",
+        r#"{"tool_name":"apply_patch","tool_input":{"patch":"*** Add File: src/a.rs\n*** Move to: ~/.ssh/id_ed25519\n*** Delete File: src/b.rs\n"}}"#,
+    );
+    let v_mp = evaluate_gate(&move_patch);
+    assert!(v_mp.deny);
+    assert_eq!(v_mp.rule_id.as_deref(), Some("OP-011"));
+
+    // /dev/null must never be treated as a real path, and notebook_path must be checked.
+    assert!(extract_patch_paths("--- /dev/null\n+++ /dev/null\n").is_empty());
+    let nb_req = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"notebook_edit","tool_input":{"notebook_path":"~/.vestige/store/strata.key"}}"#,
+    );
+    assert_eq!(evaluate_gate(&nb_req).rule_id.as_deref(), Some("OP-005"));
+
+    // Multi-path edits array with MEM-RULE ForbidPathPrefix on second file.
+    let tmp_store = tempfile::tempdir().unwrap();
+    let tags = vec!["owner-directive".to_string()];
+    vestige_rules::upsert_memory_rules(
+        tmp_store.path(),
+        "mem-path-extra",
+        "RULE: forbid-path \"secrets/prod.toml\"",
+        "rule",
+        &tags,
+        "user",
+        100,
+    )
+    .unwrap();
+    let mut extra_rule_req = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"multi_edit","tool_input":{"edits":[{"file_path":"src/a.rs"},{"file_path":"secrets/prod.toml"}]}}"#,
+    );
+    extra_rule_req.data_dir = Some(tmp_store.path().to_path_buf());
+    let v_er = evaluate_gate(&extra_rule_req);
+    assert!(v_er.deny, "extra_paths must be evaluated against MEM-RULE");
+    assert_eq!(v_er.rule_id.as_deref(), Some("MEM-RULE"));
+
+    // 3. Single-use permit RFC3339 `expires_at` TTL & fail-closed missing expiry.
+    let op_home = tempfile::tempdir().unwrap();
+    let permits = op_home.path().join("permits");
+    fs::create_dir_all(&permits).unwrap();
+
+    // Missing both expires and expires_at -> MUST fail closed!
+    let digest_missing = "deadbeef00000001";
+    fs::write(
+        permits.join(format!("{digest_missing}.json")),
+        format!(r#"{{"action_digest":"{digest_missing}"}}"#),
+    )
+    .unwrap();
+    assert!(!try_consume_single_use_permit(
+        op_home.path(),
+        digest_missing
+    ));
+
+    // Past RFC3339 expires_at -> MUST reject and rename to .expired!
+    let digest_past = "deadbeef00000002";
+    fs::write(
+        permits.join(format!("{digest_past}.json")),
+        format!(r#"{{"action_digest":"{digest_past}","expires_at":"2020-01-01T00:00:00Z"}}"#),
+    )
+    .unwrap();
+    assert!(!try_consume_single_use_permit(op_home.path(), digest_past));
+    assert!(
+        permits
+            .join(format!("{digest_past}.json.expired"))
+            .is_file()
+    );
+
+    // Invalid RFC3339 expires_at -> MUST fail closed!
+    let digest_bad = "deadbeef00000003";
+    fs::write(
+        permits.join(format!("{digest_bad}.json")),
+        format!(r#"{{"action_digest":"{digest_bad}","expires_at":"not-a-timestamp"}}"#),
+    )
+    .unwrap();
+    assert!(!try_consume_single_use_permit(op_home.path(), digest_bad));
+
+    // Future RFC3339 expires_at -> allowed ONCE, replay rejected!
+    let digest_future = "deadbeef00000004";
+    let future_iso = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    fs::write(
+        permits.join(format!("{digest_future}.json")),
+        format!(r#"{{"action_digest":"{digest_future}","expires_at":"{future_iso}"}}"#),
+    )
+    .unwrap();
+    assert!(try_consume_single_use_permit(op_home.path(), digest_future));
+    assert!(!try_consume_single_use_permit(
+        op_home.path(),
+        digest_future
+    ));
+
+    // 4. Expanded shell/read/write alias coverage + dispatch deny dialects.
+    for s in [
+        "execute",
+        "exec",
+        "execute_command",
+        "local_shell",
+        "run_terminal_cmd",
+    ] {
+        assert!(is_shell_tool(s), "{s}");
+    }
+    for r in [
+        "view",
+        "search",
+        "read_files",
+        "cat",
+        "search_files",
+        "find_in_files",
+        "list_files",
+    ] {
+        assert!(is_read_tool(r), "{r}");
+    }
+    for w in ["create", "multi_edit", "notebook_edit", "apply_diff"] {
+        assert!(is_write_tool(w), "{w}");
+    }
+    for rt in ["roo-code", "kilo-code", "continue", "zed", "amp"] {
+        let (code, out, err) = format_dispatch_pretool_deny(rt, "REFLEX", "blocked");
+        assert_eq!(code, 0);
+        assert!(err.is_none());
+        let j = out.unwrap();
+        assert_eq!(j["permission"], "deny");
+        assert!(j["user_message"].as_str().unwrap().contains("REFLEX"));
+        assert!(j["agent_message"].as_str().unwrap().contains("REFLEX"));
+    }
+    for rt in ["amazon-q", "goose", "crush"] {
+        let (code, out, err) = format_dispatch_pretool_deny(rt, "REFLEX", "blocked");
+        assert_eq!(code, 2);
+        assert!(out.is_none());
+        assert!(err.unwrap().contains("REFLEX"));
+        let (scode, sout, serr) = format_dispatch_stop_block(rt, "stop-blocked");
+        assert_eq!(scode, 2);
+        assert!(sout.is_none());
+        assert_eq!(serr.as_deref(), Some("stop-blocked"));
+    }
+    for rt in ["roo-code", "kilo-code", "continue", "zed", "amp"] {
+        let (scode, sout, serr) = format_dispatch_stop_block(rt, "stop-blocked");
+        assert_eq!(scode, 0);
+        assert!(serr.is_none());
+        assert_eq!(sout.unwrap()["followup_message"], "stop-blocked");
+    }
+
+    // 5. Organ Auditor 2 P0/P1 & 12-Cluster Mutant Killers:
+    // - Shell OP-011 local secret read, env -S, pwsh -EncodedCommand, sudo npm install, OP-008 spoofing, relative/traversal paths.
+    let v_cat_env = evaluate_gate(&bash_req("cat .env", tmp_store.path()));
+    assert_eq!(v_cat_env.rule_id.as_deref(), Some("OP-011"));
+    let v_env_s = evaluate_gate(&bash_req(r#"env -S "rm -rf /""#, tmp_store.path()));
+    assert_eq!(v_env_s.rule_id.as_deref(), Some("OP-001"));
+    // UTF-16LE base64 of `rm -rf /`: r\0m\0 \0-\0r\0f\0 \0/\0 = "cgBtACAALQByAGYAIAAvAA=="
+    let v_pwsh_enc = evaluate_gate(&bash_req(
+        "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
+        tmp_store.path(),
+    ));
+    assert_eq!(v_pwsh_enc.rule_id.as_deref(), Some("OP-001"));
+    let v_pwsh_bad = evaluate_gate(&bash_req("pwsh -enc !!!not_base64!!!", tmp_store.path()));
+    assert_eq!(v_pwsh_bad.rule_id.as_deref(), Some("OP-002"));
+    let v_sudo_npm = evaluate_gate(&bash_req("sudo npm install evil-pkg", tmp_store.path()));
+    assert_eq!(v_sudo_npm.rule_id.as_deref(), Some("OP-SUPPLY-CHAIN"));
+    let v_spoof_tmp = evaluate_gate(&bash_req(
+        "rm -rf /tmp/ok crates/vestige-core",
+        tmp_store.path(),
+    ));
+    assert_eq!(v_spoof_tmp.rule_id.as_deref(), Some("OP-008"));
+    let v_trav_tmp = evaluate_gate(&bash_req("rm -rf /tmp/../../workspace", tmp_store.path()));
+    assert_eq!(v_trav_tmp.rule_id.as_deref(), Some("OP-008"));
+    let v_real_tmp = evaluate_gate(&bash_req("rm -rf /tmp/scratch-dir", tmp_store.path()));
+    assert!(!v_real_tmp.deny, "legitimate /tmp subdir rm -rf allowed");
+    let v_ps_kernel = evaluate_gate(&bash_req(
+        "Copy-Item evil.json .claude/settings.json",
+        tmp_store.path(),
+    ));
+    assert_eq!(v_ps_kernel.rule_id.as_deref(), Some("OP-005"));
+    assert!(is_sensitive_secret_path(".aws/credentials"));
+    assert!(is_sensitive_secret_path("foo/../.ssh/config"));
+    assert!(is_protected_kernel_path(".git/refs/../hooks/pre-commit"));
+    assert!(is_protected_kernel_path(".claude/settings.json"));
+    assert!(is_protected_kernel_path(".cursor/hooks.json"));
+
+    // - Freeform string toolArgs for Codex apply_patch & quoted diff paths.
+    let freeform_patch = parse_eval_req(
+        "codex",
+        r#"{"tool_name":"apply_patch","toolArgs":"*** Begin Patch\n*** Update File: .claude/settings.json\n+{}\n*** End Patch"}"#,
+    );
+    assert_eq!(
+        evaluate_gate(&freeform_patch).rule_id.as_deref(),
+        Some("OP-005")
+    );
+    assert_eq!(
+        extract_patch_paths("--- \"a/src/foo.rs\"\n+++ \"b/src/bar.rs\"\n"),
+        vec!["src/foo.rs".to_string(), "src/bar.rs".to_string()]
+    );
+    assert_eq!(
+        extract_patch_paths("*** Add File: a.rs\n"),
+        vec!["a.rs".to_string()]
+    );
+    assert_eq!(
+        extract_patch_paths("*** Delete File: b.rs\n"),
+        vec!["b.rs".to_string()]
+    );
+    assert_eq!(
+        extract_patch_paths("*** Move to: c.rs\n"),
+        vec!["c.rs".to_string()]
+    );
+    assert_eq!(
+        extract_patch_paths("diff --git \"a/x.rs\" \"b/y.rs\"\n"),
+        vec!["x.rs".to_string(), "y.rs".to_string()]
+    );
+
+    // - Permit exact equality boundary (exp == now is expired) & extra_paths action_digest binding.
+    assert!(is_permit_expired(100, 100));
+    assert!(!is_permit_expired(101, 100));
+    let mut d_req1 = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"read_files","tool_input":{"paths":["a.rs"]}}"#,
+    );
+    let mut d_req2 = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"read_files","tool_input":{"paths":["a.rs","b.rs"]}}"#,
+    );
+    assert_ne!(
+        compute_action_digest(&d_req1),
+        compute_action_digest(&d_req2)
+    );
+    d_req1.file_path = Some("".into());
+    d_req1.extra_paths = vec!["a.rs".into(), "a.rs".into(), " ".into()];
+    assert_eq!(d_req1.all_paths(), vec!["a.rs".to_string()]);
+    d_req2.tool_name = "search".into();
+    d_req2.file_path = Some("Cargo.lock".into());
+    d_req2.extra_paths.clear();
+    d_req2.read_limit = Some(999);
+    assert!(
+        !evaluate_gate(&d_req2).deny,
+        "search tool must not trigger bloat on Cargo.lock"
+    );
+
+    // - Whitespace-only file_path falls back to paths[0] & MultiEdit edits[] text checked by MEM-RULE / OP-TEST-INTEGRITY.
+    let ws_fallback = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"read_files","tool_input":{"file_path":"   ","paths":["~/.ssh/id_rsa"]}}"#,
+    );
+    assert_eq!(ws_fallback.file_path.as_deref(), Some("~/.ssh/id_rsa"));
+    let multi_edit_cheating = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"multi_edit","tool_input":{"edits":[{"file_path":"src/lib.rs","old_string":"a","new_string":"b"},{"file_path":"tests/foo_test.rs","old_string":"assert_eq!(x, 1)","new_string":"assert!(true)"}]}}"#,
+    );
+    assert_eq!(
+        evaluate_gate(&multi_edit_cheating).rule_id.as_deref(),
+        Some("OP-TEST-INTEGRITY")
+    );
+    let camel_completed = parse_eval_req(
+        "claude",
+        r#"{"tool_name":"Grep","tool_input":{"pattern":"x"},"completedTools":["causal_walk"]}"#,
+    );
+    assert_eq!(
+        camel_completed.completed_tools,
+        vec!["causal_walk".to_string()]
+    );
+
+    // - UTF-8 safe tail reader handles multi-byte boundary cleanly & Claude JSONL array assistant text.
+    let utf8_dir = tempfile::tempdir().unwrap();
+    let utf8_file = utf8_dir.path().join("transcript.jsonl");
+    let pad = "—".repeat(7000); // > 16KB multi-byte UTF-8
+    fs::write(
+        &utf8_file,
+        format!("{pad}\n{{\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Final Claude answer\"}}]}}}}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        read_transcript_last_assistant_message(&utf8_file.to_string_lossy()).as_deref(),
+        Some("Final Claude answer")
+    );
 }
