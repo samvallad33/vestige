@@ -1061,6 +1061,7 @@ pub fn evaluate_deterministic_rules(
 /// Evaluate a [`GuardEvalRequest`] through the deterministic rule table first,
 /// then escalate through the active [`vestige_core::SeedGuardProvider`].
 pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
+    crate::seed_provider::maybe_install_local_seed_provider();
     let started = Instant::now();
     let det_hit = evaluate_deterministic_rules(&req);
     if let Some((rule_id, owasp_asi, reason)) = det_hit {
