@@ -396,4 +396,88 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         untangled["expSummary"]["prematureClosureCount"], 0,
         "{untangled}"
     );
+
+    // 6. Epistemic fraud guard: an unverified decision that merely `supersedes` an older note
+    //    and adds outgoing `evidence_of` (without a witness receipt or closing a stoppage) must
+    //    register prematureClosureCount >= 1 rather than faking Stage6FeltShift.
+    let baseline = s.call_tool(
+        "remember",
+        json!({
+            "content": "Baseline CLI parser note before speculative rewrite",
+            "node_type": "note",
+            "tags": ["baseline-note"],
+            "outputProfile": "compact"
+        }),
+    );
+    let baseline_id = baseline["nodeId"]
+        .as_str()
+        .expect("baseline nodeId")
+        .to_string();
+
+    let fake_claim = s.call_tool(
+        "remember",
+        json!({
+            "content": "Speculative decision on src/cli.rs:1 superseding baseline without witness",
+            "node_type": "decision",
+            "repo_path": repo_str,
+            "files": ["src/cli.rs"],
+            "tags": ["speculative-rewrite"],
+            "links": [
+                { "kind": "supersedes", "to": baseline_id },
+                { "kind": "evidence_of", "to": fix_id }
+            ],
+            "outputProfile": "compact"
+        }),
+    );
+    let fake_claim_id = fake_claim["nodeId"]
+        .as_str()
+        .expect("fake_claim nodeId")
+        .to_string();
+
+    let fraud_check = s.call_tool("session", json!({ "action": "status", "view": "focusing" }));
+    assert_eq!(
+        fraud_check["expSummary"]["prematureClosureCount"], 1,
+        "supersedes + outgoing evidence_of without receipt must flag prematureClosureCount=1: {fraud_check}"
+    );
+    assert!(
+        fraud_check["expSummary"]["deepeningQueue"]
+            .as_array()
+            .expect("deepeningQueue")
+            .iter()
+            .any(|item| item["handle"] == fake_claim_id && item["prematureClosureRisk"] == true),
+        "speculative decision {fake_claim_id} must surface in deepeningQueue: {fraud_check}"
+    );
+
+    // 7. Strata `reopened` regression: reopening `fix_id` falsifies the prior Felt Shift live!
+    let reopened_fail = s.call_tool(
+        "remember",
+        json!({
+            "content": "Regression: --mode error returned after edge-case refactor",
+            "node_type": "note",
+            "tags": ["cli-regression"],
+            "links": [{ "kind": "reopened", "to": fix_id }],
+            "outputProfile": "compact"
+        }),
+    );
+    let reopened_id = reopened_fail["nodeId"]
+        .as_str()
+        .expect("reopened nodeId")
+        .to_string();
+
+    let after_reopen = s.call_tool("session", json!({ "action": "status", "view": "focusing" }));
+    let reopen_parked = after_reopen["clearingSpace"]["parked"]
+        .as_array()
+        .expect("parked");
+    assert!(
+        reopen_parked
+            .iter()
+            .any(|p| p["handle"] == reopened_id && p["kind"] == "stopped_process"),
+        "reopened link must park regression {reopened_id} as stopped_process: {after_reopen}"
+    );
+    assert!(
+        reopen_parked
+            .iter()
+            .any(|p| p["handle"] == fix_id && p["kind"] == "open_felt_crux"),
+        "reopened link must resurface falsified fix {fix_id} as open_felt_crux: {after_reopen}"
+    );
 }

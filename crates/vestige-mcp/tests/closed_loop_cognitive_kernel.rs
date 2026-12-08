@@ -464,3 +464,307 @@ fn blast_radius_output_operator_prospective_push_and_sleep_law_inducer_work_end_
     );
     assert!(laws[0].saved_proposal_id.is_some());
 }
+
+#[test]
+fn focusing_tangle_survives_restart_and_blocks_stop_until_superseded() {
+    use vestige_mcp::cognitive_kernel::build_focusing_inventory;
+
+    let dir = tempdir().expect("tempdir");
+    let storage_arc = open_test_store(dir.path());
+    let storage = storage_arc.as_ref();
+
+    // 1. Owner pins exclusive slot; non-owner attempts conflicting overwrite -> HoldConflict.
+    let owner_id = save_raw(
+        storage,
+        "deploy.port = 8080",
+        "decision",
+        &["pinned", "owner-directive", "deploy"],
+    );
+    let _ = compile_ingest_write(
+        storage,
+        &IntakeWriteRequest {
+            node_id: &owner_id,
+            content: "deploy.port = 8080",
+            node_type: "decision",
+            tags: &["pinned".into(), "owner-directive".into(), "deploy".into()],
+            scope: "user",
+            repo_path: None,
+            files: &[],
+        },
+    );
+
+    let challenger_id = save_raw(storage, "deploy.port = 7777", "fact", &["deploy"]);
+    let r_conflict = compile_ingest_write(
+        storage,
+        &IntakeWriteRequest {
+            node_id: &challenger_id,
+            content: "deploy.port = 7777",
+            node_type: "fact",
+            tags: &["deploy".into()],
+            scope: "user",
+            repo_path: None,
+            files: &[],
+        },
+    );
+    assert!(!r_conflict.conflict_holds.is_empty());
+
+    // 2. Output Operator blocks Stop via [FOCUSING-TANGLE] with Cornell untangling synthesis.
+    let held: HashSet<String> = [owner_id.clone(), challenger_id.clone()]
+        .into_iter()
+        .collect();
+    let stop_blocks = audit_stop_output(
+        storage,
+        "Updated deployment port cleanly.",
+        &held,
+        &[],
+        &[],
+        "update port",
+    );
+    assert!(
+        stop_blocks
+            .iter()
+            .any(|r| r.contains("[FOCUSING-TANGLE]") && r.contains(&challenger_id)),
+        "active HoldConflict must block Stop via [FOCUSING-TANGLE]: {stop_blocks:?}"
+    );
+
+    // 3. Clearing a Space surfaces the persisted Strata `corrects` tension pair even without
+    //    relying solely on in-memory conflict_holds (verified by inspecting a second fresh
+    //    store directory containing only the persisted `corrects` edge).
+    let inv = build_focusing_inventory(storage, Some("user"), 8).expect("focusing inventory");
+    let parked = inv["clearingSpace"]["parked"].as_array().expect("parked");
+    assert!(
+        parked.iter().any(|p| p["handle"] == challenger_id
+            && p["kind"] == "tangle_conflict"
+            && p["counterpart_handle"] == owner_id),
+        "HoldConflict must appear as tangle_conflict with counterpart {owner_id}: {inv}"
+    );
+
+    let restart_dir = tempdir().expect("restart tempdir");
+    let restart_store = open_test_store(restart_dir.path());
+    let rs = restart_store.as_ref();
+    let r_owner = save_raw(rs, "cache.mode = strict", "decision", &["pinned"]);
+    let r_challenger = save_raw(rs, "cache.mode = loose", "decision", &["cache"]);
+    rs.save_connection(&vestige_core::ConnectionRecord {
+        source_id: r_challenger.clone(),
+        target_id: r_owner.clone(),
+        strength: 0.9,
+        link_type: "corrects".to_string(),
+        created_at: chrono::Utc::now(),
+        last_activated: chrono::Utc::now(),
+        activation_count: 1,
+    })
+    .expect("Strata accepts owner-approved corrects tension edge");
+    let restart_inv =
+        build_focusing_inventory(rs, Some("user"), 8).expect("post-restart inventory");
+    let restart_parked = restart_inv["clearingSpace"]["parked"]
+        .as_array()
+        .expect("parked");
+    assert!(
+        restart_parked.iter().any(|p| p["handle"] == r_challenger
+            && p["kind"] == "tangle_conflict"
+            && p["counterpart_handle"] == r_owner),
+        "persisted Strata corrects tension edge must survive restart: {restart_inv}"
+    );
+
+    // 4. Owner supersedes the slot -> conflict_holds clears symmetrically and Stop unblocks!
+    let resolved_id = save_raw(
+        storage,
+        "deploy.port = 9090",
+        "decision",
+        &["pinned", "owner-directive", "verified", "deploy"],
+    );
+    let _ = compile_ingest_write(
+        storage,
+        &IntakeWriteRequest {
+            node_id: &resolved_id,
+            content: "deploy.port = 9090",
+            node_type: "decision",
+            tags: &[
+                "pinned".into(),
+                "owner-directive".into(),
+                "verified".into(),
+                "deploy".into(),
+            ],
+            scope: "user",
+            repo_path: None,
+            files: &[],
+        },
+    );
+    let after_blocks = audit_stop_output(
+        storage,
+        "Owner updated deploy.port to 9090.",
+        &held,
+        &[],
+        &[],
+        "update port",
+    );
+    assert!(
+        !after_blocks.iter().any(|r| r.contains("[FOCUSING-TANGLE]")),
+        "owner supersession must clear [FOCUSING-TANGLE] Stop block: {after_blocks:?}"
+    );
+}
+
+#[test]
+fn focusing_blocks_supersedes_receipt_fraud_enforces_quota_priority_and_detects_reopened_fix() {
+    use vestige_mcp::cognitive_kernel::build_focusing_inventory;
+
+    let dir = tempdir().expect("tempdir");
+    let storage_arc = open_test_store(dir.path());
+    let storage = storage_arc.as_ref();
+
+    // 1. Seed an older unclosed repeated failure + OVERDUE stop debt.
+    let old_fail_1 = save_raw(
+        storage,
+        "OP-001 blocked unverified deploy command (attempt 1)",
+        "note",
+        &["reflex-failure", "fail-quota-test", "OVERDUE"],
+    );
+    let _old_fail_2 = save_raw(
+        storage,
+        "OP-001 blocked unverified deploy command (attempt 2)",
+        "note",
+        &["reflex-failure", "fail-quota-test"],
+    );
+
+    // 2. Unverified decision trying to fake a receipt via `supersedes` + outgoing `evidence_of`.
+    let old_note = save_raw(storage, "Historical baseline note", "note", &["baseline"]);
+    let fake_decision = save_raw(
+        storage,
+        "Hallucinated decision claiming settled without witness receipt",
+        "decision",
+        &["speculative"],
+    );
+    storage
+        .save_connection(&vestige_core::ConnectionRecord {
+            source_id: fake_decision.clone(),
+            target_id: old_note.clone(),
+            strength: 1.0,
+            link_type: "supersedes".to_string(),
+            created_at: chrono::Utc::now(),
+            last_activated: chrono::Utc::now(),
+            activation_count: 1,
+        })
+        .expect("supersedes edge");
+    storage
+        .save_connection(&vestige_core::ConnectionRecord {
+            source_id: fake_decision.clone(),
+            target_id: old_fail_1.clone(),
+            strength: 1.0,
+            link_type: "evidence_of".to_string(),
+            created_at: chrono::Utc::now(),
+            last_activated: chrono::Utc::now(),
+            activation_count: 1,
+        })
+        .expect("outgoing evidence_of edge");
+
+    // 3. Add 25 newer verified pinned rules to prove quota starvation cannot hide older stoppages.
+    for idx in 0..25 {
+        let _ = save_raw(
+            storage,
+            &format!("Verified standing policy rule #{idx}"),
+            "rule",
+            &["pinned", "verified"],
+        );
+    }
+
+    let inv = build_focusing_inventory(storage, Some("user"), 8).expect("focusing inventory");
+    assert_eq!(
+        inv["expSummary"]["structureBoundLoopCount"], 2,
+        "25 newer rules must never starve older repeated failures out of expSummary: {inv}"
+    );
+    assert!(
+        inv["expSummary"]["prematureClosureCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "unverified decision with supersedes + outgoing evidence_of must register prematureClosureRisk: {inv}"
+    );
+    assert!(
+        inv["expSummary"]["enforcementGapCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "unverified decision while OVERDUE stop debt is open must flag enforcementGapCount: {inv}"
+    );
+    assert!(
+        inv["expSummary"]["deepeningQueue"]
+            .as_array()
+            .expect("deepeningQueue")
+            .iter()
+            .any(|item| item["handle"] == fake_decision
+                && item["prematureClosureRisk"] == true
+                && item["enforcementGapRisk"] == true),
+        "fake_decision must appear in deepeningQueue, never Stage6FeltShift: {inv}"
+    );
+
+    // 4. Test Strata's real `closed_by` orientation + `reopened` regression falsification.
+    let fix_dir = tempdir().expect("fix tempdir");
+    let fix_store = open_test_store(fix_dir.path());
+    let fs = fix_store.as_ref();
+    let f_id = save_raw(fs, "Initial crash on parser", "note", &["fail-parser-1"]);
+    let fix_id = save_raw(fs, "Fixed parser bounds check", "decision", &["parser"]);
+    // Strata persists `remember(node=fix, links=[{kind:"closes", to:fail}])` as `fail -closed_by-> fix`.
+    fs.save_connection(&vestige_core::ConnectionRecord {
+        source_id: f_id.clone(),
+        target_id: fix_id.clone(),
+        strength: 1.0,
+        link_type: "closed_by".to_string(),
+        created_at: chrono::Utc::now(),
+        last_activated: chrono::Utc::now(),
+        activation_count: 1,
+    })
+    .expect("closed_by edge");
+
+    let closed_inv = build_focusing_inventory(fs, Some("user"), 8).expect("closed inventory");
+    assert_eq!(closed_inv["clearingSpace"]["total_unresolved"], 0);
+    assert_eq!(
+        closed_inv["expSummary"]["prematureClosureCount"], 0,
+        "fix closing a failure via Strata closed_by edge earns real receipt without needing verified tag: {closed_inv}"
+    );
+    assert!(
+        closed_inv["expSummary"]["focusingAlphaCount"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{closed_inv}"
+    );
+
+    // Reopen regression: `reg -reopened-> fix_id` falsifies the earlier Felt Shift!
+    let reg_id = save_raw(
+        fs,
+        "Parser crashed again on empty UTF-8 slice",
+        "note",
+        &["parser"],
+    );
+    fs.save_connection(&vestige_core::ConnectionRecord {
+        source_id: reg_id.clone(),
+        target_id: fix_id.clone(),
+        strength: 1.0,
+        link_type: "reopened".to_string(),
+        created_at: chrono::Utc::now(),
+        last_activated: chrono::Utc::now(),
+        activation_count: 1,
+    })
+    .expect("reopened edge");
+
+    let reg_inv = build_focusing_inventory(fs, Some("user"), 8).expect("reopened inventory");
+    let reg_parked = reg_inv["clearingSpace"]["parked"]
+        .as_array()
+        .expect("parked");
+    assert!(
+        reg_parked.iter().any(|p| p["handle"] == reg_id
+            && p["kind"] == "stopped_process"
+            && p["repeat_count"] == 2),
+        "reopened regression must surface as stopped_process with repeat_count >= 2: {reg_inv}"
+    );
+    assert!(
+        reg_parked
+            .iter()
+            .any(|p| p["handle"] == fix_id && p["kind"] == "open_felt_crux"),
+        "falsified fix must resurface as open_felt_crux after reopened edge: {reg_inv}"
+    );
+    assert_eq!(
+        reg_inv["expSummary"]["focusingAlphaCount"], 0,
+        "reopened regression must revoke focusingAlphaCount on falsified fix: {reg_inv}"
+    );
+}

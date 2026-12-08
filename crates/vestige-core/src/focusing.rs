@@ -151,17 +151,34 @@ pub struct ClearingSpaceReport {
 #[must_use]
 pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> ClearingSpaceReport {
     let cap = titration_cap.max(1);
-    let mut deduped: BTreeMap<(String, ConcernKind), &SpaceCandidate> = BTreeMap::new();
+    let mut deduped: BTreeMap<(String, ConcernKind), SpaceCandidate> = BTreeMap::new();
     for item in candidates {
-        let key = (item.handle.clone(), item.kind);
+        let trimmed_handle = item.handle.trim();
+        if trimmed_handle.is_empty() {
+            continue;
+        }
+        let key = (trimmed_handle.to_string(), item.kind);
         deduped
             .entry(key)
             .and_modify(|existing| {
                 if item.repeat_count > existing.repeat_count {
-                    *existing = item;
+                    existing.repeat_count = item.repeat_count;
+                    if !item.label.trim().is_empty() {
+                        existing.label.clone_from(&item.label);
+                    }
                 }
+                if existing.counterpart_handle.is_none() && item.counterpart_handle.is_some() {
+                    existing
+                        .counterpart_handle
+                        .clone_from(&item.counterpart_handle);
+                }
+                existing.anchors.extend(item.anchors.iter().cloned());
             })
-            .or_insert(item);
+            .or_insert_with(|| {
+                let mut cloned = item.clone();
+                cloned.handle = trimmed_handle.to_string();
+                cloned
+            });
     }
 
     let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -477,19 +494,46 @@ impl FocusingProcess {
         self.state = MovementState::DirectReferentAnchored;
     }
 
-    /// Attach a concrete factual facet (*TAE Step 6*). Any falsifying facet resets premature certainty.
+    /// Attach a concrete factual facet (*TAE Step 6*).
+    ///
+    /// Genuine new evidence (a new `facet_id`, a newly supporting facet, a newly reconciled
+    /// counter-facet, or fresh falsifying talk-back) unwedges `StructureBoundLoop` into
+    /// `Resonating`, and any unreconciled counter-facet revokes premature `Asking` or
+    /// `FeltShiftReceived` certainty immediately.
     pub fn attach_facet(&mut self, facet: EvidenceFacet) {
-        if !facet.supports && !facet.reconciled {
-            self.stagnant_probe_count = 0;
+        if facet.facet_id.trim().is_empty() {
+            return;
         }
-        if let Some(existing) = self
+        let is_counter_talk_back = !facet.supports && !facet.reconciled;
+        let progressed = if let Some(existing) = self
             .facets
             .iter_mut()
             .find(|f| f.facet_id == facet.facet_id)
         {
+            let changed = (!existing.reconciled && facet.reconciled)
+                || (!existing.supports && facet.supports)
+                || is_counter_talk_back;
             *existing = facet;
+            changed
         } else {
             self.facets.push(facet);
+            true
+        };
+
+        if is_counter_talk_back {
+            self.stagnant_probe_count = 0;
+            if matches!(
+                self.state,
+                MovementState::Asking
+                    | MovementState::FeltShiftReceived
+                    | MovementState::StructureBoundLoop
+                    | MovementState::PrematureClosureBlocked
+            ) {
+                self.state = MovementState::Resonating;
+            }
+        } else if self.state == MovementState::StructureBoundLoop && progressed {
+            self.stagnant_probe_count = 0;
+            self.state = MovementState::Resonating;
         }
     }
 
@@ -1350,5 +1394,107 @@ mod tests {
         let sat = clear_a_space(&heavy, 8);
         assert!(sat.clear_space_ratio_bps < 4_000);
         assert!(sat.space_saturated);
+    }
+
+    #[test]
+    fn attach_facet_unwedges_structure_bound_loop_and_fresh_talk_back_revokes_felt_shift() {
+        let mut proc = FocusingProcess::anchor(DirectReferent {
+            referent_handle: "fail-wedge".into(),
+            anchor_instance: "Repeated retries on same hypothesis without new facets".into(),
+            crux_tension: "Build passes locally but fails under isolated worktree target".into(),
+        });
+        for _ in 0..3 {
+            proc.propose_handle(HandleCandidate {
+                candidate_id: "h-loop".into(),
+                phrasing: "Shared target dir lock contention".into(),
+                rejection_reason: None,
+            })
+            .expect("repeat probe increments stagnant counter");
+        }
+        assert_eq!(proc.state, MovementState::StructureBoundLoop);
+        assert_eq!(
+            proc.check_resonance(),
+            ResonanceVerdict::StructureBoundRepeat
+        );
+
+        // Blank facet_id is ignored safely without mutating state.
+        proc.attach_facet(EvidenceFacet {
+            facet_id: "   ".into(),
+            observation: "ignored".into(),
+            witness_handles: vec![],
+            supports: true,
+            reconciled: true,
+        });
+        assert_eq!(proc.state, MovementState::StructureBoundLoop);
+
+        // Attaching a genuine new concrete facet unwedges StructureBoundLoop -> Resonating.
+        proc.attach_facet(EvidenceFacet {
+            facet_id: "facet-isolated-target".into(),
+            observation: "Setting CARGO_TARGET_DIR per worktree resolved lock failure".into(),
+            witness_handles: vec!["Cargo.toml".into()],
+            supports: true,
+            reconciled: true,
+        });
+        assert_eq!(proc.state, MovementState::Resonating);
+        assert_eq!(proc.check_resonance(), ResonanceVerdict::Resonates);
+
+        // Enter Movement 6 (FeltShiftReceived), then inject fresh counter-evidence talk-back.
+        proc.receive_felt_shift("eff-0000000000000888")
+            .expect("grounded handle enters FeltShiftReceived");
+        assert_eq!(proc.state, MovementState::FeltShiftReceived);
+
+        proc.attach_facet(EvidenceFacet {
+            facet_id: "facet-reopened".into(),
+            observation: "Windows symlink check failed even with split CARGO_TARGET_DIR".into(),
+            witness_handles: vec!["src/fs.rs".into()],
+            supports: false,
+            reconciled: false,
+        });
+        assert_eq!(proc.state, MovementState::Resonating);
+        assert!(
+            proc.carry_forward("eff-0000000000000888", "Should block on talk-back", vec![])
+                .is_err()
+        );
+        assert_eq!(proc.state, MovementState::PrematureClosureBlocked);
+
+        // clear_a_space ignores empty handles and merges duplicate anchors/counterparts cleanly.
+        let report = clear_a_space(
+            &[
+                SpaceCandidate {
+                    handle: "   ".into(),
+                    kind: ConcernKind::StoppedProcess,
+                    label: "blank".into(),
+                    repeat_count: 5,
+                    anchors: vec![],
+                    counterpart_handle: None,
+                },
+                SpaceCandidate {
+                    handle: "mem-dup".into(),
+                    kind: ConcernKind::TangleConflict,
+                    label: "Conflict A".into(),
+                    repeat_count: 1,
+                    anchors: vec!["a.rs".into()],
+                    counterpart_handle: None,
+                },
+                SpaceCandidate {
+                    handle: "mem-dup".into(),
+                    kind: ConcernKind::TangleConflict,
+                    label: "Conflict A detail".into(),
+                    repeat_count: 1,
+                    anchors: vec!["b.rs".into()],
+                    counterpart_handle: Some("mem-other".into()),
+                },
+            ],
+            8,
+        );
+        assert_eq!(report.total_unresolved, 1);
+        assert_eq!(
+            report.parked[0].anchors,
+            vec!["a.rs".to_string(), "b.rs".to_string()]
+        );
+        assert_eq!(
+            report.parked[0].counterpart_handle.as_deref(),
+            Some("mem-other")
+        );
     }
 }

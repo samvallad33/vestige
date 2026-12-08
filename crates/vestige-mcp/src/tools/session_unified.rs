@@ -212,6 +212,7 @@ pub async fn execute(
     cognitive: &Arc<Mutex<CognitiveEngine>>,
     args: Option<Value>,
 ) -> Result<Value, String> {
+    let raw_args = args.clone();
     let args: SessionArgs = match args {
         Some(v) => {
             serde_json::from_value(v).map_err(|e| format!("Invalid session arguments: {e}"))?
@@ -271,11 +272,17 @@ pub async fn execute(
                 .view
                 .filter(|v| v != "system")
                 .unwrap_or_else(|| "health".to_string());
+            let mut forwarded = match raw_args {
+                Some(Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+            forwarded.remove("action");
+            forwarded.insert("view".to_string(), Value::String(view));
             tools::memory_status::execute(
                 storage,
                 cognitive,
                 &vestige_core::OutputConfig::default(),
-                Some(json!({ "view": view })),
+                Some(Value::Object(forwarded)),
             )
             .await
         }
@@ -325,5 +332,47 @@ pub async fn execute(
         other => Err(format!(
             "unknown session action '{other}'; use start, status, set_intention, check_intentions, complete_intention, or project"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn status_action_forwards_scope_all_scopes_and_limit_to_focusing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = crate::strata_memory::open(dir.path()).expect("open strata store");
+        let cognitive = Arc::new(Mutex::new(CognitiveEngine::new()));
+
+        let scoped = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "action": "status",
+                "view": "focusing",
+                "scope": "direct-caller-scope",
+                "limit": 3
+            })),
+        )
+        .await
+        .expect("scoped focusing status succeeds");
+        assert_eq!(scoped["view"], "focusing");
+        assert_eq!(scoped["scope"], "direct-caller-scope");
+
+        let all = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "action": "status",
+                "view": "focusing",
+                "all_scopes": true,
+                "limit": 2
+            })),
+        )
+        .await
+        .expect("all_scopes focusing status succeeds");
+        assert_eq!(all["view"], "focusing");
+        assert!(all["scope"].is_null());
     }
 }

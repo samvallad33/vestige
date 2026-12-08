@@ -1023,6 +1023,59 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
         }
     }
 
+    // Focusing / Cornell untangling gate: block Stop when an active, un-superseded
+    // HoldConflict tangle recorded in this store remains unresolved.
+    let active_holds: Vec<(String, String)> = {
+        let dir = storage.data_dir().to_path_buf();
+        let reg = kernel_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.get(&dir).map_or_default(|k| {
+            let mut pairs: Vec<(String, String)> = k
+                .conflict_holds
+                .iter()
+                .map(|(held_id, partner_id)| (held_id.clone(), partner_id.clone()))
+                .collect();
+            pairs.sort();
+            pairs
+        })
+    };
+    if !active_holds.is_empty() {
+        let is_pole_closed = |id: &str| {
+            storage
+                .get_connections_for_memory(id)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| {
+                    (e.source_id == id && e.link_type == "closed_by")
+                        || (e.target_id == id
+                            && (e.link_type == "closes" || e.link_type == "supersedes"))
+                })
+        };
+        for (held_id, partner_id) in active_holds {
+            if overruled.contains(&held_id)
+                || overruled.contains(&partner_id)
+                || is_pole_closed(&held_id)
+                || is_pole_closed(&partner_id)
+            {
+                continue;
+            }
+            let stance =
+                vestige_core::focusing::untangle_conflict(&vestige_core::focusing::CornellTangle {
+                    pole_a_handle: held_id.clone(),
+                    protective_concern_a: "unverified challenger slot mutation".to_string(),
+                    scope_a: "challenger scope".to_string(),
+                    pole_b_handle: partner_id.clone(),
+                    protective_concern_b: "existing authoritative slot invariant".to_string(),
+                    scope_b: "authoritative scope".to_string(),
+                });
+            reasons.push(format!(
+                "Output Operator blocked [FOCUSING-TANGLE]: active HoldConflict between {held_id} and {partner_id} remains untangled ({}) — scope or supersede via curate(...) before stopping.",
+                stance.synthesis_statement
+            ));
+        }
+    }
+
     reasons
 }
 
@@ -1261,10 +1314,12 @@ pub fn build_focusing_inventory(
             map
         });
 
-    // Group unclosed repeated failures by exact `fail-*` tag signature to surface
-    // Gendlin stopped-process ("leafing") loops deterministically.
+    // Group unclosed repeated failures by exact `fail-*` tag signature and identify
+    // reopened regressions (`new_failure -reopened-> old_fix`) plus live tension poles.
     let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut closed_ids: HashSet<String> = HashSet::new();
+    let mut non_tangle_ids: HashSet<String> = HashSet::new();
+    let mut reopened_fix_ids: HashSet<String> = HashSet::new();
     let mut live_nodes = Vec::new();
     for node in nodes {
         if retired.contains(&node.id) {
@@ -1281,6 +1336,22 @@ pub fn build_focusing_inventory(
                 || (e.target_id == node.id
                     && (e.link_type == "closes" || e.link_type == "supersedes"))
         });
+        let is_reopened_failure = edges
+            .iter()
+            .any(|e| e.source_id == node.id && e.link_type == "reopened");
+        let is_failure = is_reopened_failure
+            || node.tags.iter().any(|t| {
+                t == "reflex-failure"
+                    || t == "operator-stop"
+                    || t == "failure"
+                    || t == "regression"
+                    || t.starts_with("fail-")
+            });
+        let is_commit =
+            node.node_type == "git_commit" || node.tags.iter().any(|t| t == "git-commit");
+        if is_failure || is_commit {
+            non_tangle_ids.insert(node.id.clone());
+        }
         if is_closed {
             closed_ids.insert(node.id.clone());
         } else {
@@ -1289,26 +1360,116 @@ pub fn build_focusing_inventory(
                     *fail_sig_counts.entry(tag.clone()).or_insert(0) += 1;
                 }
             }
+            for e in &edges {
+                if e.source_id == node.id && e.link_type == "reopened" && e.target_id != node.id {
+                    reopened_fix_ids.insert(e.target_id.clone());
+                }
+            }
         }
-        live_nodes.push((node, edges, is_closed));
+        live_nodes.push((node, edges, is_closed, is_failure, is_reopened_failure));
     }
+
+    let has_overdue_stop_debt = live_nodes.iter().any(|(n, _, closed, _, _)| {
+        !*closed
+            && n.tags
+                .iter()
+                .any(|t| t == "OVERDUE" || t == "operator-stop" || t == "enforcement-gap")
+    });
 
     let mut space_candidates: Vec<SpaceCandidate> = Vec::new();
     let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut premature_closure_count: usize = 0;
     let mut structure_bound_loop_count: usize = 0;
+    let mut enforcement_gap_count: usize = 0;
     let mut focusing_alpha_count: usize = 0;
     let mut audited_records: usize = 0;
     let mut deepening_queue: Vec<Value> = Vec::new();
 
-    // Sort newest first deterministically so EXP summary covers recent frontier decisions/failures.
+    // Sort active unresolved concerns ahead of unverified closures and settled rules so
+    // 20+ newer pinned rules never starve stopped loops, tangles, reopened fixes, or
+    // premature closures out of expSummary.
     live_nodes.sort_by(|a, b| {
-        b.0.created_at
-            .cmp(&a.0.created_at)
+        let priority = |(n, edges, closed, is_fail, _): &(
+            vestige_core::KnowledgeNode,
+            Vec<ConnectionRecord>,
+            bool,
+            bool,
+            bool,
+        )|
+         -> u8 {
+            let is_reopened_target = reopened_fix_ids.contains(&n.id);
+            let has_live_tension_edge = edges.iter().any(|e| {
+                if e.source_id == e.target_id {
+                    return false;
+                }
+                if e.link_type == "contradicts" {
+                    let partner = if e.source_id == n.id {
+                        &e.target_id
+                    } else {
+                        &e.source_id
+                    };
+                    !retired.contains(partner) && !closed_ids.contains(partner)
+                } else if e.link_type == "corrects"
+                    && e.source_id == n.id
+                    && !non_tangle_ids.contains(&n.id)
+                    && !non_tangle_ids.contains(&e.target_id)
+                {
+                    !retired.contains(&e.target_id) && !closed_ids.contains(&e.target_id)
+                } else {
+                    false
+                }
+            });
+            let is_active_stoppage = (*is_fail && !*closed)
+                || labile_ids.contains(&n.id)
+                || is_reopened_target
+                || conflict_hold_partners
+                    .get(&n.id)
+                    .is_some_and(|other| !retired.contains(other) && !closed_ids.contains(other))
+                || (!*closed
+                    && (has_live_tension_edge
+                        || n.node_type == "hypothesis"
+                        || n.tags.iter().any(|t| {
+                            t == "hold-conflict"
+                                || t == "ghostlink-hypothesis"
+                                || t.strip_prefix("conflict:").is_some_and(|other| {
+                                    other.is_empty()
+                                        || (!retired.contains(other) && !closed_ids.contains(other))
+                                })
+                        })));
+            if is_active_stoppage {
+                return 0;
+            }
+            let is_closure_claim = n.node_type == "decision" || n.node_type == "rule";
+            let has_verified_receipt = *closed
+                || n.tags.iter().any(|t| {
+                    t == "reflex-witness"
+                        || t.starts_with("tree-")
+                        || t.starts_with("execution-receipt:")
+                        || t.starts_with("commit:")
+                        || t.starts_with("fix-")
+                        || t == "commit-receipt"
+                        || t == "verified"
+                })
+                || edges.iter().any(|e| {
+                    (e.target_id == n.id
+                        && (e.link_type == "closed_by" || e.link_type == "evidence_of"))
+                        || (e.source_id == n.id && e.link_type == "closes")
+                });
+            if is_closure_claim && !has_verified_receipt {
+                1
+            } else if !*closed {
+                2
+            } else {
+                3
+            }
+        };
+        priority(a)
+            .cmp(&priority(b))
+            .then_with(|| b.0.created_at.cmp(&a.0.created_at))
             .then_with(|| a.0.id.cmp(&b.0.id))
     });
 
-    for (node, edges, is_closed) in &live_nodes {
+    for (node, edges, is_closed, is_failure, is_reopened_failure) in &live_nodes {
         let anchors: Vec<String> = node
             .tags
             .iter()
@@ -1316,20 +1477,18 @@ pub fn build_focusing_inventory(
             .cloned()
             .collect();
 
-        let is_failure = node.tags.iter().any(|t| {
-            t == "reflex-failure"
-                || t == "operator-stop"
-                || t == "failure"
-                || t == "regression"
-                || t.starts_with("fail-")
-        });
-        let repeat_count = node
+        let tag_repeat = node
             .tags
             .iter()
             .filter(|t| t.starts_with("fail-"))
             .filter_map(|t| fail_sig_counts.get(t).copied())
             .max()
             .unwrap_or(1);
+        let repeat_count = if *is_reopened_failure {
+            tag_repeat.max(2)
+        } else {
+            tag_repeat
+        };
 
         let contradiction_partner = conflict_hold_partners
             .get(&node.id)
@@ -1348,6 +1507,17 @@ pub fn build_focusing_inventory(
                         } else {
                             None
                         }
+                    } else if e.link_type == "corrects"
+                        && e.source_id == node.id
+                        && e.target_id != node.id
+                        && !non_tangle_ids.contains(&node.id)
+                        && !non_tangle_ids.contains(&e.target_id)
+                        && !retired.contains(&e.target_id)
+                        && !closed_ids.contains(&e.target_id)
+                    {
+                        // Strata's owner-approved 9-type edge vocabulary persists HoldConflict
+                        // tension pairs as `challenger -corrects-> incumbent`, surviving restarts.
+                        Some(e.target_id.clone())
                     } else {
                         None
                     }
@@ -1365,9 +1535,19 @@ pub fn build_focusing_inventory(
             || node.tags.iter().any(|t| t == "ghostlink-hypothesis"))
             && !*is_closed;
         let is_labile = labile_ids.contains(&node.id);
+        let reopened_regression = reopened_fix_ids.contains(&node.id);
+        let closed_by_reopened_fix = *is_closed
+            && edges.iter().any(|e| {
+                (e.source_id == node.id
+                    && e.link_type == "closed_by"
+                    && reopened_fix_ids.contains(&e.target_id))
+                    || (e.target_id == node.id
+                        && e.link_type == "closes"
+                        && reopened_fix_ids.contains(&e.source_id))
+            });
 
         let anchors_len = anchors.len();
-        if is_failure && !*is_closed {
+        if *is_failure && !*is_closed {
             space_candidates.push(SpaceCandidate {
                 handle: node.id.clone(),
                 kind: ConcernKind::StoppedProcess,
@@ -1385,7 +1565,7 @@ pub fn build_focusing_inventory(
                 anchors,
                 counterpart_handle: contradiction_partner,
             });
-        } else if is_labile || is_open_hypothesis {
+        } else if is_labile || is_open_hypothesis || reopened_regression {
             space_candidates.push(SpaceCandidate {
                 handle: node.id.clone(),
                 kind: ConcernKind::OpenFeltCrux,
@@ -1396,26 +1576,42 @@ pub fn build_focusing_inventory(
             });
         }
 
-        let is_auditable_process = is_failure
+        let is_auditable_process = *is_failure
             || is_tangle
             || is_open_hypothesis
             || is_labile
+            || reopened_regression
             || node.node_type == "decision"
             || node.node_type == "rule";
         if is_auditable_process && audited_records < 20 {
             audited_records += 1;
-            let outgoing_closes_or_supersedes = edges.iter().any(|e| {
-                e.source_id == node.id && (e.link_type == "closes" || e.link_type == "supersedes")
+            // On Strata, `remember(links=[{kind:"closes", to:target}])` persists
+            // `target -closed_by-> new`, while legacy/mock stores may emit `new -closes-> target`.
+            // Neither `supersedes` nor outgoing `evidence_of` mints an execution receipt.
+            let closes_a_stoppage = edges.iter().any(|e| {
+                (e.target_id == node.id && e.link_type == "closed_by")
+                    || (e.source_id == node.id && e.link_type == "closes")
             });
-            let has_evidence_edge = edges.iter().any(|e| e.link_type == "evidence_of");
-            let has_receipt = node.tags.iter().any(|t| {
-                t.starts_with("commit:")
-                    || t.starts_with("fix-")
-                    || t == "commit-receipt"
-                    || t == "verified"
-            }) || outgoing_closes_or_supersedes
-                || *is_closed
-                || has_evidence_edge;
+            let incoming_witness_evidence = edges
+                .iter()
+                .any(|e| e.target_id == node.id && e.link_type == "evidence_of");
+            // An unclosed failure (or a failure whose closing fix was reopened) cannot hold a
+            // valid execution receipt; only an unbroken close or supersession resolves it.
+            let has_receipt = if (*is_failure && !*is_closed) || closed_by_reopened_fix {
+                false
+            } else {
+                node.tags.iter().any(|t| {
+                    t == "reflex-witness"
+                        || t.starts_with("tree-")
+                        || t.starts_with("execution-receipt:")
+                        || t.starts_with("commit:")
+                        || t.starts_with("fix-")
+                        || t == "commit-receipt"
+                        || t == "verified"
+                }) || closes_a_stoppage
+                    || *is_closed
+                    || incoming_witness_evidence
+            };
             let supporting_facets = edges
                 .iter()
                 .filter(|e| {
@@ -1423,10 +1619,11 @@ pub fn build_focusing_inventory(
                         && (e.link_type == "derived_from"
                             || e.link_type == "closes"
                             || e.link_type == "supersedes"
-                            || e.link_type == "evidence_of"
                             || e.link_type == "closed_by"))
                         || (e.target_id == node.id
-                            && (e.link_type == "evidence_of" || e.link_type == "closes"))
+                            && (e.link_type == "evidence_of"
+                                || e.link_type == "closes"
+                                || e.link_type == "closed_by"))
                 })
                 .count();
             let has_causal_crux_link = edges.iter().any(|e| {
@@ -1435,31 +1632,48 @@ pub fn build_focusing_inventory(
                         || e.link_type == "derived_from"
                         || e.link_type == "supersedes"
                         || e.link_type == "closed_by"))
-                    || (e.target_id == node.id && e.link_type == "closes")
+                    || (e.target_id == node.id
+                        && (e.link_type == "closes" || e.link_type == "closed_by"))
             });
             let anchored_handles = anchors_len.saturating_add(supporting_facets);
             let closure_claimed = node.node_type == "decision" || node.node_type == "rule";
+            let audit_verdict_ignored = has_overdue_stop_debt && closure_claimed && !has_receipt;
 
             let assessment = assess_exp_stage(&StructuralProcessEvidence {
                 handle: Some(node.id.clone()),
                 anchored_handles_count: anchored_handles,
-                failure_handles_count: usize::from(is_failure),
-                crux_defined: is_open_hypothesis || is_tangle || is_labile || has_causal_crux_link,
+                failure_handles_count: usize::from(*is_failure),
+                crux_defined: is_open_hypothesis
+                    || is_tangle
+                    || is_labile
+                    || reopened_regression
+                    || has_causal_crux_link,
                 rejected_formulations_count: usize::from(
                     node.tags.iter().any(|t| t == "rejected-handle"),
                 ),
                 facets_checked: supporting_facets,
                 talk_back_resolved: (!is_tangle || *is_closed)
                     && !is_labile
+                    && !reopened_regression
+                    && !closed_by_reopened_fix
                     && (*is_closed || has_receipt),
-                stopped_repeat_count: if *is_closed { 0 } else { repeat_count },
-                felt_shift_verified: (*is_closed || closure_claimed) && has_receipt,
+                stopped_repeat_count: if closed_by_reopened_fix {
+                    repeat_count.max(2)
+                } else if *is_closed {
+                    0
+                } else {
+                    repeat_count
+                },
+                felt_shift_verified: (*is_closed || closure_claimed)
+                    && has_receipt
+                    && !reopened_regression
+                    && !closed_by_reopened_fix,
                 execution_receipt_present: has_receipt,
                 cross_domain_generalized: node
                     .tags
                     .iter()
                     .any(|t| t == "law-proposal" || t == "dream-compiled"),
-                audit_verdict_ignored: false,
+                audit_verdict_ignored,
                 closure_claimed,
             });
 
@@ -1472,10 +1686,15 @@ pub fn build_focusing_inventory(
             if assessment.structure_bound_loop {
                 structure_bound_loop_count += 1;
             }
+            if assessment.enforcement_gap_risk {
+                enforcement_gap_count += 1;
+            }
             if assessment.focusing_alpha_present {
                 focusing_alpha_count += 1;
             }
-            if (assessment.premature_closure_risk || assessment.structure_bound_loop)
+            if (assessment.premature_closure_risk
+                || assessment.structure_bound_loop
+                || assessment.enforcement_gap_risk)
                 && deepening_queue.len() < 5
             {
                 deepening_queue.push(json!({
@@ -1485,6 +1704,7 @@ pub fn build_focusing_inventory(
                     "expLevel": assessment.stage_level,
                     "prematureClosureRisk": assessment.premature_closure_risk,
                     "structureBoundLoop": assessment.structure_bound_loop,
+                    "enforcementGapRisk": assessment.enforcement_gap_risk,
                     "nextDeepeningMove": assessment.next_deepening_move,
                 }));
             }
@@ -1522,6 +1742,7 @@ pub fn build_focusing_inventory(
             "stageCounts": stage_counts,
             "prematureClosureCount": premature_closure_count,
             "structureBoundLoopCount": structure_bound_loop_count,
+            "enforcementGapCount": enforcement_gap_count,
             "focusingAlphaCount": focusing_alpha_count,
             "deepeningQueue": deepening_queue,
         },
