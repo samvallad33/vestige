@@ -1589,6 +1589,11 @@ mod tests {
             Some("rg")
         );
         assert_eq!(
+            find_matching_shell_verb(r#"bash -c "echo 1 && echo 2 && echo 3 && rg foo""#, &rg)
+                .as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
             find_matching_shell_verb("sh -c 'rg foo'", &rg).as_deref(),
             Some("rg")
         );

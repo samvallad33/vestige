@@ -1613,7 +1613,7 @@ mod compiler_mutant_tests {
         assert!(
             compile_memory_to_rules(
                 "m1",
-                "rule: require-tool  before grep",
+                "rule: require-tool \"\" before grep",
                 "rule",
                 &tags,
                 "user",
@@ -1624,7 +1624,7 @@ mod compiler_mutant_tests {
         assert!(
             compile_memory_to_rules(
                 "m2",
-                "rule: require-tool causal_walk before ",
+                "rule: require-tool causal_walk before \"\"",
                 "rule",
                 &tags,
                 "user",
