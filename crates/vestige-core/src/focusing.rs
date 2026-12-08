@@ -394,6 +394,20 @@ pub struct FocusingProcess {
 }
 
 impl FocusingProcess {
+    /// Movement 1 -> 2 bridge: begin a Focusing process from a completed *Clearing a Space*
+    /// inventory with a chosen Direct Referent ready for attention.
+    #[must_use]
+    pub fn from_cleared_space(_report: &ClearingSpaceReport, referent: DirectReferent) -> Self {
+        Self {
+            state: MovementState::ClearedSpace,
+            referent,
+            active_handle: None,
+            rejected_handles: Vec::new(),
+            facets: Vec::new(),
+            stagnant_probe_count: 0,
+        }
+    }
+
     /// Anchor a new Focusing process directly to an unresolved handle & factual tension.
     #[must_use]
     pub fn anchor(referent: DirectReferent) -> Self {
@@ -407,9 +421,23 @@ impl FocusingProcess {
         }
     }
 
+    /// Transition from `ClearedSpace` (Movement 1) to `DirectReferentAnchored` (Movement 2).
+    pub fn focus_referent(&mut self) {
+        if self.state == MovementState::ClearedSpace {
+            self.state = MovementState::DirectReferentAnchored;
+        }
+    }
+
     /// Movement 3 / TAE Step 3: propose a candidate handle. Rejecting a prior standard term
     /// records its insufficiency explicitly and forbids re-submitting identical rejected text.
     pub fn propose_handle(&mut self, candidate: HandleCandidate) -> Result<(), FocusingAuditError> {
+        if candidate.candidate_id.trim().is_empty() || candidate.phrasing.trim().is_empty() {
+            self.state = MovementState::PrematureClosureBlocked;
+            return Err(FocusingAuditError::PrematureClosure {
+                reason: "Candidate handle requires a non-empty candidate_id and phrasing."
+                    .to_string(),
+            });
+        }
         let normalized = candidate.phrasing.trim().to_ascii_lowercase();
         if self
             .rejected_handles
@@ -505,14 +533,12 @@ impl FocusingProcess {
         ResonanceVerdict::Resonates
     }
 
-    /// Movements 5–6 -> Carrying Forward: verify execution receipt + concrete fit and seal
-    /// a non-destructive retroactive outcome.
-    pub fn carry_forward(
+    /// Movement 6: receive and verify the palpable *Felt Shift* once resonance holds and an
+    /// execution receipt witnesses resolution without suppressing counter-evidence.
+    pub fn receive_felt_shift(
         &mut self,
         execution_receipt: impl Into<String>,
-        carried_forward_statement: impl Into<String>,
-        retroactive_affected_handles: Vec<String>,
-    ) -> Result<CarryingForwardOutcome, FocusingAuditError> {
+    ) -> Result<String, FocusingAuditError> {
         let receipt = execution_receipt.into();
         if receipt.trim().is_empty() {
             self.state = MovementState::PrematureClosureBlocked;
@@ -523,29 +549,49 @@ impl FocusingProcess {
         }
 
         match self.check_resonance() {
-            ResonanceVerdict::Resonates => {}
+            ResonanceVerdict::Resonates => {
+                self.state = MovementState::FeltShiftReceived;
+                Ok(receipt)
+            }
             ResonanceVerdict::TalksBack { resisting_facets } => {
                 self.state = MovementState::PrematureClosureBlocked;
-                return Err(FocusingAuditError::PrematureClosure {
+                Err(FocusingAuditError::PrematureClosure {
                     reason: format!(
                         "Responsive order talks back: unresolved falsifying facets {resisting_facets:?} still refute candidate."
                     ),
-                });
+                })
             }
             ResonanceVerdict::Ungrounded => {
                 self.state = MovementState::PrematureClosureBlocked;
-                return Err(FocusingAuditError::PrematureClosure {
+                Err(FocusingAuditError::PrematureClosure {
                     reason: "No supporting concrete evidence facet verifies candidate handle."
                         .to_string(),
-                });
+                })
             }
-            ResonanceVerdict::StructureBoundRepeat => {
-                return Err(FocusingAuditError::PrematureClosure {
-                    reason: "Stopped structure-bound repeat cannot be carried forward without new facet differentiation."
-                        .to_string(),
-                });
-            }
+            ResonanceVerdict::StructureBoundRepeat => Err(FocusingAuditError::PrematureClosure {
+                reason: "Stopped structure-bound repeat cannot be carried forward without new facet differentiation."
+                    .to_string(),
+            }),
         }
+    }
+
+    /// Movements 5–6 -> Carrying Forward: verify execution receipt + concrete fit and seal
+    /// a non-destructive retroactive outcome.
+    pub fn carry_forward(
+        &mut self,
+        execution_receipt: impl Into<String>,
+        carried_forward_statement: impl Into<String>,
+        retroactive_affected_handles: Vec<String>,
+    ) -> Result<CarryingForwardOutcome, FocusingAuditError> {
+        let statement = carried_forward_statement.into();
+        if statement.trim().is_empty() {
+            self.state = MovementState::PrematureClosureBlocked;
+            return Err(FocusingAuditError::PrematureClosure {
+                reason: "Carrying Forward requires a non-empty carried_forward_statement."
+                    .to_string(),
+            });
+        }
+        let receipt = self.receive_felt_shift(execution_receipt)?;
 
         let winning_id = self
             .active_handle
@@ -553,15 +599,18 @@ impl FocusingProcess {
             .map_or_default(|h| h.candidate_id.clone());
         let mut verified_facet_handles: BTreeSet<String> = BTreeSet::new();
         for f in &self.facets {
-            if f.supports {
+            if f.supports && !f.facet_id.trim().is_empty() {
                 verified_facet_handles.insert(f.facet_id.clone());
             }
         }
         let mut affected: BTreeSet<String> = BTreeSet::new();
-        affected.insert(self.referent.referent_handle.clone());
+        if !self.referent.referent_handle.trim().is_empty() {
+            affected.insert(self.referent.referent_handle.clone());
+        }
         for h in retroactive_affected_handles {
-            if !h.trim().is_empty() {
-                affected.insert(h);
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                affected.insert(trimmed.to_string());
             }
         }
 
@@ -570,7 +619,7 @@ impl FocusingProcess {
         Ok(CarryingForwardOutcome {
             referent_handle: self.referent.referent_handle.clone(),
             winning_candidate_id: winning_id,
-            carried_forward_statement: carried_forward_statement.into(),
+            carried_forward_statement: statement,
             verified_facet_handles: verified_facet_handles.into_iter().collect(),
             rejected_candidate_ids: self
                 .rejected_handles
@@ -611,12 +660,18 @@ pub fn cross_facets(
     inherent_link: impl Into<String>,
     emergent_pattern: impl Into<String>,
 ) -> FacetCrossing {
-    let primary_set: BTreeSet<&str> = primary.witness_handles.iter().map(String::as_str).collect();
+    let primary_set: BTreeSet<&str> = primary
+        .witness_handles
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .collect();
     let shared_anchors: Vec<String> = lens
         .witness_handles
         .iter()
-        .filter(|h| primary_set.contains(h.as_str()))
-        .cloned()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty() && primary_set.contains(*h))
+        .map(str::to_string)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -670,8 +725,14 @@ pub struct DisidentifiedStance {
 #[must_use]
 pub fn untangle_conflict(tangle: &CornellTangle) -> DisidentifiedStance {
     let mut preserved = BTreeSet::new();
-    preserved.insert(tangle.pole_a_handle.clone());
-    preserved.insert(tangle.pole_b_handle.clone());
+    let pole_a = tangle.pole_a_handle.trim();
+    let pole_b = tangle.pole_b_handle.trim();
+    if !pole_a.is_empty() {
+        preserved.insert(pole_a.to_string());
+    }
+    if !pole_b.is_empty() {
+        preserved.insert(pole_b.to_string());
+    }
 
     let disidentified_a = format!(
         "Notice without fusion ({}): within {}, it protects against: {}",
@@ -776,6 +837,9 @@ pub struct StructuralProcessEvidence {
     pub cross_domain_generalized: bool,
     /// Whether an audit warning was detected yet skipped in control flow (`arXiv:2609.15293`).
     pub audit_verdict_ignored: bool,
+    /// Whether the record asserts a settled decision or rule closure rather than an open inquiry.
+    #[serde(default)]
+    pub closure_claimed: bool,
 }
 
 /// Deterministic EXP assessment & risk diagnosis paired with a concrete deepening action.
@@ -803,15 +867,18 @@ pub struct ExpAssessment {
 pub fn assess_exp_stage(ev: &StructuralProcessEvidence) -> ExpAssessment {
     let structure_bound_loop = ev.stopped_repeat_count >= 2 && !ev.execution_receipt_present;
     let enforcement_gap_risk = ev.audit_verdict_ignored;
+    let unverified_closure_claim =
+        ev.closure_claimed && (!ev.execution_receipt_present || !ev.talk_back_resolved);
 
     let stage =
         if ev.anchored_handles_count == 0 && !ev.crux_defined && ev.failure_handles_count == 0 {
             ExpStage::Stage1Detached
+        } else if structure_bound_loop {
+            ExpStage::Stage3EventBound
         } else if ev.felt_shift_verified
             && ev.talk_back_resolved
             && ev.execution_receipt_present
             && ev.facets_checked >= 1
-            && !structure_bound_loop
             && !enforcement_gap_risk
         {
             if ev.cross_domain_generalized || ev.facets_checked >= 2 {
@@ -819,7 +886,9 @@ pub fn assess_exp_stage(ev: &StructuralProcessEvidence) -> ExpAssessment {
             } else {
                 ExpStage::Stage6FeltShift
             }
-        } else if ev.crux_defined && (ev.facets_checked >= 1 || ev.rejected_formulations_count >= 1)
+        } else if ev.crux_defined
+            && (ev.facets_checked >= 1 || ev.rejected_formulations_count >= 1)
+            && (!ev.closure_claimed || ev.talk_back_resolved)
         {
             ExpStage::Stage5PurposefulFocusing
         } else if ev.crux_defined {
@@ -830,11 +899,12 @@ pub fn assess_exp_stage(ev: &StructuralProcessEvidence) -> ExpAssessment {
             ExpStage::Stage2Intellectualized
         };
 
-    let premature_closure_risk = stage.level() <= 3
-        && !ev.execution_receipt_present
-        && !ev.talk_back_resolved
-        && !ev.crux_defined;
-    let focusing_alpha_present = stage.level() >= 5;
+    let premature_closure_risk = unverified_closure_claim
+        || (stage.level() <= 2
+            && !ev.execution_receipt_present
+            && !ev.talk_back_resolved
+            && !ev.crux_defined);
+    let focusing_alpha_present = stage.level() >= 5 && !unverified_closure_claim;
 
     let target = ev.handle.as_deref().unwrap_or("<target-handle>");
     let next_deepening_move = match stage {
@@ -1090,10 +1160,195 @@ mod tests {
             felt_shift_verified: true,
             execution_receipt_present: true,
             cross_domain_generalized: true,
+            closure_claimed: true,
             ..Default::default()
         });
         assert_eq!(carried.stage, ExpStage::Stage7IntegrativeSpringboard);
         assert!(!carried.premature_closure_risk);
         assert!(carried.focusing_alpha_present);
+    }
+
+    #[test]
+    fn full_six_movement_cycle_traverses_cleared_space_and_felt_shift_and_rejects_blanks() {
+        let report = clear_a_space(&[], 8);
+        assert_eq!(report.clear_space_ratio_bps, 10_000);
+        assert!(!report.space_saturated);
+
+        let mut proc = FocusingProcess::from_cleared_space(
+            &report,
+            DirectReferent {
+                referent_handle: "fail-blank-guard".into(),
+                anchor_instance: "Snapshot digest mismatched after parallel run".into(),
+                crux_tension: "Pure read path drifted without write mutation".into(),
+            },
+        );
+        assert_eq!(proc.state, MovementState::ClearedSpace);
+        proc.focus_referent();
+        assert_eq!(proc.state, MovementState::DirectReferentAnchored);
+
+        // Blank candidate_id or phrasing must fail closed.
+        assert!(
+            proc.propose_handle(HandleCandidate {
+                candidate_id: "   ".into(),
+                phrasing: "Valid text".into(),
+                rejection_reason: None,
+            })
+            .is_err()
+        );
+        assert_eq!(proc.state, MovementState::PrematureClosureBlocked);
+        assert!(
+            proc.propose_handle(HandleCandidate {
+                candidate_id: "h-empty".into(),
+                phrasing: "   ".into(),
+                rejection_reason: None,
+            })
+            .is_err()
+        );
+
+        // Consecutive identical retries without facet progress trigger StructureBoundLoop.
+        for _ in 0..3 {
+            proc.propose_handle(HandleCandidate {
+                candidate_id: "h-repeat".into(),
+                phrasing: "Retry unchanged guess".into(),
+                rejection_reason: None,
+            })
+            .expect("identical active handle increments stagnant counter");
+        }
+        assert_eq!(proc.state, MovementState::StructureBoundLoop);
+        assert_eq!(
+            proc.check_resonance(),
+            ResonanceVerdict::StructureBoundRepeat
+        );
+
+        // Proposing a distinct handle with a concrete supporting facet reaches FeltShiftReceived.
+        proc.propose_handle(HandleCandidate {
+            candidate_id: "h-grounded".into(),
+            phrasing: "Clock timestamp leaked into canonical digest".into(),
+            rejection_reason: None,
+        })
+        .expect("distinct handle clears stagnant counter");
+        proc.attach_facet(EvidenceFacet {
+            facet_id: "facet-digest".into(),
+            observation: "Removing wall-clock field made digest deterministic across runs".into(),
+            witness_handles: vec!["src/digest.rs".into(), "   ".into()],
+            supports: true,
+            reconciled: true,
+        });
+
+        let receipt = proc
+            .receive_felt_shift("eff-0000000000000777")
+            .expect("grounded handle + receipt enters FeltShiftReceived");
+        assert_eq!(receipt, "eff-0000000000000777");
+        assert_eq!(proc.state, MovementState::FeltShiftReceived);
+
+        // Blank carried_forward_statement must fail closed.
+        assert!(
+            proc.carry_forward("eff-0000000000000777", "   ", vec![])
+                .is_err()
+        );
+        assert_eq!(proc.state, MovementState::PrematureClosureBlocked);
+
+        let outcome = proc
+            .carry_forward(
+                "eff-0000000000000777",
+                "Exclude wall-clock timestamp from canonical digest input",
+                vec!["  mem-digest-1  ".into(), "   ".into()],
+            )
+            .expect("non-empty statement + receipt carries forward");
+        assert_eq!(proc.state, MovementState::CarriedForward);
+        assert_eq!(
+            outcome.retroactive_affected_handles,
+            vec!["fail-blank-guard".to_string(), "mem-digest-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn exp_scale_covers_all_seven_stages_and_catches_unverified_closure_claims() {
+        // Stage 1: completely detached
+        let s1 = assess_exp_stage(&StructuralProcessEvidence::default());
+        assert_eq!(s1.stage, ExpStage::Stage1Detached);
+        assert!(s1.premature_closure_risk);
+
+        // Stage 3: single open failure event is NOT premature closure
+        let s3 = assess_exp_stage(&StructuralProcessEvidence {
+            failure_handles_count: 1,
+            stopped_repeat_count: 1,
+            ..Default::default()
+        });
+        assert_eq!(s3.stage, ExpStage::Stage3EventBound);
+        assert!(!s3.premature_closure_risk);
+        assert!(!s3.structure_bound_loop);
+
+        // Structure-bound loop stays capped at Stage 3 even if crux/facets were touched
+        let loop_capped = assess_exp_stage(&StructuralProcessEvidence {
+            anchored_handles_count: 2,
+            failure_handles_count: 1,
+            crux_defined: true,
+            facets_checked: 1,
+            stopped_repeat_count: 2,
+            ..Default::default()
+        });
+        assert_eq!(loop_capped.stage, ExpStage::Stage3EventBound);
+        assert!(loop_capped.structure_bound_loop);
+        assert!(!loop_capped.focusing_alpha_present);
+
+        // Stage 4: conflicted decision claiming closure without receipt or talk-back resolution
+        let premature_decision = assess_exp_stage(&StructuralProcessEvidence {
+            handle: Some("mem-unverified-decision".into()),
+            anchored_handles_count: 2,
+            crux_defined: true,
+            facets_checked: 1,
+            talk_back_resolved: false,
+            execution_receipt_present: false,
+            closure_claimed: true,
+            ..Default::default()
+        });
+        assert_eq!(premature_decision.stage, ExpStage::Stage4DirectCrux);
+        assert!(premature_decision.premature_closure_risk);
+        assert!(!premature_decision.focusing_alpha_present);
+
+        // Stage 5: open hypothesis exploring crux + facets without claiming premature closure
+        let open_inquiry = assess_exp_stage(&StructuralProcessEvidence {
+            handle: Some("mem-open-hypothesis".into()),
+            anchored_handles_count: 2,
+            crux_defined: true,
+            facets_checked: 1,
+            closure_claimed: false,
+            ..Default::default()
+        });
+        assert_eq!(open_inquiry.stage, ExpStage::Stage5PurposefulFocusing);
+        assert!(!open_inquiry.premature_closure_risk);
+        assert!(open_inquiry.focusing_alpha_present);
+
+        // Stage 6: single-facet verified Felt Shift with receipt
+        let s6 = assess_exp_stage(&StructuralProcessEvidence {
+            handle: Some("mem-single-fix".into()),
+            anchored_handles_count: 1,
+            crux_defined: true,
+            facets_checked: 1,
+            talk_back_resolved: true,
+            felt_shift_verified: true,
+            execution_receipt_present: true,
+            closure_claimed: true,
+            ..Default::default()
+        });
+        assert_eq!(s6.stage, ExpStage::Stage6FeltShift);
+        assert!(!s6.premature_closure_risk);
+        assert!(s6.focusing_alpha_present);
+
+        // Saturation threshold check (< 4_000 bps saturates working space)
+        let heavy: Vec<SpaceCandidate> = (0..5)
+            .map(|idx| SpaceCandidate {
+                handle: format!("fail-heavy-{idx}"),
+                kind: ConcernKind::StoppedProcess,
+                label: "Repeated crash".into(),
+                repeat_count: 4,
+                anchors: vec!["src/lib.rs".into()],
+                counterpart_handle: None,
+            })
+            .collect();
+        let sat = clear_a_space(&heavy, 8);
+        assert!(sat.clear_space_ratio_bps < 4_000);
+        assert!(sat.space_saturated);
     }
 }

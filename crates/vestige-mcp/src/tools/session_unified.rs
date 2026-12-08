@@ -108,7 +108,7 @@ pub fn schema() -> Value {
         );
         props.insert(
             "limit".to_string(),
-            json!({"type":"integer", "minimum":1, "maximum":500, "description":"For memory_prs: maximum review rows."}),
+            json!({"type":"integer", "minimum":1, "maximum":500, "description":"For status views: memory_prs max rows (default 100, max 500), focusing titration cap (default 8, max 50), timeline/stats (default 50, max 200), changelog (default 20, max 100)."}),
         );
         if let Some(hook_props) = props
             .get_mut("memory_hook")

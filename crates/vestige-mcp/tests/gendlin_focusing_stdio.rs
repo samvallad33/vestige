@@ -151,13 +151,11 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         "session schema must advertise view='focusing': {view_values:?}"
     );
 
-    // 2. Clean initial store has 100% clear space (10_000 bps).
-    let initial = s.call_tool(
-        "session",
-        json!({ "action": "status", "view": "focusing", "all_scopes": true }),
-    );
+    // 2. Clean initial store has 100% clear space (10_000 bps) and defaults to "user" scope.
+    let initial = s.call_tool("session", json!({ "action": "status", "view": "focusing" }));
     assert_eq!(initial["view"], "focusing");
     assert_eq!(initial["protocol"], "gendlin-focusing-v1");
+    assert_eq!(initial["scope"], "user");
     assert_eq!(initial["clearingSpace"]["clear_space_ratio_bps"], 10_000);
     assert_eq!(initial["clearingSpace"]["total_unresolved"], 0);
 
@@ -207,11 +205,36 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         .expect("claim nodeId")
         .to_string();
 
-    // Verify Clearing a Space surfaces the repeated stopped process & conflict tangle.
+    // Scope isolation: another scope sees zero unresolved concerns from "user" scope.
+    let isolated_scope = s.call_tool(
+        "session",
+        json!({ "action": "status", "view": "focusing", "scope": "isolated-team" }),
+    );
+    assert_eq!(isolated_scope["scope"], "isolated-team");
+    assert_eq!(isolated_scope["clearingSpace"]["total_unresolved"], 0);
+
+    // Titration cap: limit=1 parks only the single highest-salience stoppage and defers the rest.
+    let titrated_one = s.call_tool(
+        "session",
+        json!({ "action": "status", "view": "focusing", "limit": 1 }),
+    );
+    assert_eq!(
+        titrated_one["clearingSpace"]["parked"]
+            .as_array()
+            .expect("parked")
+            .len(),
+        1
+    );
+    assert_eq!(titrated_one["clearingSpace"]["deferred_count"], 2);
+
+    // Verify Clearing a Space surfaces the repeated stopped process & conflict tangle,
+    // and EXP flags the unverified decision claim as premature closure without leaking
+    // incoming `derived_from` onto fail_1.
     let mid = s.call_tool(
         "session",
         json!({ "action": "status", "view": "focusing", "all_scopes": true, "limit": 4 }),
     );
+    assert!(mid["scope"].is_null(), "{mid}");
     let mid_parked = mid["clearingSpace"]["parked"]
         .as_array()
         .expect("parked concerns");
@@ -237,12 +260,26 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             < 10_000,
         "expected reduced clear space ratio while stoppages remain open: {mid}"
     );
+    assert_eq!(
+        mid["expSummary"]["structureBoundLoopCount"], 2,
+        "both repeated unclosed failures must classify as structure-bound loops: {mid}"
+    );
+    assert_eq!(
+        mid["expSummary"]["prematureClosureCount"], 1,
+        "unverified decision claim must register prematureClosureCount=1: {mid}"
+    );
+    assert_eq!(
+        mid["expSummary"]["focusingAlphaCount"], 0,
+        "neither unclosed loops nor unverified conflicted decision may inflate focusingAlphaCount: {mid}"
+    );
+    let queue = mid["expSummary"]["deepeningQueue"]
+        .as_array()
+        .expect("deepeningQueue");
     assert!(
-        mid["expSummary"]["structureBoundLoopCount"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 2,
-        "expected EXP structure-bound loop detection for repeated failure: {mid}"
+        queue
+            .iter()
+            .any(|item| item["handle"] == claim_id && item["prematureClosureRisk"] == true),
+        "deepeningQueue must surface premature closure risk for {claim_id}: {mid}"
     );
 
     // 4. Carry forward: supersede the unverified claim & close BOTH stopped failure handles.
@@ -262,7 +299,7 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             "outputProfile": "compact"
         }),
     );
-    assert!(fix.get("nodeId").is_some(), "{fix}");
+    let fix_id = fix["nodeId"].as_str().expect("fix nodeId").to_string();
 
     let after = s.call_tool(
         "session",
@@ -277,11 +314,86 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         "zero stopped processes should remain after carrying forward: {after}"
     );
     assert_eq!(after["expSummary"]["structureBoundLoopCount"], 0, "{after}");
+    assert_eq!(after["expSummary"]["prematureClosureCount"], 0, "{after}");
     assert!(
         after["expSummary"]["focusingAlphaCount"]
             .as_u64()
             .unwrap_or(0)
             >= 1,
         "carried-forward resolution should register EXP >= 5 focusingAlphaCount: {after}"
+    );
+
+    // 5. Partner-retirement untangling: retiring a conflicting counterpart untangles the survivor.
+    let pole_b = s.call_tool(
+        "remember",
+        json!({
+            "content": "Stale provisional constraint on src/cli.rs:1 before untangling",
+            "node_type": "decision",
+            "repo_path": repo_str,
+            "files": ["src/cli.rs"],
+            "tags": ["verified", "provisional-pole"],
+            "links": [{ "kind": "derived_from", "to": fix_id }],
+            "outputProfile": "compact"
+        }),
+    );
+    let pole_b_id = pole_b["nodeId"]
+        .as_str()
+        .expect("pole_b nodeId")
+        .to_string();
+
+    let pole_a = s.call_tool(
+        "remember",
+        json!({
+            "content": "Scoped CLI rule in src/cli.rs:1 colliding with provisional pole",
+            "node_type": "decision",
+            "repo_path": repo_str,
+            "files": ["src/cli.rs"],
+            "tags": ["verified", format!("conflict:{pole_b_id}")],
+            "links": [{ "kind": "derived_from", "to": fix_id }],
+            "outputProfile": "compact"
+        }),
+    );
+    let pole_a_id = pole_a["nodeId"]
+        .as_str()
+        .expect("pole_a nodeId")
+        .to_string();
+
+    let tangled = s.call_tool("session", json!({ "action": "status", "view": "focusing" }));
+    assert_eq!(tangled["clearingSpace"]["total_unresolved"], 1, "{tangled}");
+    assert_eq!(
+        tangled["clearingSpace"]["parked"][0]["handle"], pole_a_id,
+        "{tangled}"
+    );
+    assert_eq!(
+        tangled["clearingSpace"]["parked"][0]["kind"], "tangle_conflict",
+        "{tangled}"
+    );
+
+    let untangle_b = s.call_tool(
+        "remember",
+        json!({
+            "content": "Scoped replacement for provisional pole in src/cli.rs:1",
+            "node_type": "decision",
+            "repo_path": repo_str,
+            "files": ["src/cli.rs"],
+            "tags": ["verified", "scoped-pole"],
+            "links": [{ "kind": "supersedes", "to": pole_b_id }],
+            "outputProfile": "compact"
+        }),
+    );
+    assert!(untangle_b.get("nodeId").is_some(), "{untangle_b}");
+
+    let untangled = s.call_tool("session", json!({ "action": "status", "view": "focusing" }));
+    assert_eq!(
+        untangled["clearingSpace"]["total_unresolved"], 0,
+        "retiring conflict partner {pole_b_id} must untangle surviving {pole_a_id}: {untangled}"
+    );
+    assert_eq!(
+        untangled["clearingSpace"]["clear_space_ratio_bps"], 10_000,
+        "{untangled}"
+    );
+    assert_eq!(
+        untangled["expSummary"]["prematureClosureCount"], 0,
+        "{untangled}"
     );
 }

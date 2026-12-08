@@ -140,21 +140,21 @@ pub fn schema() -> Value {
             },
             // --- [changelog view] ---
             "memory_id": { "type": "string", "description": "[changelog] State transitions for this memory only. Legacy engine only; on Strata use view 'provenance' with memoryId." },
-            // --- [stats view] ---
+            // --- [stats & focusing views] ---
             "scope": {
                 "type": "string",
                 "default": "user",
-                "description": "[stats] Scope to aggregate (default 'user'); ignored when all_scopes."
+                "description": "[stats, focusing] Scope to aggregate (default 'user'); ignored when all_scopes."
             },
             "all_scopes": {
                 "type": "boolean",
                 "default": false,
-                "description": "[stats] Aggregate every scope. Default false."
+                "description": "[stats, focusing] Aggregate every scope. Default false."
             },
             // --- shared: limit (per-view ranges differ; clamped internally) ---
             "limit": {
                 "type": "integer",
-                "description": "Max results: timeline 50 (max 200), changelog 20 (max 100), stats lists 50 (max 200). Ignored by health and retention.",
+                "description": "Max results: timeline 50 (max 200), changelog 20 (max 100), stats lists 50 (max 200), focusing titration cap 8 (max 50). Ignored by health and retention.",
                 "minimum": 1, "maximum": 200
             }
         }
@@ -262,10 +262,13 @@ pub fn execute_focusing(storage: &Arc<Storage>, args: Option<&Value>) -> Result<
     let scope = if all_scopes {
         None
     } else {
-        args.and_then(|a| a.get("scope"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        Some(
+            args.and_then(|a| a.get("scope"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(vestige_core::DEFAULT_MEMORY_SCOPE),
+        )
     };
     let titration_cap = args
         .and_then(|a| a.get("limit"))

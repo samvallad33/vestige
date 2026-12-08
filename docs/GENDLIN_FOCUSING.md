@@ -74,10 +74,11 @@ Call the existing `session` tool with `action="status"` and `view="focusing"`:
 }
 ```
 
-Returned fields:
+Returned fields and parameters:
 
-- `clearingSpace`: titrated `ParkedConcern` list (`stopped_process`, `tangle_conflict`, `open_felt_crux`, `dormant_intention`), `clear_space_ratio_bps` (`0..=10000`), and `space_saturated` readiness indicator.
-- `expSummary`: structural counts across EXP Stages 1-7, `prematureClosureCount`, `structureBoundLoopCount`, `focusingAlphaCount`, and `deepeningQueue` listing exact handles and deterministic next calls.
+- `scope` / `all_scopes` / `limit`: defaults to `"user"` scope when `all_scopes` is `false` (matching `stats`), or aggregates every scope when `all_scopes` is `true`; `limit` sets the titration cap (`default 8`, `1..=50`). Edge adjacency is indexed in a single `O(V + E)` batch pass via `Storage::get_all_connections()`.
+- `clearingSpace`: titrated `ParkedConcern` list (`stopped_process`, `tangle_conflict`, `open_felt_crux`, `dormant_intention`), `clear_space_ratio_bps` (`0..=10000`), and `space_saturated` readiness indicator. Retiring or closing a conflicting counterpart automatically untangles its surviving partner.
+- `expSummary`: structural counts across EXP Stages 1-7, `prematureClosureCount` (flagging detached EXP 1-2 assertions as well as `decision`/`rule` closures lacking execution receipts or carrying unresolved talk-back), `structureBoundLoopCount` (capping repeated unclosed failure loops at EXP Stage 3), `focusingAlphaCount`, and `deepeningQueue` listing exact handles and deterministic next calls.
 - `claimBoundary`: explicit verification boundary disclosure.
 
 ---
