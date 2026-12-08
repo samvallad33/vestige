@@ -2130,10 +2130,34 @@ mod tests {
             "Bateson Double-Bind Solver must allow pure `--help` CLI inspection"
         );
         assert!(
+            bind_engine
+                .evaluate_tool_order("vestige:causal_walk", None, &[])
+                .is_empty(),
+            "vestige: prefix control tool must stay satisfiable"
+        );
+        assert!(
+            bind_engine
+                .evaluate_tool_order("vestige.curate", None, &[])
+                .is_empty(),
+            "vestige. prefix control tool must stay satisfiable"
+        );
+        assert!(
             !bind_engine
                 .evaluate_tool_order("Bash", Some("rg --help; rg secret"), &[])
                 .is_empty(),
             "chained command after `--help` must NOT bypass ForbidToolUse"
+        );
+        assert!(
+            !bind_engine
+                .evaluate_tool_order("Bash", Some("rg; --help"), &[])
+                .is_empty(),
+            "short semicolon command without subshell must NOT bypass ForbidToolUse"
+        );
+        assert!(
+            !bind_engine
+                .evaluate_tool_order("Bash", Some("rg --help $(id)"), &[])
+                .is_empty(),
+            "command substitution without semicolon must NOT bypass ForbidToolUse"
         );
     }
 }

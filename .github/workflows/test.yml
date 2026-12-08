@@ -164,7 +164,7 @@ jobs:
         run: |
           cargo build -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bins
-      - name: Run ALL 11 live-binary hook E2E suites (zero unexpected skips)
+      - name: Run ALL 12 live-binary hook E2E suites (zero unexpected skips)
         shell: bash
         run: |
           ext=""
@@ -193,7 +193,8 @@ jobs:
             packages/vestige-init/test/frontier-hook-hardening-e2e.test.js \
             packages/vestige-init/test/hard-gate-compliance-gauntlet.test.js \
             packages/vestige-init/test/memory-native.test.js \
-            packages/vestige-init/test/memory-edge.test.js
+            packages/vestige-init/test/memory-edge.test.js \
+            packages/vestige-init/test/decision-why-backfill-seed-e2e.test.js
 
   mutants-hook:
     name: PR-Diff Mutation Gate (vestige-hook & vestige-rules)

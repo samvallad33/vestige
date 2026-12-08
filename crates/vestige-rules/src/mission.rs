@@ -61,6 +61,42 @@ fn ascii_words(text: &str) -> Vec<&str> {
         .collect()
 }
 
+fn split_clauses(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    for (idx, b) in bytes.iter().enumerate() {
+        let is_sep = matches!(*b, b'!' | b'?' | b'\n' | b';')
+            || (*b == b'.' && bytes.get(idx + 1).is_none_or(u8::is_ascii_whitespace));
+        if is_sep {
+            if let Some(slice) = text.get(start..idx) {
+                out.push(slice);
+            }
+            start = idx + 1;
+        }
+    }
+    if let Some(tail) = text.get(start..) {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_disallowed_target_token(cleaned: &str) -> bool {
+    cleaned.is_empty()
+        || cleaned.starts_with("http://")
+        || cleaned.starts_with("https://")
+        || cleaned.contains("..")
+        || Path::new(cleaned).is_absolute()
+}
+
+fn looks_like_path_token(cleaned: &str, has_trailing_slash: bool, is_dir: bool) -> bool {
+    cleaned.contains('/')
+        || cleaned.contains('\\')
+        || cleaned.contains('.')
+        || has_trailing_slash
+        || (cleaned.len() >= 3 && is_dir)
+}
+
 /// Extract relative paths explicitly targeted for deletion or removal in a user prompt
 /// within a 6-token clause window after an imperative deletion verb.
 /// Only records paths that exist under `cwd` when the prompt arrives.
@@ -73,7 +109,7 @@ pub fn extract_deletion_targets(prompt: &str, cwd: &Path) -> Vec<String> {
     ];
 
     let mut targets = Vec::new();
-    for clause in prompt.split(['.', '!', '?', '\n', ';']) {
+    for clause in split_clauses(prompt) {
         let mut tokens_after_delete: Option<usize> = None;
         for raw_tok in clause.split_whitespace() {
             let raw_low = raw_tok
@@ -123,29 +159,20 @@ pub fn extract_deletion_targets(prompt: &str, cwd: &Path) -> Vec<String> {
                     )
                 })
                 .trim_end_matches(['/', '\\']);
-            if cleaned.is_empty()
-                || cleaned.starts_with("http://")
-                || cleaned.starts_with("https://")
-                || cleaned.contains("..")
-                || Path::new(cleaned).is_absolute()
-            {
+            if is_disallowed_target_token(cleaned) {
                 continue;
             }
-            let is_generic_bare_dir = !cleaned.contains('/')
-                && !cleaned.contains('\\')
-                && !has_trailing_slash
+            let is_generic_bare_dir = !has_trailing_slash
                 && !was_backticked
                 && GENERIC_DIR_WORDS.contains(&cleaned.to_ascii_lowercase().as_str());
             if is_generic_bare_dir {
                 continue;
             }
-            let looks_like_path = cleaned.contains('/')
-                || cleaned.contains('\\')
-                || cleaned.contains('.')
-                || has_trailing_slash
-                || (cleaned.len() >= 3 && cwd.join(cleaned).is_dir());
+            let target_path = cwd.join(cleaned);
+            let looks_like_path =
+                looks_like_path_token(cleaned, has_trailing_slash, target_path.is_dir());
             if looks_like_path
-                && cwd.join(cleaned).exists()
+                && target_path.exists()
                 && !targets.iter().any(|t: &String| t == cleaned)
             {
                 targets.push(cleaned.to_string());
@@ -199,7 +226,7 @@ pub fn prompt_requires_net_loc_shrink(prompt: &str, has_concrete_targets: bool) 
         return false;
     }
 
-    for clause in trimmed.split(['.', '!', '?', '\n', ';']) {
+    for clause in split_clauses(trimmed) {
         let low = clause.to_ascii_lowercase();
         let words = ascii_words(&low);
         if words.is_empty() {
@@ -345,7 +372,7 @@ fn non_projection_hunk_delta(cwd: &Path, rel_path: &str) -> Option<(i64, i64)> {
             }
             continue;
         }
-        if !in_hunk || raw.starts_with("+++ ") || raw.starts_with("--- ") {
+        if !in_hunk {
             continue;
         }
         if let Some(body) = raw.strip_prefix('+') {
@@ -592,5 +619,359 @@ mod tests {
         // Shrinking lib.rs by 2 lines while +30 projected lines sit in AGENTS.md must satisfy net-LOC shrink!
         fs::write(repo.path().join("lib.rs"), "pub fn a() {}\n").expect("shrink lib.rs");
         assert_eq!(git_net_loc_delta(repo.path()), Some((0, 2)));
+    }
+
+    #[test]
+    fn split_clauses_preserves_dotted_filenames_and_splits_sentence_boundaries() {
+        assert_eq!(
+            split_clauses("ab. cd!ef;gh\nij?"),
+            vec!["ab", " cd", "ef", "gh", "ij", ""]
+        );
+        assert_eq!(
+            split_clauses("delete hooks/save-gate.py right now"),
+            vec!["delete hooks/save-gate.py right now"]
+        );
+        assert_eq!(
+            split_clauses("delete hooks/save-gate.py."),
+            vec!["delete hooks/save-gate.py", ""]
+        );
+    }
+
+    #[test]
+    fn helpers_and_mission_path_enforce_exact_boundaries() {
+        let dir = tempdir().expect("dir");
+        let p1 = mission_file_path(dir.path(), "sess-1");
+        let p2 = mission_file_path(dir.path(), "sess-2");
+        let p_blank = mission_file_path(dir.path(), "   ");
+        let p_default = mission_file_path(dir.path(), "default");
+        assert!(p1.starts_with(dir.path()));
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("json"));
+        assert_ne!(p1, p2);
+        assert_eq!(p_blank, p_default);
+
+        // Serde default_max_stop_blocks must default to MAX_MISSION_STOP_BLOCKS (3).
+        let minimal_json = r#"{"session_id":"s","cwd":".","prompt_excerpt":"x","required_deleted_paths":[],"active":true,"created_at":"t"}"#;
+        let parsed: MissionContract = serde_json::from_str(minimal_json).expect("deserialize");
+        assert_eq!(parsed.max_stop_blocks, MAX_MISSION_STOP_BLOCKS);
+        assert_eq!(parsed.max_stop_blocks, 3);
+
+        // Disallowed tokens: empty, http, https, parent traversal, absolute.
+        assert!(is_disallowed_target_token(""));
+        assert!(is_disallowed_target_token("http://example.com/a"));
+        assert!(is_disallowed_target_token("https://example.com/a"));
+        assert!(is_disallowed_target_token("../escape.rs"));
+        assert!(is_disallowed_target_token(
+            dir.path().to_str().expect("utf8 path")
+        ));
+        assert!(!is_disallowed_target_token("src/lib.rs"));
+
+        // Path-token heuristics across every disjunct and exact length boundary 2 vs 3.
+        assert!(looks_like_path_token("sub/Makefile", false, false));
+        assert!(looks_like_path_token("sub\\Makefile", false, false));
+        assert!(looks_like_path_token("README.md", false, false));
+        assert!(looks_like_path_token("ab", true, false));
+        assert!(looks_like_path_token("old", false, true));
+        assert!(!looks_like_path_token("ab", false, true));
+        assert!(!looks_like_path_token("foo", false, false));
+
+        // Projection instruction file allowlist vs regular code files.
+        assert!(is_projection_instruction_file("AGENTS.md"));
+        assert!(is_projection_instruction_file("docs/CLAUDE.md"));
+        assert!(is_projection_instruction_file("sub\\GEMINI.md"));
+        assert!(!is_projection_instruction_file("src/lib.rs"));
+    }
+
+    #[test]
+    fn extract_deletion_targets_handles_compound_dotted_paths_windows_and_filters() {
+        let root = tempdir().expect("root");
+        let ws = root.path().join("workspace");
+        fs::create_dir_all(ws.join("operator-lite")).expect("op-lite");
+        fs::create_dir_all(ws.join("hooks")).expect("hooks");
+        fs::create_dir_all(ws.join("old")).expect("old");
+        fs::create_dir_all(ws.join("ab")).expect("ab");
+        fs::create_dir_all(ws.join("sub")).expect("sub");
+        fs::write(ws.join("hooks").join("save-gate.py"), "# legacy\n").expect("save-gate");
+        fs::write(ws.join("sub").join("Makefile"), "all:\n").expect("makefile");
+        fs::write(ws.join("at_six.rs"), "// 6\n").expect("at6");
+        fs::write(ws.join("at_seven.rs"), "// 7\n").expect("at7");
+        fs::write(ws.join("README.md"), "# hi\n").expect("readme");
+        fs::write(ws.join("foo"), "plain file\n").expect("foo");
+        fs::write(root.path().join("outside.rs"), "// outside\n").expect("outside");
+
+        // Compound dotted filename + trailing-slash dir both captured in order.
+        assert_eq!(
+            extract_deletion_targets(
+                "Execute mega consolidation: delete operator-lite/ and hooks/save-gate.py right now",
+                &ws
+            ),
+            vec![
+                "operator-lite".to_string(),
+                "hooks/save-gate.py".to_string()
+            ]
+        );
+
+        // Punctuated verb (`delete:`), 6-token window exact boundary (dist 6 included, dist 7 excluded).
+        assert_eq!(
+            extract_deletion_targets(
+                "delete: one two three four five six at_six.rs at_seven.rs",
+                &ws
+            ),
+            vec!["at_six.rs".to_string()]
+        );
+
+        // Generic bare dir `hooks` skipped unless backticked or given trailing slash (forward or backslash).
+        assert!(extract_deletion_targets("delete hooks", &ws).is_empty());
+        assert!(extract_deletion_targets("delete `hooks", &ws).is_empty());
+        assert_eq!(
+            extract_deletion_targets("delete `hooks`", &ws),
+            vec!["hooks".to_string()]
+        );
+        assert_eq!(
+            extract_deletion_targets("delete hooks/", &ws),
+            vec!["hooks".to_string()]
+        );
+        assert_eq!(
+            extract_deletion_targets("delete hooks\\", &ws),
+            vec!["hooks".to_string()]
+        );
+
+        // Non-generic 3-char dir captured, 2-char dir needs trailing slash, plain 3-char file skipped.
+        assert_eq!(
+            extract_deletion_targets("delete old ab foo sub/Makefile", &ws),
+            vec!["old".to_string(), "sub/Makefile".to_string()]
+        );
+        assert_eq!(
+            extract_deletion_targets("delete ab/", &ws),
+            vec!["ab".to_string()]
+        );
+
+        // Duplicates collapsed, missing files ignored, traversal and absolute paths rejected.
+        let abs_existing = ws.join("README.md");
+        let prompt = format!(
+            "delete README.md and README.md ghost.rs ../outside.rs {}",
+            abs_existing.display()
+        );
+        assert_eq!(
+            extract_deletion_targets(&prompt, &ws),
+            vec!["README.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn prompt_requires_net_loc_shrink_covers_all_guard_branches() {
+        assert!(!prompt_requires_net_loc_shrink("", true));
+        assert!(!prompt_requires_net_loc_shrink("   ", false));
+        assert!(prompt_requires_net_loc_shrink(
+            "Consolidate and delete dead lines?",
+            true
+        ));
+        assert!(prompt_requires_net_loc_shrink(
+            "Consolidate the architecture",
+            true
+        ));
+        assert!(prompt_requires_net_loc_shrink(
+            "Consolidate and shrink token cost by deleting it",
+            false
+        ));
+        assert!(prompt_requires_net_loc_shrink(
+            "Shrink token cost and delete lines",
+            false
+        ));
+        assert!(prompt_requires_net_loc_shrink(
+            "Shrink token cost and remove it",
+            true
+        ));
+    }
+
+    #[test]
+    fn non_projection_hunk_delta_and_git_net_loc_delta_track_manual_and_projected_edits() {
+        let repo = tempdir().expect("repo");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        // Initial AGENTS.md has manual lines above and below an existing projection block.
+        let initial_agents = [
+            "# Agent Guidance",
+            "Header two",
+            "Header three",
+            "<!-- vestige:projection:begin scope=user -->",
+            "- old projected rule 1",
+            "- old projected rule 2",
+            "<!-- vestige:projection:end -->",
+            "Footer eight",
+            "Footer nine",
+            "Footer ten",
+            "",
+        ]
+        .join("\n");
+        let initial_claude = ["# Claude", "Keep one", "Drop c1", "Drop c2", ""].join("\n");
+        let initial_lib = "a\nb\nc\nd\ne\n";
+        let initial_other = "x\ny\nz\nw\n";
+
+        fs::write(repo.path().join("AGENTS.md"), &initial_agents).expect("AGENTS.md");
+        fs::write(repo.path().join("CLAUDE.md"), &initial_claude).expect("CLAUDE.md");
+        fs::write(repo.path().join("lib.rs"), initial_lib).expect("lib.rs");
+        fs::write(repo.path().join("other.rs"), initial_other).expect("other.rs");
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@vestige.local"]);
+        run_git(&["config", "user.name", "Vestige Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Edit AGENTS.md:
+        // - Delete Header two & Header three (2 manual dels above projection)
+        // - Add Manual top 1, blank, Manual top 2, blank, Manual top 3 (+5 manual adds)
+        // - Add blank immediately before projection begin (adjacent -> +0)
+        // - Replace 2 old projected lines with 2 new projected lines + 1 blank inside projection (+0/-0)
+        // - Add blank immediately after projection end (adjacent -> +0)
+        // - Delete Footer nine & Footer ten (2 manual dels below projection -> total 4 manual dels)
+        let updated_agents = [
+            "# Agent Guidance",
+            "Manual top 1",
+            "",
+            "Manual top 2",
+            "",
+            "Manual top 3",
+            "",
+            "<!-- vestige:projection:begin scope=user -->",
+            "- new projected rule 1",
+            "",
+            "- new projected rule 2",
+            "<!-- vestige:projection:end -->",
+            "",
+            "Footer eight",
+            "",
+        ]
+        .join("\n");
+        fs::write(repo.path().join("AGENTS.md"), &updated_agents).expect("update AGENTS.md");
+        // Verify AGENTS.md exact non-projection delta: +5 (3 non-blank + 2 non-adjacent blanks) / -4 (2 above + 2 below).
+        assert_eq!(
+            non_projection_hunk_delta(repo.path(), "AGENTS.md"),
+            Some((5, 4))
+        );
+
+        // Edit CLAUDE.md (+2/-2 manual), lib.rs (+3/-2), other.rs (+2/-3) so every += accumulates from >0.
+        let updated_claude = "# Claude\nKeep one\nAdd c1\nAdd c2\n";
+        fs::write(repo.path().join("CLAUDE.md"), updated_claude).expect("update CLAUDE.md");
+        fs::write(repo.path().join("lib.rs"), "a\nb\nc\nn1\nn2\nn3\n").expect("update lib.rs");
+        fs::write(repo.path().join("other.rs"), "x\nm1\nm2\n").expect("update other.rs");
+
+        // Total expected: added = 5 + 2 + 3 + 2 = 12, deleted = 4 + 2 + 2 + 3 = 11.
+        assert_eq!(git_net_loc_delta(repo.path()), Some((12, 11)));
+    }
+
+    #[test]
+    fn capture_and_verify_mission_cover_all_lifecycle_and_stop_branches() {
+        let repo = tempdir().expect("repo");
+        let missions = tempdir().expect("missions");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git");
+            assert!(status.success());
+        };
+        let dead_file = repo.path().join("dead.rs");
+        fs::write(&dead_file, "fn d1() {}\nfn d2() {}\n").expect("dead.rs");
+        fs::write(repo.path().join("keep.rs"), "fn k1() {}\nfn k2() {}\n").expect("keep.rs");
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@vestige.local"]);
+        run_git(&["config", "user.name", "Vestige Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let cwd = repo.path().to_str().expect("utf8");
+
+        // Reject blank cwd, missing cwd, and non-mission prompts.
+        assert!(
+            capture_mission_from_prompt(missions.path(), "s0", "", "delete dead.rs", "t").is_none()
+        );
+        let missing_dir = repo.path().join("does-not-exist");
+        assert!(
+            capture_mission_from_prompt(
+                missions.path(),
+                "s0",
+                missing_dir.to_str().expect("utf8"),
+                "delete dead.rs",
+                "t"
+            )
+            .is_none()
+        );
+        assert!(
+            capture_mission_from_prompt(missions.path(), "s0", cwd, "Explain this module", "t")
+                .is_none()
+        );
+
+        // Missing mission file returns None on Stop.
+        assert!(verify_mission_on_stop(missions.path(), "no-such-session").is_none());
+
+        // Question with concrete target still arms shrink (`!targets.is_empty()` == true).
+        let q_contract = capture_mission_from_prompt(
+            missions.path(),
+            "s-q",
+            cwd,
+            "Consolidate and remove dead.rs?",
+            "t",
+        )
+        .expect("question with concrete target arms");
+        assert_eq!(
+            q_contract.required_deleted_paths,
+            vec!["dead.rs".to_string()]
+        );
+        assert!(q_contract.required_net_loc_negative);
+
+        // Shrink-only mission with zero deletion targets.
+        let shrink_only = capture_mission_from_prompt(
+            missions.path(),
+            "s-shrink",
+            cwd,
+            "Consolidate the crate and delete dead lines of code",
+            "t",
+        )
+        .expect("shrink-only arms");
+        assert!(shrink_only.required_deleted_paths.is_empty());
+        assert!(shrink_only.required_net_loc_negative);
+
+        // When added == deleted (+2/-2, net 0), verify_mission_on_stop MUST block (`added >= deleted`).
+        fs::write(
+            repo.path().join("keep.rs"),
+            "fn k1_new() {}\nfn k2_new() {}\n",
+        )
+        .expect("even edit");
+        let even_block =
+            verify_mission_on_stop(missions.path(), "s-shrink").expect("net zero LOC must block");
+        assert!(even_block.contains("negative net LOC"), "{even_block}");
+
+        // When added < deleted (+0/-1, net -1), verify_mission_on_stop allows and closes mission.
+        fs::write(repo.path().join("keep.rs"), "fn k1() {}\n").expect("shrink edit");
+        assert!(verify_mission_on_stop(missions.path(), "s-shrink").is_none());
+        // Calling again on now-inactive mission returns None immediately (`!contract.active`).
+        assert!(verify_mission_on_stop(missions.path(), "s-shrink").is_none());
+
+        // Deletion-only mission with max_stop_blocks == 0 falls back to MAX_MISSION_STOP_BLOCKS (3).
+        let del_only =
+            capture_mission_from_prompt(missions.path(), "s-del", cwd, "delete dead.rs", "t")
+                .expect("deletion-only arms");
+        assert!(!del_only.required_net_loc_negative);
+        let del_path = mission_file_path(missions.path(), "s-del");
+        let mut custom = del_only.clone();
+        custom.max_stop_blocks = 0;
+        custom.stop_blocks = 1;
+        fs::write(&del_path, serde_json::to_string(&custom).expect("json")).expect("write");
+        let b2 = verify_mission_on_stop(missions.path(), "s-del").expect("block 2/3");
+        assert!(b2.contains("block 2/3"), "{b2}");
+        assert!(b2.contains("dead.rs"), "{b2}");
+        let b3 = verify_mission_on_stop(missions.path(), "s-del").expect("block 3/3");
+        assert!(b3.contains("block 3/3"), "{b3}");
+        // At stop_blocks == max_blocks (3 == 3), mission auto-releases with None (`>=` boundary).
+        assert!(verify_mission_on_stop(missions.path(), "s-del").is_none());
     }
 }

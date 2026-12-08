@@ -2289,6 +2289,10 @@ impl Drop for ReceiptLockGuard {
     }
 }
 
+const fn is_receipt_lock_stale(age_secs: u64) -> bool {
+    age_secs > 3
+}
+
 fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
     for _ in 0..160 {
         if let Ok(f) = OpenOptions::new()
@@ -2304,7 +2308,9 @@ fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
         // Reap stale lock older than 3 seconds so crashes never deadlock receipts.
         if let Ok(meta) = fs::metadata(lock_path)
             && let Ok(mod_t) = meta.modified()
-            && mod_t.elapsed().is_ok_and(|d| d.as_secs() > 3)
+            && mod_t
+                .elapsed()
+                .is_ok_and(|d| is_receipt_lock_stale(d.as_secs()))
         {
             let _ = fs::remove_file(lock_path);
         }
@@ -4318,3 +4324,22 @@ fn main() {
 
 #[cfg(test)]
 mod proptest_frontier;
+
+#[cfg(test)]
+mod hook_mutation_killers {
+    use super::*;
+
+    #[test]
+    fn gpu_dryrun_ttl_is_exact_24_hours() {
+        assert_eq!(GPU_DRYRUN_TTL_SECS, 86_400);
+    }
+
+    #[test]
+    fn receipt_lock_stale_threshold_is_strictly_greater_than_three_secs() {
+        assert!(!is_receipt_lock_stale(0));
+        assert!(!is_receipt_lock_stale(2));
+        assert!(!is_receipt_lock_stale(3));
+        assert!(is_receipt_lock_stale(4));
+        assert!(is_receipt_lock_stale(5));
+    }
+}

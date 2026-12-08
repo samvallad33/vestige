@@ -617,3 +617,28 @@ fn normalize_period_value(val: f64, literal_period: PeriodUnit, rule_unit: &str)
         val
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_currency_literal_tracks_exact_end_offset_with_whitespace_and_periods() {
+        assert_eq!(
+            parse_currency_literal("$2,000 per month"),
+            Some((2_000.0, 16, PeriodUnit::Monthly))
+        );
+        assert_eq!(
+            parse_currency_literal("$500/mo"),
+            Some((500.0, 7, PeriodUnit::Monthly))
+        );
+        assert_eq!(
+            parse_currency_literal("$100k per year"),
+            Some((100_000.0, 14, PeriodUnit::Annual))
+        );
+        assert_eq!(
+            parse_currency_literal("$100k/yr"),
+            Some((100_000.0, 8, PeriodUnit::Annual))
+        );
+    }
+}
