@@ -1164,7 +1164,7 @@ struct Persisted {
     permits: Vec<enforce::Permit>,
 }
 
-fn lookup<'a, T>(list: &'a [(String, T)], key: &str) -> Option<&'a T> {
+pub(super) fn lookup<'a, T>(list: &'a [(String, T)], key: &str) -> Option<&'a T> {
     list.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -2283,7 +2283,7 @@ fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
 // What the agent is told
 // ---------------------------------------------------------------------------
 
-fn command_hash(command: &str) -> String {
+pub(super) fn command_hash(command: &str) -> String {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
     let digest = sha2::Sha256::digest(normalized.as_bytes());
     let mut out = String::with_capacity(16);
@@ -2293,7 +2293,7 @@ fn command_hash(command: &str) -> String {
     out
 }
 
-fn hhmm(ts: &str) -> String {
+pub(super) fn hhmm(ts: &str) -> String {
     ts.get(11..16)
         .map_or_else(|| ts.to_string(), |t| format!("{t}Z"))
 }
@@ -2348,16 +2348,6 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     let recent = g.p.recent.clone();
     let retired = g.p.retired.clone();
     let seq_now = g.p.retire_seq;
-    let commands = if inp.event == "PreToolUse" && !inp.command.is_empty() {
-        let h = command_hash(&inp.command);
-        lookup(&g.p.commands, &h).and_then(|d16| {
-            let node = lookup(&g.p.done, d16)?.clone();
-            let r = recent.iter().find(|r| r.d16 == *d16).cloned();
-            Some((d16.clone(), node, r))
-        })
-    } else {
-        None
-    };
     let s = g.session(&inp.session);
     let cap = budget.min(TURN_BUDGET.saturating_sub(s.turn_chars));
     if cap == 0 {
@@ -2422,19 +2412,10 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
         }
         "PreToolUse" => {
             // A stop the agent has not heard about yet goes first: this is the
-            // last moment before its next tool call runs.
+            // last moment before its next unrelated call runs. Repeated exact
+            // stopped commands are hard-denied in enforce::pre_tool_decision.
             for n in s.stops.iter().filter(|n| !s.told.contains(&n.d16)) {
                 lines.push((stop_line(n), Some(n.d16.clone())));
-            }
-            if let Some((d16, node, r)) = commands {
-                let (rule, ts) = r.map_or_default(|r| (r.rule, r.ts));
-                lines.push((
-                    format!(
-                        "Operator already stopped this exact command{} (receipt {d16}, memory {node}). It will be stopped again. Take the safe path it named, or ask the owner for a one-time permit.",
-                        if rule.is_empty() { String::new() } else { format!(" under {rule} at {}", hhmm(&ts)) }
-                    ),
-                    None,
-                ));
             }
         }
         _ => {
@@ -3374,18 +3355,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_exact_command_stopped_before_is_flagged_on_its_next_attempt() {
+    async fn the_exact_command_stopped_before_is_denied_on_its_next_attempt_until_permitted() {
         let mut fx = Fixture::new();
         fx.fire(json!({"event": "PreToolUse", "session": "s1", "call": "toolu_1", "command": "rm -rf  ~/work"})).await;
         fx.receipt(stop("s1", "OP-003", "toolu_1", "rm -rf ~/work"));
         fx.fire(json!({"event": "PostToolUse", "session": "s1"}))
             .await;
-        let warn = fx
+        let denied = fx
             .fire(json!({"event": "PreToolUse", "session": "s1", "call": "toolu_2", "command": "rm -rf ~/work"}))
             .await;
+        assert_eq!(
+            denied["hookSpecificOutput"]["permissionDecision"], "deny",
+            "Repeating an already-stopped exact command must hard-deny instead of warning: {denied}"
+        );
+        let reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("");
         assert!(
-            context(&warn).contains("already stopped this exact command"),
-            "{warn}"
+            reason.contains("already stopped this exact command"),
+            "{denied}"
         );
         let other = fx
             .fire(json!({"event": "PreToolUse", "session": "s1", "call": "toolu_3", "command": "ls ~/work"}))

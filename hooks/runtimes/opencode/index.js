@@ -30,8 +30,11 @@ function resolveBridge() {
 }
 
 function callBridge(event, payload, directory) {
+  const isPre = event === "PreToolUse";
   const bridge = resolveBridge();
-  if (!existsSync(bridge)) return {};
+  if (!existsSync(bridge)) {
+    return isPre ? { deny: true, reason: "Vestige bridge missing. Fail-closed." } : {};
+  }
   const res = spawnSync(
     process.execPath,
     [bridge, "--runtime", "opencode", "--event", event],
@@ -44,16 +47,18 @@ function callBridge(event, payload, directory) {
       windowsHide: true,
     }
   );
-  if (res.status !== 0) {
-    const errText = String(res.stderr || "").trim();
-    return { deny: true, reason: errText || `Vestige bridge blocked execution (exit ${res.status}).` };
+  if (res.error || res.status !== 0) {
+    const errText = String(res.stderr || (res.error && res.error.message) || "").trim();
+    return { deny: true, reason: errText || `Vestige bridge blocked execution (exit ${res.status}). Fail-closed.` };
   }
   const out = String(res.stdout || "").trim();
-  if (!out) return {};
+  if (!out) {
+    return isPre ? { deny: true, reason: "Vestige bridge produced empty stdout on PreToolUse. Fail-closed." } : {};
+  }
   try {
-    return JSON.parse(out.split(/\r?\n/).pop() || "{}");
+    return JSON.parse(out.split(/\r?\n/).pop() || "");
   } catch {
-    return {};
+    return isPre ? { deny: true, reason: "Vestige bridge returned malformed JSON on PreToolUse. Fail-closed." } : {};
   }
 }
 

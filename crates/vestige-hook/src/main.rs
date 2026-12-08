@@ -2266,16 +2266,22 @@ fn is_read_tool(tool: &str) -> bool {
         tool.to_ascii_lowercase().as_str(),
         "read"
             | "read_file"
+            | "read_files"
             | "read_resource"
             | "list_resources"
             | "view_file"
             | "view_file_outline"
             | "view_code_item"
+            | "cat"
             | "grep"
             | "grep_search"
+            | "ripgrep"
+            | "search_files"
+            | "find_in_files"
             | "glob"
             | "find_by_name"
             | "list_dir"
+            | "list_files"
     )
 }
 
@@ -2305,11 +2311,25 @@ fn is_sensitive_secret_path(path: &str) -> bool {
         || leaf == ".pypirc"
         || leaf == ".netrc"
         || leaf == ".git-credentials"
+        || leaf == "authorized_keys"
+        || leaf == "known_hosts"
         || matches!(ext, "pem" | "key" | "p8" | "p12" | "pfx" | "jks")
         || (leaf.starts_with("secret") && matches!(ext, "json" | "yaml" | "yml" | "toml" | "txt"))
         || p.contains("/.ssh/")
-        || p.contains("/.aws/credentials")
-        || p.contains("/.kube/config")
+        || p.ends_with("/.ssh")
+        || p == ".ssh"
+        || p.contains("/.aws/")
+        || p.ends_with("/.aws")
+        || p == ".aws"
+        || p.contains("/.kube/")
+        || p.ends_with("/.kube")
+        || p == ".kube"
+        || p.contains("/.gnupg/")
+        || p.ends_with("/.gnupg")
+        || p == ".gnupg"
+        || p.contains("/.config/gh/")
+        || p.ends_with("/.config/gh")
+        || p == ".config/gh"
         || p.ends_with("/etc/shadow")
 }
 
@@ -2319,13 +2339,22 @@ fn is_write_tool(tool: &str) -> bool {
         "write"
             | "edit"
             | "multiedit"
+            | "multi_edit"
             | "notebookedit"
+            | "notebook_edit"
             | "apply_patch"
+            | "apply_diff"
             | "str_replace_editor"
             | "create_file"
             | "edit_file"
+            | "editfile"
             | "write_file"
+            | "writefile"
             | "write_to_file"
+            | "replace"
+            | "replace_in_file"
+            | "search_and_replace"
+            | "insert_content"
             | "replace_file_content"
             | "multi_replace_file_content"
     )
@@ -2605,7 +2634,16 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         }
         let is_search_tool = matches!(
             req.tool_name.to_ascii_lowercase().as_str(),
-            "grep" | "grep_search" | "glob" | "find_by_name" | "list_dir" | "list_resources"
+            "grep"
+                | "grep_search"
+                | "ripgrep"
+                | "search_files"
+                | "find_in_files"
+                | "glob"
+                | "find_by_name"
+                | "list_dir"
+                | "list_files"
+                | "list_resources"
         );
         if !is_search_tool && let Some(reason) = check_bloat_read(fp, req.read_limit) {
             return deny("OP-NO-POLL-OR-BLOAT", "ASI08", reason);
@@ -2614,13 +2652,23 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
     if let Some(fp) = req.file_path.as_deref()
         && is_write_tool(&req.tool_name)
-        && is_protected_kernel_path(fp)
     {
-        return deny(
-            "OP-005",
-            "ASI05",
-            format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
-        );
+        if is_protected_kernel_path(fp) {
+            return deny(
+                "OP-005",
+                "ASI05",
+                format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
+            );
+        }
+        if is_sensitive_secret_path(fp) {
+            return deny(
+                "OP-011",
+                "ASI03",
+                format!(
+                    "Sensitive credential or secret file cannot be modified without owner approval: {fp}"
+                ),
+            );
+        }
     }
 
     let secret_scan_text = req
@@ -2967,12 +3015,21 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| input.get("path"))
         .or_else(|| input.get("Path"))
         .or_else(|| input.get("TargetFile"))
+        .or_else(|| input.get("target_file"))
         .or_else(|| input.get("AbsolutePath"))
         .or_else(|| input.get("FilePath"))
         .or_else(|| input.get("File"))
         .or_else(|| input.get("SearchPath"))
+        .or_else(|| input.get("search_path"))
         .or_else(|| input.get("SearchDirectory"))
+        .or_else(|| input.get("search_directory"))
         .or_else(|| input.get("DirectoryPath"))
+        .or_else(|| input.get("directory_path"))
+        .or_else(|| input.get("root"))
+        .or_else(|| input.get("glob"))
+        .or_else(|| input.get("pattern"))
+        .or_else(|| input.get("Uri"))
+        .or_else(|| input.get("uri"))
         .or_else(|| v.get("file_path"))
         .and_then(Value::as_str)
         .map(str::to_string);

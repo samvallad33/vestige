@@ -138,10 +138,10 @@ function toClaudeTool(call) {
   if (
     typeof a.Target === 'string' && typeof a.Replacement === 'string'
     || Array.isArray(a.ReplacementChunks)
-    || /^(edit_file|replace_file_content|multi_replace_file_content)$/.test(lname)
+    || /^(edit_file|editfile|replace|replace_file_content|multi_replace_file_content|apply_patch|apply_diff|multiedit|multi_edit|str_replace_editor|replace_in_file|search_and_replace|insert_content|notebookedit|notebook_edit)$/i.test(lname)
   ) {
     let oldStr = typeof a.Target === 'string' ? a.Target : String(a.TargetContent || a.old_string || a.OldText || '');
-    let newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || a.new_string || a.NewText || '');
+    let newStr = typeof a.Replacement === 'string' ? a.Replacement : String(a.ReplacementContent || a.new_string || a.NewText || a.patch || a.diff || '');
     if (Array.isArray(a.ReplacementChunks) && a.ReplacementChunks.length > 0) {
       const chunkOld = a.ReplacementChunks.map(c => String((c && (c.TargetContent || c.Target || c.old_string)) || '')).filter(Boolean).join('\n');
       const chunkNew = a.ReplacementChunks.map(c => String((c && (c.ReplacementContent || c.Replacement || c.new_string)) || '')).filter(Boolean).join('\n');
@@ -155,11 +155,11 @@ function toClaudeTool(call) {
     if (a.Append === true) return { tool_name: 'Edit', tool_input: { file_path: pathArg, old_string: '', new_string: content } };
     return { tool_name: 'Write', tool_input: { file_path: pathArg, content } };
   }
-  if (/^write_(?:to_)?file$/i.test(lname) && pathArg) {
-    return { tool_name: 'Write', tool_input: { file_path: pathArg, content: String(a.CodeContent || a.Content || '') } };
+  if (/^(?:write_(?:to_)?file|writefile|create_file)$/i.test(lname) && pathArg) {
+    return { tool_name: 'Write', tool_input: { file_path: pathArg, content: String(a.CodeContent || a.Content || a.content || '') } };
   }
-  if (/^(read_file|view_file|view_file_outline|view_code_item|read_resource)$/.test(lname) && (pathArg || a.Uri)) {
-    const tool_input = { file_path: pathArg || String(a.Uri || '') };
+  if (/^(read_file|read_files|view_file|view_file_outline|view_code_item|read_resource|cat)$/i.test(lname) && (pathArg || a.Uri || a.uri)) {
+    const tool_input = { file_path: pathArg || String(a.Uri || a.uri || '') };
     const startLine = Number(a.StartLine ?? a.offset);
     const endLine = Number(a.EndLine);
     if (Number.isFinite(startLine) && startLine > 0) tool_input.offset = startLine;
@@ -173,10 +173,10 @@ function toClaudeTool(call) {
     }
     return { tool_name: 'Read', tool_input };
   }
-  if (/^(grep_search|grep)$/i.test(lname)) {
+  if (/^(grep_search|grep|ripgrep|search_files|find_in_files)$/i.test(lname)) {
     return { tool_name: 'Grep', tool_input: { ...a, file_path: pathArg || '' } };
   }
-  if (/^(find_by_name|list_dir|list_resources|glob)$/i.test(lname)) {
+  if (/^(find_by_name|list_dir|list_files|list_resources|glob)$/i.test(lname)) {
     return { tool_name: 'Glob', tool_input: { ...a, file_path: pathArg || '' } };
   }
   if (/^(search_web|web_search)$/i.test(lname)) {
@@ -285,6 +285,10 @@ function normalizePayloadForReflex(payload) {
   const cwd = copy.cwd || '';
   if ((copy.tool_name === 'Edit' || copy.tool_name === 'Write') && typeof ti.file_path === 'string') {
     if (isScratchOrArtifactEdit(ti.file_path, copy.artifact_dir)) {
+      if (copy.session_id) {
+        const ts = turnState(copy.session_id);
+        if (ts.s.stegoHalted || ts.s.pendingOperatorStop) return copy;
+      }
       return null;
     }
     ti.file_path = normalizePathForReflex(ti.file_path, cwd);

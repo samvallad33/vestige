@@ -33,8 +33,11 @@ def _resolve_bridge() -> Path:
 
 
 def run_vestige_hook(event: str, payload: dict[str, Any], runtime: str = "python-sdks") -> dict[str, Any]:
+    is_pre = event == "PreToolUse"
     bridge = _resolve_bridge()
     if not bridge.exists():
+        if is_pre:
+            raise VestigeBlockedError("Vestige bridge missing. Fail-closed.")
         return {}
     proc = subprocess.run(
         [os.environ.get("NODE_BIN", "node"), str(bridge), "--runtime", runtime, "--event", event],
@@ -49,10 +52,14 @@ def run_vestige_hook(event: str, payload: dict[str, Any], runtime: str = "python
         raise VestigeBlockedError(reason)
     out = (proc.stdout or "").strip()
     if not out:
+        if is_pre:
+            raise VestigeBlockedError("Vestige bridge produced empty output on PreToolUse. Fail-closed.")
         return {}
     try:
         parsed = json.loads(out.splitlines()[-1])
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        if is_pre:
+            raise VestigeBlockedError("Vestige bridge returned malformed JSON on PreToolUse. Fail-closed.") from exc
         return {}
     if isinstance(parsed, dict) and (parsed.get("deny") or parsed.get("permission") == "deny" or parsed.get("permissionDecision") == "deny"):
         raise VestigeBlockedError(str(parsed.get("reason") or "Vestige denied tool call."))

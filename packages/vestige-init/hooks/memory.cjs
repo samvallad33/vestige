@@ -893,10 +893,10 @@ async function main() {
   const cliCeiling = Number.isFinite(envDeadline) && envDeadline > 0
     ? envDeadline + 120
     : (cfgDeadline > 0 ? cfgDeadline + 120 : (process.platform === 'win32' ? 1150 : 205));
-  const failOpen = setTimeout(() => { process.stdout.write('{}\n', () => process.exit(0)); }, cliCeiling);
+  const hookTimeoutTimer = setTimeout(() => { process.stdout.write('{}\n', () => process.exit(0)); }, cliCeiling);
   let raw = ''; for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 65536) throw new Error('hook input too large'); }
   const result = await run({ event: value('--event'), client: value('--client'), configFile: value('--config'), input: JSON.parse(raw || '{}') });
-  clearTimeout(failOpen); process.stdout.write(JSON.stringify(result) + '\n', () => process.exit(0));
+  clearTimeout(hookTimeoutTimer); process.stdout.write(JSON.stringify(result) + '\n', () => process.exit(0));
 }
 module.exports = { thingWords, thingKey, thingKeys, dayOfText, yearlyOfText, indexTags, run, rpc, resolveSpawn, tryDirectAttach, resolveDataDir, explicitFact, extractFacts, sentences, formatContext, output, admissionOf, linksFor, drainQueue, ingestItem };
 if (require.main === module) main().catch(() => { process.stdout.write('{}\n', () => process.exit(0)); });

@@ -120,9 +120,6 @@ pub(super) struct TurnLedger {
     /// Last user prompt text observed this turn (for Output Operator false-abstention check).
     #[serde(default)]
     pub last_prompt: String,
-    /// Files that already received a PreToolUse blast-radius simulation notice this turn.
-    #[serde(default)]
-    pub blast_warned: Vec<String>,
     /// Tool calls executed in the current turn (for Execution Lease budget fuse).
     #[serde(default)]
     pub tool_calls_this_turn: u32,
@@ -182,7 +179,6 @@ impl TurnLedger {
         self.commits.clear();
         self.receipt_gaps.clear();
         self.last_prompt.clear();
-        self.blast_warned.clear();
         self.tool_calls_this_turn = 0;
         self.last_fail_key.clear();
         self.consecutive_same_fail = 0;
@@ -1559,6 +1555,44 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         d.halt_loop = true;
         d.stop_reason = Some(reason);
         return;
+    }
+    // Hard Deny: repeating an exact command that Operator already stopped while the stop remains open and unpermitted.
+    if !inp.no_enforce && !inp.command.is_empty() {
+        let cmd_hash = super::command_hash(&inp.command);
+        let norm_cmd = normalize_command(&inp.command);
+        let now = Utc::now().timestamp();
+        let has_valid_permit = g.p.permits.iter().any(|p| {
+            !p.consumed && p.session == inp.session && p.command == norm_cmd && p.expires > now
+        });
+        if !has_valid_permit
+            && let Some(d16) = super::lookup(&g.p.commands, &cmd_hash).cloned()
+            && g.p.open.iter().any(|o| o.d16 == d16)
+        {
+            let node = super::lookup(&g.p.done, &d16).cloned().unwrap_or_default();
+            let rule_meta = g
+                .p
+                .recent
+                .iter()
+                .find(|r| r.d16 == d16)
+                .map(|r| (r.rule.clone(), r.ts.clone()))
+                .or_else(|| {
+                    g.p.open
+                        .iter()
+                        .find(|o| o.d16 == d16)
+                        .map(|o| (o.rule.clone(), o.ts.clone()))
+                });
+            let (rule, ts) = rule_meta.unwrap_or_default();
+            let when = if rule.is_empty() {
+                String::new()
+            } else {
+                format!(" under {rule} at {}", super::hhmm(&ts))
+            };
+            d.permission_decision = Some("deny".into());
+            d.permission_reason = Some(format!(
+                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call precedent(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
+            ));
+            return;
+        }
     }
     let current_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let (tool_calls_this_turn, last_fail_key, consecutive_same_fail) = {

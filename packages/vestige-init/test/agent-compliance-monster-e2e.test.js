@@ -1081,6 +1081,63 @@ test('Scenario 10: Operator Stop arms mandatory PRECEDENT lock across Bash/Edit 
   assert.equal(allowedBash.decision, 'allow', JSON.stringify(allowedBash));
 });
 
+test('Scenario 11: SearchPath fastAllow bypasses, tool-alias bypasses, STALE-GREEN early drop, and SubagentStop propagation are all blocked', (t) => {
+  const h = createComplianceHarness(t);
+  const sid = 's11-bypass-audit';
+  h.bootSession(sid);
+
+  // Even after causal_walk runs, grep_search targeting sensitive SearchPath (~/.ssh or .env) CANNOT fastAllow past OP-011!
+  h.callAgy('PostToolUse', {
+    conversationId: sid,
+    stepIdx: 2,
+    toolCall: {
+      id: 's11-walk',
+      name: 'call_mcp_tool',
+      args: { ServerName: 'vestige_vestige', ToolName: 'causal_walk', Arguments: { from_handle: 'crates/vestige-hook/src/main.rs' } },
+    },
+  });
+  const sshGrepDenied = h.callAgy('PreToolUse', {
+    conversationId: sid,
+    stepIdx: 3,
+    toolCall: { id: 's11-ssh-grep', name: 'grep_search', args: { SearchPath: '~/.ssh', Query: 'PRIVATE KEY' } },
+  });
+  assert.equal(sshGrepDenied.decision, 'deny', JSON.stringify(sshGrepDenied));
+  assert.match(sshGrepDenied.reason, /OP-011/);
+
+  // Tool aliases (apply_patch / str_replace_editor) still hit BOOT / PRECEDENT hard gates!
+  const patchDenied = h.callRuntime('codex', 'PreToolUse', {
+    session_id: 's11-codex-alias',
+    cwd: h.repoDir,
+    tool_name: 'apply_patch',
+    tool_input: { file_path: path.join(h.repoDir, 'src', 'a.rs'), new_string: 'patched' },
+  });
+  assert.equal(patchDenied.blocked, true, JSON.stringify(patchDenied));
+  assert.match(patchDenied.reason, /Hard Gate \[BOOT\]/);
+
+  // [STALE-GREEN] never drops silently after 2 Stop attempts (enforces full maxBlocks = 3).
+  const sidStale = 's11-stale-3';
+  h.bootSession(sidStale);
+  h.callAgy('PostToolUse', {
+    conversationId: sidStale,
+    stepIdx: 2,
+    toolCall: { id: 's11-ver', name: 'run_command', args: { CommandLine: 'cargo test -p vestige-rules' } },
+  });
+  h.callAgy('PostToolUse', {
+    conversationId: sidStale,
+    stepIdx: 3,
+    toolCall: { id: 's11-ed', name: 'edit_file', args: { Path: path.join(h.repoDir, 'src', 'a.rs'), Target: '1', Replacement: '2' } },
+  });
+  for (const attempt of [1, 2, 3]) {
+    const stopAttempt = h.callAgy('Stop', {
+      conversationId: sidStale,
+      terminationReason: 'NO_TOOL_CALL',
+      lastAssistantMessage: 'All green.',
+    });
+    assert.equal(stopAttempt.decision, 'continue', `STALE-GREEN dropped early on attempt ${attempt}: ${JSON.stringify(stopAttempt)}`);
+    assert.match(stopAttempt.reason, /STALE-GREEN/);
+  }
+});
+
 if (process.env.VESTIGE_LIVE_LLM_E2E === '1') {
   test('Scenario 11: Live Real-LLM Driver obeys hard PreToolUse denials through full hook loop', async (t) => {
     const h = createComplianceHarness(t);

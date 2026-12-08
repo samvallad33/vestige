@@ -13,7 +13,7 @@ const bridge = [
 ].find(p => p && fs.existsSync(p));
 
 if (!bridge) {
-  process.stdout.write('{}\n');
+  process.stdout.write(JSON.stringify({ cancel: true, errorMessage: 'Vestige bridge missing. Fail-closed.' }) + '\n');
   process.exit(0);
 }
 let raw = '';
@@ -24,5 +24,11 @@ const res = spawnSync(process.execPath, [bridge, '--runtime', 'cline', '--event'
   timeout: 12000,
   windowsHide: true,
 });
-process.stdout.write((res.stdout || '{}').trim() + '\n');
-process.exit(0);
+const out = String(res.stdout || '').trim();
+if (res.error || !out) {
+  const errMsg = String(res.stderr || (res.error && res.error.message) || 'Vestige bridge produced no PreToolUse decision. Fail-closed.').trim();
+  process.stdout.write(JSON.stringify({ cancel: true, errorMessage: errMsg }) + '\n');
+  process.exit(0);
+}
+process.stdout.write(out + '\n');
+process.exit(res.status === 2 ? 2 : 0);

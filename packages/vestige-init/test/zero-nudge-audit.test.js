@@ -36,8 +36,13 @@ test('Zero-nudge static audit: JS hooks and Rust production enforcement contain 
     { rel: 'packages/vestige-init/hooks/vestige-bridge.cjs', stripTests: false },
     { rel: 'packages/vestige-init/hooks/hard-gates.cjs', stripTests: false },
     { rel: 'packages/vestige-init/hooks/reflex.cjs', stripTests: false },
+    { rel: 'packages/vestige-init/hooks/memory.cjs', stripTests: false },
     { rel: 'hooks/runtimes/install.js', stripTests: false },
+    { rel: 'hooks/runtimes/README.md', stripTests: false },
     { rel: 'crates/vestige-mcp/src/tools/reflex/enforce.rs', stripTests: true },
+    { rel: 'crates/vestige-mcp/src/tools/reflex.rs', stripTests: true },
+    { rel: 'crates/vestige-mcp/src/native_hook.rs', stripTests: true },
+    { rel: 'crates/vestige-mcp/src/rules_hook.rs', stripTests: true },
     { rel: 'crates/vestige-hook/src/main.rs', stripTests: true },
   ];
 
@@ -61,6 +66,19 @@ test('Zero-nudge static audit: JS hooks and Rust production enforcement contain 
         false,
         `Forbidden passive nudge pattern "${needle}" found in ${target.rel}`
       );
+    }
+    if (target.rel === 'crates/vestige-mcp/src/tools/reflex/enforce.rs') {
+      assert.equal(content.includes('blast_warned'), false, 'Dead blast_warned warning state must stay removed');
+    }
+    if (target.rel === 'crates/vestige-mcp/src/tools/reflex.rs') {
+      assert.equal(
+        content.includes('already stopped this exact command'),
+        false,
+        'reflex.rs must not emit passive PreToolUse warnings; enforce.rs must hard-deny'
+      );
+    }
+    if (target.rel.endsWith('.cjs')) {
+      assert.equal(/\bfailOpen\b/.test(content), false, `${target.rel} must not define failOpen timers`);
     }
     for (const line of content.split(/\r?\n/)) {
       if (line.includes('is an unverified claim')) {
@@ -100,6 +118,32 @@ test('Zero-empty-catch & silent Call Coach audit in hard-gates.cjs and reflex.cj
   assert.equal(out.hookSpecificOutput?.updatedInput?.handle, 'pinned');
   assert.equal(out.hookSpecificOutput?.additionalContext, undefined);
   assert.equal(out.hookSpecificOutput?.permissionDecisionReason, undefined);
+
+  // Fail-closed guarantee on standalone reflex.cjs PreToolUse (missing binary or non-rewritten call)
+  const failClosedPre = await reflex.run({
+    client: 'claude',
+    configFile: cfgPath,
+    eventFlag: 'PreToolUse',
+    input: {
+      hook_event_name: 'PreToolUse',
+      session_id: 'coach-audit',
+      tool_name: 'Bash',
+      tool_input: { command: 'echo test' },
+    },
+  });
+  assert.equal(failClosedPre.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(failClosedPre.hookSpecificOutput?.permissionDecisionReason || '', /FAIL-CLOSED/);
+
+  // Fail-closed guarantees across standalone adapters on missing bridge / corrupt PreToolUse output
+  for (const relAdapter of [
+    'hooks/runtimes/cline/PreToolUse',
+    'hooks/runtimes/openclaw/index.js',
+    'hooks/runtimes/opencode/index.js',
+    'hooks/runtimes/python-sdks/vestige_hooks.py',
+  ]) {
+    const adapterSrc = fs.readFileSync(path.join(REPO_ROOT, relAdapter), 'utf8');
+    assert.match(adapterSrc, /Fail-closed/, `${relAdapter} must fail closed on missing bridge or invalid PreToolUse output`);
+  }
 });
 
 test('Doctor binary & Antigravity plugin version parity flags stale versions RED and flips GREEN after update', async (t) => {

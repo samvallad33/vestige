@@ -539,7 +539,7 @@ Drop-in, schema-verified Vestige hook configurations, native plugins, and SDK ad
 - **Zero-Prompt Recall + Capsule + Active Intentions** on session start & prompt submit
 - **Call Coach (CC-001..CC-013)** pre-execution alias & token-budget optimization
 - **Operator Guard + \`precedent()\`** fail-closed safety & secret-scan commit gates
-- **Anti-Spiral, Chesterton's Fence & Blast-Radius** warnings across long runs
+- **Anti-Spiral, Chesterton's Fence & Blast-Radius** hard gates across long runs
 - **Proof-Carrying Finish** at Stop + git \`post-commit\` receipt capture
 
 ## Quick Install

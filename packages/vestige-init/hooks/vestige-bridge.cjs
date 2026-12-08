@@ -495,26 +495,26 @@ function normalizeToolCall(runtime, nativeEvent, input) {
   }
 
   // File write/edit tools
-  if (/^(?:edit|edit_file|replace|str_replace_editor|apply_patch|multiedit|multi_edit)$/i.test(lname)) {
+  if (/^(?:edit|edit_file|editfile|replace|str_replace_editor|apply_patch|apply_diff|replace_in_file|search_and_replace|insert_content|multiedit|multi_edit|notebookedit|notebook_edit)$/i.test(lname)) {
     const fp = ti.file_path || ti.path || ti.target_file || ti.TargetFile || '';
     return { tool_name: 'Edit', tool_input: { ...ti, file_path: String(fp) } };
   }
-  if (/^(?:write|write_file|create|create_file)$/i.test(lname)) {
-    const fp = ti.file_path || ti.path || ti.target_file || '';
+  if (/^(?:write|write_file|writefile|write_to_file|create|create_file)$/i.test(lname)) {
+    const fp = ti.file_path || ti.path || ti.target_file || ti.TargetFile || '';
     return { tool_name: 'Write', tool_input: { ...ti, file_path: String(fp) } };
   }
 
   // Search / directory exploration tools
   if (/^(?:grep|grep_search|ripgrep|search_files|find_in_files)$/i.test(lname)) {
-    return { tool_name: 'Grep', tool_input: { ...ti, file_path: String(ti.file_path || ti.path || ti.SearchPath || ti.SearchDirectory || '') } };
+    return { tool_name: 'Grep', tool_input: { ...ti, file_path: String(ti.file_path || ti.path || ti.SearchPath || ti.search_path || ti.SearchDirectory || ti.search_directory || ti.glob || ti.pattern || '') } };
   }
   if (/^(?:glob|find_by_name|list_dir|list_files)$/i.test(lname)) {
-    return { tool_name: 'Glob', tool_input: { ...ti, file_path: String(ti.file_path || ti.path || ti.SearchDirectory || ti.DirectoryPath || '') } };
+    return { tool_name: 'Glob', tool_input: { ...ti, file_path: String(ti.file_path || ti.path || ti.SearchDirectory || ti.search_directory || ti.DirectoryPath || ti.directory_path || ti.root || ti.pattern || '') } };
   }
 
   // File read tools
-  if (/^(?:read|read_file|view|view_file|cat)$/i.test(lname)) {
-    const fp = ti.file_path || ti.path || ti.TargetFile || '';
+  if (/^(?:read|read_file|read_files|view|view_file|cat)$/i.test(lname)) {
+    const fp = ti.file_path || ti.path || ti.TargetFile || ti.target_file || (Array.isArray(ti.paths) && ti.paths[0]) || '';
     return { tool_name: 'Read', tool_input: { ...ti, file_path: String(fp) } };
   }
 
@@ -1471,7 +1471,7 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
     };
   }
 
-  if (canonEvent === 'Stop' || canonEvent === 'SubagentStop') {
+  if (canonEvent === 'Stop' || canonEvent === 'SubagentStop' || canonEvent === 'PostToolBatch') {
     if (res.block && res.reason) {
       if (dialect.style === 'codex' || dialect.style === 'claude') return { exitCode: 0, stdout: { decision: 'block', reason: res.reason } };
       if (dialect.style === 'cursor') return { exitCode: 0, stdout: { followup_message: res.reason } };
@@ -1543,14 +1543,20 @@ async function runBridge({ runtime, eventFlag, configPath, input }) {
       break;
     case 'PostCompact':
     case 'SubagentStart':
-    case 'PostToolBatch':
-      await reflexRun(cfg, payload, canonEvent);
-      res = {};
+    case 'PostToolBatch': {
+      const batchOut = await reflexRun(cfg, payload, canonEvent);
+      res = (batchOut && (batchOut.decision === 'block' || batchOut.continue === false))
+        ? { block: true, reason: String(batchOut.stopReason || batchOut.reason || 'Vestige PostToolBatch blocked further blind steps.') }
+        : {};
       break;
-    case 'SubagentStop':
-      await reflexRun(cfg, payload, 'SubagentStop');
-      res = {};
+    }
+    case 'SubagentStop': {
+      const subStopOut = await reflexRun(cfg, payload, 'SubagentStop');
+      res = (subStopOut && subStopOut.decision === 'block' && subStopOut.reason)
+        ? { block: true, reason: subStopOut.reason }
+        : {};
       break;
+    }
     case 'Stop':
       res = await handleStop(cfg, payload, input, nativeEvent);
       break;
@@ -1581,8 +1587,25 @@ if (require.main === module) {
   try { raw = fs.readFileSync(0, 'utf8'); } catch {}
   let input = {};
   try { input = JSON.parse(raw || '{}'); } catch {}
+  const rt = normalizeRuntime(RUNTIME_RAW);
+  const canon = normalizeEvent(rt, EVENT_FLAG, input);
+  const selfDeadlineMs = Math.max(5000, Number(process.env.VESTIGE_BRIDGE_DEADLINE_MS || 25000));
+  const selfTimer = setTimeout(() => {
+    const out = canon === 'PreToolUse'
+      ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` })
+      : { exitCode: 0, stdout: {} };
+    if (out.stderr) process.stderr.write(`${out.stderr}\n`);
+    const finish = () => process.exit(out.exitCode || 0);
+    if (out.stdout !== null && out.stdout !== undefined) {
+      process.stdout.write(`${JSON.stringify(out.stdout)}\n`, finish);
+    } else {
+      finish();
+    }
+  }, selfDeadlineMs);
+  if (typeof selfTimer.unref === 'function') selfTimer.unref();
   runBridge({ runtime: RUNTIME_RAW, eventFlag: EVENT_FLAG, configPath: CONFIG_FLAG, input })
     .then(({ exitCode = 0, stdout = {}, stderr = '' }) => {
+      clearTimeout(selfTimer);
       if (stderr) process.stderr.write(stderr.endsWith('\n') ? stderr : `${stderr}\n`);
       const finish = () => process.exit(exitCode);
       if (stdout !== null && stdout !== undefined) {
@@ -1592,8 +1615,7 @@ if (require.main === module) {
       }
     })
     .catch((e) => {
-      const rt = normalizeRuntime(RUNTIME_RAW);
-      const canon = normalizeEvent(rt, EVENT_FLAG, input);
+      clearTimeout(selfTimer);
       const out = canon === 'PreToolUse'
         ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge error (${e && e.message}). Fail-closed.` })
         : { exitCode: 0, stdout: {} };

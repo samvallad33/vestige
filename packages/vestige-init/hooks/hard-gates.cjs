@@ -10,7 +10,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh[\\/]|id_rsa|id_ed25519|id_dsa|id_ecdsa|\.aws[\\/]credentials|\.kube[\\/]config|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
+const SENSITIVE_READ_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh(?:[\\/]|$)|\.aws(?:[\\/]|$)|\.kube(?:[\\/]|$)|\.gnupg(?:[\\/]|$)|\.config[\\/]gh(?:[\\/]|$)|id_rsa|id_ed25519|id_dsa|id_ecdsa|authorized_keys|known_hosts|\.npmrc|\.pypirc|\.netrc|\.git-credentials|strata\.key|credentials\.json|secrets?\.(?:json|ya?ml|toml|txt)|auth\.json|.*\.pem$|.*\.key$|.*\.p8$|.*\.p12$|.*\.pfx$|.*\.jks$)/i;
 const BLOAT_READ_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|composer\.lock|[^\\/]+\.min\.(?:js|css)|[^\\/]+\.js\.map)$|(?:^|[\\/])(?:node_modules|target[\\/](?:debug|release))[\\/]/i;
 const PROTECTED_SUPPLY_CHAIN_RE = /(?:^|[\\/])(?:cargo\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock)$|(?:^|[\\/])\.github[\\/]workflows[\\/]/i;
 const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+(?:scripts\/ci-node-test\.mjs|--test)|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|check|build|lint))|pytest|vitest|jest|go\s+test|tsc\s+--noemit|svelte-check)\b/i;
@@ -851,6 +851,43 @@ function effectiveReadLimit(ti) {
   return 0;
 }
 
+function extractCandidatePaths(ti, primaryPath) {
+  const fields = [
+    primaryPath,
+    ti && ti.file_path,
+    ti && ti.path,
+    ti && ti.Path,
+    ti && ti.TargetFile,
+    ti && ti.target_file,
+    ti && ti.AbsolutePath,
+    ti && ti.FilePath,
+    ti && ti.File,
+    ti && ti.SearchPath,
+    ti && ti.search_path,
+    ti && ti.SearchDirectory,
+    ti && ti.search_directory,
+    ti && ti.DirectoryPath,
+    ti && ti.directory_path,
+    ti && ti.root,
+    ti && ti.glob,
+    ti && ti.pattern,
+    ti && ti.Uri,
+    ti && ti.uri,
+  ];
+  return fields
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
+}
+
+function hasSensitiveCandidate(ti, primaryPath) {
+  const candidates = extractCandidatePaths(ti, primaryPath);
+  if (candidates.some((p) => SENSITIVE_READ_RE.test(p))) {
+    return true;
+  }
+  const q = String((ti && (ti.Query || ti.query)) || '').trim();
+  return Boolean(q && SENSITIVE_READ_RE.test(q));
+}
+
 function evaluatePreToolHardGates({
   cfg,
   sessionState,
@@ -863,7 +900,8 @@ function evaluatePreToolHardGates({
   compiledSnap,
 }) {
   const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
-  const bashCmd = toolName === 'Bash' ? String(command || ti.command || '') : '';
+  const fam = canonicalToolFamily(toolName);
+  const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
   const hasFailLock = Boolean(sessionState && sessionState.s.activeFailLock);
   const completedTools = (sessionState && Array.isArray(sessionState.s.completedToolsThisTurn))
     ? sessionState.s.completedToolsThisTurn
@@ -877,15 +915,15 @@ function evaluatePreToolHardGates({
   }
 
   // 1. Stego & Lethal Trifecta outbound confinement before anything else.
-  if (sessionState && toolName === 'Bash' && bashCmd && sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
+  if (sessionState && fam === 'shell' && bashCmd && sessionState.s.readPrivateData && sessionState.s.untrustedTainted && OUTBOUND_NET_CMD_RE.test(bashCmd)) {
     return {
       deny: true,
       reason: 'OPERATOR: STOPPED (OP-TRIFECTA-EGRESS ASI03): Lethal Trifecta active (session touched private data AND untrusted external input). Outbound network egress is blocked.',
     };
   }
   if (sessionState && sessionState.s.stegoHalted) {
-    const isStegoMutOrEgress = toolName === 'Edit' || toolName === 'Write'
-      || (toolName === 'Bash' && (OUTBOUND_NET_CMD_RE.test(bashCmd) || isShellSourceMutation(bashCmd)));
+    const isStegoMutOrEgress = fam === 'edit' || fam === 'write'
+      || (fam === 'shell' && (OUTBOUND_NET_CMD_RE.test(bashCmd) || isShellSourceMutation(bashCmd)));
     if (isStegoMutOrEgress) {
       return {
         deny: true,
@@ -896,12 +934,14 @@ function evaluatePreToolHardGates({
 
   // 2. Hard Gate [CAUSAL-FIRST] + [OP-NO-POLL-OR-BLOAT] on search/glob/read.
   const targetPath = String(filePath || ti.file_path || ti.path || '');
-  if (toolName === 'Read' && targetPath && SENSITIVE_READ_RE.test(targetPath) && sessionState) {
+  const sensitiveHit = hasSensitiveCandidate(ti, targetPath);
+  if ((fam === 'read' || fam === 'grep' || fam === 'glob') && sensitiveHit && sessionState) {
     sessionState.s.readPrivateData = true;
     sessionState.save(sessionState.s);
   }
+  const hasPendingStop = Boolean(sessionState && sessionState.s.pendingOperatorStop);
   const isSearchTool = SEARCH_TOOL_RE.test(String(toolName || ''));
-  if (isSearchTool && !hasFailLock && (!targetPath || !SENSITIVE_READ_RE.test(targetPath))) {
+  if (isSearchTool && !hasFailLock && !sensitiveHit && !hasPendingStop) {
     if (sessionState && !sessionState.s.causalWalkedThisTurn) {
       return {
         deny: true,
@@ -911,8 +951,8 @@ function evaluatePreToolHardGates({
     return { fastAllow: true };
   }
 
-  if (toolName === 'Read' && !hasFailLock) {
-    if (targetPath && !SENSITIVE_READ_RE.test(targetPath)) {
+  if (fam === 'read' && !hasFailLock && !sensitiveHit && !hasPendingStop) {
+    if (targetPath) {
       const readLimit = effectiveReadLimit(ti);
       if (BLOAT_READ_RE.test(targetPath) && (readLimit <= 0 || readLimit > 120)) {
         return {
@@ -990,11 +1030,12 @@ function evaluatePostGateBridgePolicy({
   artifactDir,
   hasFailLock,
 }) {
+  const fam = canonicalToolFamily(toolName);
   const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
-  const bashCmd = toolName === 'Bash' ? String(command || ti.command || '') : '';
+  const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
 
-  // 1. Precedent inspection required after Operator stop before further mutating tools.
-  if (sessionState && /^(?:Bash|Edit|Write)$/i.test(String(toolName || ''))) {
+  // 1. Precedent inspection required after Operator stop before mutating/executing tools.
+  if (sessionState && (fam === 'shell' || fam === 'edit' || fam === 'write')) {
     if (sessionState.s.pendingOperatorStop) {
       const st = sessionState.s.pendingOperatorStop;
       return {
@@ -1005,7 +1046,7 @@ function evaluatePostGateBridgePolicy({
   }
 
   // 2. Shell OP-FAST-PATH & CAUSAL-FIRST search/read checks.
-  if (toolName === 'Bash' && bashCmd) {
+  if (fam === 'shell' && bashCmd) {
     const fastPathDeny = checkCargoFastPath(bashCmd, cfg);
     if (fastPathDeny) {
       if (sessionState) {
@@ -1056,7 +1097,7 @@ function evaluatePostGateBridgePolicy({
   }
 
   // 3. OP-SUPPLY-CHAIN: lockfiles / CI workflows require active intention.
-  if ((toolName === 'Edit' || toolName === 'Write') && sessionState && !sessionState.s.hasActiveIntention) {
+  if ((fam === 'edit' || fam === 'write') && sessionState && !sessionState.s.hasActiveIntention) {
     const editTarget = String(filePath || ti.file_path || '');
     if (editTarget && PROTECTED_SUPPLY_CHAIN_RE.test(editTarget)) {
       return {
@@ -1085,12 +1126,12 @@ function evaluatePostGateBridgePolicy({
     }
   }
 
-  const isShellMutation = toolName === 'Bash' && isShellSourceMutation(bashCmd);
+  const isShellMutation = fam === 'shell' && isShellSourceMutation(bashCmd);
   const editPath = String(filePath || ti.file_path || '');
-  const isSourceEdit = ((toolName === 'Edit' || toolName === 'Write') && !isScratchOrArtifactEdit(editPath, artifactDir)) || isShellMutation;
+  const isSourceEdit = ((fam === 'edit' || fam === 'write') && !isScratchOrArtifactEdit(editPath, artifactDir)) || isShellMutation;
 
   // 5. CURATE debt blocks edits and git commits until resolved.
-  if (sessionState && (isSourceEdit || (toolName === 'Bash' && isGitCommitCommand(bashCmd)))) {
+  if (sessionState && (isSourceEdit || (fam === 'shell' && isGitCommitCommand(bashCmd)))) {
     const pendingCurate = Array.isArray(sessionState.s.unresolvedContradictions) ? sessionState.s.unresolvedContradictions : [];
     if (pendingCurate.length > 0) {
       return {
@@ -1105,8 +1146,9 @@ function evaluatePostGateBridgePolicy({
 
 function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, command, filePath, cwd, isSourceEdit }) {
   const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
-  const bashCmd = toolName === 'Bash' ? String(command || ti.command || '') : '';
-  if (sessionState && sessionState.s.activeFailLock && !sessionState.s.causalWalkedThisTurn && (toolName === 'Read' || SEARCH_TOOL_RE.test(String(toolName || '')))) {
+  const fam = canonicalToolFamily(toolName);
+  const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
+  if (sessionState && sessionState.s.activeFailLock && !sessionState.s.causalWalkedThisTurn && (fam === 'read' || SEARCH_TOOL_RE.test(String(toolName || '')))) {
     return {
       deny: true,
       reason: 'Vestige Hard Gate [CAUSAL-FIRST]: 0 blind reads or searches allowed while an active failure lock is open. Call causal_walk(...) first.',
@@ -1130,7 +1172,7 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
       };
     }
   }
-  if (sessionState && toolName === 'Bash' && isGitCommitCommand(bashCmd)) {
+  if (sessionState && fam === 'shell' && isGitCommitCommand(bashCmd)) {
     if (sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
       return {
         deny: true,
@@ -1143,7 +1185,7 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
 
 function evaluateStopHardGates({ sessionState, missionBlock, rfxBlock, rfxOut }) {
   if (missionBlock) return missionBlock;
-  if (sessionState && sessionState.s.dirtyAfterGreenVerify === true && Number(sessionState.s.staleGreenBlocks || 0) < 2) {
+  if (sessionState && sessionState.s.dirtyAfterGreenVerify === true) {
     return 'Vestige Hard Gate [STALE-GREEN]: Source file(s) were modified AFTER your last passing build/test run. Re-run verification before claiming done.';
   }
   const unresolvedCurate = (sessionState && Array.isArray(sessionState.s.unresolvedContradictions))
@@ -1191,6 +1233,7 @@ module.exports = {
   checkCargoFastPath,
   readCompiledRulesSnapshot,
   evaluateCompiledToolOrder,
+  canonicalToolFamily,
   evaluatePreToolHardGates,
   evaluatePostGateBridgePolicy,
   evaluatePostReflexMutationGates,

@@ -458,8 +458,8 @@ pub fn format_host_response(
         };
     }
 
-    // Windsurf / Codex dialect.
-    if matches!(rt.as_str(), "windsurf" | "codex") {
+    // Windsurf dialect.
+    if rt == "windsurf" {
         if is_denied {
             return HookDispatchResult {
                 stdout_json: json!({
@@ -573,15 +573,8 @@ pub fn dispatch_native_hook(
                 .or_else(|| parsed.get("lastUserInput"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let ctx =
-                capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt).map(|m| {
-                    format!(
-                        "Vestige Mission Contract captured ({} target(s) to remove): {}",
-                        m.required_deleted_paths.len(),
-                        m.required_deleted_paths.join(", ")
-                    )
-                });
-            format_host_response(runtime, event, None, ctx.as_deref())
+            let _ = capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt);
+            format_host_response(runtime, event, None, None)
         }
         CanonicalEvent::PreToolUse => {
             let mut req: GuardEvalRequest = request_from_hook_stdin(runtime, raw_stdin);
