@@ -47,10 +47,6 @@ function logDiag(scope, err) {
   }
 }
 
-function resolveHome(p) {
-  return typeof p === 'string' ? p.replace(/^~(?=$|[\\/])/, os.homedir()) : p;
-}
-
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
@@ -756,25 +752,25 @@ function readCompiledRulesSnapshot(cfg) {
   const merged = [];
   const seenRuleIds = new Set();
   const ruleMemoryIds = new Set();
-  let revision = 0;
+  let revisionSig = '';
   for (const dir of dirs) {
     const snapFile = path.join(dir, 'rules', 'compiled_rules.json');
     if (!fs.existsSync(snapFile)) continue;
     try {
       const parsed = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
       if (Number(parsed.schema_version || 0) < MIN_RULES_SCHEMA_VERSION) continue;
-      revision += Number(parsed.revision || 0);
+      revisionSig += `${parsed.revision || 0}:${String(parsed.sha256 || '').slice(0, 8)}|`;
       for (const r of Array.isArray(parsed.rules) ? parsed.rules : []) {
         if (!r || !r.rule_id || seenRuleIds.has(r.rule_id)) continue;
         seenRuleIds.add(r.rule_id);
         merged.push(r);
-        if (r.source_memory_id) ruleMemoryIds.add(r.source_memory_id);
+        if (r.source_memory_id) ruleMemoryIds.add(String(r.source_memory_id));
       }
     } catch (err) {
       logDiag('readCompiledRulesSnapshot', err);
     }
   }
-  return { revision, rules: merged, ruleMemoryIds };
+  return { revision: revisionSig, rules: merged, ruleMemoryIds };
 }
 
 function normalizeToolToken(raw) {
@@ -871,10 +867,25 @@ function lexicalNormalizePath(raw) {
   return parts.join('/').toLowerCase();
 }
 
+function isVestigeControlFamily(fam) {
+  return ['causal_walk', 'curate', 'remember', 'precedent', 'session', 'recall'].includes(fam);
+}
+
+function isPureCliHelpInspection(cmd) {
+  const raw = stripShellComment(String(cmd || '')).trim();
+  if (!raw || /[;&|<>`$]/.test(raw) || raw.includes('\n') || raw.includes('\r')) return false;
+  const toks = stripShellWrappers(tokenizeShellSegment(raw));
+  return toks.length >= 2 && toks.slice(1).some((t) => t === '--help' || t === '-h' || t === 'help');
+}
+
 function evaluateCompiledToolOrder(snap, toolName, command, completedTools, candidatePaths = []) {
   const rules = (snap && Array.isArray(snap.rules)) ? snap.rules : [];
   if (!rules.length) return null;
-  const isShell = canonicalToolFamily(toolName) === 'shell';
+  const fam = canonicalToolFamily(toolName);
+  const isShell = fam === 'shell';
+  // Capstone Bateson Double-Bind Solver (#904): Vestige remediation tools and pure single-command `--help`
+  // inspections can never be deadlocked by ForbidToolUse or RequireToolBefore rules.
+  const batesonRemediationExempt = isVestigeControlFamily(fam) || (isShell && isPureCliHelpInspection(command));
   const doneList = Array.isArray(completedTools) ? completedTools : [];
   const normPaths = (Array.isArray(candidatePaths) ? candidatePaths : [])
     .map((p) => lexicalNormalizePath(p))
@@ -883,6 +894,7 @@ function evaluateCompiledToolOrder(snap, toolName, command, completedTools, cand
     const pred = rule && rule.predicate;
     if (!pred) continue;
     if (pred.kind === 'require_tool_before') {
+      if (batesonRemediationExempt) continue;
       const reqTool = String(pred.required_tool || '');
       if (!reqTool || toolMatchesSpec(toolName, reqTool)) continue;
       if (doneList.some((done) => toolMatchesSpec(done, reqTool))) continue;
@@ -894,6 +906,7 @@ function evaluateCompiledToolOrder(snap, toolName, command, completedTools, cand
         return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`). Call \`${reqTool}\` before \`${toolName}\`.`;
       }
     } else if (pred.kind === 'forbid_tool_use') {
+      if (batesonRemediationExempt) continue;
       const toolNames = Array.isArray(pred.tool_names) ? pred.tool_names : [];
       const shellVerbs = Array.isArray(pred.shell_verbs) ? pred.shell_verbs : [];
       const toolHit = toolNames.some((spec) => toolMatchesSpec(toolName, spec));
@@ -1446,9 +1459,73 @@ function extractConflictHoldIds(resp) {
   return out;
 }
 
+function doesCurateActionResolveContradictions(toolInput) {
+  const ti = (toolInput && typeof toolInput === 'object') ? toolInput : {};
+  const act = String(ti.action || '').trim().toLowerCase();
+  const params = (ti.params && typeof ti.params === 'object') ? ti.params : {};
+  if (['suppress', 'supersede', 'edit', 'update', 'connect_identities', 'weave'].includes(act)) {
+    return true;
+  }
+  if (act === 'link') {
+    const lt = String(ti.link_type || params.link_type || '').trim().toLowerCase();
+    return lt === 'closes' || lt === 'supersedes';
+  }
+  if (act === 'focus') {
+    const mode = String(params.mode || ti.mode || '').trim().toLowerCase();
+    return mode === 'carry_forward' || mode === 'untangle';
+  }
+  if (act === 'ghostlink') {
+    const sub = String(params.action || '').trim().toLowerCase();
+    return sub === 'weave';
+  }
+  if (act === 'memory') {
+    const sub = String(params.action || '').trim().toLowerCase();
+    return sub === 'edit';
+  }
+  return false;
+}
+
+function doesRememberCarryForwardResolveContradictions(toolResponse) {
+  if (!toolResponse || typeof toolResponse !== 'object') return false;
+  if (!Array.isArray(toolResponse.intake_compile)) return false;
+  for (const item of toolResponse.intake_compile) {
+    const rep = item && item.report;
+    if (!rep || typeof rep !== 'object') continue;
+    if ((Array.isArray(rep.auto_superseded_ids) && rep.auto_superseded_ids.length > 0)
+        || (Array.isArray(rep.carried_forward) && rep.carried_forward.length > 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValveImmuneStopReason(reason) {
+  return /\[(?:FOCUSING-TANGLE|COGNITIVE-KERNEL)\]/.test(String(reason || ''));
+}
+
+function extractShellSensitiveEditPath(cmd) {
+  const raw = stripShellComment(String(cmd || '')).trim();
+  if (!raw) return '';
+  for (const seg of splitShellSegments(raw)) {
+    for (const tok of tokenizeShellSegment(seg)) {
+      const cleaned = String(tok || '').replace(/^[>]+|^['"`(]+|['"`),;]+$/g, '');
+      if (cleaned && !cleaned.startsWith('-') && SENSITIVE_EDIT_RE.test(cleaned)
+          && !/(?:^|[\\/])(?:test|tests|spec|fixtures?)(?:[\\/]|$)|\.(?:test|spec)\./i.test(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+  return '';
+}
+
 module.exports = {
   extractSourceEditPaths,
   extractConflictHoldIds,
+  doesCurateActionResolveContradictions,
+  doesRememberCarryForwardResolveContradictions,
+  isValveImmuneStopReason,
+  extractShellSensitiveEditPath,
+  hasSensitiveCandidate,
   SENSITIVE_READ_RE,
   SENSITIVE_EDIT_RE,
   BLOAT_READ_RE,
@@ -1461,7 +1538,6 @@ module.exports = {
   SHELL_SEARCH_VERB_RE,
   MIN_RULES_SCHEMA_VERSION,
   sleepMsSync,
-  resolveHome,
   writeJsonAtomic,
   createTurnState,
   resetTurnStateForNewPrompt,

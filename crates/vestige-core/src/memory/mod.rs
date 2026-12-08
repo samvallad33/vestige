@@ -401,32 +401,3 @@ pub enum MatchType {
     /// Matched via both keyword and semantic search
     Both,
 }
-
-/// Semantic similarity search result
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SimilarityResult {
-    /// The matched knowledge node
-    pub node: KnowledgeNode,
-    /// Cosine similarity score (0.0 to 1.0)
-    pub similarity: f32,
-}
-
-// ============================================================================
-// EMBEDDING RESULT
-// ============================================================================
-
-/// Result of embedding generation
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[derive(Default)]
-pub struct EmbeddingResult {
-    /// Successfully generated embeddings
-    pub successful: i64,
-    /// Failed embedding generations
-    pub failed: i64,
-    /// Skipped (already had embeddings)
-    pub skipped: i64,
-    /// Error messages for failures
-    pub errors: Vec<String>,
-}

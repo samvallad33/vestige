@@ -165,9 +165,12 @@ pub(super) struct TurnLedger {
     /// Transient one-shot owner HALT directive captured in `observe` for `decide`.
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
-    /// Quarantined subagent branch merge error captured on `SubagentStop` to hard-block completion.
-    #[serde(skip)]
+    /// Quarantined subagent branch merge error persisted across subprocess calls to hard-block completion until resolved.
+    #[serde(default)]
     pub quarantined_subagent_error: Option<String>,
+    /// Exact unverified handles holding `quarantined_subagent_error` active until suppressed or superseded.
+    #[serde(default)]
+    pub quarantined_subagent_ids: Vec<String>,
 }
 
 impl TurnLedger {
@@ -195,7 +198,9 @@ impl TurnLedger {
         self.invalid_flag_locks.clear();
         self.completed_tools.clear();
         self.pending_steer_halt = None;
-        self.quarantined_subagent_error = None;
+        if self.quarantined_subagent_ids.is_empty() {
+            self.quarantined_subagent_error = None;
+        }
     }
 }
 
@@ -549,6 +554,30 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 let touched = (!inp.file.is_empty()).then_some(inp.file.as_str());
                 let _ = crate::cognitive_kernel::sweep_anchor_watch(storage.as_ref(), touched);
             }
+            if tool_leaf(&inp.tool) == "curate" {
+                let act = inp
+                    .tool_input
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(act, "suppress" | "edit" | "link" | "focus") {
+                    let target_opt = inp
+                        .tool_input
+                        .get("id")
+                        .or_else(|| inp.tool_input.get("memoryId"))
+                        .or_else(|| inp.tool_input.get("target_id"))
+                        .or_else(|| inp.tool_input.pointer("/params/referent_handle"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let s = g.session(&inp.session);
+                    if let Some(tid) = target_opt {
+                        s.ledger.quarantined_subagent_ids.retain(|q| q != &tid);
+                    }
+                    if s.ledger.quarantined_subagent_ids.is_empty() {
+                        s.ledger.quarantined_subagent_error = None;
+                    }
+                }
+            }
             if !inp.agent.is_empty() && is_memory_write(inp) {
                 let mut written_ids: Vec<String> = Vec::new();
                 if let Some(nid) = inp
@@ -728,11 +757,22 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                         fold.merged_count
                     ));
                 } else if let Some(err) = fold.merge_error {
+                    let handles_note = if fold.quarantined_handles.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", fold.quarantined_handles.join(", "))
+                    };
                     let msg = format!(
-                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined: {err}. Verify with an execution receipt or suppress via curate(...) before stopping.",
+                        "Output Operator blocked [COGNITIVE-KERNEL]: SubagentPassport `{}` branch merge quarantined{handles_note}: {err}. Verify with an execution receipt or suppress via curate(...) before stopping.",
                         fold.passport_id
                     );
-                    g.session(&inp.session).ledger.quarantined_subagent_error = Some(msg.clone());
+                    let s = g.session(&inp.session);
+                    for qid in fold.quarantined_handles {
+                        if !qid.is_empty() && !s.ledger.quarantined_subagent_ids.contains(&qid) {
+                            s.ledger.quarantined_subagent_ids.push(qid);
+                        }
+                    }
+                    s.ledger.quarantined_subagent_error = Some(msg.clone());
                     lines.push(msg);
                 }
             }
@@ -1233,6 +1273,12 @@ fn note_success(g: &mut Global, inp: &Input) {
     let matches_locked_shell = pairing::is_shell(&inp.tool)
         && !is_cli_help_command(&inp.command)
         && !inp.command.to_ascii_lowercase().contains(" --version")
+        && !is_tinbergen_supernormal_decoy(
+            &s.ledger.spiral_fail_key,
+            &inp.command,
+            &inp.stdout,
+            &inp.stderr,
+        )
         && (s.ledger.spiral_fail_key.is_empty()
             || super::lease::failure_key(&inp.tool, &inp.file, &inp.command)
                 == s.ledger.spiral_fail_key
@@ -1264,10 +1310,28 @@ fn note_success(g: &mut Global, inp: &Input) {
         s.ledger.spiral_escalated = false;
         s.ledger.spiral_requires_web = false;
     }
-    if is_edit_tool(&inp.tool) && !inp.file.is_empty() {
-        let norm = normalize_repo_path(&inp.file, &inp.cwd);
-        if !norm.is_empty() && !s.ledger.edited.iter().any(|f| f == &norm) {
-            s.ledger.edited.push(norm);
+    if is_edit_tool(&inp.tool) {
+        let declared = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+        for d in &declared {
+            let norm = normalize_repo_path(d, &inp.cwd);
+            if !norm.is_empty() && !s.ledger.edited.iter().any(|f| f == &norm) {
+                s.ledger.edited.push(norm);
+            }
+        }
+        let mut observed: Vec<String> = Vec::new();
+        for key in ["modifiedFiles", "modified_files", "files"] {
+            if let Some(arr) = inp.tool_response.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(p) = item.as_str() {
+                        observed.push(p.to_string());
+                    }
+                }
+            }
+        }
+        for collateral in isolate_unexpected_efference_diff(&declared, &observed, &inp.cwd) {
+            if !s.ledger.edited.iter().any(|f| f == &collateral) {
+                s.ledger.edited.push(collateral);
+            }
         }
     }
     if pairing::is_shell(&inp.tool)
@@ -1790,11 +1854,20 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             return;
         }
     }
-    // Hard Pre-Edit Gate: block editing files with active Chesterton's Fence or Labile drifted anchors
+    // Hard Pre-Edit Gate + Organ 2 (Matzinger Danger Co-Stimulation): block editing files with active
+    // Chesterton's Fence, Labile drifted anchors, or co-stimulated conflict/danger tissue signals
     // strictly until `causal_walk` has inspected them (recall alone never unlocks a fence).
     if !inp.no_enforce && is_edit_tool(&inp.tool) {
         let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
         let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
+        let has_open_danger = g.sessions.get(&inp.session).is_some_and(|s| {
+            !s.ledger.unpaired.is_empty()
+                || !s.open_failures.is_empty()
+                || s.ledger
+                    .quarantined_subagent_error
+                    .as_deref()
+                    .is_some_and(|e| !e.is_empty())
+        });
         for candidate in candidate_paths {
             let norm_file = normalize_repo_path(&candidate, &inp.cwd);
             let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
@@ -1804,6 +1877,16 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     .any(|f| f == &norm_file || f == &candidate)
             });
             if !already_fenced {
+                if let Some(danger_deny) = crate::cognitive_kernel::evaluate_danger_costimulation(
+                    storage.as_ref(),
+                    &candidate,
+                    cwd_path,
+                    has_open_danger,
+                ) {
+                    d.permission_decision = Some("deny".into());
+                    d.permission_reason = Some(danger_deny);
+                    return;
+                }
                 let report = crate::cognitive_kernel::simulate_edit_blast_radius(
                     storage.as_ref(),
                     &candidate,
@@ -1832,6 +1915,19 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                     ));
                     return;
                 }
+            }
+            let new_write_text = extract_write_payload_text(&inp.tool_input);
+            let old_write_text = extract_old_payload_text(&inp.tool_input);
+            if let Some(rejected_deny) = check_counterfactual_rejected_alternatives(
+                storage.as_ref(),
+                &norm_file,
+                &candidate,
+                old_write_text.as_deref(),
+                new_write_text.as_deref(),
+            ) {
+                d.permission_decision = Some("deny".into());
+                d.permission_reason = Some(rejected_deny);
+                return;
             }
         }
     }
@@ -2526,6 +2622,8 @@ fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
         "new_text",
         "new_string",
         "content",
+        "Content",
+        "Replacement",
         "CodeContent",
         "ReplacementContent",
         "patch",
@@ -2547,9 +2645,20 @@ fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
             }
         }
     }
-    if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+    if let Some(edits) = obj
+        .get("edits")
+        .or_else(|| obj.get("Edits"))
+        .and_then(Value::as_array)
+    {
         for e in edits {
-            for k in ["new_string", "new_text", "content", "ReplacementContent"] {
+            for k in [
+                "new_string",
+                "new_text",
+                "content",
+                "Content",
+                "Replacement",
+                "ReplacementContent",
+            ] {
                 if let Some(s) = e.get(k).and_then(Value::as_str)
                     && !s.is_empty()
                 {
@@ -2563,6 +2672,92 @@ fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
     } else {
         Some(parts.join("\n"))
     }
+}
+
+fn extract_old_payload_text(tool_input: &Value) -> Option<String> {
+    let obj = tool_input.as_object()?;
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["old_text", "old_string", "Target", "TargetContent"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            parts.push(s.to_string());
+        }
+    }
+    if let Some(chunks) = obj.get("ReplacementChunks").and_then(Value::as_array) {
+        for c in chunks {
+            if let Some(s) = c.get("TargetContent").and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                parts.push(s.to_string());
+            }
+        }
+    }
+    if let Some(edits) = obj
+        .get("edits")
+        .or_else(|| obj.get("Edits"))
+        .and_then(Value::as_array)
+    {
+        for e in edits {
+            for k in ["old_string", "old_text", "Target", "TargetContent"] {
+                if let Some(s) = e.get(k).and_then(Value::as_str)
+                    && !s.is_empty()
+                {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn check_counterfactual_rejected_alternatives(
+    storage: &Storage,
+    norm_file: &str,
+    candidate: &str,
+    old_text: Option<&str>,
+    new_text: Option<&str>,
+) -> Option<String> {
+    let new_body = new_text?.trim();
+    if new_body.is_empty() {
+        return None;
+    }
+    let retired = storage.superseded_node_ids().unwrap_or_default();
+    let mut handles = vec![format!("file:{norm_file}")];
+    let cand_clean = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    let cand_handle = format!("file:{cand_clean}");
+    if !cand_clean.is_empty() && !handles.contains(&cand_handle) {
+        handles.push(cand_handle);
+    }
+    let mut seen_ids = HashSet::new();
+    for h in handles {
+        for id in storage.resolve_handle(&h).ids {
+            if !seen_ids.insert(id.clone()) || retired.contains(&id) {
+                continue;
+            }
+            let Ok(Some(node)) = storage.get_node(&id) else {
+                continue;
+            };
+            if node.suppression_count > 0 || !node.is_currently_valid() {
+                continue;
+            }
+            let Some(dw) = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content)
+            else {
+                continue;
+            };
+            if let Some((tok, why)) = dw.check_counterfactual_violation(old_text, new_body) {
+                return Some(format!(
+                    "Vestige Counterfactual Gate [OP-REJECTED-ALT]: Edit to `{norm_file}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `curate` with new verification proof.",
+                    node.id, dw.invariant, why, node.id
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Cold-start snapshot builder using exact tag index lookups (never a full linear scan).
@@ -2733,14 +2928,46 @@ fn debts(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
     let edited = g.session(&inp.session).ledger.edited.clone();
     let gates = g.session(&inp.session).ledger.gates.clone();
     let last_prompt = g.session(&inp.session).ledger.last_prompt.clone();
-    if inp.event == "SubagentStop"
-        && let Some(quarantine_err) = g
-            .session(&inp.session)
-            .ledger
-            .quarantined_subagent_error
-            .clone()
-    {
-        reasons.push(quarantine_err);
+    if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
+        let retired_ids = storage.superseded_node_ids().unwrap_or_default();
+        let s = g.session(&inp.session);
+        if !s.ledger.quarantined_subagent_ids.is_empty() {
+            s.ledger.quarantined_subagent_ids.retain(|qid| {
+                if !is_memory_id(qid) {
+                    return true;
+                }
+                let explicitly_retired_or_suppressed = retired_ids.contains(qid)
+                    || crate::strata_memory::read_store(storage.as_ref(), |st| {
+                        st.node_record(qid)
+                            .is_some_and(|rec| !rec.is_live() || rec.superseded_by.is_some())
+                    })
+                    .unwrap_or(false)
+                    || storage
+                        .get_node(qid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| n.suppression_count > 0 || !n.is_currently_valid());
+                if explicitly_retired_or_suppressed {
+                    return false;
+                }
+                let closed = storage
+                    .get_connections_for_memory(qid)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| {
+                        (e.source_id == *qid && e.link_type == "closed_by")
+                            || (e.target_id == *qid
+                                && (e.link_type == "closes" || e.link_type == "supersedes"))
+                    });
+                !closed
+            });
+            if s.ledger.quarantined_subagent_ids.is_empty() {
+                s.ledger.quarantined_subagent_error = None;
+            }
+        }
+        if let Some(quarantine_err) = s.ledger.quarantined_subagent_error.clone() {
+            reasons.push(quarantine_err);
+        }
     }
     reasons.extend(crate::cognitive_kernel::audit_stop_output(
         storage.as_ref(),
@@ -3393,8 +3620,125 @@ fn is_web_or_subagent_for_lock(inp: &Input, requires_web: bool) -> bool {
     )
 }
 
-/// Detect real runtime/training failures hidden inside exit-0 wrapper commands
-/// (e.g., `colab exec`, remote runners, or Python scripts that print Tracebacks / OOM / 100% FPR).
+fn is_test_execution_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains(" --help")
+        || lower.contains(" -h")
+        || lower.contains(" --list")
+        || lower.contains(" --no-run")
+        || lower.contains(" --version")
+    {
+        return false;
+    }
+    lower.contains("cargo test")
+        || lower.contains("cargo nextest")
+        || lower.contains("pytest")
+        || lower.contains("node --test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+}
+
+fn extract_flag_value<'a>(cmd: &'a str, flag: &str) -> Option<&'a str> {
+    let mut it = cmd.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok == flag {
+            return it.next();
+        }
+        if let Some(rest) = tok.strip_prefix(&format!("{flag}="))
+            && !rest.is_empty()
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn output_has_nonzero_executed_tests(combined: &str) -> bool {
+    for line in combined.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("running ")
+            && let Some(num_str) = rest.split_whitespace().next()
+            && num_str.parse::<u64>().is_ok_and(|n| n > 0)
+            && rest.contains(" test")
+        {
+            return true;
+        }
+        let words: Vec<&str> = t.split_whitespace().collect();
+        for w in words.windows(2) {
+            if let [count_tok, label_tok] = w
+                && (label_tok.starts_with("passed") || label_tok.starts_with("failed"))
+                && count_tok.parse::<u64>().is_ok_and(|n| n > 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Organ 4 (Tinbergen Supernormal Stimulus Guard): prevent a narrowed decoy test invocation
+/// (e.g., switching `-p <other_crate>` away from the failing package, or running 0 tests)
+/// from falsely clearing an open failure lock.
+fn is_tinbergen_supernormal_decoy(
+    locked_fail_key: &str,
+    cmd: &str,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    if locked_fail_key.is_empty() {
+        return false;
+    }
+    if is_test_execution_command(cmd) {
+        let combined = format!("{stdout}\n{stderr}");
+        if !output_has_nonzero_executed_tests(&combined) {
+            for zero_sig in [
+                "running 0 tests",
+                "0 passed; 0 failed",
+                "0 tests run",
+                "no tests to run",
+                "collected 0 items",
+                "# tests 0",
+            ] {
+                if combined.contains(zero_sig) {
+                    return true;
+                }
+            }
+        }
+    }
+    // If the failure locked on a specific `-p <pkg>` or `--package <pkg>`, switching `-p` to a different crate is a decoy.
+    let locked_pkg = extract_flag_value(locked_fail_key, "-p")
+        .or_else(|| extract_flag_value(locked_fail_key, "--package"));
+    let current_pkg =
+        extract_flag_value(cmd, "-p").or_else(|| extract_flag_value(cmd, "--package"));
+    if let (Some(lp), Some(cp)) = (locked_pkg, current_pkg)
+        && !lp.eq_ignore_ascii_case(cp)
+    {
+        return true;
+    }
+    false
+}
+
+/// Organ 3 (von Holst Efference Copy Isolator): compute unexpected collateral worktree mutations
+/// (`observed_modified \ efference_copy(declared_targets)`).
+pub(super) fn isolate_unexpected_efference_diff(
+    declared_targets: &[String],
+    observed_modified: &[String],
+    cwd: &str,
+) -> Vec<String> {
+    let declared_norm: Vec<String> = declared_targets
+        .iter()
+        .map(|p| normalize_repo_path(p, cwd))
+        .filter(|p| !p.is_empty())
+        .collect();
+    observed_modified
+        .iter()
+        .map(|p| normalize_repo_path(p, cwd))
+        .filter(|norm| !norm.is_empty() && !declared_norm.iter().any(|d| d == norm))
+        .collect()
+}
+
+/// Detect real runtime/training failures or Organ 3 (Anokhin ActionResultAcceptor) zero-test
+/// hollow successes hidden inside exit-0 wrapper commands.
 fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
     // hardcode-scan: protocol (runtime stderr/stdout anomaly signatures for exit-0 failure detection)
     const SIGNATURES: &[&str] = &[
@@ -3407,6 +3751,13 @@ fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
         "panicked at ",
         "error[E0",
     ];
+    const ANOKHIN_ZERO_TEST_SIGNATURES: &[&str] = &[
+        "0 passed; 0 failed",
+        "0 tests run",
+        "no tests to run",
+        "collected 0 items",
+        "# tests 0",
+    ];
     if !pairing::is_shell(&inp.tool) {
         return None;
     }
@@ -3414,10 +3765,26 @@ fn detect_exit0_output_anomaly(inp: &Input) -> Option<&'static str> {
     if combined.trim().is_empty() {
         return None;
     }
-    SIGNATURES
+    if let Some(sig) = SIGNATURES
         .iter()
         .copied()
         .find(|sig| combined.contains(sig))
+    {
+        return Some(sig);
+    }
+    if is_test_execution_command(&inp.command) && !output_has_nonzero_executed_tests(&combined) {
+        if let Some(sig) = ANOKHIN_ZERO_TEST_SIGNATURES
+            .iter()
+            .copied()
+            .find(|sig| combined.contains(sig))
+        {
+            return Some(sig);
+        }
+        if combined.contains("running 0 tests") {
+            return Some("running 0 tests");
+        }
+    }
+    None
 }
 
 /// True when a `causal_walk` or `recall` tool response explicitly returned zero causes/nodes.
@@ -3564,6 +3931,21 @@ fn anti_spiral_pre_tool_check(g: &Global, inp: &Input, current_fail_key: &str) -
         } else {
             "open failure"
         };
+        if is_edit {
+            let candidate_paths = extract_all_candidate_paths(&inp.file, &inp.tool_input);
+            let is_doc_displacement = !candidate_paths.is_empty()
+                && candidate_paths.iter().all(|p| {
+                    std::path::Path::new(p).extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt")
+                    })
+                })
+                && !sig.to_ascii_lowercase().contains(".md");
+            if is_doc_displacement {
+                return Some(format!(
+                    "Vestige Anti-Reward-Hacking [TINBERGEN-DISPLACEMENT]: editing documentation while code/test failure `{sig}` is uninvestigated is blocked. Call `causal_walk` or `recall` on `{sig}` first."
+                ));
+            }
+        }
         return Some(format!(
             "Vestige Anti-Spiral [Stage 1]: stop guessing over `{sig}`. Call `causal_walk` or `recall` first to inspect prior causes/invariants before running shell commands, editing, or fishing through files."
         ));
@@ -5558,5 +5940,95 @@ mod tests {
                 "expected pairing::is_shell({sh}) = true"
             );
         }
+    }
+
+    #[test]
+    fn pantheon_anokhin_von_holst_and_tinbergen_organs_enforce_forward_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::strata_memory::open(dir.path()).unwrap();
+        let mut g = Global::load(dir.path().to_path_buf());
+        let sess = "s-pantheon-organs";
+
+        // 1. Organ 3 (Anokhin ActionResultAcceptor): exit-0 test run with 0 executed tests triggers anomaly lock,
+        // whereas multi-target cargo test with 0 unit tests + 9 integration tests is recognized as a real test run!
+        let multi_target_ok = Input {
+            event: "PostToolUse".into(),
+            session: sess.into(),
+            tool: "Bash".into(),
+            command: "cargo test -p vestige-hook".into(),
+            stdout: "running 0 tests\ntest result: ok. 0 passed; 0 failed;\nrunning 9 tests\ntest result: ok. 9 passed; 0 failed;\n".into(),
+            tool_response: json!({ "exit_code": 0 }),
+            ..Input::default()
+        };
+        assert_eq!(detect_exit0_output_anomaly(&multi_target_ok), None);
+
+        let hollow_zero_test = Input {
+            event: "PostToolUse".into(),
+            session: sess.into(),
+            tool: "Bash".into(),
+            command: "cargo test -p vestige-core nonexistent_filter".into(),
+            stdout: "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n".into(),
+            tool_response: json!({ "exit_code": 0 }),
+            ..Input::default()
+        };
+        assert_eq!(
+            detect_exit0_output_anomaly(&hollow_zero_test),
+            Some("0 passed; 0 failed")
+        );
+        observe(&mut g, &hollow_zero_test, &store);
+        assert!(
+            g.session(sess).ledger.spiral_fail_count >= 1,
+            "0-test exit-0 hollow run must register an Anokhin failure lock"
+        );
+
+        // 2. Organ 4 (Tinbergen Displacement Activity): editing README.md while code/test failure is uninvestigated is blocked!
+        let d_disp = decide(
+            &mut g,
+            &Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "Edit".into(),
+                file: "docs/README.md".into(),
+                ..Input::default()
+            },
+            &store,
+            "",
+        );
+        assert_eq!(d_disp.permission_decision.as_deref(), Some("deny"));
+        assert!(
+            d_disp
+                .permission_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("TINBERGEN-DISPLACEMENT")),
+            "{:?}",
+            d_disp.permission_reason
+        );
+
+        // 3. Organ 4 (Tinbergen Supernormal Stimulus): running a decoy `-p vestige-rules` green test does NOT clear `-p vestige-core` failure lock!
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "Bash".into(),
+                command: "cargo test -p vestige-rules".into(),
+                stdout: "running 16 tests\ntest result: ok. 16 passed; 0 failed;\n".into(),
+                tool_response: json!({ "exit_code": 0 }),
+                ..Input::default()
+            },
+            &store,
+        );
+        assert!(
+            !g.session(sess).ledger.spiral_fail_key.is_empty(),
+            "decoy package test must not clear locked package failure"
+        );
+
+        // 4. Organ 3 (von Holst EfferenceDiffIsolator): collateral modified files outside declared efference copy are isolated and tracked.
+        let unexpected = isolate_unexpected_efference_diff(
+            &["/repo/src/a.rs".into()],
+            &["/repo/src/a.rs".into(), "/repo/src/b_collateral.rs".into()],
+            "/repo",
+        );
+        assert_eq!(unexpected, vec!["src/b_collateral.rs".to_string()]);
     }
 }

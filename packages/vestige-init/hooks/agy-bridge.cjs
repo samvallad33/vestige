@@ -233,6 +233,8 @@ function toClaudePayload(input, hookEvent) {
   if (typeof input.lastUserInput === 'string') out.prompt = input.lastUserInput;
   if (typeof input.lastAssistantMessage === 'string') out.last_assistant_message = input.lastAssistantMessage;
   if (input.continuationActive === true) out.stop_hook_active = true;
+  const subId = input.agent_id || input.subagent_id || input.agentId || input.subagentId;
+  if (typeof subId === 'string' && subId.trim()) out.agent_id = subId.trim();
   return out;
 }
 
@@ -407,18 +409,24 @@ function spawnAsync(cmd, args, { input = '', timeoutMs = 4000, env = process.env
   });
 }
 
-function turnoverSessionStart(_cfg, _payload) {
-  // Native Rust `vestige gate` replaces legacy Python turnover startup overhead.
-}
-
-async function turnoverSessionStartAsync(_cfg, _payload) {
-  // Native Rust `vestige gate` replaces legacy Python turnover startup overhead.
-}
-
 function resolveFastHookBin(cfg) {
   if (cfg.hookBin && fs.existsSync(cfg.hookBin)) return cfg.hookBin;
   if (cfg.vestigeBin) {
     const sibling = path.join(path.dirname(cfg.vestigeBin), process.platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook');
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  return '';
+}
+
+function resolveSeedGateBin(cfg) {
+  const cliName = process.platform === 'win32' ? 'vestige.exe' : 'vestige';
+  if (cfg.vestigeBin && fs.existsSync(cfg.vestigeBin)) {
+    if (hardGates.baseExeName(cfg.vestigeBin) !== 'vestige-mcp') return cfg.vestigeBin;
+    const sibling = path.join(path.dirname(cfg.vestigeBin), cliName);
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  if (cfg.hookBin && fs.existsSync(cfg.hookBin)) {
+    const sibling = path.join(path.dirname(cfg.hookBin), cliName);
     if (fs.existsSync(sibling)) return sibling;
   }
   return '';
@@ -532,27 +540,6 @@ function parseCapsuleOutput(stdout, cfg) {
     const parsed = JSON.parse(out);
     const raw = (parsed && parsed.hookSpecificOutput && parsed.hookSpecificOutput.additionalContext) || '';
     return compactCapsule(raw, 1100);
-  } catch (e) {
-    logError(cfg, 'capsule', String(e && e.message));
-    return '';
-  }
-}
-
-function capsuleRun(cfg, source, cwd) {
-  if (!cfg.vestigeBin || !fs.existsSync(cfg.vestigeBin)) return '';
-  try {
-    const r = spawnSync(
-      cfg.vestigeBin,
-      ['--data-dir', cfg.dataDir, 'capsule', '--harness', 'claude-code', '--event', 'session-start'],
-      {
-        input: JSON.stringify({ source: source || 'startup', cwd: cwd || process.cwd() }),
-        encoding: 'utf8',
-        timeout: cfg.capsuleTimeoutMs,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      }
-    );
-    return parseCapsuleOutput(r.stdout, cfg);
   } catch (e) {
     logError(cfg, 'capsule', String(e && e.message));
     return '';
@@ -727,51 +714,7 @@ function shouldRecallForPrompt(rawPrompt) {
 }
 
 function readCompiledRulesSnapshot(cfg) {
-  const dirs = [];
-  if (cfg && cfg.dataDir) dirs.push(cfg.dataDir);
-  if (cfg && Array.isArray(cfg.extraDataDirs)) {
-    for (const d of cfg.extraDataDirs) {
-      if (d && !dirs.includes(d)) dirs.push(d);
-    }
-  }
-  if (process.env.VESTIGE_EXTRA_DATA_DIRS) {
-    const sep = process.platform === 'win32' ? ';' : ':';
-    for (const d of process.env.VESTIGE_EXTRA_DATA_DIRS.split(sep)) {
-      const trimmed = d.trim();
-      if (trimmed && !dirs.includes(trimmed)) dirs.push(trimmed);
-    }
-  }
-  try {
-    const storesPath = path.join(os.homedir(), '.vestige', 'stores.json');
-    if (fs.existsSync(storesPath)) {
-      const parsed = JSON.parse(fs.readFileSync(storesPath, 'utf8'));
-      const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed && parsed.stores) ? parsed.stores : []);
-      for (const item of arr) {
-        const d = typeof item === 'string' ? item : (item && item.data_dir);
-        if (d && !dirs.includes(d)) dirs.push(d);
-      }
-    }
-  } catch {}
-  const rules = [];
-  const seenRuleIds = new Set();
-  const ruleMemoryIds = new Set();
-  let revisionSig = '';
-  for (const dir of dirs) {
-    try {
-      const p = path.join(dir, 'rules', 'compiled_rules.json');
-      if (!fs.existsSync(p)) continue;
-      const snap = JSON.parse(fs.readFileSync(p, 'utf8'));
-      if (Number(snap.schema_version || 0) < hardGates.MIN_RULES_SCHEMA_VERSION) continue;
-      revisionSig += `${snap.revision || 0}:${(snap.sha256 || '').slice(0, 8)}|`;
-      for (const r of Array.isArray(snap.rules) ? snap.rules : []) {
-        if (!r || !r.rule_id || seenRuleIds.has(r.rule_id)) continue;
-        seenRuleIds.add(r.rule_id);
-        rules.push(r);
-        if (r.source_memory_id) ruleMemoryIds.add(String(r.source_memory_id));
-      }
-    } catch {}
-  }
-  return { rules, revision: revisionSig, ruleMemoryIds };
+  return hardGates.readCompiledRulesSnapshot(cfg);
 }
 
 function buildActiveLawHeader(snap, maxChars = 500) {
@@ -1059,370 +1002,6 @@ function isShellBlindRead(cmd) {
   return hardGates.isShellBlindRead(cmd);
 }
 
-function hasFreshSlowBuildPermit(cfg) {
-  const candidates = [];
-  const dataBase = (cfg && cfg.dataDir) || process.env.VESTIGE_DATA_DIR;
-  if (dataBase) candidates.push(path.join(dataBase, 'permits', 'slow-build.permit'));
-  const defaultPermit = path.join(os.homedir(), '.vestige', 'permits', 'slow-build.permit');
-  if (!candidates.includes(defaultPermit)) candidates.push(defaultPermit);
-  for (const permit of candidates) {
-    try {
-      const st = fs.statSync(permit);
-      if (st.isFile() && (Date.now() - st.mtimeMs) <= 7200 * 1000) return true;
-    } catch {}
-  }
-  return false;
-}
-
-function stripShellComment(cmd) {
-  return String(cmd || '').split(/\r?\n/).map((line) => {
-    let out = '';
-    let inSingle = false;
-    let inDouble = false;
-    for (let i = 0; i < line.length; i += 1) {
-      const c = line[i];
-      if (c === '\\' && !inSingle && i + 1 < line.length) {
-        out += c + line[i + 1];
-        i += 1;
-        continue;
-      }
-      if (c === '\'' && !inDouble) { inSingle = !inSingle; out += c; continue; }
-      if (c === '"' && !inSingle) { inDouble = !inDouble; out += c; continue; }
-      if (c === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
-        break;
-      }
-      out += c;
-    }
-    return out;
-  }).join('\n');
-}
-
-function extractEmbeddedShellFragments(seg) {
-  const frags = [];
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < seg.length; i += 1) {
-    const c = seg[i];
-    if (c === '\\' && !inSingle && i + 1 < seg.length) { i += 1; continue; }
-    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
-    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
-    if (c === '`' && !inSingle) {
-      let j = i + 1;
-      let inner = '';
-      while (j < seg.length && seg[j] !== '`') {
-        if (seg[j] === '\\' && j + 1 < seg.length) { inner += seg[j + 1]; j += 2; continue; }
-        inner += seg[j];
-        j += 1;
-      }
-      if (inner.trim()) frags.push(inner.trim());
-      i = j;
-      continue;
-    }
-    const isDollarSub = !inSingle && c === '$' && seg[i + 1] === '(';
-    const isProcSub = !inSingle && !inDouble && (c === '<' || c === '>') && seg[i + 1] === '(';
-    const isBareSub = !inSingle && !inDouble && c === '(';
-    if (isDollarSub || isProcSub || isBareSub) {
-      let j = isBareSub ? i + 1 : i + 2;
-      let pDepth = 1;
-      let subSingle = false;
-      let subDouble = false;
-      let inner = '';
-      while (j < seg.length) {
-        const ch = seg[j];
-        if (ch === '\\' && !subSingle && j + 1 < seg.length) { inner += ch + seg[j + 1]; j += 2; continue; }
-        if (ch === '\'' && !subDouble) { subSingle = !subSingle; inner += ch; j += 1; continue; }
-        if (ch === '"' && !subSingle) { subDouble = !subDouble; inner += ch; j += 1; continue; }
-        if (!subSingle && !subDouble) {
-          if (ch === '(') pDepth += 1;
-          else if (ch === ')') {
-            pDepth -= 1;
-            if (pDepth === 0) break;
-          }
-        }
-        inner += ch;
-        j += 1;
-      }
-      if (inner.trim()) frags.push(inner.trim());
-      i = j;
-    }
-  }
-  return frags;
-}
-
-function stripShellWrappers(toks) {
-  let idx = 0;
-  while (idx < toks.length) {
-    const tok = toks[idx];
-    const low = tok.toLowerCase();
-    const exe = baseExeName(tok);
-    if (/^(?:env|time|nice|command|builtin|nohup|sudo|stdbuf|exec|&|export|set)$/.test(exe)) {
-      idx += 1;
-      while (idx < toks.length) {
-        const arg = toks[idx];
-        if (arg === '--') { idx += 1; break; }
-        if (arg.startsWith('-')) {
-          const takesVal = (exe === 'nice' && arg === '-n')
-            || (exe === 'sudo' && /^-(?:u|g|C)$/.test(arg))
-            || (exe === 'env' && /^-(?:u|C|S)$/.test(arg))
-            || (exe === 'stdbuf' && /^-(?:i|o|e)$/.test(arg));
-          idx += takesVal ? 2 : 1;
-          continue;
-        }
-        break;
-      }
-      continue;
-    }
-    if (exe === 'timeout') {
-      idx += 1;
-      while (idx < toks.length && toks[idx].startsWith('-')) {
-        idx += /^-(?:k|s|-kill-after|-signal)$/.test(toks[idx]) ? 2 : 1;
-      }
-      if (idx < toks.length) idx += 1;
-      continue;
-    }
-    if (low === '{' || low === '(') { idx += 1; continue; }
-    if (low.startsWith('$env:') || /^[a-z0-9_]+=/i.test(tok)) {
-      idx += 1;
-      if (toks[idx] === '=') idx += 2;
-      continue;
-    }
-    break;
-  }
-  return toks.slice(idx);
-}
-
-function splitShellSegments(cmd, depth = 0) {
-  const MAX_EXPANDED = 256;
-  const out = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  let parenDepth = 0;
-  let braceDepth = 0;
-  for (let i = 0; i < cmd.length; i += 1) {
-    const c = cmd[i];
-    if (c === '\\' && !inSingle && i + 1 < cmd.length) {
-      cur += c + cmd[i + 1];
-      i += 1;
-      continue;
-    }
-    if (c === '\'' && !inDouble) { inSingle = !inSingle; cur += c; continue; }
-    if (c === '"' && !inSingle) { inDouble = !inDouble; cur += c; continue; }
-    if (!inSingle && !inDouble) {
-      if (c === '(') { parenDepth += 1; cur += c; continue; }
-      if (c === ')' && parenDepth > 0) { parenDepth -= 1; cur += c; continue; }
-      if (c === '{') { braceDepth += 1; cur += c; continue; }
-      if (c === '}' && braceDepth > 0) { braceDepth -= 1; cur += c; continue; }
-      if (parenDepth === 0 && braceDepth === 0) {
-        if (c === '\n' || c === '\r' || c === ';') {
-          if (cur.trim()) out.push(cur.trim());
-          cur = '';
-          continue;
-        }
-        if ((c === '&' && cmd[i + 1] === '&') || (c === '|' && cmd[i + 1] === '|')) {
-          if (cur.trim()) out.push(cur.trim());
-          cur = '';
-          i += 1;
-          continue;
-        }
-        if (c === '|' || c === '&') {
-          if (cur.trim()) out.push(cur.trim());
-          cur = '';
-          continue;
-        }
-      }
-    }
-    cur += c;
-  }
-  if (cur.trim()) out.push(cur.trim());
-  const expanded = [];
-  for (const seg of out) {
-    if (expanded.length >= MAX_EXPANDED) break;
-    expanded.push(seg);
-    if (depth >= 4) continue;
-    for (const frag of extractEmbeddedShellFragments(seg)) {
-      if (expanded.length >= MAX_EXPANDED) break;
-      if (frag !== seg) {
-        for (const sub of splitShellSegments(frag, depth + 1)) {
-          if (expanded.length >= MAX_EXPANDED) break;
-          expanded.push(sub);
-        }
-      }
-    }
-    const toks = stripShellWrappers(tokenizeShellSegment(seg));
-    if (toks.length >= 2) {
-      const exe = baseExeName(toks[0]);
-      if (exe === 'eval') {
-        for (const sub of splitShellSegments(toks.slice(1).join(' '), depth + 1)) {
-          if (expanded.length >= MAX_EXPANDED) break;
-          expanded.push(sub);
-        }
-      } else if (toks.length >= 3 && /^(?:bash|sh|zsh|dash|pwsh|powershell|cmd)$/.test(exe)) {
-        for (let idx = 1; idx < toks.length - 1; idx += 1) {
-          const fl = toks[idx].toLowerCase();
-          if (fl === '-c' || fl === '/c' || fl === '-command' || fl === '-lc' || fl === '-ic' || fl === '-xc') {
-            for (const sub of splitShellSegments(toks.slice(idx + 1).join(' '), depth + 1)) {
-              if (expanded.length >= MAX_EXPANDED) break;
-              expanded.push(sub);
-            }
-            break;
-          }
-        }
-      }
-    }
-  }
-  return expanded;
-}
-
-function tokenizeShellSegment(seg) {
-  const toks = [];
-  let cur = '';
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < seg.length; i += 1) {
-    const c = seg[i];
-    if (c === '\\' && !inSingle && i + 1 < seg.length) {
-      const nxt = seg[i + 1];
-      if (!inDouble || nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') {
-        cur += nxt;
-        i += 1;
-        continue;
-      }
-    }
-    if (c === '\'' && !inDouble) { inSingle = !inSingle; continue; }
-    if (c === '"' && !inSingle) { inDouble = !inDouble; continue; }
-    if (/\s/.test(c) && !inSingle && !inDouble) {
-      if (cur) { toks.push(cur); cur = ''; }
-      continue;
-    }
-    cur += c;
-  }
-  if (cur) toks.push(cur);
-  return toks;
-}
-
-function baseExeName(tok) {
-  const s = String(tok || '').replace(/^['"`]+|['"`]+$/g, '');
-  const base = s.split(/[\\/]/).pop().toLowerCase();
-  return base.endsWith('.exe') ? base.slice(0, -4) : base;
-}
-
-function checkCargoFastPath(cmd, cfg) {
-  const raw = stripShellComment(cmd);
-  if (!raw.trim()) return null;
-  const segments = splitShellSegments(raw);
-  const cargoArgsList = [];
-  for (const seg of segments) {
-    const toks = stripShellWrappers(tokenizeShellSegment(seg));
-    if (toks.length > 0 && baseExeName(toks[0]) === 'cargo') {
-      cargoArgsList.push(toks.slice(1));
-    }
-  }
-  if (cargoArgsList.length === 0) return null;
-  if (hasFreshSlowBuildPermit(cfg)) return null;
-
-  const compact = raw.toLowerCase().replace(/\s+/g, '');
-  if (/cargo_incremental=['"]?0['"]?/.test(compact)) {
-    return 'Slow build blocked (OP-FAST-PATH): setting CARGO_INCREMENTAL=0 disables incremental compilation. Keep incremental enabled on fast paths.';
-  }
-  if (/rustc_wrapper=(?:''|""|[;&]|$)/.test(compact)) {
-    return 'Slow build blocked (OP-FAST-PATH): clearing RUSTC_WRAPPER disables sccache. Keep sccache active on fast paths.';
-  }
-
-  for (const args of cargoArgsList) {
-    if (args.length === 0) {
-      return 'Default-deny (OP-FAST-PATH): bare `cargo` is blocked. Use an explicit scoped fast path: `cargo check -p <crate>`, `cargo clippy -p <crate>`, `cargo test -p <crate>`, or `cargo build --profile bench-fast -p <crate> --bin <single>`.';
-    }
-    let subIdx = 0;
-    while (subIdx < args.length) {
-      const a = args[subIdx];
-      if (a.startsWith('+')) { subIdx += 1; continue; }
-      if (a === '--version' || a === '-V' || a === '--help' || a === '-h') { subIdx = -1; break; }
-      if (a.startsWith('-')) {
-        subIdx += (a === '--color' || a === '-C' || a === '-Z' || a === '--config') ? 2 : 1;
-        continue;
-      }
-      break;
-    }
-    if (subIdx === -1) continue;
-    const sub = String(args[subIdx] || '').toLowerCase();
-    const rest = args.slice(subIdx + 1);
-    if (/^(?:metadata|pkgid|locate-project|tree|version|help|fmt|verify-project)$/.test(sub)) continue;
-
-    let hasPackage = false;
-    let hasManifest = false;
-    let hasWorkspace = false;
-    let hasAllTargets = false;
-    let hasReleaseOrDist = false;
-    let hasDocFlag = false;
-    const binTargets = [];
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i];
-      if (tok === '--') break;
-      const low = tok.toLowerCase();
-      if (low === '-p' || low === '--package') { hasPackage = true; i += 1; continue; }
-      if (low.startsWith('--package=') || (low.startsWith('-p') && low.length > 2)) { hasPackage = true; continue; }
-      if (low === '--manifest-path') { hasManifest = true; i += 1; continue; }
-      if (low.startsWith('--manifest-path=')) { hasManifest = true; continue; }
-      if (low === '--workspace' || low === '--all') hasWorkspace = true;
-      if (low === '--all-targets' || low === '--bins' || low === '--tests' || low === '--examples') hasAllTargets = true;
-      if (low === '--doc') hasDocFlag = true;
-      if (low === '--release' || low === '-r') hasReleaseOrDist = true;
-      if (low === '--profile') {
-        const pl = String(rest[i + 1] || '').toLowerCase();
-        if (pl === 'release' || pl === 'dist') hasReleaseOrDist = true;
-        i += 1;
-        continue;
-      }
-      if (low === '--profile=release' || low === '--profile=dist') hasReleaseOrDist = true;
-      if (low === '--bin') {
-        if (rest[i + 1]) binTargets.push(rest[i + 1].toLowerCase());
-        i += 1;
-        continue;
-      }
-      if (low.startsWith('--bin=')) binTargets.push(low.slice(6));
-      if (low === '-j' || low === '--jobs') {
-        const n = Number(rest[i + 1]);
-        if (Number.isFinite(n) && n > 4) {
-          return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --jobs ${n}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
-        }
-        i += 1;
-        continue;
-      }
-      const jm = /^(?:--jobs=|-j)(\d+)$/.exec(low);
-      if (jm && Number(jm[1]) > 4) {
-        return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} -j ${jm[1]}\` exceeds safe RAM cap (4). Use \`--jobs 4\` or omit.`;
-      }
-    }
-
-    if (sub === 'clean') {
-      if (hasPackage) continue;
-      return 'Slow build blocked (OP-FAST-PATH): bare `cargo clean` wipes all compiled caches and forces a 20+ minute rebuild. Use `cargo clean -p <crate>`.';
-    }
-    const isCheckOrTest = /^(?:check|c|clippy|test|t|nextest)$/.test(sub);
-    const isBuildOrRun = /^(?:build|b|run)$/.test(sub);
-    if (!isCheckOrTest && !isBuildOrRun) {
-      return `Default-deny (OP-FAST-PATH): \`cargo ${sub}\` is not on the fast-path allowlist. Allowed fast paths: \`cargo check/clippy/test/nextest -p <crate>\` or \`cargo build --profile bench-fast -p <crate> --bin <single>\` (owner override requires fresh permit at \`~/.vestige/permits/slow-build.permit\`).`;
-    }
-    if (hasReleaseOrDist) {
-      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --release/--profile release|dist\` uses single-threaded codegen-units=1 + LTO (20+ min). Use \`cargo build --profile bench-fast -p <crate> --bin <single>\` instead (final release builds require an owner permit at \`~/.vestige/permits/slow-build.permit\`).`;
-    }
-    if (hasWorkspace) {
-      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --workspace/--all\` compiles all 20 crates. Scope to the exact package with \`-p <crate>\`.`;
-    }
-    if (hasAllTargets || hasDocFlag) {
-      return `Slow build blocked (OP-FAST-PATH): \`cargo ${sub} --all-targets/--bins/--tests/--doc\` builds unnecessary targets. Target \`--lib\`, \`--bin <single>\`, or \`--test <name>\`.`;
-    }
-    if (!hasPackage && !hasManifest && !(isBuildOrRun && binTargets.length === 1)) {
-      return `Default-deny (OP-FAST-PATH): unscoped \`cargo ${sub}\` is blocked. Pass \`-p <crate>\` (e.g., \`cargo ${sub} -p vestige-mcp --lib\` or \`cargo build --profile bench-fast -p vestige-mcp --bin vestige-mcp\`).`;
-    }
-    if (isBuildOrRun && binTargets.includes('vestige-mcp') && binTargets.includes('vestige')) {
-      return 'Slow build blocked (OP-FAST-PATH): building both 60MB binaries (`--bin vestige-mcp --bin vestige`) in one command doubles link time. Build only the single binary you changed (`--bin vestige-mcp` OR `--bin vestige`).';
-    }
-  }
-  return null;
-}
-
 const {
   SENSITIVE_READ_RE,
   SENSITIVE_EDIT_RE,
@@ -1476,14 +1055,30 @@ async function preToolUse(cfg, input) {
       const gateArgs = hookBin
         ? ['gate', '--source', 'antigravity', ...(cfg.dataDir ? ['--data-dir', cfg.dataDir] : [])]
         : ['gate', 'hook', '--source', 'antigravity'];
+      const gateEnv = {
+        ...resolveExtraDataDirsEnv(cfg),
+        ...(cfg.dataDir && !process.env.VESTIGE_DATA_DIR ? { VESTIGE_DATA_DIR: cfg.dataDir } : {}),
+      };
       r = spawnSync(bin, gateArgs, {
         input: gateInput,
         encoding: 'utf8',
         timeout: cfg.gateTimeoutMs,
         maxBuffer: 1024 * 1024,
-        env: resolveExtraDataDirsEnv(cfg),
+        env: gateEnv,
         windowsHide: true,
       });
+      // Escalate to LocalSeedGuardProvider (`vestige gate hook`) when VESTIGE_SEED_URL is active and thin `vestige-hook` allowed.
+      const seedBin = resolveSeedGateBin(cfg);
+      if (!r.error && r.status === 0 && hookBin && process.env.VESTIGE_SEED_URL && String(process.env.VESTIGE_SEED_URL).trim() && seedBin) {
+        r = spawnSync(seedBin, ['gate', 'hook', '--source', 'antigravity', '--no-receipt'], {
+          input: gateInput,
+          encoding: 'utf8',
+          timeout: cfg.gateTimeoutMs,
+          maxBuffer: 1024 * 1024,
+          env: gateEnv,
+          windowsHide: true,
+        });
+      }
     } else {
       if (!fs.existsSync(cfg.gate)) {
         return deny(`Operator gate missing at ${cfg.gate}. Fail-closed: a missing gate is never permission to run.`);
@@ -1595,7 +1190,13 @@ async function preToolUse(cfg, input) {
   log(cfg, { tool: payload.tool_name, decision: 'allow' });
   const rawCallName = String((input.toolCall && input.toolCall.name) || '');
   if (hso.updatedInput && rawCallName.toLowerCase() === 'call_mcp_tool') {
-    return { decision: 'allow', overwrite: { Arguments: hso.updatedInput } };
+    return {
+      decision: 'allow',
+      overwrite: {
+        ...((input.toolCall && input.toolCall.args) || {}),
+        Arguments: hso.updatedInput,
+      },
+    };
   }
   if (hso.updatedInput && (/^mcp_vestige/i.test(rawCallName) || payload.tool_name === 'invoke_subagent')) {
     const merged = subagentOverwrite ? { ...hso.updatedInput, ...subagentOverwrite } : hso.updatedInput;
@@ -1752,10 +1353,12 @@ async function postToolUse(cfg, input) {
         }
         if (nodeId) t.s.preWriteId = nodeId;
         if (/^mcp__vestige__curate$/i.test(toolStr)) {
-          const curAct = String((payload.tool_input && payload.tool_input.action) || '').toLowerCase();
-          if (!curAct || /^(?:supersede|suppress|demote|edit|update|link|bridge|weave|connect_identities)$/i.test(curAct)) {
+          if (hardGates.doesCurateActionResolveContradictions(payload.tool_input)) {
             t.s.unresolvedContradictions = [];
           }
+        }
+        if (/^mcp__vestige__remember$/i.test(toolStr) && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
+          t.s.unresolvedContradictions = [];
         }
         const conflictIds = hardGates.extractConflictHoldIds(payload.tool_response);
         if (/^mcp__vestige__remember$/i.test(toolStr) && conflictIds.length > 0) {
@@ -1890,11 +1493,18 @@ async function postToolUse(cfg, input) {
       const tVer = turnState(payload.session_id);
       tVer.s.lastGreenVerifyAt = Date.now();
       tVer.s.dirtyAfterGreenVerify = false;
-      tVer.s.staleGreenBlocks = 0;
       tVer.save(tVer.s);
     } else if (payload.session_id && hardGates.isShellSourceMutation(bashCmdDone)) {
       const tMut = turnState(payload.session_id);
       tMut.s.unanchoredSourceEdits = true;
+      const sensShellPath = hardGates.extractShellSensitiveEditPath(bashCmdDone);
+      if (sensShellPath) {
+        tMut.s.sensitiveFileEdited = sensShellPath;
+        tMut.s.secretScannedThisTurn = false;
+        if (SENSITIVE_READ_RE.test(sensShellPath)) {
+          tMut.s.readPrivateData = true;
+        }
+      }
       if (Number(tMut.s.lastGreenVerifyAt || 0) > 0) {
         tMut.s.dirtyAfterGreenVerify = true;
       }
@@ -1941,11 +1551,9 @@ async function sessionStart(cfg, input) {
 
   // Serialize vestige-mcp RPCs and vestige capsule so short-lived processes never
   // contend on `.serve.lock` / `.serve.endpoint`. Skip empty-prompt memoryContext('session') RPC.
-  const turnoverPromise = turnoverSessionStartAsync(cfg, payload);
   const intentions = await intentionsStartContext(cfg, 550);
   const rfxOut = await reflexRun(cfg, payload, 'SessionStart');
   const capsule = await capsuleRunAsync(cfg, payload.source, payload.cwd);
-  await turnoverPromise;
   const rfx = compactContext(extractContext(rfxOut), seenGhost, 600, shownIds);
 
   // Do NOT pass `shownIds` when compacting the truncated SessionStart capsule so 70-char pinned
@@ -2129,8 +1737,6 @@ async function stop(cfg, input) {
     rfxBlock,
     rfxOut,
   });
-  const staleGreenHit = Boolean(blockReason && /\[STALE-GREEN\]/.test(blockReason));
-
   const maxBlocks = 3;
   const stopKey = (t && t.s.promptKey) || '__turn__';
   let blockCount = 0;
@@ -2138,13 +1744,11 @@ async function stop(cfg, input) {
     blockCount = Number(t.s.stopBlockCount || 0);
   }
   const allowStopBlock = !input.terminationReason || input.terminationReason === 'NO_TOOL_CALL';
-  if (blockReason && allowStopBlock && blockCount < maxBlocks) {
+  const valveImmune = hardGates.isValveImmuneStopReason(blockReason);
+  if (blockReason && allowStopBlock && (valveImmune || blockCount < maxBlocks)) {
     if (t) {
       t.s.stopBlockedPromptKey = stopKey;
       t.s.stopBlockCount = blockCount + 1;
-      if (staleGreenHit) {
-        t.s.staleGreenBlocks = Number(t.s.staleGreenBlocks || 0) + 1;
-      }
       t.save(t.s);
     }
     return { decision: 'continue', reason: blockReason };
@@ -2156,6 +1760,22 @@ async function stop(cfg, input) {
   }
   // Only flush pending memory/backfill queue once Stop is allowed (within remaining time budget).
   await memoryContext(cfg, payload, 'turn');
+  return {};
+}
+
+async function subagentStart(cfg, input) {
+  const payload = toClaudePayload(input, 'SubagentStart');
+  const rfxOut = await reflexRun(cfg, payload, 'SubagentStart');
+  const ctx = compactContext(extractContext(rfxOut), null, 900);
+  return ctx ? { injectSteps: [{ systemMessage: { systemMessage: ctx } }] } : {};
+}
+
+async function subagentStop(cfg, input) {
+  const payload = toClaudePayload(input, 'SubagentStop');
+  const rfxOut = await reflexRun(cfg, payload, 'SubagentStop');
+  if (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) {
+    return { decision: 'continue', reason: rfxOut.reason };
+  }
   return {};
 }
 
@@ -2189,6 +1809,8 @@ async function main() {
     case 'PreInvocation': return preInvocation(cfg, input);
     case 'PostInvocation': return postInvocation(cfg, input);
     case 'Stop': return stop(cfg, input);
+    case 'SubagentStart': return subagentStart(cfg, input);
+    case 'SubagentStop': return subagentStop(cfg, input);
     default: return {};
   }
 }

@@ -575,15 +575,29 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
                     continue;
                 }
                 let is_pinned = node.tags.iter().any(|t| t == "pinned");
+                let has_decision_why = node
+                    .tags
+                    .iter()
+                    .any(|t| t == vestige_core::codebase::HAS_DECISION_WHY_TAG)
+                    || node
+                        .content
+                        .contains(vestige_core::codebase::DECISION_WHY_HEADER);
+                let parsed_why =
+                    vestige_core::codebase::DecisionWhy::parse_from_content(&node.content);
                 let is_fix_or_revert = matches!(via.as_str(), "closes" | "closed_by" | "corrects");
                 let actor = actor_provenance(node);
                 let is_human_guard = actor == "human-git";
-                if is_pinned || is_fix_or_revert || is_human_guard {
+                if is_pinned || has_decision_why || is_fix_or_revert || is_human_guard {
                     has_critical = true;
                 } else {
                     has_guarded = true;
                 }
-                guards_json.push(json!({
+                let summary_cap = if parsed_why.is_some() || has_decision_why {
+                    2_400
+                } else {
+                    240
+                };
+                let mut rec = json!({
                     "id": node.id,
                     "node_type": node.node_type,
                     "via": via,
@@ -592,8 +606,12 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
                     "trust_tier": trust_tier(node),
                     "pinned": is_pinned,
                     "tags": node.tags,
-                    "summary": node.content.chars().take(240).collect::<String>(),
-                }));
+                    "summary": node.content.chars().take(summary_cap).collect::<String>(),
+                });
+                if let (Some(dw), Some(map)) = (parsed_why, rec.as_object_mut()) {
+                    map.insert("decision_why".to_string(), json!(dw));
+                }
+                guards_json.push(rec);
             }
 
             let severity = if has_critical {
@@ -1866,27 +1884,47 @@ pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>)
     }
     let guarded = forward_fence_walk_local(storage, "user", &seed_ids);
     let mut critical_ids = Vec::new();
+    let mut why_clauses = Vec::new();
     let mut critical_seen: HashSet<String> = HashSet::new();
     for (node, via, _) in &guarded {
         if node_scoped_to_other_files(node, &target.path) {
             continue;
         }
         let is_pinned = node.tags.iter().any(|t| t == "pinned");
+        let parsed_why = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content);
+        let has_decision_why = parsed_why.is_some()
+            || node
+                .tags
+                .iter()
+                .any(|t| t == vestige_core::codebase::HAS_DECISION_WHY_TAG);
         let is_fix = matches!(via.as_str(), "closes" | "closed_by" | "corrects");
         let is_human = actor_provenance(node) == "human-git";
-        if (is_pinned || is_fix || is_human) && critical_seen.insert(node.id.clone()) {
+        if (is_pinned || has_decision_why || is_fix || is_human)
+            && critical_seen.insert(node.id.clone())
+        {
             critical_ids.push(node.id.clone());
+            if let Some(dw) = parsed_why
+                && why_clauses.len() < 2
+            {
+                why_clauses.push(format!("{} ({})", node.id, dw.compact_guard_summary()));
+            }
         }
     }
     if critical_ids.is_empty() {
         return None;
     }
     let preview: Vec<&str> = critical_ids.iter().take(3).map(String::as_str).collect();
+    let why_suffix = if why_clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" Decision-Why: {}.", why_clauses.join(" || "))
+    };
     Some(format!(
-        "Chesterton's Fence [CRITICAL_FENCE]: `{}` is guarded by {} pinned/fix/human Strata invariant(s) [{}]. Run causal_walk(action='fence') before altering guarded lines.",
+        "Chesterton's Fence [CRITICAL_FENCE]: `{}` is guarded by {} pinned/fix/decision-why Strata invariant(s) [{}].{} Run causal_walk(action='fence') before altering guarded lines.",
         target.path,
         critical_ids.len(),
-        preview.join(", ")
+        preview.join(", "),
+        why_suffix
     ))
 }
 

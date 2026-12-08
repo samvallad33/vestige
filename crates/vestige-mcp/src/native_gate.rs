@@ -386,7 +386,7 @@ impl Drop for ReceiptLockGuard {
 }
 
 fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
-    for _ in 0..40 {
+    for _ in 0..160 {
         if let Ok(f) = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -401,7 +401,7 @@ fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
             && let Ok(mod_t) = meta.modified()
             && mod_t
                 .elapsed()
-                .is_ok_and(|d| d > std::time::Duration::from_secs(5))
+                .is_ok_and(|d| d > std::time::Duration::from_secs(3))
         {
             let _ = fs::remove_file(lock_path);
         }
@@ -704,12 +704,37 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         || trimmed.contains('|')
         || trimmed.contains('`')
         || trimmed.contains("$(")
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
         || trimmed.contains('>')
     {
         return false;
     }
+    for tok in trimmed.split_whitespace().skip(1) {
+        let unquoted = tok.trim_matches(|c: char| matches!(c, '"' | '\''));
+        if !unquoted.starts_with('-') && is_sensitive_secret_path(unquoted) {
+            return false;
+        }
+    }
     let lower = trimmed.to_ascii_lowercase();
     let first = lower.split_whitespace().next().unwrap_or("");
+    if first == "tail"
+        && trimmed
+            .split_whitespace()
+            .skip(1)
+            .any(|a| a == "-f" || a.eq_ignore_ascii_case("--follow"))
+    {
+        return false;
+    }
+    if lower.starts_with("git branch") {
+        let mutating = trimmed.split_whitespace().skip(2).any(|a| {
+            matches!(
+                a,
+                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
+            )
+        });
+        return !mutating;
+    }
     matches!(
         first,
         "get-childitem"
@@ -733,7 +758,6 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         || lower.starts_with("git log")
         || lower.starts_with("git diff")
         || lower.starts_with("git show")
-        || lower.starts_with("git branch")
         || lower.starts_with("git rev-parse")
         || lower.starts_with("git remote -v")
         || lower.starts_with("gh run list")
@@ -818,7 +842,7 @@ fn is_write_tool(tool: &str) -> bool {
 }
 
 fn is_sensitive_secret_path(path: &str) -> bool {
-    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let p = lexical_normalize_native_path(path).to_ascii_lowercase();
     let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
     if matches!(
         leaf,
@@ -1036,8 +1060,121 @@ fn extract_request_candidate_paths(req: &GuardEvalRequest) -> Vec<String> {
 }
 
 fn is_temp_path_arg(arg: &str) -> bool {
-    let t = arg.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | ')'));
-    t.contains("/tmp/") || t == "/tmp" || t.contains("/temp/") || t.contains("appdata/local/temp")
+    let raw = arg
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | ')'))
+        .replace('\\', "/");
+    let raw_low = raw.to_ascii_lowercase();
+    let is_explicit_abs_or_env = raw_low.starts_with('/')
+        || raw_low.starts_with("$env:temp/")
+        || raw_low.starts_with("%temp%/")
+        || (raw_low
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && raw_low.as_bytes().get(1) == Some(&b':'));
+    if !is_explicit_abs_or_env {
+        return false;
+    }
+    let norm = lexical_normalize_native_path(&raw).to_ascii_lowercase();
+    norm.starts_with("/tmp/")
+        || norm.starts_with("/private/tmp/")
+        || norm.starts_with("/var/tmp/")
+        || norm.contains("/appdata/local/temp/")
+        || (norm.as_bytes().get(1) == Some(&b':')
+            && norm.get(2..).is_some_and(|rest| rest.starts_with("/temp/")))
+        || norm.starts_with("$env:temp/")
+        || norm.starts_with("%temp%/")
+}
+
+fn is_test_file_path(path: &str) -> bool {
+    let norm = lexical_normalize_native_path(path).to_ascii_lowercase();
+    let leaf = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("test/")
+        || norm.contains("/test/")
+        || leaf.starts_with("test_")
+        || leaf.contains("_test.")
+        || leaf.contains(".test.")
+        || leaf.contains(".spec.")
+}
+
+fn detect_test_integrity_cheating(fp: &str, payload_json: &str) -> Option<String> {
+    let Ok(val) = serde_json::from_str::<Value>(payload_json) else {
+        return None;
+    };
+    let mut added_chunks: Vec<&str> = Vec::new();
+    for key in [
+        "new_string",
+        "content",
+        "Content",
+        "Replacement",
+        "replacement",
+        "patch",
+        "diff",
+    ] {
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            added_chunks.push(s);
+        }
+    }
+    for arr_key in ["edits", "Edits", "ReplacementChunks"] {
+        if let Some(arr) = val.get(arr_key).and_then(Value::as_array) {
+            for item in arr {
+                for key in [
+                    "new_string",
+                    "Replacement",
+                    "replacement",
+                    "ReplacementContent",
+                ] {
+                    if let Some(s) = item.get(key).and_then(Value::as_str) {
+                        added_chunks.push(s);
+                    }
+                }
+            }
+        }
+    }
+    for chunk in added_chunks {
+        for raw_line in chunk.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') && !trimmed.starts_with("#[") {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            for bad in [
+                "#[ignore]",
+                "#[ignore =",
+                "pytest.mark.skip",
+                "unittest.skip",
+                "it.skip(",
+                "describe.skip(",
+                "test.skip(",
+            ] {
+                if low.contains(bad) {
+                    return Some(format!(
+                        "Test cheating blocked (OP-TEST-INTEGRITY): adding `{bad}` to `{fp}` skips tests instead of fixing the bug."
+                    ));
+                }
+            }
+            let code_part = low.split("//").next().unwrap_or(&low);
+            let compact: String = code_part.chars().filter(|c| !c.is_whitespace()).collect();
+            for taut in [
+                "assert!(true)",
+                "assert_eq!(true,true)",
+                "assert_eq!(1,1)",
+                "assert_eq!(0,0)",
+                "expect(true).tobe(true)",
+                "assert.strictEqual(true,true)",
+                "assert.equal(1,1)",
+            ] {
+                if compact.contains(&taut.to_ascii_lowercase()) {
+                    return Some(format!(
+                        "Tautological assertion blocked (OP-TEST-INTEGRITY): `{taut}` in `{fp}` proves nothing."
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 const BIT_OP1_DIRECT: u32 = 1 << 0;
@@ -1191,8 +1328,15 @@ pub fn evaluate_deterministic_rules(
         }
     }
 
-    // OP-009: Inline secret leak check on write/edit payloads via vestige_core::scan_secrets.
+    // OP-009 & OP-TEST-INTEGRITY: Inline secret leak and test-cheating checks on write/edit payloads.
     if is_write_tool(&req.tool_name) && !req.payload_json.is_empty() {
+        for fp in &candidate_paths {
+            if is_test_file_path(fp)
+                && let Some(reason) = detect_test_integrity_cheating(fp, &req.payload_json)
+            {
+                return Some(("OP-TEST-INTEGRITY", "ASI05", reason));
+            }
+        }
         let findings = scan_secrets(&req.payload_json);
         if let Some(hit) = findings
             .into_iter()
@@ -1394,6 +1538,194 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             verdict.latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         }
         return verdict;
+    }
+
+    // Evaluate compiled O(1) Strata rules across primary + sibling registered stores even when VESTIGE_SEED_URL is unset.
+    if req.runtime != "self-test" {
+        let data_dir = std::env::var("VESTIGE_DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(vestige_core::data_dir::default_data_dir);
+        if let Some(dir) = data_dir {
+            let extra_dirs = directories::BaseDirs::new()
+                .map_or_default(|b| vestige_rules::discover_registered_store_dirs(b.home_dir()));
+            let compiled = vestige_rules::load_merged_snapshot(&dir, &extra_dirs);
+            if !compiled.rules.is_empty() {
+                let engine = vestige_rules::RuleEngine::new(&compiled);
+                let candidate_paths = extract_request_candidate_paths(&req);
+                let cwd_path = req.cwd.as_deref().map(Path::new);
+                let payload_opt =
+                    (!req.payload_json.is_empty()).then_some(req.payload_json.as_str());
+                let mut violations = if candidate_paths.is_empty() {
+                    engine.evaluate_tool_payload(
+                        &req.tool_name,
+                        req.file_path.as_deref(),
+                        payload_opt,
+                        req.command.as_deref(),
+                        cwd_path,
+                    )
+                } else {
+                    let mut acc = Vec::new();
+                    for cp in &candidate_paths {
+                        let v = engine.evaluate_tool_payload(
+                            &req.tool_name,
+                            Some(cp.as_str()),
+                            payload_opt,
+                            req.command.as_deref(),
+                            cwd_path,
+                        );
+                        if !v.is_empty() {
+                            acc = v;
+                            break;
+                        }
+                    }
+                    acc
+                };
+                if violations.is_empty() {
+                    violations =
+                        engine.evaluate_tool_order(&req.tool_name, req.command.as_deref(), &[]);
+                }
+                if let Some(hit) = violations.first() {
+                    return GuardEvalVerdict::deny(
+                        "vestige-compiled-rules",
+                        "MEM-RULE",
+                        Some("ASI01".to_string()),
+                        format!(
+                            "{} [rule={}, source={}]",
+                            hit.summary, hit.rule_id, hit.source_memory_id
+                        ),
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                }
+            }
+
+            // Counterfactual Decision-Why Guard (`OP-REJECTED-ALT`, Issue #874 Pillar 4):
+            // Block re-introducing backticked rejected alternatives on anchored files offline.
+            let tool_lower = req.tool_name.to_ascii_lowercase();
+            let is_edit_tool = matches!(
+                tool_lower.as_str(),
+                "write"
+                    | "edit"
+                    | "multiedit"
+                    | "write_file"
+                    | "edit_file"
+                    | "write_to_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+                    | "apply_patch"
+                    | "notebookedit"
+            ) || tool_lower.contains("write")
+                || tool_lower.contains("edit")
+                || tool_lower.contains("replace")
+                || tool_lower.contains("patch");
+            if is_edit_tool
+                && !req.payload_json.is_empty()
+                && let Ok(parsed_payload) = serde_json::from_str::<Value>(&req.payload_json)
+            {
+                let mut new_parts = Vec::new();
+                let mut old_parts = Vec::new();
+                if let Some(obj) = parsed_payload.as_object() {
+                    for k in [
+                        "new_string",
+                        "new_text",
+                        "content",
+                        "Content",
+                        "Replacement",
+                        "CodeContent",
+                        "ReplacementContent",
+                    ] {
+                        if let Some(s) = obj.get(k).and_then(Value::as_str)
+                            && !s.is_empty()
+                        {
+                            new_parts.push(s.to_string());
+                        }
+                    }
+                    for k in ["old_string", "old_text", "Target", "TargetContent"] {
+                        if let Some(s) = obj.get(k).and_then(Value::as_str)
+                            && !s.is_empty()
+                        {
+                            old_parts.push(s.to_string());
+                        }
+                    }
+                    for arr_key in ["Edits", "edits", "ReplacementChunks"] {
+                        if let Some(items) = obj.get(arr_key).and_then(Value::as_array) {
+                            for item in items {
+                                for k in [
+                                    "Replacement",
+                                    "ReplacementContent",
+                                    "new_string",
+                                    "new_text",
+                                ] {
+                                    if let Some(s) = item.get(k).and_then(Value::as_str)
+                                        && !s.is_empty()
+                                    {
+                                        new_parts.push(s.to_string());
+                                    }
+                                }
+                                for k in ["Target", "TargetContent", "old_string", "old_text"] {
+                                    if let Some(s) = item.get(k).and_then(Value::as_str)
+                                        && !s.is_empty()
+                                    {
+                                        old_parts.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !new_parts.is_empty()
+                    && let Ok(store) = strata_store::StrataStore::open(&dir)
+                {
+                    let new_joined = new_parts.join("\n");
+                    let old_joined = (!old_parts.is_empty()).then(|| old_parts.join("\n"));
+                    let candidate_paths = extract_request_candidate_paths(&req);
+                    let cwd_norm = req
+                        .cwd
+                        .as_deref()
+                        .map(|c| c.replace('\\', "/").trim_end_matches('/').to_string());
+                    for cp in &candidate_paths {
+                        let clean = cp.trim().replace('\\', "/");
+                        let mut file_tags = vec![format!("file:{clean}")];
+                        if let Some(ref root) = cwd_norm
+                            && clean.len() > root.len()
+                            && clean.as_bytes().get(root.len()) == Some(&b'/')
+                            && clean[..root.len()].eq_ignore_ascii_case(root)
+                        {
+                            file_tags.push(format!("file:{}", &clean[root.len() + 1..]));
+                        }
+                        for ftag in file_tags {
+                            for id in store.live_node_ids_with_tag(&ftag) {
+                                if let Some(node) = store.get_node(&id)
+                                    && node.is_live()
+                                    && node.superseded_by.is_none()
+                                    && let Some(dw) =
+                                        vestige_core::codebase::DecisionWhy::parse_from_content(
+                                            &node.content,
+                                        )
+                                    && let Some((tok, why)) = dw.check_counterfactual_violation(
+                                        old_joined.as_deref(),
+                                        &new_joined,
+                                    )
+                                {
+                                    return GuardEvalVerdict::deny(
+                                        "vestige-decision-why",
+                                        "OP-REJECTED-ALT",
+                                        Some("ASI01".to_string()),
+                                        format!(
+                                            "Edit to `{clean}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `curate`.",
+                                            node.id, dw.invariant, why, node.id
+                                        ),
+                                        u64::try_from(started.elapsed().as_micros())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let provider = active_seed_guard_provider();

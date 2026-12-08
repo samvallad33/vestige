@@ -639,8 +639,9 @@ function toCanonicalPayload(runtime, nativeEvent, canonEvent, input) {
     out.stop_hook_active = true;
   }
   if (typeof input.trigger === 'string') out.trigger = input.trigger;
-  if (typeof input.agent_id === 'string' || typeof input.subagent_id === 'string') {
-    out.agent_id = String(input.agent_id || input.subagent_id);
+  const subId = input.agent_id || input.subagent_id || input.agentId || input.subagentId;
+  if (typeof subId === 'string' && subId.trim()) {
+    out.agent_id = subId.trim();
   }
   return out;
 }
@@ -756,10 +757,6 @@ function spawnAsync(cmd, args, { input = '', timeoutMs = 4000, env = process.env
       finish(false, '');
     }
   });
-}
-
-async function turnoverSessionStartAsync(_cfg, _payload) {
-  // Native Rust `vestige gate` replaces legacy Python turnover startup overhead.
 }
 
 async function capsuleRunAsync(cfg, source, cwd) {
@@ -886,8 +883,7 @@ async function handleSessionStart(cfg, payload) {
   const hasLiveDaemon = isLiveDaemonEndpoint(cfg.dataDir);
   let capsule, intentions, mem, rfxOut;
   if (hasLiveDaemon) {
-    [, capsule, intentions, mem, rfxOut] = await Promise.all([
-      turnoverSessionStartAsync(cfg, startPayload),
+    [capsule, intentions, mem, rfxOut] = await Promise.all([
       capsuleRunAsync(cfg, startSource, payload.cwd),
       intentionsStartContext(cfg, 750),
       memoryContext(cfg, startPayload, 'session', 800),
@@ -896,11 +892,7 @@ async function handleSessionStart(cfg, payload) {
   } else {
     // Cold start without a running daemon: serialize Strata store readers so concurrent
     // child processes never contend on exclusive Windows file locks.
-    const [, cap] = await Promise.all([
-      turnoverSessionStartAsync(cfg, startPayload),
-      capsuleRunAsync(cfg, startSource, payload.cwd),
-    ]);
-    capsule = cap;
+    capsule = await capsuleRunAsync(cfg, startSource, payload.cwd);
     rfxOut = await reflexRun(cfg, startPayload, 'SessionStart');
     mem = await memoryContext(cfg, startPayload, 'session', 800);
     intentions = await intentionsStartContext(cfg, 750);
@@ -920,6 +912,20 @@ function resolveFastHookBin(cfg) {
   if (cfg.hookBin && fs.existsSync(cfg.hookBin)) return cfg.hookBin;
   if (cfg.vestigeBin) {
     const sibling = path.join(path.dirname(cfg.vestigeBin), process.platform === 'win32' ? 'vestige-hook.exe' : 'vestige-hook');
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  return '';
+}
+
+function resolveSeedGateBin(cfg) {
+  const cliName = process.platform === 'win32' ? 'vestige.exe' : 'vestige';
+  if (cfg.vestigeBin && fs.existsSync(cfg.vestigeBin)) {
+    if (hardGates.baseExeName(cfg.vestigeBin) !== 'vestige-mcp') return cfg.vestigeBin;
+    const sibling = path.join(path.dirname(cfg.vestigeBin), cliName);
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  if (cfg.hookBin && fs.existsSync(cfg.hookBin)) {
+    const sibling = path.join(path.dirname(cfg.hookBin), cliName);
     if (fs.existsSync(sibling)) return sibling;
   }
   return '';
@@ -1036,14 +1042,30 @@ async function handlePreToolUse(cfg, payload, nativeEvent) {
       const gateArgs = hookBin
         ? ['gate', '--source', cfg.runtime, ...(cfg.dataDir ? ['--data-dir', cfg.dataDir] : [])]
         : ['gate', 'hook', '--source', cfg.runtime];
+      const gateEnv = {
+        ...resolveExtraDataDirsEnv(cfg),
+        ...(cfg.dataDir && !process.env.VESTIGE_DATA_DIR ? { VESTIGE_DATA_DIR: cfg.dataDir } : {}),
+      };
       r = spawnSync(bin, gateArgs, {
         input: gateInput,
         encoding: 'utf8',
         timeout: cfg.gateTimeoutMs,
         maxBuffer: 1024 * 1024,
-        env: resolveExtraDataDirsEnv(cfg),
+        env: gateEnv,
         windowsHide: true,
       });
+      // Escalate to LocalSeedGuardProvider (`vestige gate hook`) when VESTIGE_SEED_URL is active and thin `vestige-hook` allowed.
+      const seedBin = resolveSeedGateBin(cfg);
+      if (!r.error && r.status === 0 && hookBin && process.env.VESTIGE_SEED_URL && String(process.env.VESTIGE_SEED_URL).trim() && seedBin) {
+        r = spawnSync(seedBin, ['gate', 'hook', '--source', cfg.runtime, '--no-receipt'], {
+          input: gateInput,
+          encoding: 'utf8',
+          timeout: cfg.gateTimeoutMs,
+          maxBuffer: 1024 * 1024,
+          env: gateEnv,
+          windowsHide: true,
+        });
+      }
     } else {
       if (!fs.existsSync(cfg.gate)) {
         return { deny: true, reason: `Operator gate missing at ${cfg.gate}. Fail-closed: a missing gate is never permission to run.` };
@@ -1218,13 +1240,18 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
       const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
       if (!zeroCauses) delete t.s.activeFailLock;
     } else if (/^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
-      t.s.rememberedThisTurn = true;
-      t.s.unanchoredSourceEdits = false;
+      const nodeId = payload.tool_response && (payload.tool_response.nodeId || payload.tool_response.echoNodeId || payload.tool_response.replayOf);
+      if (Boolean(nodeId) || /^mcp__vestige__curate$/i.test(toolStr)) {
+        t.s.rememberedThisTurn = true;
+        t.s.unanchoredSourceEdits = false;
+      }
       if (/^mcp__vestige__curate$/i.test(toolStr)) {
-        const curAct = String((payload.tool_input && payload.tool_input.action) || '').toLowerCase();
-        if (!curAct || /^(?:supersede|suppress|demote|edit|update|link|bridge|weave|connect_identities)$/i.test(curAct)) {
+        if (hardGates.doesCurateActionResolveContradictions(payload.tool_input)) {
           t.s.unresolvedContradictions = [];
         }
+      }
+      if (/^mcp__vestige__remember$/i.test(toolStr) && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
+        t.s.unresolvedContradictions = [];
       }
       const conflictIds = hardGates.extractConflictHoldIds(payload.tool_response);
       if (/^mcp__vestige__remember$/i.test(toolStr) && conflictIds.length > 0) {
@@ -1345,11 +1372,18 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
       const tVer = turnState(cfg.runtime, payload.session_id);
       tVer.s.lastGreenVerifyAt = Date.now();
       tVer.s.dirtyAfterGreenVerify = false;
-      tVer.s.staleGreenBlocks = 0;
       tVer.save(tVer.s);
     } else if (payload.session_id && hardGates.isShellSourceMutation(bashCmdDone)) {
       const tMut = turnState(cfg.runtime, payload.session_id);
       tMut.s.unanchoredSourceEdits = true;
+      const sensShellPath = hardGates.extractShellSensitiveEditPath(bashCmdDone);
+      if (sensShellPath) {
+        tMut.s.sensitiveFileEdited = sensShellPath;
+        tMut.s.secretScannedThisTurn = false;
+        if (hardGates.SENSITIVE_READ_RE.test(sensShellPath)) {
+          tMut.s.readPrivateData = true;
+        }
+      }
       if (Number(tMut.s.lastGreenVerifyAt || 0) > 0) {
         tMut.s.dirtyAfterGreenVerify = true;
       }
@@ -1396,20 +1430,17 @@ async function handleStop(cfg, payload, input, nativeEvent) {
     rfxBlock,
     rfxOut,
   });
-  const staleGreenHit = Boolean(reason && /\[STALE-GREEN\]/.test(reason));
   const maxBlocks = 3;
   const stopKey = (t && t.s.promptKey) || '__turn__';
   let blockCount = 0;
   if (t && t.s.stopBlockedPromptKey === stopKey) {
     blockCount = Number(t.s.stopBlockCount || 0);
   }
-  if (reason && blockCount < maxBlocks) {
+  const valveImmune = hardGates.isValveImmuneStopReason(reason);
+  if (reason && (valveImmune || blockCount < maxBlocks)) {
     if (t) {
       t.s.stopBlockedPromptKey = stopKey;
       t.s.stopBlockCount = blockCount + 1;
-      if (staleGreenHit) {
-        t.s.staleGreenBlocks = Number(t.s.staleGreenBlocks || 0) + 1;
-      }
       t.save(t.s);
     }
     return { block: true, reason };
@@ -1467,17 +1498,17 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
       };
     }
 
-    // Allow / Rewrite / Context
+    // Allow / Rewrite (zero PreToolUse passive context whispers)
     if (dialect.style === 'exit2') return { exitCode: 0, stdout: {} };
     if (dialect.style === 'codex' || dialect.style === 'claude') {
-      if (!res.updatedInput && !res.context) return { exitCode: 0, stdout: {} };
+      if (!res.updatedInput) return { exitCode: 0, stdout: {} };
       return {
         exitCode: 0,
         stdout: {
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
-            ...(res.updatedInput ? { permissionDecision: 'allow', updatedInput: res.updatedInput } : {}),
-            ...(res.context ? { additionalContext: res.context } : {}),
+            permissionDecision: 'allow',
+            updatedInput: res.updatedInput,
           },
         },
       };
@@ -1488,31 +1519,26 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
         stdout: {
           permission: 'allow',
           ...(res.updatedInput ? { updated_input: res.updatedInput } : {}),
-          ...(res.context ? { additional_context: res.context } : {}),
         },
       };
     }
     if (dialect.style === 'gemini') {
-      if (!res.updatedInput && !res.context) return { exitCode: 0, stdout: {} };
+      if (!res.updatedInput) return { exitCode: 0, stdout: {} };
       return {
         exitCode: 0,
         stdout: {
           hookSpecificOutput: {
             hookEventName: eventLabel,
-            ...(res.updatedInput ? { tool_input: res.updatedInput } : {}),
-            ...(res.context ? { additionalContext: res.context } : {}),
+            tool_input: res.updatedInput,
           },
         },
       };
     }
     if (dialect.style === 'copilot') {
-      const out = {};
-      if (res.updatedInput) out.modifiedArgs = res.updatedInput;
-      if (res.context) out.additionalContext = res.context;
-      return { exitCode: 0, stdout: out };
+      return { exitCode: 0, stdout: res.updatedInput ? { modifiedArgs: res.updatedInput } : {} };
     }
     if (dialect.style === 'cline') {
-      return { exitCode: 0, stdout: res.context ? { contextModification: res.context } : {} };
+      return { exitCode: 0, stdout: {} };
     }
     if (dialect.style === 'antigravity') {
       return { exitCode: 0, stdout: res.updatedInput ? { decision: 'allow', overwrite: res.updatedInput } : { decision: 'allow' } };
@@ -1523,7 +1549,6 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
         allow: true,
         permission: 'allow',
         ...(res.updatedInput ? { updatedInput: res.updatedInput, updated_input: res.updatedInput } : {}),
-        ...(res.context ? { additionalContext: res.context } : {}),
       },
     };
   }
@@ -1689,7 +1714,7 @@ if (require.main === module) {
   }
   const selfDeadlineMs = Math.max(5000, Number(process.env.VESTIGE_BRIDGE_DEADLINE_MS || 25000));
   const selfTimer = setTimeout(() => {
-    const out = canon === 'PreToolUse'
+    const out = (canon === 'PreToolUse' || canon === 'PermissionRequest')
       ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` })
       : { exitCode: 0, stdout: {} };
     if (out.stderr) process.stderr.write(`${out.stderr}\n`);
@@ -1714,7 +1739,7 @@ if (require.main === module) {
     })
     .catch((e) => {
       clearTimeout(selfTimer);
-      const out = canon === 'PreToolUse'
+      const out = (canon === 'PreToolUse' || canon === 'PermissionRequest')
         ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge error (${e && e.message}). Fail-closed.` })
         : { exitCode: 0, stdout: {} };
       if (out.stderr) process.stderr.write(`${out.stderr}\n`);

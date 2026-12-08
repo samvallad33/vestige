@@ -515,6 +515,12 @@ test('4. Gendlin Focusing [FOCUSING-TANGLE] survives cold restarts, empty drafts
       tags: ['owner', 'pinned'],
       repo_path: s.repoDir,
       files: ['src/a.rs'],
+      decision_why: {
+        root_cause: 'Enterprise SSO contracts standardize on Auth0 tenant isolation.',
+        invariant: 'Keep billing.auth_provider pinned to Auth0 across repo scope.',
+        rejected_alternatives: [{ alternative: 'Switch to `ClerkClient` ad-hoc', why_rejected: 'Breaks SAML tenant provisioning.' }],
+        verification: 'node hard-gate-compliance-gauntlet.test.js',
+      },
     });
     assert.ok(first.nodeId || (first.created && first.created.length), `first save failed: ${JSON.stringify(first)}`);
 
@@ -526,6 +532,12 @@ test('4. Gendlin Focusing [FOCUSING-TANGLE] survives cold restarts, empty drafts
       tags: ['decision'],
       repo_path: s.repoDir,
       files: ['src/a.rs'],
+      decision_why: {
+        root_cause: 'Subagent attempted Clerk migration without owner approval.',
+        invariant: 'Use single auth provider per billing service.',
+        rejected_alternatives: [{ alternative: 'Dual auth providers', why_rejected: 'Splits session state across two issuers.' }],
+        verification: 'challenger-proposal-check',
+      },
     });
     assert.ok(
       Array.isArray(second.conflicts) && second.conflicts.length > 0,

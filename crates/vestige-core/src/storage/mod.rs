@@ -34,18 +34,6 @@ pub type Storage = dyn MemoryStore;
 pub const DEFAULT_MEMORY_SCOPE: &str = "user";
 pub const ACCESS_LOG_RETENTION_DAYS: i64 = 90;
 
-pub fn default_db_path() -> Result<std::path::PathBuf> {
-    Err(StorageError::Init(
-        "SQLite store creation is disabled: SQLite is a read-only migration source in 4.0. hint: the Strata backend owns new stores (run: vestige migrate-to-strata --from <path> for existing v3 stores)".into(),
-    ))
-}
-
-pub fn db_path_for_data_dir(_data_dir: std::path::PathBuf) -> Result<std::path::PathBuf> {
-    Err(StorageError::Init(
-        "SQLite store creation is disabled: SQLite is a read-only migration source in 4.0. hint: the Strata backend owns new stores (run: vestige migrate-to-strata --from <path> for existing v3 stores)".into(),
-    ))
-}
-
 type OpenStorageHook =
     fn(
         Option<std::path::PathBuf>,

@@ -1,31 +1,25 @@
 //! CognitiveEngine — Stateful neuroscience modules that persist across tool calls.
 
 use std::sync::Arc;
-use vestige_core::neuroscience::prospective_memory::{IntentionParser, ProspectiveMemory};
+use vestige_core::neuroscience::prospective_memory::ProspectiveMemory;
 use vestige_core::{
-    AccessibilityCalculator, ActivationNetwork, ActivityTracker, ArousalSignal, AttentionSignal,
-    CompetitionManager, ConsolidationScheduler, CrossProjectLearner, ImportanceSignals,
-    ImportanceTracker, IntentDetector, LinkType, MemoryDreamer, NoveltySignal,
-    ReconsolidationManager, RewardSignal, StateUpdateService, Storage, SynapticTaggingSystem,
+    ActivationNetwork, ActivityTracker, ArousalSignal, AttentionSignal, ConsolidationScheduler,
+    CrossProjectLearner, ImportanceSignals, ImportanceTracker, IntentDetector, LinkType,
+    MemoryDreamer, ReconsolidationManager, RewardSignal, Storage, SynapticTaggingSystem,
 };
 
-pub const COGNITIVE_MODULE_COUNT: usize = 16 + 10;
+pub const COGNITIVE_MODULE_COUNT: usize = 14 + 7;
 
 /// Stateful cognitive engine holding neuroscience and lifecycle modules.
 pub struct CognitiveEngine {
     // -- Neuroscience --
     pub activation_network: ActivationNetwork,
     pub synaptic_tagging: SynapticTaggingSystem,
-    pub accessibility_calc: AccessibilityCalculator,
-    pub competition_mgr: CompetitionManager,
-    pub state_service: StateUpdateService,
     pub importance_signals: ImportanceSignals,
-    pub novelty_signal: NoveltySignal,
     pub arousal_signal: ArousalSignal,
     pub reward_signal: RewardSignal,
     pub attention_signal: AttentionSignal,
     pub prospective_memory: ProspectiveMemory,
-    pub intention_parser: IntentionParser,
 
     // -- Advanced --
     pub importance_tracker: ImportanceTracker,
@@ -91,16 +85,11 @@ impl CognitiveEngine {
         Self {
             activation_network: ActivationNetwork::new(),
             synaptic_tagging: SynapticTaggingSystem::new(),
-            accessibility_calc: AccessibilityCalculator::default(),
-            competition_mgr: CompetitionManager::new(),
-            state_service: StateUpdateService::new(),
             importance_signals: ImportanceSignals::new(),
-            novelty_signal: NoveltySignal::new(),
             arousal_signal: ArousalSignal::new(),
             reward_signal: RewardSignal::new(),
             attention_signal: AttentionSignal::new(),
             prospective_memory: ProspectiveMemory::new(),
-            intention_parser: IntentionParser::new(),
             importance_tracker: ImportanceTracker::new(),
             reconsolidation: ReconsolidationManager::new(),
             intent_detector: IntentDetector::new(),

@@ -260,8 +260,14 @@ pub async fn execute(
                 max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
             };
             let context = crate::rules_hook::render_context(&resolved, "startup", limits);
+            let start_scope = raw_args
+                .as_ref()
+                .and_then(|v| v.get("scope"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let focusing_space =
-                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), None, 4)
+                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), start_scope, 4)
                     .ok()
                     .map(|inv| {
                         json!({

@@ -34,8 +34,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
-tempfile = "3"
-sha2 = "0.11.2"
 # DSSE payload/signature decoding for the receipt_envelopes chain check.
 base64 = "0.23"
 # Fixture generator bin error type.
@@ -61,6 +59,8 @@ vestige-core = { path = "../vestige-core", default-features = false }
 # `rusqlite` above is also used by tests to plant synthetic fixture rows.
 
 [dev-dependencies]
+tempfile = "3"
+sha2 = "0.11.2"
 # Fixture tooling builds synthetic v3 stores through raw rusqlite;
 # default-features stays off so a future vestige-core default cannot unify
 # `connectors` into this test build. `codebase-git` is the current core default

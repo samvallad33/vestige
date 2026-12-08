@@ -764,22 +764,6 @@ impl DisclosureMapping {
     pub fn evidence_slot(&self) -> &OpaqueEvidenceSlot {
         &self.evidence_slot
     }
-
-    #[allow(
-        dead_code,
-        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
-    )]
-    pub(crate) fn memory_id(&self) -> &str {
-        &self.memory_id
-    }
-
-    #[allow(
-        dead_code,
-        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
-    )]
-    pub(crate) fn nonce(&self) -> &[u8; 32] {
-        &self.nonce
-    }
 }
 
 /// Standard DSSE JSON envelope. Writers emit padded standard Base64; readers
@@ -1739,45 +1723,6 @@ pub struct ChainEntry {
 }
 
 impl ChainEntry {
-    /// Build a chain entry from a locally verified immutable envelope row.
-    ///
-    /// This is crate-visible so the durable store can reconstruct the exact
-    /// predecessor selected from its append-only chain state; callers outside
-    /// Vestige cannot mint arbitrary predecessor metadata.
-    #[allow(
-        dead_code,
-        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
-    )]
-    pub(crate) fn from_verified_parts(
-        receipt_id: String,
-        chain_id: String,
-        sequence: u64,
-        previous_entry_digest: Option<String>,
-        entry_digest: String,
-        signer_public_key_fingerprint: String,
-    ) -> Result<Self, AttestationError> {
-        let receipt_id = OpaqueReceiptId(receipt_id);
-        receipt_id.validate("chainEntry.receiptId")?;
-        let chain_id = OpaqueChainId(chain_id);
-        chain_id.validate("chainEntry.chainId")?;
-        validate_digest("chainEntry.entryDigest", &entry_digest)?;
-        if let Some(previous) = previous_entry_digest.as_deref() {
-            validate_digest("chainEntry.previousEntryDigest", previous)?;
-        }
-        validate_digest(
-            "chainEntry.signerPublicKeyFingerprint",
-            &signer_public_key_fingerprint,
-        )?;
-        Ok(Self {
-            receipt_id,
-            chain_id,
-            sequence,
-            previous_entry_digest,
-            entry_digest,
-            signer_public_key_fingerprint,
-        })
-    }
-
     pub fn receipt_id(&self) -> &OpaqueReceiptId {
         &self.receipt_id
     }

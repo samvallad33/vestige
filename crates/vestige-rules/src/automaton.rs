@@ -592,20 +592,20 @@ fn parse_currency_literal(s: &str) -> Option<(f64, usize, PeriodUnit)> {
         }
     }
     let tail = s.get(end..).unwrap_or("").trim_start();
-    let (period, extra_advance) =
-        if tail.starts_with("/mo") || tail.starts_with("per month") || tail.starts_with("/month") {
-            let adv = s.len() - tail.len() - end + 3;
-            (PeriodUnit::Monthly, adv)
-        } else if tail.starts_with("/yr")
-            || tail.starts_with("/year")
-            || tail.starts_with("per year")
-            || tail.starts_with("/annual")
-        {
-            let adv = s.len() - tail.len() - end + 3;
-            (PeriodUnit::Annual, adv)
-        } else {
-            (PeriodUnit::Unspec, 0)
-        };
+    let ws_between = s.len().saturating_sub(tail.len()).saturating_sub(end);
+    let (period, extra_advance) = if let Some(m) = ["per month", "/month", "/mo"]
+        .into_iter()
+        .find(|pat| tail.starts_with(pat))
+    {
+        (PeriodUnit::Monthly, ws_between + m.len())
+    } else if let Some(m) = ["per year", "/annual", "/year", "/yr"]
+        .into_iter()
+        .find(|pat| tail.starts_with(pat))
+    {
+        (PeriodUnit::Annual, ws_between + m.len())
+    } else {
+        (PeriodUnit::Unspec, 0)
+    };
     Some((base * mult, (end + extra_advance).min(s.len()), period))
 }
 

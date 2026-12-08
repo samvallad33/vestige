@@ -13,8 +13,6 @@ name = "vestige-upgrade"
 path = "src/main.rs"
 
 [dependencies]
-libc = "0.2"
-directories = "6"
 # The only product binary that turns on the read-only SQLite reader.
 strata-migrate = { path = "../strata-migrate", features = ["sqlite-reader"] }
 # v3 intentions have no migration frame. They are admitted into the staged
@@ -22,6 +20,9 @@ strata-migrate = { path = "../strata-migrate", features = ["sqlite-reader"] }
 strata-store = { path = "../strata-store" }
 strata-verify = { path = "../strata-verify" }
 vestige-core = { path = "../vestige-core", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }

@@ -521,6 +521,190 @@ fn block_end(lines: &[&str], def_line: u32) -> u32 {
     u32::try_from(end + 1).unwrap_or(u32::MAX)
 }
 
+/// Deterministic function/type/method AST span extracted from source text without external parsers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedSymbol {
+    /// Unqualified symbol identifier (for example `verify_token` or `RuleEngine`).
+    pub name: String,
+    /// Definition keyword kind (`fn`, `struct`, `enum`, `trait`, `impl`, `function`, `class`, `def`, ...).
+    pub kind: String,
+    /// 1-based inclusive start line of the definition.
+    pub start_line: u32,
+    /// 1-based inclusive end line of the definition block.
+    pub end_line: u32,
+    /// `v2:` BLAKE3 fingerprint of the normalized line span.
+    pub content_hash: String,
+    /// Canonical Strata handle (`symbol:<rel_path>::<name>`).
+    pub handle: String,
+}
+
+/// Canonical Strata handle for a function/type symbol inside a repo-relative file.
+pub fn symbol_handle(rel_path: &str, symbol: &str) -> String {
+    let norm = rel_path.trim().replace('\\', "/");
+    let clean = norm.strip_prefix("./").unwrap_or(&norm);
+    format!("symbol:{clean}::{symbol}")
+}
+
+fn is_primary_def_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "fn" | "func"
+            | "function"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "interface"
+            | "type"
+            | "impl"
+    )
+}
+
+fn parse_line_symbol_definition(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+    {
+        return None;
+    }
+
+    // Strip leading visibility/async/export/unsafe/const modifiers to reach the primary keyword.
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| !is_ident_char(c) && c != '<' && c != '(' && c != ':')
+        .filter(|t| !t.is_empty())
+        .collect();
+    // Direct keyword definitions across Rust, Python, JS/TS, Go, Java, C#.
+    for (idx, raw_tok) in tokens.iter().enumerate() {
+        let kw = raw_tok.split(['<', '(', ':']).next().unwrap_or("");
+        if is_primary_def_keyword(kw) {
+            if kw == "impl" {
+                // `impl Foo` or `impl Trait for Foo` -> pick the target type after `for` or first type ident.
+                let after = tokens.get(idx + 1..).unwrap_or(&[]);
+                let target = if let Some(for_pos) = after.iter().position(|t| *t == "for") {
+                    after.get(for_pos + 1).copied()
+                } else {
+                    after.iter().copied().find(|t| !t.starts_with('<'))
+                };
+                if let Some(raw_name) = target {
+                    let clean = raw_name
+                        .trim_start_matches('<')
+                        .split(['<', '(', ':'])
+                        .next()
+                        .unwrap_or("");
+                    if clean.len() >= 2 && clean.chars().all(is_ident_char) {
+                        return Some((clean.to_string(), "impl".to_string()));
+                    }
+                }
+                return None;
+            }
+            if kw == "func"
+                && trimmed
+                    .strip_prefix("func")
+                    .is_some_and(|r| r.trim_start().starts_with('('))
+            {
+                // Go receiver method: `func (s *Server) Handle(...)`
+                if let Some((_, after_recv)) = trimmed.split_once(')') {
+                    let name = after_recv
+                        .trim_start()
+                        .split(|c: char| !is_ident_char(c))
+                        .next()
+                        .unwrap_or("");
+                    if name.len() >= 2 && !CALL_LEAD_KEYWORDS.contains(&name) {
+                        return Some((name.to_string(), "func".to_string()));
+                    }
+                }
+            }
+            if let Some(next_raw) = tokens.get(idx + 1) {
+                let clean = next_raw.split(['<', '(', ':']).next().unwrap_or("");
+                if clean.len() >= 2
+                    && clean.chars().all(is_ident_char)
+                    && !CALL_LEAD_KEYWORDS.contains(&clean)
+                {
+                    return Some((clean.to_string(), kw.to_string()));
+                }
+            }
+        }
+    }
+
+    // JS/TS arrow function binding: `export const verifyToken = async (...) =>` or `const foo = (...) =>`
+    if (trimmed.contains("=>") || trimmed.contains("= function"))
+        && let Some((lhs, _)) = trimmed.split_once('=')
+    {
+        let lhs_words: Vec<&str> = lhs
+            .split(|c: char| !is_ident_char(c))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if lhs_words
+            .iter()
+            .any(|w| matches!(*w, "const" | "let" | "var" | "export"))
+            && let Some(&name) = lhs_words.last()
+            && name.len() >= 2
+            && !DEFINITION_KEYWORDS.contains(&name)
+        {
+            return Some((name.to_string(), "function".to_string()));
+        }
+    }
+
+    None
+}
+
+/// Deterministically extract function, method, struct, enum, trait, and class symbol spans from `source`.
+pub fn extract_symbols_from_source(rel_path: &str, source: &str) -> Vec<ExtractedSymbol> {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<ExtractedSymbol> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let Some((name, kind)) = parse_line_symbol_definition(line) else {
+            continue;
+        };
+        let start_line = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let end_line = block_end(&lines, start_line).max(start_line);
+        let slice = lines
+            .get(idx..(end_line as usize).min(lines.len()))
+            .unwrap_or(&[]);
+        if slice.is_empty() {
+            continue;
+        }
+        let content_hash = hash_normalized(slice);
+        let handle = symbol_handle(rel_path, &name);
+        if !out
+            .iter()
+            .any(|s| s.name == name && s.start_line == start_line)
+        {
+            out.push(ExtractedSymbol {
+                name,
+                kind,
+                start_line,
+                end_line,
+                content_hash,
+                handle,
+            });
+        }
+    }
+    out
+}
+
+/// Return every symbol in `source` whose `[start_line, end_line]` span overlaps `[query_start, query_end]`.
+pub fn symbols_overlapping_lines(
+    rel_path: &str,
+    source: &str,
+    query_start: u32,
+    query_end: u32,
+) -> Vec<ExtractedSymbol> {
+    let lo = query_start.max(1);
+    let hi = query_end.max(lo);
+    extract_symbols_from_source(rel_path, source)
+        .into_iter()
+        .filter(|sym| sym.start_line <= hi && sym.end_line >= lo)
+        .collect()
+}
+
 /// Resolve a draft to a concrete 1-based inclusive line span in `source`.
 /// `None` means "path-only anchor": nothing to hash, so it will degrade to
 /// [`AnchorStatus::Unverifiable`] rather than pretend.
@@ -1203,6 +1387,47 @@ pub fn other() -> u8 {
         assert_eq!(
             verify_anchor(&anchor, dir.path()).status,
             AnchorStatus::Moved
+        );
+    }
+
+    #[test]
+    fn extract_symbols_and_line_overlaps_cover_rust_js_ts_and_python() {
+        let rust_syms = extract_symbols_from_source("src/lib.rs", RUST_SOURCE);
+        assert!(rust_syms.iter().any(|s| {
+            s.name == "load_config"
+                && s.kind == "fn"
+                && s.handle == "symbol:src/lib.rs::load_config"
+                && s.start_line == 3
+                && s.end_line == 6
+        }));
+        let hit = symbols_overlapping_lines("src/lib.rs", RUST_SOURCE, 4, 5);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].name, "load_config");
+
+        let ts_src = "export class AuthGuard {\n  verify(tok: string): boolean {\n    return tok.length > 0;\n  }\n}\nexport const mintToken = async (uid: string) => {\n  return uid;\n};\n";
+        let ts_syms = extract_symbols_from_source("src/auth.ts", ts_src);
+        assert!(
+            ts_syms
+                .iter()
+                .any(|s| s.name == "AuthGuard" && s.kind == "class")
+        );
+        assert!(
+            ts_syms
+                .iter()
+                .any(|s| s.name == "mintToken" && s.kind == "function")
+        );
+
+        let py_src = "class TokenStore:\n    def validate_session(self, raw):\n        return len(raw) > 0\n";
+        let py_syms = extract_symbols_from_source("app/store.py", py_src);
+        assert!(
+            py_syms
+                .iter()
+                .any(|s| s.name == "TokenStore" && s.kind == "class")
+        );
+        assert!(
+            py_syms
+                .iter()
+                .any(|s| s.name == "validate_session" && s.kind == "def")
         );
     }
 }

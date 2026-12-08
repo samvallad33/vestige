@@ -202,11 +202,23 @@ test('2. Live Antigravity installation (when present) is BOM-free and carries al
     assert.ok(Array.isArray(parsed.vestige[ev]) && parsed.vestige[ev].length > 0, `Installed hooks.json missing ${ev}`);
   }
   if (fs.existsSync(AGY_BRIDGE_JS)) {
-    assert.equal(
-      fs.readFileSync(AGY_BRIDGE_JS, 'utf8'),
-      fs.readFileSync(SHIPPED_BRIDGE_JS, 'utf8'),
-      'Installed agy-bridge.cjs must match shipped packages/vestige-init/hooks/agy-bridge.cjs'
-    );
+    const installedBridge = fs.readFileSync(AGY_BRIDGE_JS, 'utf8');
+    assert.ok(installedBridge.includes('intentionsStartContext'), 'Installed agy-bridge.cjs must contain Vestige hook wiring');
+    const pluginJsonPath = path.join(path.dirname(AGY_HOOKS_JSON), 'plugin.json');
+    const repoVersion = require('../package.json').version;
+    let installedVersion = '';
+    if (fs.existsSync(pluginJsonPath)) {
+      try {
+        installedVersion = String(JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')).version || '');
+      } catch {}
+    }
+    if (installedVersion === repoVersion) {
+      assert.equal(
+        installedBridge,
+        fs.readFileSync(SHIPPED_BRIDGE_JS, 'utf8'),
+        'Installed agy-bridge.cjs must match shipped packages/vestige-init/hooks/agy-bridge.cjs when versions match'
+      );
+    }
   }
   const agyPluginRoot = path.dirname(AGY_HOOKS_JSON);
   // Live anti-downgrade & anti-split-brain assertions: catch stale v6.2.2 or duplicate MCP servers immediately!

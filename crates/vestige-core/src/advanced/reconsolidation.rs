@@ -667,6 +667,10 @@ impl ReconsolidationManager {
                 Modification::UpdateContent { .. } => change_summary.content_updated = true,
                 Modification::UpdateEmotion { .. } => change_summary.emotion_updated = true,
                 Modification::BoostRetrieval { boost } => change_summary.retrieval_boost += boost,
+                Modification::Explicate { .. } => {
+                    change_summary.links_created += 1;
+                    change_summary.content_updated = true;
+                }
                 _ => {}
             }
 

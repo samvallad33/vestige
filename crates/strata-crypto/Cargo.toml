@@ -10,7 +10,6 @@ publish = false
 
 [dependencies]
 blake3 = "1.8.8"
-borsh = { version = "1", features = ["derive"] }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 fips204 = "0.5"
 getrandom = "0.4"

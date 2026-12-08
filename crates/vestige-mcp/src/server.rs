@@ -153,10 +153,13 @@ fn record_canonical_tool_event(
             {
                 for item in arr.iter().take(8) {
                     let cid = item
-                        .get("id")
-                        .or_else(|| item.get("nodeId"))
-                        .or_else(|| item.get("memory_id"))
-                        .and_then(|v| v.as_str())
+                        .as_str()
+                        .or_else(|| {
+                            item.get("id")
+                                .or_else(|| item.get("nodeId"))
+                                .or_else(|| item.get("memory_id"))
+                                .and_then(|v| v.as_str())
+                        })
                         .map_or_else(|| item.to_string(), str::to_string);
                     contras.push(cid);
                 }
@@ -808,16 +811,7 @@ fn withhold_on_strata(tools: &mut Vec<ToolDescription>) {
     tools.retain(|tool| !STRATA_WITHHELD_TOOLS.contains(&tool.name.as_str()));
     for tool in tools.iter_mut() {
         let removed = strip_withheld_actions(&tool.name, &mut tool.input_schema);
-        if tool.name == "suppress" {
-            // On Strata a suppression hides a memory for good (the log keeps
-            // the bytes), so the host should prompt, and reverse is refused.
-            if let Some(annotations) = tool.annotations.as_mut() {
-                annotations.destructive_hint = true;
-            }
-            tool.description = Some("Hide a memory from every read; the log keeps its bytes. On Strata in 4.0 it cannot be undone (reverse=true is refused) and is not erasure.".to_string());
-        } else if tool.name == "memory" {
-            tool.description = Some("Manage one memory: 'get', 'get_batch', 'state', 'promote' / 'demote' (demote never deletes), 'edit' (admit a successor, retire the previous node). Erasure is withheld on Strata in 4.0.".to_string());
-        } else if tool.name == "recall" {
+        if tool.name == "recall" {
             // The v3 text sold keyword search and similarity modes, which a
             // Strata log answers with similarity_disabled.
             tool.description = Some("Exact handle (id, 8+ char prefix, tag) or exact-token BM25 over stored text. No embeddings.".to_string());
@@ -838,10 +832,6 @@ fn withhold_on_strata(tools: &mut Vec<ToolDescription>) {
                     props.remove(legacy_field);
                 }
             }
-        } else if tool.name == "smart_ingest" {
-            tool.description = Some("Save one memory ('content') or up to 20 ('items'); each write passes the gate and returns a receipt. Secret-shaped content is refused unless allowSecrets is set.".to_string());
-        } else if tool.name == "receipt" {
-            tool.description = Some("'get' shows what a write did from its receipt id; 'replay' re-derives that state from the log and reports any mismatch.".to_string());
         } else if !removed.is_empty() {
             let note = format!(" Withheld on Strata in 4.0: {}.", removed.join(", "));
             tool.description = tool.description.take().map(|text| text + &note);
@@ -1596,19 +1586,7 @@ impl McpServer {
         // empirical measurement shows truncation under realistic use.
         for tool in &mut tools {
             let max_chars: Option<u64> = match tool.name.as_str() {
-                // v2.2: search folded into recall (mode='lookup'); annotation moved.
                 "recall" => Some(300_000),
-                "memory_status" => Some(200_000),
-                "memory" | "codebase" => Some(100_000),
-                // v2.2: dedup action='scan' returns duplicate clusters +
-                // merge candidates + policy in one payload.
-                "dedup" => Some(150_000),
-                // v2.2: graph action='memory_graph' (force-directed layout) and
-                // 'bounty_mode' pagination can both produce large payloads.
-                // 4.0: ghostlink carries the same payloads (map, bounty,
-                // proofs on every candidate); the hidden graph alias keeps
-                // its entry.
-                "ghostlink" | "graph" => Some(250_000),
                 _ => None,
             };
             if let Some(n) = max_chars {
@@ -3420,11 +3398,14 @@ impl McpServer {
             "search" | "recall" | "semantic_search" | "hybrid_search" => {
                 let query = args
                     .as_ref()
-                    .and_then(|a| a.get("query"))
+                    .and_then(|a| a.get("query").or_else(|| a.get("handle")))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let results = result.get("results").and_then(|r| r.as_array());
+                let results = result
+                    .get("results")
+                    .or_else(|| result.get("nodes"))
+                    .and_then(|r| r.as_array());
                 let result_count = results.map_or(0, std::vec::Vec::len);
                 let result_ids: Vec<String> = results.map_or_default(|r| {
                     r.iter()

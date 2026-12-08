@@ -14,18 +14,15 @@ borsh = { version = "1", features = ["derive"] }
 ed25519-dalek = "3"
 iroh = { version = "1.5.0", default-features = false, features = ["metrics", "portmapper", "tls-aws-lc-rs"] }
 aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 spake2 = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2"
 qrcode = "0.14"
 base64 = "0.23"
-rand = "0.10"
 
 [dev-dependencies]
-strata-store = { path = "../strata-store" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 
 [lints]
 workspace = true

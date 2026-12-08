@@ -507,6 +507,10 @@ fn focusing_tangle_survives_restart_and_blocks_stop_until_superseded() {
         },
     );
     assert!(!r_conflict.conflict_holds.is_empty());
+    assert!(
+        !r_conflict.facet_crossings.is_empty(),
+        "slot collision must compute and return TAE FacetCrossing: {r_conflict:?}"
+    );
 
     // 2. Output Operator blocks Stop via [FOCUSING-TANGLE] with Cornell untangling synthesis.
     let held: HashSet<String> = [owner_id.clone(), challenger_id.clone()]
@@ -573,7 +577,7 @@ fn focusing_tangle_survives_restart_and_blocks_stop_until_superseded() {
         "decision",
         &["pinned", "owner-directive", "verified", "deploy"],
     );
-    let _ = compile_ingest_write(
+    let r_resolved = compile_ingest_write(
         storage,
         &IntakeWriteRequest {
             node_id: &resolved_id,
@@ -590,6 +594,10 @@ fn focusing_tangle_survives_restart_and_blocks_stop_until_superseded() {
             files: &[],
         },
     );
+    assert!(
+        !r_resolved.carried_forward.is_empty(),
+        "Owner supersession must reconcile talk-back and emit CarryingForwardOutcome: {r_resolved:?}"
+    );
     let after_blocks = audit_stop_output(
         storage,
         "Owner updated deploy.port to 9090.",
@@ -601,6 +609,41 @@ fn focusing_tangle_survives_restart_and_blocks_stop_until_superseded() {
     assert!(
         !after_blocks.iter().any(|r| r.contains("[FOCUSING-TANGLE]")),
         "owner supersession must clear [FOCUSING-TANGLE] Stop block: {after_blocks:?}"
+    );
+
+    // 5. Suppressing a conflicting challenger via on_node_suppressed must immediately untangle
+    //    both live-daemon Stop and cold-restart Stop without deadlock.
+    let chall_2 = save_raw(storage, "deploy.port = 6666", "fact", &["deploy"]);
+    let r_conf_2 = compile_ingest_write(
+        storage,
+        &IntakeWriteRequest {
+            node_id: &chall_2,
+            content: "deploy.port = 6666",
+            node_type: "fact",
+            tags: &["deploy".into()],
+            scope: "user",
+            repo_path: None,
+            files: &[],
+        },
+    );
+    assert!(!r_conf_2.conflict_holds.is_empty());
+    let pre_suppress = audit_stop_output(storage, "test", &held, &[], &[], "test");
+    assert!(
+        pre_suppress
+            .iter()
+            .any(|r| r.contains("[FOCUSING-TANGLE]") && r.contains(&chall_2)),
+        "second challenger must arm [FOCUSING-TANGLE] before suppression: {pre_suppress:?}"
+    );
+    storage
+        .suppress_memory(&chall_2)
+        .expect("suppress challenger");
+    vestige_mcp::cognitive_kernel::on_node_suppressed(storage, &chall_2);
+    let post_suppress = audit_stop_output(storage, "test", &held, &[], &[], "test");
+    assert!(
+        !post_suppress
+            .iter()
+            .any(|r| r.contains("[FOCUSING-TANGLE]")),
+        "suppressing challenger must immediately clear [FOCUSING-TANGLE]: {post_suppress:?}"
     );
 }
 

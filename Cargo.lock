@@ -3817,7 +3817,6 @@ version = "7.2.0"
 dependencies = [
  "blake3",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3825,7 +3824,6 @@ name = "strata-crypto"
 version = "7.2.0"
 dependencies = [
  "blake3",
- "borsh",
  "ed25519-dalek",
  "fips204",
  "getrandom 0.4.3",
@@ -3839,7 +3837,6 @@ version = "7.2.0"
 dependencies = [
  "blake3",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3855,10 +3852,8 @@ name = "strata-import"
 version = "7.2.0"
 dependencies = [
  "blake3",
- "borsh",
  "serde",
  "serde_json",
- "strata-gate",
 ]
 
 [[package]]
@@ -3881,7 +3876,6 @@ dependencies = [
  "ed25519-dalek",
  "iroh",
  "qrcode",
- "rand 0.10.3",
  "serde",
  "serde_json",
  "spake2",
@@ -3917,7 +3911,6 @@ name = "strata-passport"
 version = "7.2.0"
 dependencies = [
  "blake3",
- "borsh",
  "serde",
  "serde_json",
 ]
@@ -3928,7 +3921,6 @@ version = "7.2.0"
 dependencies = [
  "blake3",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4626,7 +4618,6 @@ dependencies = [
  "chrono",
  "directories",
  "ed25519-dalek",
- "getrandom 0.4.3",
  "reqwest",
  "serde",
  "serde_json",
@@ -4690,7 +4681,6 @@ dependencies = [
  "sha2 0.11.2",
  "strata",
  "strata-causal-math",
- "strata-crypto",
  "strata-episodic",
  "strata-gate",
  "strata-import",
@@ -4704,13 +4694,11 @@ dependencies = [
  "strata-verify",
  "subtle",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tower",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
- "unicode-normalization",
  "uuid",
  "vestige-core",
  "vestige-proof",
@@ -4745,7 +4733,6 @@ dependencies = [
 name = "vestige-upgrade"
 version = "7.2.0"
 dependencies = [
- "directories",
  "libc",
  "rusqlite",
  "sha2 0.11.2",

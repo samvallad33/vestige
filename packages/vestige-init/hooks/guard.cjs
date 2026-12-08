@@ -25,7 +25,7 @@ function proofText(stderr) {
   }
   const receiptMatch = /\b(?:op-receipt-|Action ID:\s*|Receipt:\s*)([0-9a-f]{16,64})\b/i.exec(text);
   if (receiptMatch && !/precedent\(/.test(text)) {
-    const hint = `Precedent: call precedent(action="get", receipt_id="op-receipt-${receiptMatch[1].slice(0, 16)}")`;
+    const hint = 'Precedent: call precedent(query="stops") to inspect the local stop receipt';
     if (text.length + hint.length + 1 <= MESSAGE_CAP) text = `${text}\n${hint}`;
   }
   return text;
