@@ -872,6 +872,25 @@ mod tests {
 
         // Total expected: added = 5 + 2 + 3 + 2 = 12, deleted = 3 + 2 + 2 + 3 = 10.
         assert_eq!(git_net_loc_delta(repo.path()), Some((12, 10)));
+
+        // Single contiguous deletion hunk starting inside old_proj_ranges (line 4) and crossing
+        // past projection end (line 8) into manual Footer nine (line 9): proves old_line advances
+        // past line 8 so manual Footer nine is counted (+0/-1), killing old_line *= 1.
+        let cross_end_agents = [
+            "# Agent Guidance",
+            "Header two",
+            "Header three",
+            "Footer ten",
+            "Footer eleven",
+            "",
+        ]
+        .join("\n");
+        fs::write(repo.path().join("AGENTS.md"), &cross_end_agents)
+            .expect("write cross-end AGENTS.md");
+        assert_eq!(
+            non_projection_hunk_delta(repo.path(), "AGENTS.md"),
+            Some((0, 1))
+        );
     }
 
     #[test]
