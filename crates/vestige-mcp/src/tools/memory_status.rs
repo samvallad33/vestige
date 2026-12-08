@@ -116,9 +116,9 @@ pub fn schema() -> Value {
         "properties": {
             "view": {
                 "type": "string",
-                "enum": ["health", "retention", "timeline", "changelog", "provenance", "coverage", "stats", "tools"],
+                "enum": ["health", "retention", "timeline", "changelog", "provenance", "coverage", "focusing", "stats", "tools"],
                 "default": "health",
-                "description": "'tools': current tool/action inventory, or one full schema with tool. 'health' (default): system health, stats, decay preview, warnings, structured diagnostics (with entity IDs and next actions), recommendations. 'retention': average, distribution, trend. 'timeline': memories by date, bounded by limit (returned/truncated are explicit). 'changelog': audit trail of consolidations, dreams, state transitions, and merge/supersede/undo/tag operations; with memory_id it is legacy engine only (on Strata use 'provenance' with memoryId). 'coverage': anchor coverage (nodes with code_memory_anchors / total), memory edge counts by link type, and index freshness (newest git-commit record age, newest agent trace age). 'stats': hygiene counts by type, tag, age, retention, and lifecycle, bounded detail lists, recommended actions with example IDs, and recent tag operations."
+                "description": "'tools': current tool/action inventory, or one full schema with tool. 'health' (default): system health, stats, decay preview, warnings, structured diagnostics (with entity IDs and next actions), recommendations. 'retention': average, distribution, trend. 'timeline': memories by date, bounded by limit (returned/truncated are explicit). 'changelog': audit trail of consolidations, dreams, state transitions, and merge/supersede/undo/tag operations; with memory_id it is legacy engine only (on Strata use 'provenance' with memoryId). 'coverage': anchor coverage (nodes with code_memory_anchors / total), memory edge counts by link type, and index freshness (newest git-commit record age, newest agent trace age). 'focusing': Gendlin Clearing-a-Space titrated crux inventory and deterministic EXP 1-7 process audit. 'stats': hygiene counts by type, tag, age, retention, and lifecycle, bounded detail lists, recommended actions with example IDs, and recent tag operations."
             },
             "tool": {
                 "type": "string",
@@ -140,21 +140,21 @@ pub fn schema() -> Value {
             },
             // --- [changelog view] ---
             "memory_id": { "type": "string", "description": "[changelog] State transitions for this memory only. Legacy engine only; on Strata use view 'provenance' with memoryId." },
-            // --- [stats view] ---
+            // --- [stats & focusing views] ---
             "scope": {
                 "type": "string",
                 "default": "user",
-                "description": "[stats] Scope to aggregate (default 'user'); ignored when all_scopes."
+                "description": "[stats, focusing] Scope to aggregate (default 'user'); ignored when all_scopes."
             },
             "all_scopes": {
                 "type": "boolean",
                 "default": false,
-                "description": "[stats] Aggregate every scope. Default false."
+                "description": "[stats, focusing] Aggregate every scope. Default false."
             },
             // --- shared: limit (per-view ranges differ; clamped internally) ---
             "limit": {
                 "type": "integer",
-                "description": "Max results: timeline 50 (max 200), changelog 20 (max 100), stats lists 50 (max 200). Ignored by health and retention.",
+                "description": "Max results: timeline 50 (max 200), changelog 20 (max 100), stats lists 50 (max 200), focusing titration cap 8 (max 50). Ignored by health and retention.",
                 "minimum": 1, "maximum": 200
             }
         }
@@ -187,8 +187,10 @@ pub async fn execute(
         "provenance" => execute_provenance(storage, args),
         // Coverage: anchor coverage, edge counts by type, index freshness.
         "coverage" => execute_coverage(storage),
+        // Focusing: Gendlin Clearing-a-Space crux inventory and EXP 1-7 structural audit.
+        "focusing" => execute_focusing(storage, args.as_ref()),
         other => Err(format!(
-            "Unknown memory_status view '{other}'. Use health|retention|timeline|changelog|provenance|coverage|stats|tools."
+            "Unknown memory_status view '{other}'. Use health|retention|timeline|changelog|provenance|coverage|focusing|stats|tools."
         )),
     }
 }
@@ -247,6 +249,33 @@ pub fn execute_coverage(storage: &Arc<Storage>) -> Result<Value, String> {
         },
         "claimBoundary": "Coverage counts anchors, edges, and record ages. It measures how much of the store is anchored and how fresh the indexes are; it says nothing about memory truth or causal linkage.",
     }))
+}
+
+/// The `focusing` view: read-only Gendlin *Clearing a Space* titrated crux inventory
+/// and deterministic EXP 1-7 process depth audit over recorded handles, edges, labile
+/// anchors, and execution receipts.
+pub fn execute_focusing(storage: &Arc<Storage>, args: Option<&Value>) -> Result<Value, String> {
+    let all_scopes = args
+        .and_then(|a| a.get("all_scopes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let scope = if all_scopes {
+        None
+    } else {
+        Some(
+            args.and_then(|a| a.get("scope"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(vestige_core::DEFAULT_MEMORY_SCOPE),
+        )
+    };
+    let titration_cap = args
+        .and_then(|a| a.get("limit"))
+        .and_then(Value::as_u64)
+        .map_or(8, |v| usize::try_from(v.clamp(1, 50)).unwrap_or(8));
+
+    crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), scope, titration_cap)
 }
 
 /// The `provenance` view (#252 Phase A): actor-attributed endorsement events

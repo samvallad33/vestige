@@ -282,6 +282,14 @@ pub enum Modification {
         /// Boost amount
         boost: f64,
     },
+    /// Gendlin Explication (*ECM* / *APM*): carry forward an unclear or labile referent
+    /// into an articulated crux without overwriting earlier bytes.
+    Explicate {
+        /// Referent handle carried forward
+        referent_id: String,
+        /// Explicit paradox/crux formulation uniting the evidence
+        crux: String,
+    },
 }
 
 /// Types of relationships between memories
@@ -303,6 +311,8 @@ pub enum RelationshipType {
     Causes,
     /// General semantic similarity
     SimilarTo,
+    /// Memory A carries forward / explicates Memory B (*Focusing Explication*)
+    Explicates,
 }
 
 impl Modification {
@@ -331,6 +341,9 @@ impl Modification {
             }
             Self::AddSource { source } => format!("Add source: {}", truncate(source, 50)),
             Self::BoostRetrieval { boost } => format!("Boost retrieval by {boost:.2}"),
+            Self::Explicate { referent_id, crux } => {
+                format!("Explicate {referent_id}: {}", truncate(crux, 50))
+            }
         }
     }
 }
@@ -1218,5 +1231,15 @@ mod tests {
         assert_eq!(manager.labile_snapshot("mem-1"), None);
         // A second close finds nothing live.
         assert!(!manager.close_window("mem-1"));
+    }
+
+    #[test]
+    fn explicate_modification_and_relationship_describe_cleanly() {
+        let m = Modification::Explicate {
+            referent_id: "fail-9".into(),
+            crux: "Lock spans worktrees".into(),
+        };
+        assert!(m.description().contains("Explicate fail-9"));
+        assert_ne!(RelationshipType::Explicates, RelationshipType::Elaborates);
     }
 }

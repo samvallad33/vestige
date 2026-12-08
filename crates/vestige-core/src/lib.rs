@@ -129,6 +129,9 @@ pub(crate) mod zero_overlap;
 /// Bundled sha256-pinned lexical graphs re-exported from the isolated `vestige-lexicons` leaf crate.
 pub use vestige_lexicons::{conceptnet, geonames, roget, wikidata, wordnet};
 
+/// Eugene Gendlin Focusing & Philosophy of the Implicit process engine.
+pub mod focusing;
+
 // ============================================================================
 // PUBLIC API RE-EXPORTS
 // ============================================================================
@@ -347,6 +350,15 @@ pub use neuroscience::{
     StateDecayConfig, StatePercentages, StateTimeAccumulator, StateTransition,
     StateTransitionReason, StateUpdateService, SynapticTag, SynapticTaggingConfig,
     SynapticTaggingSystem, TaggingStats,
+};
+
+// Gendlin Focusing & EXP structural process engine
+pub use focusing::{
+    CarryingForwardOutcome, ClearingSpaceReport, ConcernKind, CornellTangle, DirectReferent,
+    DisidentifiedStance, EvidenceFacet, ExpAssessment, ExpStage, FOCUSING_CLAIM_BOUNDARY,
+    FOCUSING_PROTOCOL_VERSION, FacetCrossing, FocusingAuditError, FocusingProcess, HandleCandidate,
+    MovementState, ParkedConcern, ResonanceVerdict, SpaceCandidate, StructuralProcessEvidence,
+    assess_exp_stage, clear_a_space, cross_facets, untangle_conflict,
 };
 
 // ============================================================================
