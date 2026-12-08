@@ -886,7 +886,7 @@ async function run({ event, client, configFile, input, deadlineMs }) {
   finally { if (transport) transport.close(); }
 }
 async function main() {
-  const args = process.argv.slice(2); const value = flag => args[args.indexOf(flag) + 1];
+  const args = process.argv.slice(2); const value = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
   const envDeadline = Number(process.env.VESTIGE_HOOK_DEADLINE_MS);
   let cfgDeadline = 0;
   try { cfgDeadline = Number(JSON.parse(fs.readFileSync(value('--config'), 'utf8')).deadlineMs) || 0; } catch {}

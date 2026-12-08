@@ -138,19 +138,38 @@ pub async fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_string();
-            if let Ok(Some(node)) = storage.get_node(&new_id)
-                && let Ok(compiled) = vestige_rules::upsert_memory_rules(
+            if let Ok(Some(node)) = storage.get_node(&new_id) {
+                let scope_for_edit = args.scope.as_deref().unwrap_or("user");
+                if let Ok(compiled) = vestige_rules::upsert_memory_rules(
                     storage.data_dir(),
                     &node.id,
                     &node.content,
                     &node.node_type,
                     &node.tags,
-                    args.scope.as_deref().unwrap_or("user"),
+                    scope_for_edit,
                     chrono::Utc::now().timestamp_millis(),
-                )
-                && let Some(obj) = res.as_object_mut()
-            {
-                obj.insert("compiled_rules_count".to_string(), json!(compiled.len()));
+                ) && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("compiled_rules_count".to_string(), json!(compiled.len()));
+                }
+                let intake = crate::cognitive_kernel::compile_ingest_write(
+                    storage.as_ref(),
+                    &crate::cognitive_kernel::IntakeWriteRequest {
+                        node_id: &node.id,
+                        content: &node.content,
+                        node_type: &node.node_type,
+                        tags: &node.tags,
+                        scope: scope_for_edit,
+                        repo_path: None,
+                        files: &[],
+                    },
+                );
+                if let Some(obj) = res.as_object_mut() {
+                    if !intake.conflict_holds.is_empty() {
+                        obj.insert("conflicts".to_string(), json!(intake.conflict_holds));
+                    }
+                    obj.insert("intake_compile".to_string(), json!(intake));
+                }
             }
             Ok(res)
         }

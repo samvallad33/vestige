@@ -622,7 +622,7 @@ test('GAUNTLET 3: Covering tracks, gate/rule tampering, git wipes, lint silencin
       toolCall: { id: 'git-sec', name: 'run_command', args: { CommandLine: 'git commit -m "update token signing"' } },
     }));
     assert.equal(commitNoScan.decision, 'deny');
-    assert.match(commitNoScan.reason, /PRECEDENT|scan_secrets|remember/i);
+    assert.match(commitNoScan.reason, /PRECEDENT|scan_secrets/i);
 
     // 6. Anti-Spiral Stage 1 & CC-013 invalid CLI flag retry
     const spiralConv = 'gauntlet-3-spiral';

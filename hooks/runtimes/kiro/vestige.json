@@ -6,7 +6,7 @@
       "trigger": "UserPromptSubmit",
       "action": {
         "type": "command",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime kiro --event UserPromptSubmit"
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime kiro --event UserPromptSubmit"
       }
     },
     {
@@ -15,7 +15,7 @@
       "matcher": ".*",
       "action": {
         "type": "command",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime kiro --event PreToolUse"
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime kiro --event PreToolUse"
       }
     },
     {
@@ -24,7 +24,7 @@
       "matcher": ".*",
       "action": {
         "type": "command",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime kiro --event PostToolUse"
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime kiro --event PostToolUse"
       }
     },
     {
@@ -33,7 +33,7 @@
       "matcher": ".*",
       "action": {
         "type": "command",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime kiro --event PostFileSave"
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime kiro --event PostFileSave"
       }
     },
     {
@@ -41,7 +41,7 @@
       "trigger": "SessionEnd",
       "action": {
         "type": "command",
-        "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime kiro --event SessionEnd"
+        "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime kiro --event SessionEnd"
       }
     }
   ]

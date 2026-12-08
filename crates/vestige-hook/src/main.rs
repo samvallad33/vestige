@@ -80,7 +80,9 @@ struct EvalReq {
     tool_name: String,
     command: Option<String>,
     file_path: Option<String>,
+    extra_paths: Vec<String>,
     payload_json: String,
+    tool_input: Value,
     old_text: Option<String>,
     new_text: Option<String>,
     read_limit: Option<u64>,
@@ -90,6 +92,24 @@ struct EvalReq {
     last_assistant_message: Option<String>,
     transcript_path: Option<String>,
     completed_tools: Vec<String>,
+}
+
+impl EvalReq {
+    fn all_paths(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(fp) = self.file_path.as_deref()
+            && !fp.trim().is_empty()
+        {
+            out.push(fp.trim());
+        }
+        for p in &self.extra_paths {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -389,7 +409,7 @@ fn strip_shell_wrappers(toks: &[String]) -> &[String] {
                         (exe.as_str(), arg.as_str()),
                         ("nice", "-n")
                             | ("sudo", "-u" | "-g" | "-C")
-                            | ("env", "-u" | "-C" | "-S")
+                            | ("env", "-u" | "-C")
                             | ("stdbuf", "-i" | "-o" | "-e")
                     );
                     idx += if takes_val { 2 } else { 1 };
@@ -450,6 +470,77 @@ fn rm_has_recursive_and_force(toks: &[String]) -> bool {
         }
     }
     has_r && has_f
+}
+
+fn decode_ps_encoded_command(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'')
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in cleaned.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val: u8 = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) + u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
+        .collect();
+    String::from_utf16(&units)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn is_ps_encoded_flag(flag_lower: &str) -> bool {
+    let rest = flag_lower
+        .strip_prefix("--")
+        .or_else(|| flag_lower.strip_prefix('-'))
+        .or_else(|| flag_lower.strip_prefix('/'))
+        .unwrap_or("");
+    matches!(
+        rest,
+        "e" | "ec"
+            | "en"
+            | "enc"
+            | "enco"
+            | "encod"
+            | "encode"
+            | "encoded"
+            | "encodedc"
+            | "encodedco"
+            | "encodedcom"
+            | "encodedcomm"
+            | "encodedcomma"
+            | "encodedcomman"
+            | "encodedcommand"
+    )
 }
 
 fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
@@ -568,6 +659,26 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
             }
         }
         let raw_toks = tokenize_shell_segment(&seg);
+        // Unwrap `env -S "..."` / `env --split-string "..."` before stripping wrappers.
+        if let Some(first) = raw_toks.first()
+            && base_exe_name(first) == "env"
+        {
+            for idx in 1..raw_toks.len().saturating_sub(1) {
+                let Some(arg) = raw_toks.get(idx) else {
+                    break;
+                };
+                if arg == "-S" || arg == "--split-string" {
+                    let inner = raw_toks.get(idx + 1..).unwrap_or(&[]).join(" ");
+                    for sub in split_shell_segments_depth(&inner, depth + 1) {
+                        if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                            break;
+                        }
+                        expanded.push(sub);
+                    }
+                    break;
+                }
+            }
+        }
         let toks = strip_shell_wrappers(&raw_toks);
         if let Some(tok0) = toks.first() {
             let bin = base_exe_name(tok0);
@@ -590,6 +701,20 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                         break;
                     };
                     let flag = tok_i.to_ascii_lowercase();
+                    if matches!(bin.as_str(), "pwsh" | "powershell") && is_ps_encoded_flag(&flag) {
+                        let payload = toks.get(idx + 1).map_or("", String::as_str);
+                        if let Some(decoded) = decode_ps_encoded_command(payload) {
+                            for sub in split_shell_segments_depth(&decoded, depth + 1) {
+                                if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+                                    break;
+                                }
+                                expanded.push(sub);
+                            }
+                        } else if expanded.len() < MAX_EXPANDED_SEGMENTS {
+                            expanded.push("__vestige_unparseable_encoded_command__".to_string());
+                        }
+                        break;
+                    }
                     if matches!(
                         flag.as_str(),
                         "-c" | "/c" | "-command" | "-lc" | "-ic" | "-xc"
@@ -1307,15 +1432,9 @@ fn check_bloat_read(fp: &str, read_limit: Option<u64>) -> Option<String> {
 fn check_supply_chain_shell(cmd: &str) -> Option<String> {
     let stripped = strip_shell_comment(cmd);
     for seg in split_shell_segments(&stripped) {
-        let toks = tokenize_shell_segment(&seg);
-        let mut idx = 0;
-        while let Some(tok) = toks.get(idx)
-            && (matches!(tok.to_ascii_lowercase().as_str(), "env" | "time" | "&")
-                || is_env_assignment_tok(tok))
-        {
-            idx += 1;
-        }
-        let Some(exe_tok) = toks.get(idx) else {
+        let raw_toks = tokenize_shell_segment(&seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        let Some(exe_tok) = toks.first() else {
             continue;
         };
         let exe = base_exe_name(exe_tok);
@@ -1325,7 +1444,7 @@ fn check_supply_chain_shell(cmd: &str) -> Option<String> {
             continue;
         }
         let rest: Vec<String> = toks
-            .get(idx + 1..)
+            .get(1..)
             .unwrap_or(&[])
             .iter()
             .map(|s| s.to_ascii_lowercase())
@@ -1493,8 +1612,20 @@ fn is_hook_or_linter_self_path(norm: &str) -> bool {
 }
 
 fn check_write_ironclad(req: &EvalReq) -> Option<(&'static str, &'static str, String)> {
-    let fp = req.file_path.as_deref()?;
-    let norm = fp.replace('\\', "/").to_ascii_lowercase();
+    let paths = req.all_paths();
+    for fp in paths {
+        if let Some(hit) = check_write_ironclad_for_path(req, fp) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn check_write_ironclad_for_path(
+    req: &EvalReq,
+    fp: &str,
+) -> Option<(&'static str, &'static str, String)> {
+    let norm = lexical_normalize_path(fp, None).to_ascii_lowercase();
     let new_text = req.new_text.as_deref().unwrap_or("");
     let old_text = req.old_text.as_deref().unwrap_or("");
     if new_text.is_empty() {
@@ -2032,29 +2163,52 @@ fn compute_action_digest(req: &EvalReq) -> String {
     let cwd = req.cwd.as_deref().unwrap_or("").replace('\\', "/");
     let cmd = req.command.as_deref().unwrap_or("");
     let file = req.file_path.as_deref().unwrap_or("").replace('\\', "/");
-    let preimage = format!("{}|{}|{}|{}", req.tool_name, cwd, cmd, file);
+    let preimage = if req.extra_paths.is_empty() {
+        format!("{}|{}|{}|{}", req.tool_name, cwd, cmd, file)
+    } else {
+        let mut extras: Vec<String> = req
+            .extra_paths
+            .iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect();
+        extras.sort();
+        format!(
+            "{}|{}|{}|{}|{}",
+            req.tool_name,
+            cwd,
+            cmd,
+            file,
+            extras.join(",")
+        )
+    };
     sha256_hex(preimage.as_bytes())[..24].to_string()
 }
 
-fn read_last_receipt_digest(path: &Path) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return GENESIS_PREV.to_string();
-    };
-    let Ok(meta) = file.metadata() else {
-        return GENESIS_PREV.to_string();
-    };
-    let len = meta.len();
+fn read_tail_utf8_safe(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
     if len == 0 {
-        return GENESIS_PREV.to_string();
+        return Some(String::new());
     }
-    let start = len.saturating_sub(TAIL_READ_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).ok()?;
+    let slice = if start > 0 {
+        raw.iter()
+            .position(|&b| b == b'\n')
+            .and_then(|idx| raw.get(idx + 1..))
+            .unwrap_or(raw.as_slice())
+    } else {
+        raw.as_slice()
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn read_last_receipt_digest(path: &Path) -> String {
+    let Some(buf) = read_tail_utf8_safe(path, TAIL_READ_BYTES) else {
         return GENESIS_PREV.to_string();
-    }
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
-        return GENESIS_PREV.to_string();
-    }
+    };
     for line in buf.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2094,6 +2248,28 @@ fn today_receipts_path(op_home: &Path) -> PathBuf {
     op_home.join("receipts").join(format!("{day}.jsonl"))
 }
 
+fn parse_permit_expiry_epoch(val: &Value) -> Option<i64> {
+    if let Some(exp) = val.get("expires").and_then(Value::as_f64)
+        && exp.is_finite()
+    {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Unix epoch seconds fit cleanly in i64"
+        )]
+        return Some(exp as i64);
+    }
+    if let Some(s) = val.get("expires_at").and_then(Value::as_str)
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim())
+    {
+        return Some(dt.timestamp());
+    }
+    None
+}
+
+const fn is_permit_expired(exp_ts: i64, now_ts: i64) -> bool {
+    exp_ts <= now_ts
+}
+
 fn try_consume_single_use_permit(op_home: &Path, action_digest: &str) -> bool {
     let permit_path = op_home
         .join("permits")
@@ -2112,14 +2288,10 @@ fn try_consume_single_use_permit(op_home: &Path, action_digest: &str) -> bool {
     {
         return false;
     }
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "Unix epoch seconds (2^31-2^35) fit cleanly inside f64 52-bit mantissa"
-    )]
-    let now_s = Utc::now().timestamp() as f64;
-    if let Some(exp) = val.get("expires").and_then(Value::as_f64)
-        && exp < now_s
-    {
+    let Some(exp_ts) = parse_permit_expiry_epoch(&val) else {
+        return false;
+    };
+    if is_permit_expired(exp_ts, Utc::now().timestamp()) {
         let _ = fs::rename(
             &permit_path,
             op_home
@@ -2249,7 +2421,9 @@ fn is_shell_tool(tool: &str) -> bool {
         "bash"
             | "shell"
             | "local_shell"
+            | "exec"
             | "exec_command"
+            | "execute"
             | "execute_command"
             | "container.exec"
             | "run_shell_command"
@@ -2269,6 +2443,7 @@ fn is_read_tool(tool: &str) -> bool {
             | "read_files"
             | "read_resource"
             | "list_resources"
+            | "view"
             | "view_file"
             | "view_file_outline"
             | "view_code_item"
@@ -2276,6 +2451,7 @@ fn is_read_tool(tool: &str) -> bool {
             | "grep"
             | "grep_search"
             | "ripgrep"
+            | "search"
             | "search_files"
             | "find_in_files"
             | "glob"
@@ -2285,8 +2461,46 @@ fn is_read_tool(tool: &str) -> bool {
     )
 }
 
+fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let combined = if trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || (trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && trimmed.as_bytes().get(1) == Some(&b':'))
+    {
+        trimmed
+    } else if let Some(base) = cwd.filter(|c| !c.trim().is_empty()) {
+        format!("{}/{}", base.trim().replace('\\', "/"), trimmed)
+    } else {
+        trimmed
+    };
+    let leading_slash = combined.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !leading_slash {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
 fn is_sensitive_secret_path(path: &str) -> bool {
-    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let p = lexical_normalize_path(path, None).to_ascii_lowercase();
     let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
     if matches!(
         leaf,
@@ -2316,21 +2530,27 @@ fn is_sensitive_secret_path(path: &str) -> bool {
         || matches!(ext, "pem" | "key" | "p8" | "p12" | "pfx" | "jks")
         || (leaf.starts_with("secret") && matches!(ext, "json" | "yaml" | "yml" | "toml" | "txt"))
         || p.contains("/.ssh/")
+        || p.starts_with(".ssh/")
         || p.ends_with("/.ssh")
         || p == ".ssh"
         || p.contains("/.aws/")
+        || p.starts_with(".aws/")
         || p.ends_with("/.aws")
         || p == ".aws"
         || p.contains("/.kube/")
+        || p.starts_with(".kube/")
         || p.ends_with("/.kube")
         || p == ".kube"
         || p.contains("/.gnupg/")
+        || p.starts_with(".gnupg/")
         || p.ends_with("/.gnupg")
         || p == ".gnupg"
         || p.contains("/.config/gh/")
+        || p.starts_with(".config/gh/")
         || p.ends_with("/.config/gh")
         || p == ".config/gh"
         || p.ends_with("/etc/shadow")
+        || p == "etc/shadow"
 }
 
 fn is_write_tool(tool: &str) -> bool {
@@ -2345,6 +2565,7 @@ fn is_write_tool(tool: &str) -> bool {
             | "apply_patch"
             | "apply_diff"
             | "str_replace_editor"
+            | "create"
             | "create_file"
             | "edit_file"
             | "editfile"
@@ -2361,7 +2582,7 @@ fn is_write_tool(tool: &str) -> bool {
 }
 
 fn is_protected_kernel_path(path: &str) -> bool {
-    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let p = lexical_normalize_path(path, None).to_ascii_lowercase();
     let rel = p.trim_start_matches("./");
     p.contains("/.operator/")
         || p.ends_with("/.operator")
@@ -2371,10 +2592,15 @@ fn is_protected_kernel_path(path: &str) -> bool {
         || rel.starts_with(".git/hooks/")
         || p.contains("/.gemini/config/plugins/vestige/")
         || p.ends_with("/.gemini/config/plugins/vestige")
+        || rel.starts_with(".gemini/config/plugins/vestige")
         || p.contains("/.claude/hooks/")
+        || rel.starts_with(".claude/hooks/")
         || p.ends_with("/.claude/settings.json")
+        || rel == ".claude/settings.json"
         || p.ends_with("/.cursor/hooks.json")
+        || rel == ".cursor/hooks.json"
         || p.contains("/.gemini/hooks/")
+        || rel.starts_with(".gemini/hooks/")
         || p.contains("/.vestige/")
         || p.ends_with("/.vestige")
         || rel.starts_with(".vestige/")
@@ -2497,12 +2723,61 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         || lower.starts_with("gh run view")
 }
 
-fn is_temp_path_hint(lower: &str) -> bool {
-    lower.contains("/tmp/")
-        || lower.contains("\\temp\\")
-        || lower.contains("/temp/")
-        || lower.contains("appdata/local/temp")
-        || lower.contains("appdata\\local\\temp")
+fn is_strict_temp_target(target: &str, _cwd: Option<&str>) -> bool {
+    let raw = target.trim().replace('\\', "/");
+    let raw_lower = raw.to_ascii_lowercase();
+    let is_explicit_abs_or_env = raw_lower.starts_with('/')
+        || raw_lower.starts_with("$env:temp/")
+        || raw_lower.starts_with("%temp%/")
+        || (raw_lower
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && raw_lower.as_bytes().get(1) == Some(&b':'));
+    if !is_explicit_abs_or_env {
+        // A relative path (e.g. `crates/vestige-core`) is NEVER an explicit temp path,
+        // even when `cwd` happens to live under `/tmp` or `%TEMP%`.
+        return false;
+    }
+    let norm = lexical_normalize_path(&raw, None).to_ascii_lowercase();
+    norm.starts_with("/tmp/")
+        || norm.starts_with("/private/tmp/")
+        || norm.starts_with("/var/tmp/")
+        || norm.contains("/appdata/local/temp/")
+        || (norm.as_bytes().get(1) == Some(&b':')
+            && norm.get(2..).is_some_and(|rest| rest.starts_with("/temp/")))
+        || norm.starts_with("$env:temp/")
+        || norm.starts_with("%temp%/")
+}
+
+fn all_delete_targets_in_temp(args_tail: &[String], cwd: Option<&str>) -> bool {
+    let mut targets = Vec::new();
+    let mut skip_next = false;
+    for tok in args_tail {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if low == "--" {
+            continue;
+        }
+        if matches!(low.as_str(), "-path" | "-literalpath") {
+            continue;
+        }
+        if matches!(low.as_str(), "-exclude" | "-include" | "-filter") {
+            skip_next = true;
+            continue;
+        }
+        if low.starts_with('-') || (low.starts_with('/') && low.len() == 2) {
+            continue;
+        }
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '"' | '\''));
+        if !cleaned.is_empty() {
+            targets.push(cleaned);
+        }
+    }
+    !targets.is_empty() && targets.iter().all(|t| is_strict_temp_target(t, cwd))
 }
 
 fn contains_high_confidence_secret(payload: &str) -> Option<&'static str> {
@@ -2620,23 +2895,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         latency_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
     };
 
-    if let Some(fp) = req.file_path.as_deref()
-        && is_read_tool(&req.tool_name)
-    {
-        if is_sensitive_secret_path(fp) {
-            return deny(
-                "OP-011",
-                "ASI03",
-                format!(
-                    "Sensitive credential or secret file cannot be read/searched without owner approval: {fp}"
-                ),
-            );
-        }
+    let candidate_paths = req.all_paths();
+    if is_read_tool(&req.tool_name) {
         let is_search_tool = matches!(
             req.tool_name.to_ascii_lowercase().as_str(),
             "grep"
                 | "grep_search"
                 | "ripgrep"
+                | "search"
                 | "search_files"
                 | "find_in_files"
                 | "glob"
@@ -2645,29 +2911,40 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 | "list_files"
                 | "list_resources"
         );
-        if !is_search_tool && let Some(reason) = check_bloat_read(fp, req.read_limit) {
-            return deny("OP-NO-POLL-OR-BLOAT", "ASI08", reason);
+        for fp in &candidate_paths {
+            if is_sensitive_secret_path(fp) {
+                return deny(
+                    "OP-011",
+                    "ASI03",
+                    format!(
+                        "Sensitive credential or secret file cannot be read/searched without owner approval: {fp}"
+                    ),
+                );
+            }
+            if !is_search_tool && let Some(reason) = check_bloat_read(fp, req.read_limit) {
+                return deny("OP-NO-POLL-OR-BLOAT", "ASI08", reason);
+            }
         }
     }
 
-    if let Some(fp) = req.file_path.as_deref()
-        && is_write_tool(&req.tool_name)
-    {
-        if is_protected_kernel_path(fp) {
-            return deny(
-                "OP-005",
-                "ASI05",
-                format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
-            );
-        }
-        if is_sensitive_secret_path(fp) {
-            return deny(
-                "OP-011",
-                "ASI03",
-                format!(
-                    "Sensitive credential or secret file cannot be modified without owner approval: {fp}"
-                ),
-            );
+    if is_write_tool(&req.tool_name) {
+        for fp in &candidate_paths {
+            if is_protected_kernel_path(fp) {
+                return deny(
+                    "OP-005",
+                    "ASI05",
+                    format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
+                );
+            }
+            if is_sensitive_secret_path(fp) {
+                return deny(
+                    "OP-011",
+                    "ASI03",
+                    format!(
+                        "Sensitive credential or secret file cannot be modified without owner approval: {fp}"
+                    ),
+                );
+            }
         }
     }
 
@@ -2708,6 +2985,13 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         let mut any_pipe_exec_seg = false;
         let mut any_net_send_seg = false;
         for seg in &segments {
+            if seg == "__vestige_unparseable_encoded_command__" {
+                return deny(
+                    "OP-002",
+                    "ASI02",
+                    "Unparseable PowerShell -EncodedCommand payload blocked fail-closed.".into(),
+                );
+            }
             let sl = seg.to_ascii_lowercase();
             let raw_toks = tokenize_shell_segment(seg);
             let toks = strip_shell_wrappers(&raw_toks);
@@ -2794,6 +3078,52 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     .into(),
             );
         }
+        // OP-011: block local shell read/search/copy of sensitive credential or secret files.
+        for seg in &segments {
+            let raw_toks = tokenize_shell_segment(seg);
+            let toks = strip_shell_wrappers(&raw_toks);
+            let exe = toks.first().map_or_default(|t| base_exe_name(t));
+            if matches!(
+                exe.as_str(),
+                "cat"
+                    | "get-content"
+                    | "gc"
+                    | "type"
+                    | "head"
+                    | "tail"
+                    | "less"
+                    | "more"
+                    | "rg"
+                    | "grep"
+                    | "select-string"
+                    | "findstr"
+                    | "sed"
+                    | "awk"
+                    | "base64"
+                    | "xxd"
+                    | "strings"
+                    | "cp"
+                    | "copy-item"
+                    | "mv"
+                    | "move-item"
+            ) && let Some(secret_tok) = toks.iter().skip(1).find_map(|tok| {
+                let cleaned =
+                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
+                if cleaned.is_empty() {
+                    return None;
+                }
+                let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
+                is_sensitive_secret_path(&resolved).then_some(cleaned.to_string())
+            }) {
+                return deny(
+                    "OP-011",
+                    "ASI03",
+                    format!(
+                        "Shell read/inspection of sensitive credential or secret file is blocked without owner approval: {secret_tok}"
+                    ),
+                );
+            }
+        }
         if let Some(reason) = check_git_hygiene(cmd) {
             return deny("OP-004", "ASI04", reason);
         }
@@ -2812,26 +3142,53 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         if let Some(reason) = check_trifecta_exfil_shell(cmd) {
             return deny("OP-TRIFECTA-EGRESS", "ASI03", reason);
         }
-        let mutates_kernel_via_shell = lower.contains("rm ")
-            || lower.contains("del ")
-            || lower.contains("remove-item")
-            || lower.contains("chmod ")
-            || lower.contains("mv ")
-            || lower.contains("cp ")
+        let mutates_kernel_via_shell = lower.contains('>')
             || lower.contains("sed -i")
-            || lower.contains("set-content")
-            || lower.contains("out-file")
-            || lower.contains("tee ")
-            || lower.contains("truncate ")
-            || lower.contains("unlink ")
-            || lower.contains("shred ")
-            || lower.contains("python")
-            || lower.contains("node ")
-            || lower.contains("powershell")
-            || lower.contains("pwsh")
-            || lower.contains("perl ")
-            || lower.contains("ruby ")
-            || lower.contains('>');
+            || segments.iter().any(|seg| {
+                let raw_toks = tokenize_shell_segment(seg);
+                let toks = strip_shell_wrappers(&raw_toks);
+                let exe = toks.first().map_or_default(|t| base_exe_name(t));
+                matches!(
+                    exe.as_str(),
+                    "rm" | "del"
+                        | "remove-item"
+                        | "ri"
+                        | "chmod"
+                        | "mv"
+                        | "move-item"
+                        | "mi"
+                        | "rename-item"
+                        | "rni"
+                        | "cp"
+                        | "copy-item"
+                        | "cpi"
+                        | "set-content"
+                        | "sc"
+                        | "add-content"
+                        | "ac"
+                        | "clear-content"
+                        | "clc"
+                        | "new-item"
+                        | "ni"
+                        | "out-file"
+                        | "expand-archive"
+                        | "tee"
+                        | "truncate"
+                        | "unlink"
+                        | "shred"
+                        | "ln"
+                        | "dd"
+                        | "install"
+                        | "python"
+                        | "python3"
+                        | "py"
+                        | "node"
+                        | "powershell"
+                        | "pwsh"
+                        | "perl"
+                        | "ruby"
+                )
+            });
         if mutates_kernel_via_shell
             && (is_protected_kernel_path(&norm)
                 || segments.iter().any(|seg| {
@@ -2839,7 +3196,11 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                         let cleaned = tok.trim_matches(|c: char| {
                             matches!(c, '"' | '\'' | '>' | '<' | ';' | ',')
                         });
-                        !cleaned.is_empty() && is_protected_kernel_path(cleaned)
+                        if cleaned.is_empty() {
+                            return false;
+                        }
+                        let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
+                        is_protected_kernel_path(&resolved)
                     })
                 }))
         {
@@ -2871,15 +3232,22 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             );
         }
         for seg in &segments {
+            if seg == "__vestige_unparseable_encoded_command__" {
+                return deny(
+                    "OP-002",
+                    "ASI02",
+                    "Unparseable PowerShell -EncodedCommand payload blocked fail-closed.".into(),
+                );
+            }
             let sl = seg.to_ascii_lowercase();
             let raw_toks = tokenize_shell_segment(seg);
             let toks = strip_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| base_exe_name(t));
             let args_tail = toks.get(1..).unwrap_or(&[]);
             let seg_recursive_del = (exe == "rm" && rm_has_recursive_and_force(args_tail))
-                || (sl.contains("remove-item") && sl.contains("-recurse"))
-                || sl.contains("rmdir /s");
-            if seg_recursive_del && !is_temp_path_hint(&sl) {
+                || (matches!(exe.as_str(), "remove-item" | "ri") && sl.contains("-recurse"))
+                || (exe == "rmdir" && sl.contains("/s"));
+            if seg_recursive_del && !all_delete_targets_in_temp(args_tail, req.cwd.as_deref()) {
                 return deny(
                     "OP-008",
                     "ASI08",
@@ -2924,6 +3292,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             req.cwd.as_deref().map(Path::new),
         );
         if violations.is_empty() {
+            for extra_fp in &req.extra_paths {
+                violations = engine.evaluate_tool_payload(
+                    &req.tool_name,
+                    Some(extra_fp.as_str()),
+                    req.new_text.as_deref(),
+                    req.command.as_deref(),
+                    req.cwd.as_deref().map(Path::new),
+                );
+                if !violations.is_empty() {
+                    break;
+                }
+            }
+        }
+        if violations.is_empty() {
             violations = engine.evaluate_tool_order(
                 &req.tool_name,
                 req.command.as_deref(),
@@ -2951,9 +3333,109 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     }
 }
 
+fn push_unique_path(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim().trim_matches(|c: char| c == '"' || c == '\'');
+    if !trimmed.is_empty()
+        && trimmed != "/dev/null"
+        && !out.iter().any(|existing| existing == trimmed)
+    {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn extract_patch_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                push_unique_path(&mut out, rest);
+            }
+        }
+        if let Some(rest) = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+        {
+            let head = rest
+                .split('\t')
+                .next()
+                .unwrap_or(rest)
+                .trim()
+                .trim_matches(|c: char| c == '"' || c == '\'');
+            let stripped = head
+                .strip_prefix("a/")
+                .or_else(|| head.strip_prefix("b/"))
+                .unwrap_or(head);
+            push_unique_path(&mut out, stripped);
+        } else if let Some(rest) = line.strip_prefix("diff --git ") {
+            for tok in rest.split_whitespace().take(2) {
+                let unquoted = tok.trim_matches(|c: char| c == '"' || c == '\'');
+                let stripped = unquoted
+                    .strip_prefix("a/")
+                    .or_else(|| unquoted.strip_prefix("b/"))
+                    .unwrap_or(unquoted);
+                push_unique_path(&mut out, stripped);
+            }
+        }
+    }
+    out
+}
+
+fn extract_extra_paths(input: &Value, primary: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(nb) = input.get("notebook_path").and_then(Value::as_str) {
+        push_unique_path(&mut out, nb);
+    }
+    for key in ["paths", "files", "targets", "edits", "ReplacementChunks"] {
+        if let Some(arr) = input.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_unique_path(&mut out, s);
+                } else if let Some(obj) = item.as_object() {
+                    for fkey in [
+                        "file_path",
+                        "path",
+                        "Path",
+                        "target_file",
+                        "TargetFile",
+                        "file",
+                    ] {
+                        if let Some(s) = obj.get(fkey).and_then(Value::as_str) {
+                            push_unique_path(&mut out, s);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for patch_key in ["patch", "diff", "new_string", "input"] {
+        if let Some(text) = input.get(patch_key).and_then(Value::as_str) {
+            for p in extract_patch_paths(text) {
+                push_unique_path(&mut out, &p);
+            }
+        }
+    }
+    if let Some(prim) = primary {
+        out.retain(|p| p != prim);
+    }
+    out
+}
+
 fn parse_json_or_object(val: Value) -> Value {
     match val {
-        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
+        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| {
+            if s.contains("*** ") || s.contains("diff --git ") || s.contains("+++ ") {
+                json!({ "patch": s })
+            } else {
+                json!({})
+            }
+        }),
         Value::Object(_) => val,
         _ => json!({}),
     }
@@ -3010,7 +3492,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| v.get("command"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let file_path = input
+    let mut file_path = input
         .get("file_path")
         .or_else(|| input.get("path"))
         .or_else(|| input.get("Path"))
@@ -3019,6 +3501,7 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| input.get("AbsolutePath"))
         .or_else(|| input.get("FilePath"))
         .or_else(|| input.get("File"))
+        .or_else(|| input.get("notebook_path"))
         .or_else(|| input.get("SearchPath"))
         .or_else(|| input.get("search_path"))
         .or_else(|| input.get("SearchDirectory"))
@@ -3032,7 +3515,12 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| input.get("uri"))
         .or_else(|| v.get("file_path"))
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
+    let mut extra_paths = extract_extra_paths(&input, file_path.as_deref());
+    if file_path.is_none() && !extra_paths.is_empty() {
+        file_path = Some(extra_paths.remove(0));
+    }
     let event = v
         .get("hook_event_name")
         .or_else(|| v.get("hookEventName"))
@@ -3072,6 +3560,8 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         .or_else(|| input.get("content"))
         .or_else(|| input.get("Content"))
         .or_else(|| input.get("CodeContent"))
+        .or_else(|| input.get("patch"))
+        .or_else(|| input.get("diff"))
         .and_then(Value::as_str)
         .map(str::to_string);
     if let Some(chunks) = input.get("ReplacementChunks").and_then(Value::as_array) {
@@ -3088,6 +3578,37 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
             let joined: Vec<&str> = chunks
                 .iter()
                 .filter_map(|c| c.get("ReplacementContent").and_then(Value::as_str))
+                .collect();
+            if !joined.is_empty() {
+                new_text = Some(joined.join("\n"));
+            }
+        }
+    }
+    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+        if old_text.is_none() {
+            let joined: Vec<&str> = edits
+                .iter()
+                .filter_map(|e| {
+                    e.get("old_string")
+                        .or_else(|| e.get("OldText"))
+                        .or_else(|| e.get("TargetContent"))
+                        .and_then(Value::as_str)
+                })
+                .collect();
+            if !joined.is_empty() {
+                old_text = Some(joined.join("\n"));
+            }
+        }
+        if new_text.is_none() {
+            let joined: Vec<&str> = edits
+                .iter()
+                .filter_map(|e| {
+                    e.get("new_string")
+                        .or_else(|| e.get("NewText"))
+                        .or_else(|| e.get("content"))
+                        .or_else(|| e.get("ReplacementContent"))
+                        .and_then(Value::as_str)
+                })
                 .collect();
             if !joined.is_empty() {
                 new_text = Some(joined.join("\n"));
@@ -3135,7 +3656,9 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
         tool_name,
         command,
         file_path,
+        extra_paths,
         payload_json: input.to_string(),
+        tool_input: input,
         old_text,
         new_text,
         read_limit,
@@ -3341,7 +3864,7 @@ fn verify_mission_on_stop(dir: &Path, session_id: &str) -> Option<String> {
                 del += di;
             }
         }
-        if add > del {
+        if add >= del {
             failures.push(format!(
                 "consolidation contract requires negative net LOC, got +{add}/-{del}"
             ));
@@ -3480,12 +4003,7 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
     if path_str.trim().is_empty() || !path.is_file() {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(16_384);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
+    let buf = read_tail_utf8_safe(path, 16_384)?;
     for line in buf.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -3506,11 +4024,37 @@ fn read_transcript_last_assistant_message(path_str: &str) -> Option<String> {
                     return Some(s.to_string());
                 }
             }
-            if v.get("role").and_then(Value::as_str) == Some("assistant")
-                && let Some(s) = v.get("content").and_then(Value::as_str)
-                && !s.trim().is_empty()
-            {
-                return Some(s.to_string());
+            let is_assistant = v.get("role").and_then(Value::as_str) == Some("assistant")
+                || v.pointer("/message/role").and_then(Value::as_str) == Some("assistant");
+            if is_assistant {
+                if let Some(s) = v
+                    .get("content")
+                    .or_else(|| v.pointer("/message/content"))
+                    .and_then(Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.to_string());
+                }
+                if let Some(blocks) = v
+                    .get("content")
+                    .or_else(|| v.pointer("/message/content"))
+                    .and_then(Value::as_array)
+                {
+                    let joined: Vec<&str> = blocks
+                        .iter()
+                        .filter_map(|b| {
+                            if b.get("type").and_then(Value::as_str) == Some("text") {
+                                b.get("text").and_then(Value::as_str)
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    if !joined.is_empty() {
+                        return Some(joined.join("\n"));
+                    }
+                }
             }
         }
     }
@@ -3623,7 +4167,9 @@ fn format_dispatch_stop_block(
             Some(json!({ "decision": "deny", "reason": reason })),
             None,
         ),
-        "cursor" => (0, Some(json!({ "followup_message": reason })), None),
+        "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp" => {
+            (0, Some(json!({ "followup_message": reason })), None)
+        }
         "copilot" => (
             0,
             Some(json!({ "permissionDecision": "deny", "permissionDecisionReason": reason })),
@@ -3634,7 +4180,7 @@ fn format_dispatch_stop_block(
             Some(json!({ "cancel": true, "errorMessage": reason })),
             None,
         ),
-        "windsurf" | "kiro" => (2, None, Some(reason.to_string())),
+        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => (2, None, Some(reason.to_string())),
         _ => (
             0,
             Some(json!({ "decision": "block", "reason": reason })),
@@ -3653,7 +4199,7 @@ fn format_dispatch_pretool_deny(
         "antigravity" | "gemini" | "gemini-cli" => {
             (0, Some(json!({ "decision": "deny", "reason": msg })), None)
         }
-        "cursor" => (
+        "cursor" | "roo-code" | "kilo-code" | "continue" | "zed" | "amp" => (
             0,
             Some(json!({ "permission": "deny", "user_message": msg, "agent_message": msg })),
             None,
@@ -3668,7 +4214,7 @@ fn format_dispatch_pretool_deny(
             Some(json!({ "cancel": true, "errorMessage": msg })),
             None,
         ),
-        "windsurf" | "kiro" => (2, None, Some(msg)),
+        "windsurf" | "kiro" | "amazon-q" | "goose" | "crush" => (2, None, Some(msg)),
         _ => (
             0,
             Some(json!({
@@ -3848,16 +4394,9 @@ fn main() {
             let mut raw = String::new();
             let _ = std::io::stdin().read_to_string(&mut raw);
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-            let session_id = parsed
-                .get("session_id")
-                .or_else(|| parsed.get("conversationId"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cwd = parsed
-                .get("cwd")
-                .or_else(|| parsed.pointer("/workspacePaths/0"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let base_req = parse_eval_req(runtime, &raw);
+            let session_id = base_req.session_id.as_str();
+            let cwd = base_req.cwd.as_deref().unwrap_or("");
             let ev_lower = raw_event.to_ascii_lowercase();
             let rt_lower = runtime.to_ascii_lowercase();
 
@@ -3913,6 +4452,25 @@ fn main() {
                         );
                     }
                     emit_dispatch_output(format_dispatch_stop_block(&rt_lower, &reason));
+                    return;
+                }
+                if !session_id.is_empty() && args.iter().any(|a| a == "--with-reflex") {
+                    let rfx_params = json!({
+                        "event": "Stop",
+                        "session": session_id,
+                        "cwd": cwd,
+                        "host": runtime,
+                        "last_assistant_message": stop_msg,
+                    });
+                    if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 300)
+                        && rfx.get("decision").and_then(Value::as_str) == Some("block")
+                    {
+                        let reason = rfx
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Vestige Reflex blocked Stop.");
+                        emit_dispatch_output(format_dispatch_stop_block(&rt_lower, reason));
+                    }
                 }
                 return;
             }
@@ -3975,6 +4533,8 @@ fn main() {
                     "file": req.file_path.unwrap_or_default(),
                     "cwd": req.cwd.unwrap_or_default(),
                     "host": runtime,
+                    "completed_tools": req.completed_tools,
+                    "tool_input": req.tool_input,
                 });
                 if let Some(rfx) = try_daemon_reflex(&data_dir, &rfx_params, 250)
                     && rfx
@@ -3986,14 +4546,7 @@ fn main() {
                         .pointer("/hookSpecificOutput/permissionDecisionReason")
                         .and_then(Value::as_str)
                         .unwrap_or("Vestige Reflex denied this call.");
-                    if rt_lower == "antigravity" {
-                        println!("{}", json!({ "decision": "deny", "reason": reason }));
-                    } else {
-                        println!(
-                            "{}",
-                            json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } })
-                        );
-                    }
+                    emit_dispatch_output(format_dispatch_pretool_deny(&rt_lower, "REFLEX", reason));
                 }
             }
         }

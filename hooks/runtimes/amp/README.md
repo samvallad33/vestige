@@ -4,7 +4,7 @@ One-command install across OSes:
 
 ```sh
 node hooks/runtimes/install.js --runtime amp
-# Optional: fail-closed Operator Guard (102 STOP rules)
+# Optional: fail-closed Operator Guard (114 STOP rules)
 node hooks/runtimes/install.js --runtime amp --guard
 ```
 
@@ -14,7 +14,7 @@ node hooks/runtimes/install.js --runtime amp --guard
 - **Events Wired**: `sessionStart`, `beforeSubmitPrompt`, `preToolUse`, `postToolUse`, `stop`
 - **Capabilities Included**:
   - Zero-Prompt Recall (`SessionStart` / `UserPromptSubmit`)
-  - Deterministic Call Coach (CC-001..CC-013 alias + default parameter optimization)
+  - Deterministic Call Coach (CC-001..CC-016 alias + default parameter optimization)
   - Operator Guard + `precedent(query="stops"|"scan_secrets")` enforcement
   - Anti-Spiral escalation, Chesterton's Fence, Prefrontal Blast-Radius
   - Git `post-commit` receipt automation + Stop proof-carrying finish

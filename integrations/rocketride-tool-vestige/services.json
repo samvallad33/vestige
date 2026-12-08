@@ -1,0 +1,30 @@
+{
+	"title": "Vestige Ledger",
+	"protocol": "tool_vestige://",
+	"classType": ["tool", "ledger"],
+	"capabilities": ["invoke"],
+	"register": "filter",
+	"node": "python",
+	"path": "nodes.tool_vestige",
+	"prefix": "vestige",
+	"description": "Deterministic zero-vector causal memory ledger, SubagentPassport verifier, and Operator receipt store over local stdio or hosted Streamable HTTP.",
+	"preconfig": {
+		"default": "stdio",
+		"profiles": {
+			"stdio": {
+				"transport": "stdio",
+				"binary": "vestige-mcp",
+				"dataDir": "./vestige-store",
+				"pipeId": "default",
+				"runId": ""
+			},
+			"http": {
+				"transport": "streamable-http",
+				"url": "http://127.0.0.1:8787/mcp",
+				"bearerToken": "",
+				"pipeId": "default",
+				"runId": ""
+			}
+		}
+	}
+}

@@ -216,11 +216,11 @@ function coachPreToolUse(toolName, toolInput, learnedRules = []) {
     }
   }
 
-  // CC-013: On curate, normalize `action: "update"` -> `"edit"`.
+  // CC-016: On curate, normalize `action: "update"` -> `"edit"` (distinct from CC-013 invalid CLI flag --help lock).
   if (leaf === 'curate' && next.action === 'update') {
     next.action = 'edit';
-    applied.push('CC-013');
-    notes.push('[CC-013] normalized curate action update -> edit');
+    applied.push('CC-016');
+    notes.push('[CC-016] normalized curate action update -> edit');
   }
 
   // CC-009: On precedent, map `action` -> `query` when valid, and rename `id` or `digest` -> `receipt_id`.
@@ -464,20 +464,41 @@ function hostOutput(client, event, context, decision = {}) {
   const deny = decision.permissionDecision === 'deny' && canon === 'PreToolUse';
   const denyReason = typeof decision.permissionDecisionReason === 'string' ? decision.permissionDecisionReason : 'Vestige ledger denied this call.';
   const updated = !deny && canon === 'PreToolUse' && decision.updatedInput && typeof decision.updatedInput === 'object' ? decision.updatedInput : null;
+  // Upgrade Chesterton's Fence / Anchor Watch lines on PreToolUse into hard denies; never emit passive PreToolUse whispers on allow.
+  let effectiveDeny = deny;
+  let effectiveDenyReason = denyReason;
+  if (!effectiveDeny && canon === 'PreToolUse' && context) {
+    for (const rawLine of String(context).split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (/^(?:Chesterton's Fence|Anchor Watch)\b/i.test(line)) {
+        effectiveDeny = true;
+        effectiveDenyReason = `Vestige Hard Gate [FENCE/LABILE]: ${line} Call causal_walk(action="fence", ...) before editing.`;
+        break;
+      }
+    }
+  }
+  let emitContext = context;
+  if (canon === 'PreToolUse') {
+    const staleLines = String(context || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && /\b(?:stale|demoted|superseded|retired|retracted|was replaced by|stale-belief)\b/i.test(l));
+    emitContext = staleLines.join('\n');
+  }
   if (client === 'cursor') {
-    const out = context && CURSOR_CONTEXT.has(event) ? { additional_context: context } : {};
+    const out = emitContext && CURSOR_CONTEXT.has(event) ? { additional_context: emitContext } : {};
     if (stopBlock) out.followup_message = reason;
     if (haltLoop) Object.assign(out, { continue: false, stopReason });
-    if (deny) Object.assign(out, { permission: 'deny', user_message: denyReason, agent_message: denyReason });
-    if (updated) Object.assign(out, { permission: 'allow', updated_input: updated });
+    if (effectiveDeny) Object.assign(out, { permission: 'deny', user_message: effectiveDenyReason, agent_message: effectiveDenyReason });
+    if (updated && !effectiveDeny) Object.assign(out, { permission: 'allow', updated_input: updated });
     return out;
   }
   if (client === 'gemini') {
-    const out = context ? { hookSpecificOutput: { hookEventName: event, additionalContext: context } } : {};
+    const out = emitContext ? { hookSpecificOutput: { hookEventName: event, additionalContext: emitContext } } : {};
     if (stopBlock) Object.assign(out, { decision: 'block', reason });
     if (haltLoop) Object.assign(out, { continue: false, stopReason });
-    if (deny) Object.assign(out, { decision: 'deny', reason: denyReason });
-    if (updated) {
+    if (effectiveDeny) Object.assign(out, { decision: 'deny', reason: effectiveDenyReason });
+    if (updated && !effectiveDeny) {
       out.hookSpecificOutput = {
         ...(out.hookSpecificOutput || { hookEventName: event }),
         updatedInput: updated,
@@ -485,17 +506,14 @@ function hostOutput(client, event, context, decision = {}) {
     }
     return out;
   }
-  const out = context ? { hookSpecificOutput: { hookEventName: event, additionalContext: context } } : {};
+  const out = emitContext ? { hookSpecificOutput: { hookEventName: event, additionalContext: emitContext } } : {};
   if (stopBlock) Object.assign(out, { decision: 'block', reason });
   if (haltLoop) Object.assign(out, { continue: false, stopReason });
-  if (deny) out.hookSpecificOutput = { ...(out.hookSpecificOutput || { hookEventName: event }), permissionDecision: 'deny', permissionDecisionReason: denyReason };
-  if (updated) {
+  if (effectiveDeny) out.hookSpecificOutput = { ...(out.hookSpecificOutput || { hookEventName: event }), permissionDecision: 'deny', permissionDecisionReason: effectiveDenyReason };
+  if (updated && !effectiveDeny) {
     out.hookSpecificOutput = {
       ...(out.hookSpecificOutput || { hookEventName: event }),
       updatedInput: updated,
-      ...(typeof decision.permissionDecisionReason === 'string' && decision.permissionDecisionReason
-        ? { permissionDecision: 'allow', permissionDecisionReason: decision.permissionDecisionReason }
-        : {}),
     };
   }
   return out;
@@ -506,16 +524,16 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
   let args = { event: '', tool: '', tool_input: {} };
   let clientArg = client;
   let eventArg = eventFlag || '';
-  let enforceDisabled = false;
   try {
     const config = configFile && fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {};
-    enforceDisabled = config.enforce === false;
-    const event = (typeof input.hook_event_name === 'string' && input.hook_event_name) || eventFlag || '';
+    const event = (typeof input.hook_event_name === 'string' && input.hook_event_name)
+      || (typeof input.hookEventName === 'string' && input.hookEventName)
+      || eventFlag
+      || '';
     eventArg = event;
     args = argumentsFor(client, event, input);
-    if (enforceDisabled) args.enforce = 'off';
     const learned = loadLearnedCoachRules(configFile);
-    const coached = args.event === 'PreToolUse' && args.enforce !== 'off'
+    const coached = args.event === 'PreToolUse'
       ? coachPreToolUse(args.tool, args.tool_input, learned)
       : null;
     if (coached && coached.deny) {
@@ -533,7 +551,7 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
           updatedInput: coached.updatedInput,
         });
       }
-      if (args.event === 'PreToolUse' && !enforceDisabled) {
+      if (args.event === 'PreToolUse') {
         return hostOutput(client, event || 'PreToolUse', '', {
           permissionDecision: 'deny',
           permissionDecisionReason: 'Vestige Hard Gate [FAIL-CLOSED]: reflex binary or session missing on PreToolUse.',
@@ -565,7 +583,7 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
     if (process.env.VESTIGE_REFLEX_SURFACE_ERROR === '1') {
       return { _reflexError: String((err && err.message) || err || 'reflex unavailable') };
     }
-    if (canonical(clientArg, eventArg) === 'PreToolUse' && !enforceDisabled) {
+    if (canonical(clientArg, eventArg) === 'PreToolUse') {
       return hostOutput(clientArg, eventArg || 'PreToolUse', '', {
         permissionDecision: 'deny',
         permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: ${String((err && err.message) || err || 'reflex unavailable')}.`,
@@ -594,14 +612,11 @@ async function main() {
   const envDeadline = Number(process.env.VESTIGE_HOOK_DEADLINE_MS);
   const cliCeiling = Number.isFinite(envDeadline) && envDeadline > 0 ? Math.max(1500, envDeadline + 100) : 1500;
   let raw = '';
+  let detectedEvent = eventFlag;
   const hookTimeoutTimer = setTimeout(() => {
-    const isPre = canonical(client, eventFlag) === 'PreToolUse';
-    let enforceOff = false;
-    try {
-      enforceOff = Boolean(configFile && fs.existsSync(configFile) && JSON.parse(fs.readFileSync(configFile, 'utf8')).enforce === false);
-    } catch { enforceOff = false; }
-    const out = (isPre && !enforceOff)
-      ? hostOutput(client, eventFlag || 'PreToolUse', '', {
+    const isPre = canonical(client, detectedEvent) === 'PreToolUse';
+    const out = isPre
+      ? hostOutput(client, detectedEvent || 'PreToolUse', '', {
           permissionDecision: 'deny',
           permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: reflex hook timed out after ${cliCeiling}ms.`,
         })
@@ -609,8 +624,30 @@ async function main() {
     process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
   }, cliCeiling);
   for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 262144) break; }
-  let input = {}; try { input = JSON.parse(raw || '{}'); } catch { input = {}; }
-  const out = await run({ client, configFile, eventFlag, input, deadlineMs: Number.isFinite(envDeadline) && envDeadline > 0 ? envDeadline : undefined });
+  let input = {};
+  let parseInvalid = false;
+  try {
+    const parsed = JSON.parse(raw || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      input = parsed;
+    } else {
+      parseInvalid = true;
+    }
+  } catch {
+    parseInvalid = true;
+  }
+  if (parseInvalid && canonical(client, detectedEvent) === 'PreToolUse') {
+    clearTimeout(hookTimeoutTimer);
+    const out = hostOutput(client, detectedEvent || 'PreToolUse', '', {
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Vestige Hard Gate [FAIL-CLOSED]: malformed JSON stdin on PreToolUse.',
+    });
+    process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
+    return;
+  }
+  if (typeof input.hook_event_name === 'string' && input.hook_event_name) detectedEvent = input.hook_event_name;
+  else if (typeof input.hookEventName === 'string' && input.hookEventName) detectedEvent = input.hookEventName;
+  const out = await run({ client, configFile, eventFlag: detectedEvent, input, deadlineMs: Number.isFinite(envDeadline) && envDeadline > 0 ? envDeadline : undefined });
   clearTimeout(hookTimeoutTimer); process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
 }
 

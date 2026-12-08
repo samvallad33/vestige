@@ -53,20 +53,23 @@ pub(super) struct Failure {
 }
 
 pub(super) fn is_shell(tool: &str) -> bool {
+    let leaf = tool.rsplit("__").next().unwrap_or(tool);
     matches!(
-        tool,
-        "Bash"
-            | "bash"
-            | "PowerShell"
+        leaf.to_ascii_lowercase().as_str(),
+        "bash"
             | "powershell"
             | "shell"
-            | "Shell"
+            | "local_shell"
+            | "exec"
             | "exec_command"
+            | "execute"
+            | "execute_command"
             | "run_shell_command"
             | "run_command"
-            | "execute_command"
             | "run_terminal_cmd"
             | "terminal"
+            | "send_command_input"
+            | "container.exec"
     )
 }
 
@@ -538,7 +541,7 @@ pub(super) async fn on_event(
         }
         "PostToolUse" => {
             let edits = super::enforce::is_edit_tool(&inp.tool);
-            let open = {
+            let matched_opens: Vec<OpenFailure> = {
                 let Ok(mut g) = global.lock() else {
                     return out;
                 };
@@ -551,15 +554,23 @@ pub(super) async fn on_event(
                     }
                 }
                 let words = words_of(&inp.tool, &inp.command);
-                let pos = s.open_failures.iter().position(|o| {
-                    o.tool == inp.tool
-                        && o.agent == inp.agent
-                        && !words.is_empty()
-                        && o.words == words
-                });
-                pos.map(|p| s.open_failures.remove(p))
+                if words.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut closed = Vec::new();
+                    let mut kept = Vec::with_capacity(s.open_failures.len());
+                    for o in s.open_failures.drain(..) {
+                        if o.tool == inp.tool && o.agent == inp.agent && o.words == words {
+                            closed.push(o);
+                        } else {
+                            kept.push(o);
+                        }
+                    }
+                    s.open_failures = kept;
+                    closed
+                }
             };
-            if let Some(open) = open {
+            for open in matched_opens {
                 match ingest(ctx, fix_item(inp, &open)).await {
                     Ok(fix) => {
                         out.wrote.push(json!({"kind": "fix", "memory": fix, "closes": open.node, "signature": open.sig, "new": true}));

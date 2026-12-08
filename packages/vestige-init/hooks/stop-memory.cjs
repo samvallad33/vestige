@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const args = process.argv.slice(2);
-const value = flag => args[args.indexOf(flag) + 1];
+const value = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
 let child; let finished = false; let output = ''; let timer;
 function finish(error) {
   if (finished) return; finished = true; clearTimeout(timer);

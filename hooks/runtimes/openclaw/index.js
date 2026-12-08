@@ -52,12 +52,22 @@ export default {
   id: "vestige-hooks",
   name: "Vestige Full Cognitive & Operator Hook Suite",
   register(api) {
+    const seenSessions = new Set();
+    const resolveSid = (event) => String(event?.sessionId || event?.sessionKey || "");
+    const ensureStart = (sid, cwd) => {
+      if (!sid || seenSessions.has(sid)) return;
+      seenSessions.add(sid);
+      callBridge("SessionStart", { session_id: sid, cwd });
+    };
+
     api.on("before_prompt_build", async (event) => {
-      const sid = String(event?.sessionId || event?.sessionKey || "openclaw-default");
+      const sid = resolveSid(event) || "openclaw-default";
+      const cwd = event?.cwd || process.cwd();
+      ensureStart(sid, cwd);
       const ans = callBridge("UserPromptSubmit", {
         session_id: sid,
         prompt: String(event?.prompt || ""),
-        cwd: event?.cwd || process.cwd(),
+        cwd,
       });
       if (ans && typeof ans.additionalContext === "string" && ans.additionalContext) {
         return { prependContext: ans.additionalContext };
@@ -66,15 +76,18 @@ export default {
     });
 
     api.on("before_tool_call", async (event) => {
-      const sid = String(event?.sessionId || "openclaw-default");
+      const sid = resolveSid(event);
+      if (!sid) {
+        return { block: true, blockReason: "Vestige Hard Gate [FAIL-CLOSED]: missing sessionId/sessionKey on before_tool_call." };
+      }
       const ans = callBridge("PreToolUse", {
         session_id: sid,
         tool_name: event?.toolName || event?.name || "",
         tool_input: event?.params ?? event?.input ?? event?.arguments ?? {},
         cwd: event?.cwd || process.cwd(),
       });
-      if (ans && (ans.deny || ans.permission === "deny")) {
-        return { block: true, blockReason: ans.reason || "Vestige blocked this tool call." };
+      if (ans && (ans.deny || ans.permission === "deny" || ans.permissionDecision === "deny" || ans.decision === "deny")) {
+        return { block: true, blockReason: ans.reason || ans.permissionDecisionReason || "Vestige blocked this tool call." };
       }
       if (ans && ans.updatedInput && typeof ans.updatedInput === "object") {
         return { params: ans.updatedInput };
@@ -83,7 +96,7 @@ export default {
     });
 
     api.on("after_tool_call", async (event) => {
-      const sid = String(event?.sessionId || "openclaw-default");
+      const sid = resolveSid(event) || "openclaw-default";
       callBridge(event?.error ? "PostToolUseFailure" : "PostToolUse", {
         session_id: sid,
         tool_name: event?.toolName || event?.name || "",
@@ -98,12 +111,16 @@ export default {
     });
 
     api.on("agent_end", async (event) => {
-      const sid = String(event?.sessionId || "openclaw-default");
-      callBridge("Stop", {
+      const sid = resolveSid(event) || "openclaw-default";
+      const ans = callBridge("Stop", {
         session_id: sid,
-        last_assistant_message: String(event?.finalMessage || ""),
+        last_assistant_message: String(event?.finalMessage || event?.message || ""),
         cwd: event?.cwd || process.cwd(),
       });
+      if (ans && (ans.decision === "block" || ans.decision === "deny" || ans.deny || ans.followup_message)) {
+        return { block: true, blockReason: ans.reason || ans.followup_message || "Vestige Stop gate blocked completion." };
+      }
+      return undefined;
     });
   },
 };

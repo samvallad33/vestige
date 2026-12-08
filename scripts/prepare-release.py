@@ -32,6 +32,10 @@ JSON_MANIFESTS = [
     "packages/vestige-mcp-npm/package.json", "packages/vestige-mcpb/manifest.json",
     "server.json", "plugins/vestige-strata/package.json",
     "plugins/vestige-strata/openclaw.plugin.json",
+    "hooks/runtimes/antigravity/plugin.json",
+    "hooks/runtimes/gemini-cli/gemini-extension.json",
+    "hooks/runtimes/openclaw/openclaw.plugin.json",
+    "hooks/runtimes/opencode/package.json",
     # Legacy standalone operator-lite npm/openclaw packages & lhm.plugin.json removed in v7.1 consolidation.
 ] + [f"packages/mcp-{platform}/package.json" for platform in TARGETS.values() if platform]
 CARGO_MANIFESTS = ["Cargo.toml"] + [

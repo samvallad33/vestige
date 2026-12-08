@@ -1,0 +1,1 @@
+# Zero Python imports from Vestige; AGPL-3.0 process/HTTP boundary is strictly preserved.

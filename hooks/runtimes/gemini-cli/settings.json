@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event SessionStart",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event SessionStart",
             "timeout": 15000,
             "name": "vestige-session-start"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event BeforeAgent",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event BeforeAgent",
             "timeout": 15000,
             "name": "vestige-before-agent"
           }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event BeforeTool",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event BeforeTool",
             "timeout": 15000,
             "name": "vestige-before-tool"
           }
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event AfterTool",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event AfterTool",
             "timeout": 15000,
             "name": "vestige-after-tool"
           }
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event PreCompress",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event PreCompress",
             "timeout": 15000,
             "name": "vestige-pre-compress"
           }
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event AfterAgent",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event AfterAgent",
             "timeout": 15000,
             "name": "vestige-after-agent"
           }
@@ -79,7 +79,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node '~/.vestige/memory/hooks/vestige-bridge.cjs' --runtime gemini-cli --event SessionEnd",
+            "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime gemini-cli --event SessionEnd",
             "timeout": 15000,
             "name": "vestige-session-end"
           }

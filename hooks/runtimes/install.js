@@ -22,12 +22,13 @@ const REPO_ROOT = path.resolve(ROOT, '..', '..');
 const INIT_HOOKS = path.join(REPO_ROOT, 'packages', 'vestige-init', 'hooks');
 const INIT_LIB = path.join(REPO_ROOT, 'packages', 'vestige-init', 'lib');
 
-const PORTABLE_BRIDGE = '~/.vestige/memory/hooks/vestige-bridge.cjs';
+const PORTABLE_BRIDGE = '$HOME/.vestige/memory/hooks/vestige-bridge.cjs';
 
 function quoteCmd(parts, platform = process.platform) {
   return parts.map((p) => {
     const s = String(p);
-    if (platform === 'win32') return /[\s()]/.test(s) ? `"${s}"` : s;
+    if (platform === 'win32') return /[\s()$%]/.test(s) ? `"${s}"` : s;
+    if (s.startsWith('$HOME/') || s.startsWith('${HOME}/')) return `"${s}"`;
     return /[^A-Za-z0-9_./:-]/.test(s) ? `'${s.replace(/'/g, `'\"'\"'`)}'` : s;
   }).join(' ');
 }
@@ -39,10 +40,17 @@ function bridgeCmd(runtime, event, nodeBin, bridgePath, platform, extraFlags = [
 
 function claudeStyleConfig(runtime, events, cmdFn, timeoutSec = 15, extra = {}) {
   const hooks = {};
+  const failClosedEvents = new Set(['PreToolUse', 'PermissionRequest']);
   for (const [ev, matcher] of events) {
+    const hookDef = {
+      type: 'command',
+      command: cmdFn(runtime, ev),
+      timeout: timeoutSec,
+      ...(failClosedEvents.has(ev) ? { onFailure: 'block' } : {}),
+    };
     const entry = {
       ...(matcher ? { matcher } : {}),
-      hooks: [{ type: 'command', command: cmdFn(runtime, ev), timeout: timeoutSec }],
+      hooks: [hookDef],
     };
     hooks[ev] = [entry];
   }
@@ -199,7 +207,7 @@ const RUNTIMES = [
       const hooks = {};
       const node = meta.nodeBin || 'node';
       const posixBridge = meta.bridgePosix || PORTABLE_BRIDGE;
-      const winBridge = meta.bridgeWin || '%USERPROFILE%\\.vestige\\memory\\hooks\\vestige-bridge.cjs';
+      const winBridge = meta.bridgeWin || '$env:USERPROFILE\\.vestige\\memory\\hooks\\vestige-bridge.cjs';
       for (const ev of ['sessionStart', 'userPromptSubmitted', 'preToolUse', 'postToolUse', 'errorOccurred', 'preCompact', 'subagentStart', 'subagentStop', 'agentStop', 'sessionEnd']) {
         hooks[ev] = [{
           type: 'command',
@@ -494,7 +502,7 @@ One-command install across OSes:
 
 \`\`\`sh
 node hooks/runtimes/install.js --runtime ${rt.id}
-# Optional: fail-closed Operator Guard (102 STOP rules)
+# Optional: fail-closed Operator Guard (114 STOP rules)
 node hooks/runtimes/install.js --runtime ${rt.id} --guard
 \`\`\`
 
@@ -504,7 +512,7 @@ node hooks/runtimes/install.js --runtime ${rt.id} --guard
 - **Events Wired**: ${eventsList}
 - **Capabilities Included**:
   - Zero-Prompt Recall (\`SessionStart\` / \`UserPromptSubmit\`)
-  - Deterministic Call Coach (CC-001..CC-013 alias + default parameter optimization)
+  - Deterministic Call Coach (CC-001..CC-016 alias + default parameter optimization)
   - Operator Guard + \`precedent(query="stops"|"scan_secrets")\` enforcement
   - Anti-Spiral escalation, Chesterton's Fence, Prefrontal Blast-Radius
   - Git \`post-commit\` receipt automation + Stop proof-carrying finish
@@ -519,7 +527,7 @@ function emitAll() {
     if (rt.buildConfig) {
       const data = rt.buildConfig(
         (runtime, ev) => bridgeCmd(runtime, ev, 'node', PORTABLE_BRIDGE, 'linux'),
-        { nodeBin: 'node', bridgePosix: PORTABLE_BRIDGE, bridgeWin: '%USERPROFILE%\\.vestige\\memory\\hooks\\vestige-bridge.cjs' }
+        { nodeBin: 'node', bridgePosix: PORTABLE_BRIDGE, bridgeWin: '$env:USERPROFILE\\.vestige\\memory\\hooks\\vestige-bridge.cjs' }
       );
       fs.writeFileSync(path.join(dir, rt.configFileName), JSON.stringify(data, null, 2) + '\n', 'utf8');
     }
@@ -537,7 +545,7 @@ function emitAll() {
 Drop-in, schema-verified Vestige hook configurations, native plugins, and SDK adapters for **every major 2026 AI coding runtime**. Every bundle routes through Vestige's single shared engine ([packages/vestige-init/hooks/vestige-bridge.cjs](../../packages/vestige-init/hooks/vestige-bridge.cjs)):
 
 - **Zero-Prompt Recall + Capsule + Active Intentions** on session start & prompt submit
-- **Call Coach (CC-001..CC-013)** pre-execution alias & token-budget optimization
+- **Call Coach (CC-001..CC-016)** pre-execution alias & token-budget optimization
 - **Operator Guard + \`precedent()\`** fail-closed safety & secret-scan commit gates
 - **Anti-Spiral, Chesterton's Fence & Blast-Radius** hard gates across long runs
 - **Proof-Carrying Finish** at Stop + git \`post-commit\` receipt capture
