@@ -797,6 +797,8 @@ struct Input {
     /// True when the install opted out with `--no-enforce`: Reflex records
     /// and injects, and never returns a block or deny.
     no_enforce: bool,
+    /// Canonical tool names already completed in the current turn for ToolOrder checks.
+    completed_tools: Vec<String>,
 }
 
 /// A JSON field that a host may send as an object, as a JSON string (a
@@ -968,6 +970,18 @@ impl Input {
             open_intentions: a.get("open_intentions").cloned().unwrap_or(Value::Null),
             no_enforce: matches!(a.get("enforce"), Some(Value::Bool(false)))
                 || matches!(field(a, &["enforce"]).as_str(), "off" | "false" | "0"),
+            completed_tools: a
+                .get("completed_tools")
+                .or_else(|| a.get("completedTools"))
+                .and_then(Value::as_array)
+                .map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                }),
         }
     }
 }
@@ -1150,7 +1164,7 @@ struct Persisted {
     permits: Vec<enforce::Permit>,
 }
 
-fn lookup<'a, T>(list: &'a [(String, T)], key: &str) -> Option<&'a T> {
+pub(super) fn lookup<'a, T>(list: &'a [(String, T)], key: &str) -> Option<&'a T> {
     list.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -1448,6 +1462,7 @@ impl Global {
                     || !s.ledger.last_fail_key.is_empty()
                     || !s.ledger.fenced_files.is_empty()
                     || !s.ledger.invalid_flag_locks.is_empty()
+                    || !s.ledger.completed_tools.is_empty()
                     || s.ledger.spiral_investigated
                     || s.ledger.spiral_escalated
                     || s.ledger.stop_failure.is_some()
@@ -2268,7 +2283,7 @@ fn apply(g: &mut Global, outcome: Outcome) -> Option<Value> {
 // What the agent is told
 // ---------------------------------------------------------------------------
 
-fn command_hash(command: &str) -> String {
+pub(super) fn command_hash(command: &str) -> String {
     let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
     let digest = sha2::Sha256::digest(normalized.as_bytes());
     let mut out = String::with_capacity(16);
@@ -2278,7 +2293,7 @@ fn command_hash(command: &str) -> String {
     out
 }
 
-fn hhmm(ts: &str) -> String {
+pub(super) fn hhmm(ts: &str) -> String {
     ts.get(11..16)
         .map_or_else(|| ts.to_string(), |t| format!("{t}Z"))
 }
@@ -2333,16 +2348,6 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
     let recent = g.p.recent.clone();
     let retired = g.p.retired.clone();
     let seq_now = g.p.retire_seq;
-    let commands = if inp.event == "PreToolUse" && !inp.command.is_empty() {
-        let h = command_hash(&inp.command);
-        lookup(&g.p.commands, &h).and_then(|d16| {
-            let node = lookup(&g.p.done, d16)?.clone();
-            let r = recent.iter().find(|r| r.d16 == *d16).cloned();
-            Some((d16.clone(), node, r))
-        })
-    } else {
-        None
-    };
     let s = g.session(&inp.session);
     let cap = budget.min(TURN_BUDGET.saturating_sub(s.turn_chars));
     if cap == 0 {
@@ -2407,19 +2412,10 @@ fn compose(g: &mut Global, inp: &Input, lead: &[String]) -> (String, Vec<String>
         }
         "PreToolUse" => {
             // A stop the agent has not heard about yet goes first: this is the
-            // last moment before its next tool call runs.
+            // last moment before its next unrelated call runs. Repeated exact
+            // stopped commands are hard-denied in enforce::pre_tool_decision.
             for n in s.stops.iter().filter(|n| !s.told.contains(&n.d16)) {
                 lines.push((stop_line(n), Some(n.d16.clone())));
-            }
-            if let Some((d16, node, r)) = commands {
-                let (rule, ts) = r.map_or_default(|r| (r.rule, r.ts));
-                lines.push((
-                    format!(
-                        "Operator already stopped this exact command{} (receipt {d16}, memory {node}). It will be stopped again. Take the safe path it named, or ask the owner for a one-time permit.",
-                        if rule.is_empty() { String::new() } else { format!(" under {rule} at {}", hhmm(&ts)) }
-                    ),
-                    None,
-                ));
             }
         }
         _ => {
@@ -3359,18 +3355,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_exact_command_stopped_before_is_flagged_on_its_next_attempt() {
+    async fn the_exact_command_stopped_before_is_denied_on_its_next_attempt_until_permitted() {
         let mut fx = Fixture::new();
         fx.fire(json!({"event": "PreToolUse", "session": "s1", "call": "toolu_1", "command": "rm -rf  ~/work"})).await;
         fx.receipt(stop("s1", "OP-003", "toolu_1", "rm -rf ~/work"));
         fx.fire(json!({"event": "PostToolUse", "session": "s1"}))
             .await;
-        let warn = fx
+        let denied = fx
             .fire(json!({"event": "PreToolUse", "session": "s1", "call": "toolu_2", "command": "rm -rf ~/work"}))
             .await;
+        assert_eq!(
+            denied["hookSpecificOutput"]["permissionDecision"], "deny",
+            "Repeating an already-stopped exact command must hard-deny instead of warning: {denied}"
+        );
+        let reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("");
         assert!(
-            context(&warn).contains("already stopped this exact command"),
-            "{warn}"
+            reason.contains("already stopped this exact command"),
+            "{denied}"
         );
         let other = fx
             .fire(json!({"event": "PreToolUse", "session": "s1", "call": "toolu_3", "command": "ls ~/work"}))
@@ -4730,12 +4733,9 @@ mod tests {
             .await;
         let text = context(&first);
         assert!(
-            text.contains(
-                "Vestige ledger: an owner directive (\"from now on\") is unsaved this turn"
-            ),
-            "{first}"
+            !text.contains("is unsaved this turn") && !text.contains("Stop will block"),
+            "zero passive directive whispers expected on UserPromptSubmit: {first}"
         );
-        assert!(text.contains("\"never\""), "{first}");
         let again = fx
             .fire(json!({
                 "event": "UserPromptSubmit",
@@ -4745,7 +4745,7 @@ mod tests {
             .await;
         assert!(
             !context(&again).contains("is unsaved this turn"),
-            "the directive line is folded after the first delivery: {again}"
+            "zero passive directive whispers expected on repeat prompt: {again}"
         );
         let stop1 = fx.fire(json!({"event": "Stop", "session": "s-dir"})).await;
         assert_eq!(stop1["decision"], "block", "{stop1}");
@@ -4940,7 +4940,21 @@ mod tests {
                 "prompt": "from now on never force-push"}),
             )
             .await;
-        assert!(out.to_string().contains("unsaved this turn"), "{out}");
+        assert!(
+            !out.to_string().contains("unsaved this turn"),
+            "no-enforce prompt must never emit passive directive whisper: {out}"
+        );
+        let view = fx.fire(json!({"action": "ledger", "since": "1h"})).await;
+        assert!(
+            view["recent"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| {
+                    row["pending_save"]["phrases"]
+                        .as_array()
+                        .is_some_and(|phrases| phrases.iter().any(|p| p == "from now on"))
+                })),
+            "no_enforce should still record pending directive debt in ledger: {view}"
+        );
         let stop = fx
             .fire(json!({"event": "Stop", "session": "s-off", "enforce": "off"}))
             .await;
@@ -5048,8 +5062,8 @@ mod tests {
             .fire(json!({"event": "UserPromptSubmit", "session": "s-forge", "prompt": "status"}))
             .await;
         assert!(
-            context(&shown).contains(&planted) && context(&shown).contains("unverified claim"),
-            "{shown}"
+            !context(&shown).contains("unverified claim"),
+            "UserPromptSubmit must emit zero passive unverified claim whispers: {shown}"
         );
         let blocked = fx
             .fire(json!({
@@ -5508,6 +5522,145 @@ mod tests {
                 .and_then(Value::as_str),
             Some("deny"),
             "{allowed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_order_rules_and_fences_require_causal_walk_not_recall() {
+        let fx = Fixture::new();
+
+        // Owner writes a natural-English ToolOrder rule
+        let cap = fx
+            .fire(json!({
+                "event": "UserPromptSubmit",
+                "session": "s-order",
+                "prompt": "ALWAYS call causal_walk before grep or file exploration."
+            }))
+            .await;
+        assert!(
+            !context(&cap).contains("Stop will block"),
+            "zero passive nudge on UserPromptSubmit: {cap}"
+        );
+
+        // 1. Grep before causal_walk is hard-denied by MEM-RULE
+        let grep_pre = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-order",
+                "tool": "Grep",
+                "tool_input": { "pattern": "foo" }
+            }))
+            .await;
+        assert_eq!(
+            grep_pre
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "{grep_pre}"
+        );
+        assert!(
+            grep_pre
+                .pointer("/hookSpecificOutput/permissionDecisionReason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("MEM-RULE"),
+            "{grep_pre}"
+        );
+
+        // 2. Completing recall does NOT unlock causal_walk requirement OR file fence
+        fx.read(
+            "s-order",
+            "toolu_recall",
+            "src/guarded.rs",
+            "mcp__vestige__recall",
+            json!({ "handle": "src/guarded.rs" }),
+            json!({ "nodes": [] }),
+        )
+        .await;
+        let grep_after_recall = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-order",
+                "tool": "Grep",
+                "tool_input": { "pattern": "foo" }
+            }))
+            .await;
+        assert_eq!(
+            grep_after_recall
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "recall must never satisfy causal_walk ToolOrder rule: {grep_after_recall}"
+        );
+
+        // Guarded file still denies edit after recall until causal_walk runs
+        let _rule = plant(
+            &fx,
+            json!({
+                "node_type": "decision",
+                "tags": ["pinned", "file:src/guarded.rs"],
+                "content": "Guard invariant on src/guarded.rs"
+            }),
+        )
+        .await;
+        let edit_after_recall = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-order",
+                "tool": "Edit",
+                "file": "src/guarded.rs",
+                "tool_input": { "file_path": "src/guarded.rs", "old_string": "a", "new_string": "b" }
+            }))
+            .await;
+        assert_eq!(
+            edit_after_recall
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "recall must never clear FENCE/LABILE: {edit_after_recall}"
+        );
+
+        // 3. Completing causal_walk(action="fence") unlocks both ToolOrder and FENCE/LABILE
+        fx.fire(json!({
+            "event": "PostToolUse",
+            "session": "s-order",
+            "tool": "mcp__vestige__causal_walk",
+            "tool_input": { "action": "fence", "targets": ["src/guarded.rs"] },
+            "tool_response": { "ok": true }
+        }))
+        .await;
+
+        let grep_after_walk = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-order",
+                "tool": "Grep",
+                "tool_input": { "pattern": "foo" }
+            }))
+            .await;
+        assert_ne!(
+            grep_after_walk
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "causal_walk must unlock Grep: {grep_after_walk}"
+        );
+
+        let edit_after_walk = fx
+            .fire(json!({
+                "event": "PreToolUse",
+                "session": "s-order",
+                "tool": "Edit",
+                "file": "src/guarded.rs",
+                "tool_input": { "file_path": "src/guarded.rs", "old_string": "a", "new_string": "b" }
+            }))
+            .await;
+        assert_ne!(
+            edit_after_walk
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "causal_walk(fence) must unlock src/guarded.rs: {edit_after_walk}"
         );
     }
 }

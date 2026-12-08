@@ -46,6 +46,7 @@
     "hooks/agy-bridge.cjs",
     "hooks/agy-hooks.json",
     "hooks/agy-plugin",
+    "hooks/hard-gates.cjs",
     "hooks/vestige-bridge.cjs",
     "hooks/stop-memory.cjs",
     "hooks/memory.cjs",

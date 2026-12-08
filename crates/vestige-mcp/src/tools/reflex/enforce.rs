@@ -98,14 +98,12 @@ pub(super) struct TurnLedger {
     pub stop_blocks: u32,
     pub unreceipted: Vec<String>,
     pub unpaired: Vec<Unpaired>,
-    pub directives_told: Vec<String>,
     pub scopes_seen: Vec<String>,
     pub handles_told: Vec<String>,
     pub edited: Vec<String>,
     pub saved: Vec<String>,
     pub intentions: Vec<Intention>,
     pub stop_failure: Option<StopSnap>,
-    pub unverified_told: Vec<String>,
     /// Allowlisted witness commands that passed this turn: a commit receipt
     /// must carry each one as its gate output.
     #[serde(default)]
@@ -122,9 +120,6 @@ pub(super) struct TurnLedger {
     /// Last user prompt text observed this turn (for Output Operator false-abstention check).
     #[serde(default)]
     pub last_prompt: String,
-    /// Files that already received a PreToolUse blast-radius simulation notice this turn.
-    #[serde(default)]
-    pub blast_warned: Vec<String>,
     /// Tool calls executed in the current turn (for Execution Lease budget fuse).
     #[serde(default)]
     pub tool_calls_this_turn: u32,
@@ -164,6 +159,9 @@ pub(super) struct TurnLedger {
     /// Normalized hashes of user prompts already auto-captured as owner directives this session (prevents duplicates on multi-step PreInvocation).
     #[serde(default)]
     pub captured_prompt_hashes: Vec<String>,
+    /// Canonical tool names completed during the current turn for ToolOrder checks.
+    #[serde(default)]
+    pub completed_tools: Vec<String>,
     /// Transient one-shot owner HALT directive captured in `observe` for `decide`.
     #[serde(skip)]
     pub pending_steer_halt: Option<String>,
@@ -181,7 +179,6 @@ impl TurnLedger {
         self.commits.clear();
         self.receipt_gaps.clear();
         self.last_prompt.clear();
-        self.blast_warned.clear();
         self.tool_calls_this_turn = 0;
         self.last_fail_key.clear();
         self.consecutive_same_fail = 0;
@@ -193,6 +190,7 @@ impl TurnLedger {
         self.spiral_escalated = false;
         self.spiral_requires_web = false;
         self.invalid_flag_locks.clear();
+        self.completed_tools.clear();
         self.pending_steer_halt = None;
     }
 }
@@ -408,8 +406,6 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                     .clone_from(&inp.prompt);
             }
             lines.extend(capture_and_surface_directives(g, inp, storage));
-            lines.extend(directive_lines(g, inp));
-            lines.extend(unverified_lines(g, inp, storage));
             lines.extend(handle_lines(g, inp, storage));
             lines.extend(resume_lines(g, inp));
             lines.extend(crate::cognitive_kernel::drain_due_intention_lines(
@@ -484,7 +480,16 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
                 }
                 let mcp_has_error = inp.tool_response.get("error").is_some()
                     || inp.tool_response.get("isError").and_then(Value::as_bool) == Some(true);
-                if is_recall_or_walk(inp) && !mcp_has_error {
+                if !mcp_has_error
+                    && !inp.tool.is_empty()
+                    && !s.ledger.completed_tools.iter().any(|t| t == &inp.tool)
+                {
+                    s.ledger.completed_tools.push(inp.tool.clone());
+                    if s.ledger.completed_tools.len() > 128 {
+                        s.ledger.completed_tools.remove(0);
+                    }
+                }
+                if is_causal_walk_only(inp) && !mcp_has_error {
                     record_fenced_files(&mut s.ledger.fenced_files, inp);
                 }
                 if pairing::is_shell(&inp.tool)
@@ -689,7 +694,7 @@ pub(super) fn decide(
     g: &mut Global,
     inp: &Input,
     storage: &Arc<Storage>,
-    delivered: &str,
+    _delivered: &str,
 ) -> HostDecision {
     let mut d = HostDecision::default();
     if inp.session.is_empty() {
@@ -704,7 +709,6 @@ pub(super) fn decide(
         }
     }
     if inp.no_enforce {
-        mark_delivered(g, inp, delivered);
         return d;
     }
     match inp.event.as_str() {
@@ -717,7 +721,6 @@ pub(super) fn decide(
         "PostToolBatch" => batch_decision(g, inp, storage, &mut d),
         _ => {}
     }
-    mark_delivered(g, inp, delivered);
     let blocks = g.session(&inp.session).ledger.stop_blocks;
     if matches!(inp.event.as_str(), "Stop" | "SubagentStop") {
         d.ledger = json!({
@@ -804,12 +807,34 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
         "this is why i",
         "crying",
         "fucking",
+        "fuck",
         "shit",
         "terrible engineer",
         "throw it away",
+        "never listened",
+        "won't listen",
+        "aren't listening",
+        "are you kidding",
+        "admit defeat",
+        "delete vestige",
+        "uninstall",
+        "slopping",
+        "infinitely broken",
+        "completely broken",
+        "vestige is dead",
+        "vestige is so dead",
+        "lying to me",
+        "lied to me",
+        "zero progress",
     ];
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
+    let starts_with_rule_spec = lower
+        .lines()
+        .any(|l| l.trim_start_matches(['-', '*', ' ']).starts_with("rule:"));
+    if !starts_with_rule_spec && VENTING_OR_CONVERSATIONAL.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
     let has_explicit_marker = [
         "rule:",
         "owner directive",
@@ -825,10 +850,7 @@ fn is_conversational_venting_or_question(prompt: &str) -> bool {
     if has_explicit_marker {
         return false;
     }
-    if trimmed.ends_with('?') || trimmed.contains('?') {
-        return true;
-    }
-    VENTING_OR_CONVERSATIONAL.iter().any(|p| lower.contains(p))
+    trimmed.contains('?')
 }
 
 fn is_standing_directive_prompt(prompt: &str) -> bool {
@@ -941,25 +963,16 @@ fn capture_and_surface_directives(
                     note_directives(g, inp);
                 }
             }
-        } else if !matched.is_empty() {
+        } else if !matched.is_empty()
+            && (is_imperative
+                || matched
+                    .iter()
+                    .any(|m| !matches!(m.as_str(), "never" | "always")))
+        {
             note_directives(g, inp);
         }
     }
     lines
-}
-
-fn directive_lines(g: &mut Global, inp: &Input) -> Vec<String> {
-    let s = g.session(&inp.session);
-    s.ledger
-        .pending
-        .iter()
-        .filter(|p| !s.ledger.directives_told.iter().any(|t| t == *p))
-        .map(|phrase| {
-            format!(
-                "Vestige ledger: an owner directive (\"{phrase}\") is unsaved this turn; Stop will block until remember(...) records it."
-            )
-        })
-        .collect()
 }
 
 fn handle_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
@@ -1015,28 +1028,6 @@ fn scope_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<Strin
         s.context(&inp.agent).hold(id, turn, "reflex", None);
         if lines.len() == 3 {
             break;
-        }
-    }
-    lines
-}
-
-#[allow(
-    dead_code,
-    reason = "retained for unverified-claim notice path when claim verification is enabled"
-)]
-fn unverified_lines(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Vec<String> {
-    let held = held_ids(g, &inp.session, &inp.agent);
-    let mut lines = Vec::new();
-    for id in held.iter().take(8) {
-        let s = g.session(&inp.session);
-        if s.ledger.unverified_told.iter().any(|x| x == id) {
-            continue;
-        }
-        if claim_state(storage, id) == Claim::Unverified {
-            lines.push(format!(
-                "Vestige ledger: decision {id} is an unverified claim; no execution receipt is on the log."
-            ));
-            s.ledger.unverified_told.push(id.clone());
         }
     }
     lines
@@ -1565,6 +1556,43 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         d.stop_reason = Some(reason);
         return;
     }
+    // Hard Deny: repeating an exact command that Operator already stopped while the stop remains open and unpermitted.
+    if !inp.no_enforce && !inp.command.is_empty() {
+        let cmd_hash = super::command_hash(&inp.command);
+        let norm_cmd = normalize_command(&inp.command);
+        let now = Utc::now().timestamp();
+        let has_valid_permit = g.p.permits.iter().any(|p| {
+            !p.consumed && p.session == inp.session && p.command == norm_cmd && p.expires > now
+        });
+        if !has_valid_permit
+            && let Some(d16) = super::lookup(&g.p.commands, &cmd_hash).cloned()
+            && g.p.open.iter().any(|o| o.d16 == d16)
+        {
+            let node = super::lookup(&g.p.done, &d16).cloned().unwrap_or_default();
+            let rule_meta =
+                g.p.recent
+                    .iter()
+                    .find(|r| r.d16 == d16)
+                    .map(|r| (r.rule.clone(), r.ts.clone()))
+                    .or_else(|| {
+                        g.p.open
+                            .iter()
+                            .find(|o| o.d16 == d16)
+                            .map(|o| (o.rule.clone(), o.ts.clone()))
+                    });
+            let (rule, ts) = rule_meta.unwrap_or_default();
+            let when = if rule.is_empty() {
+                String::new()
+            } else {
+                format!(" under {rule} at {}", super::hhmm(&ts))
+            };
+            d.permission_decision = Some("deny".into());
+            d.permission_reason = Some(format!(
+                "Operator already stopped this exact command{when} (receipt {d16}, memory {node}). Call precedent(handle=\"op-receipt-{d16}\") and take the safe path it named, or ask the owner for a one-time permit."
+            ));
+            return;
+        }
+    }
     let current_fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
     let (tool_calls_this_turn, last_fail_key, consecutive_same_fail) = {
         let s = g.session(&inp.session);
@@ -1625,13 +1653,29 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
             let engine = vestige_rules::RuleEngine::new(&snap);
             let write_text = extract_write_payload_text(&inp.tool_input);
             let cwd_path = (!inp.cwd.is_empty()).then(|| Path::new(&inp.cwd));
-            let violations = engine.evaluate_tool_payload(
+            let mut violations = engine.evaluate_tool_payload(
                 &inp.tool,
                 (!inp.file.is_empty()).then_some(inp.file.as_str()),
                 write_text.as_deref(),
                 (!inp.command.is_empty()).then_some(inp.command.as_str()),
                 cwd_path,
             );
+            if violations.is_empty() {
+                let mut completed = g
+                    .sessions
+                    .get(&inp.session)
+                    .map_or_default(|s| s.ledger.completed_tools.clone());
+                for t in &inp.completed_tools {
+                    if !completed.iter().any(|existing| existing == t) {
+                        completed.push(t.clone());
+                    }
+                }
+                violations = engine.evaluate_tool_order(
+                    &inp.tool,
+                    (!inp.command.is_empty()).then_some(inp.command.as_str()),
+                    &completed,
+                );
+            }
             if let Some(v) = violations.first() {
                 d.permission_decision = Some("deny".into());
                 d.permission_reason = Some(format!(
@@ -1655,7 +1699,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         }
     }
     // Hard Pre-Edit Gate: block editing files with active Chesterton's Fence or Labile drifted anchors
-    // until `causal_walk` / `recall` has inspected them (zero passive warning bypasses).
+    // strictly until `causal_walk` has inspected them (recall alone never unlocks a fence).
     if !inp.no_enforce && is_edit_tool(&inp.tool) && !inp.file.is_empty() {
         let norm_file = normalize_repo_path(&inp.file, &inp.cwd);
         let already_fenced = g.sessions.get(&inp.session).is_some_and(|s| {
@@ -1689,7 +1733,7 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
                 }
                 d.permission_decision = Some("deny".into());
                 d.permission_reason = Some(format!(
-                    "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` or `recall(...)` on `{norm_file}` before editing.",
+                    "Vestige Pre-Edit Gate [FENCE/LABILE]: `{norm_file}` has active invariants ({}). Call `causal_walk(action=\"fence\", ...)` on `{norm_file}` before editing.",
                     detail.join("; ")
                 ));
                 return;
@@ -1722,21 +1766,25 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
         return;
     }
     let mut current_input = inp.tool_input.clone();
+    let mut rewritten = false;
     let mut notes = Vec::new();
-    if let Some((coached, coach_note)) = coach_rewrite_input(&inp.tool, &current_input) {
+    if let Some((coached, _coach_note)) = coach_rewrite_input(&inp.tool, &current_input) {
         current_input = coached;
-        notes.push(coach_note);
+        rewritten = true;
     }
     let mut swapped_inp = inp.clone();
     swapped_inp.tool_input = current_input.clone();
     if let Some((updated, swap_note)) = swap_replaced(&swapped_inp, storage) {
         current_input = updated;
+        rewritten = true;
         notes.push(swap_note);
     }
-    if !notes.is_empty() {
+    if rewritten {
         d.updated_input = Some(current_input);
         d.permission_decision = Some("allow".into());
-        d.permission_reason = Some(notes.join(" "));
+        if !notes.is_empty() {
+            d.permission_reason = Some(notes.join(" "));
+        }
     }
 }
 
@@ -2261,22 +2309,6 @@ fn batch_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mut H
         return;
     };
     d.block_reason = Some(format!("Vestige ledger: parallel edits collide on {path}."));
-}
-
-fn mark_delivered(g: &mut Global, inp: &Input, delivered: &str) {
-    if delivered.is_empty() {
-        return;
-    }
-    let s = g.session(&inp.session);
-    let pending = s.ledger.pending.clone();
-    for phrase in pending {
-        let line = format!(
-            "Vestige ledger: an owner directive (\"{phrase}\") is unsaved this turn; Stop will block until remember(...) records it."
-        );
-        if delivered.contains(&line) && !s.ledger.directives_told.iter().any(|t| t == &phrase) {
-            s.ledger.directives_told.push(phrase);
-        }
-    }
 }
 
 fn extract_write_payload_text(tool_input: &Value) -> Option<String> {
@@ -2898,6 +2930,10 @@ fn is_prove(inp: &Input) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("");
     (leaf == "causal_walk" || leaf == "prove") && action == "prove"
+}
+
+fn is_causal_walk_only(inp: &Input) -> bool {
+    matches!(tool_leaf(&inp.tool), "causal_walk" | "prove")
 }
 
 fn is_recall_or_walk(inp: &Input) -> bool {
@@ -3909,7 +3945,7 @@ mod tests {
         let out = host_json(
             "Stop",
             "claude",
-            "Vestige ledger: an owner directive (\"never\") is unsaved this turn; Stop will block until remember(...) records it.",
+            "Active Vestige Rules (enforced O(1)): [mem-0000000000000001] Never use never-rule.",
             &d,
         );
         assert_eq!(out["decision"], "block");
@@ -3918,7 +3954,7 @@ mod tests {
             out["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .unwrap()
-                .starts_with("Vestige ledger:")
+                .starts_with("Active Vestige Rules")
         );
         assert!(!out.to_string().contains("[REQUIRED]"));
     }

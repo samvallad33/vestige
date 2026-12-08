@@ -83,9 +83,9 @@ test('Reflex preserves host fields and returned context inside session action en
       tool_input: { command: 'cargo test', file_path: '/repo/main.rs' }, tool_response: { exit_code: 1, stdout: 'test failed', stderr: 'failure' } };
     const output = await reflex.run({ client, configFile: f.config, input, deadlineMs: 5000 });
     const context = output.additional_context || output.hookSpecificOutput?.additionalContext;
-    assert.match(context, /Native Reflex context/);
-    assert.match(context, /start_points=.*logged_write.*mem-0000000000000001/);
-    assert.doesNotMatch(context, /from_handle|mem-failure|automatically triggered/);
+    assert.equal(context, 'Native Reflex context');
+    assert.equal(context.includes('start_points='), false);
+    assert.doesNotMatch(context, /from_handle|mem-failure|automatically triggered|VESTIGE REFLEX/);
     assert.deepEqual(f.calls().at(-1), { name: 'session', arguments: { action: 'reflex', params: reflex.argumentsFor(client, event, input) } });
   }
 });

@@ -29,6 +29,7 @@ pub enum RuleSurface {
     PublicCopy,
     ToolShell,
     ToolFileWrite,
+    ToolOrder,
 }
 
 impl RuleSurface {
@@ -40,6 +41,7 @@ impl RuleSurface {
             RuleSurface::PublicCopy => matches!(target, RuleSurface::PublicCopy),
             RuleSurface::ToolShell => matches!(target, RuleSurface::ToolShell),
             RuleSurface::ToolFileWrite => matches!(target, RuleSurface::ToolFileWrite),
+            RuleSurface::ToolOrder => matches!(target, RuleSurface::ToolOrder),
         }
     }
 }
@@ -80,6 +82,19 @@ pub enum CompiledPredicate {
         subject_terms: Vec<String>,
         max_value: f64,
         unit: String,
+    },
+    RequireToolBefore {
+        required_tool: String,
+        #[serde(default)]
+        gated_tools: Vec<String>,
+        #[serde(default)]
+        gated_shell_verbs: Vec<String>,
+    },
+    ForbidToolUse {
+        #[serde(default)]
+        tool_names: Vec<String>,
+        #[serde(default)]
+        shell_verbs: Vec<String>,
     },
 }
 
@@ -140,6 +155,7 @@ pub struct RuleEngine {
     command_indices: Vec<usize>,
     path_indices: Vec<usize>,
     numeric_indices: Vec<usize>,
+    tool_order_indices: Vec<usize>,
 }
 
 impl RuleEngine {
@@ -157,6 +173,7 @@ impl RuleEngine {
         let mut command_indices = Vec::new();
         let mut path_indices = Vec::new();
         let mut numeric_indices = Vec::new();
+        let mut tool_order_indices = Vec::new();
 
         for (rule_idx, rule) in set.rules.iter().enumerate() {
             match &rule.predicate {
@@ -212,6 +229,8 @@ impl RuleEngine {
                 CompiledPredicate::ForbidPathPrefix { .. } => path_indices.push(rule_idx),
                 CompiledPredicate::NumericFloor { .. }
                 | CompiledPredicate::NumericCeiling { .. } => numeric_indices.push(rule_idx),
+                CompiledPredicate::RequireToolBefore { .. }
+                | CompiledPredicate::ForbidToolUse { .. } => tool_order_indices.push(rule_idx),
             }
         }
 
@@ -231,6 +250,7 @@ impl RuleEngine {
             command_indices,
             path_indices,
             numeric_indices,
+            tool_order_indices,
         }
     }
 
@@ -640,6 +660,96 @@ impl RuleEngine {
         violations
     }
 
+    /// Deterministically checks `RequireToolBefore` and `ForbidToolUse` predicates against `tool_name`,
+    /// optional shell `command`, and the session's canonical `completed_tools`.
+    pub fn evaluate_tool_order(
+        &self,
+        tool_name: &str,
+        command: Option<&str>,
+        completed_tools: &[String],
+    ) -> Vec<RuleViolation> {
+        if self.tool_order_indices.is_empty() {
+            return Vec::new();
+        }
+        let mut violations = Vec::new();
+        let is_shell = canonical_tool_family(tool_name) == "shell";
+
+        for &idx in &self.tool_order_indices {
+            let Some(rule) = self.rules.get(idx) else {
+                continue;
+            };
+            match &rule.predicate {
+                CompiledPredicate::RequireToolBefore {
+                    required_tool,
+                    gated_tools,
+                    gated_shell_verbs,
+                } => {
+                    if tool_matches_spec(tool_name, required_tool) {
+                        continue;
+                    }
+                    let satisfied = completed_tools
+                        .iter()
+                        .any(|done| tool_matches_spec(done, required_tool));
+                    if satisfied {
+                        continue;
+                    }
+                    let tool_matched = gated_tools
+                        .iter()
+                        .any(|spec| tool_matches_spec(tool_name, spec));
+                    let matched_verb = if is_shell {
+                        command.and_then(|cmd| find_matching_shell_verb(cmd, gated_shell_verbs))
+                    } else {
+                        None
+                    };
+                    if tool_matched || matched_verb.is_some() {
+                        let snippet = matched_verb.unwrap_or_else(|| tool_name.to_string());
+                        violations.push(RuleViolation {
+                            rule_id: rule.rule_id.clone(),
+                            source_memory_id: rule.source_memory_id.clone(),
+                            surface: RuleSurface::ToolOrder,
+                            summary: rule.summary.clone(),
+                            matched_snippet: snippet,
+                            remediation: format!(
+                                "ToolOrder violation per rule {}: call `{}` before `{}`.",
+                                rule.source_memory_id, required_tool, tool_name
+                            ),
+                        });
+                    }
+                }
+                CompiledPredicate::ForbidToolUse {
+                    tool_names,
+                    shell_verbs,
+                } => {
+                    let tool_matched = tool_names
+                        .iter()
+                        .any(|spec| tool_matches_spec(tool_name, spec));
+                    let matched_verb = if is_shell {
+                        command.and_then(|cmd| find_matching_shell_verb(cmd, shell_verbs))
+                    } else {
+                        None
+                    };
+                    if tool_matched || matched_verb.is_some() {
+                        let snippet = matched_verb.unwrap_or_else(|| tool_name.to_string());
+                        violations.push(RuleViolation {
+                            rule_id: rule.rule_id.clone(),
+                            source_memory_id: rule.source_memory_id.clone(),
+                            surface: RuleSurface::ToolOrder,
+                            summary: rule.summary.clone(),
+                            matched_snippet: snippet,
+                            remediation: format!(
+                                "Forbidden tool usage per rule {}: `{}` is blocked.",
+                                rule.source_memory_id, tool_name
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        violations
+    }
+
     /// Formats a compact, token-bounded Active Law Header prioritizing explicit owner directives.
     pub fn active_law_header(&self, max_chars: usize) -> String {
         if self.rules.is_empty() || max_chars < 60 {
@@ -770,6 +880,121 @@ fn is_vestige_control_tool(tool_name: &str) -> bool {
         trimmed.as_str(),
         "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent"
     )
+}
+
+fn normalize_tool_token(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some(rest) = s.strip_prefix("mcp__")
+        && let Some((_, tail)) = rest.split_once("__")
+    {
+        s = tail.to_string();
+    }
+    s
+}
+
+fn canonical_tool_family(raw: &str) -> &'static str {
+    match normalize_tool_token(raw).as_str() {
+        "grep" | "grep_search" | "ripgrep" | "search" => "grep",
+        "glob" | "find_by_name" | "list_dir" => "glob",
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => "read",
+        "edit"
+        | "edit_file"
+        | "multiedit"
+        | "replace_file_content"
+        | "multi_replace_file_content" => "edit",
+        "write" | "write_file" | "write_to_file" | "notebookedit" => "write",
+        "bash" | "shell" | "run_command" | "execute" | "terminal" => "shell",
+        "causal_walk" | "prove" => "causal_walk",
+        "session" | "session_start" => "session",
+        "recall" | "smart_recall" => "recall",
+        "curate" => "curate",
+        "precedent" => "precedent",
+        "remember" => "remember",
+        _ => "",
+    }
+}
+
+fn tool_matches_spec(actual_tool: &str, spec: &str) -> bool {
+    let norm_actual = normalize_tool_token(actual_tool);
+    let norm_spec = normalize_tool_token(spec);
+    if norm_actual.is_empty() {
+        return false;
+    }
+    if norm_actual == norm_spec {
+        return true;
+    }
+    let fam_actual = canonical_tool_family(actual_tool);
+    let fam_spec = canonical_tool_family(spec);
+    !fam_actual.is_empty() && fam_actual == fam_spec
+}
+
+fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {
+    if verbs.is_empty() {
+        return None;
+    }
+    let mut queue: std::collections::VecDeque<String> = split_shell_segments(cmd).into();
+    for _ in 0..32 {
+        let Some(seg) = queue.pop_front() else {
+            break;
+        };
+        let tokens: Vec<String> = seg
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ','))
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        // Unwrap `bash -c "..."`, `sh -c "..."`, `pwsh -Command "..."`, `cmd /c "..."`.
+        let inner = extract_shell_wrapper_body(&seg);
+        if !inner.is_empty() {
+            queue.extend(split_shell_segments(&inner));
+        }
+        for verb in verbs {
+            let v_low = verb.trim().to_ascii_lowercase();
+            if v_low.is_empty() {
+                continue;
+            }
+            let v_words: Vec<&str> = v_low.split_whitespace().collect();
+            if let [target] = v_words.as_slice() {
+                let target = *target;
+                if tokens.iter().take(4).any(|t| {
+                    let tb = t
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(t)
+                        .trim_end_matches(".exe");
+                    tb == target || tb.strip_suffix(".sh") == Some(target)
+                }) {
+                    return Some(verb.clone());
+                }
+            } else if tokens.windows(v_words.len()).any(|w| {
+                w.iter().zip(v_words.iter()).all(|(tok, target)| {
+                    let tb = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+                    tb == *target
+                })
+            }) {
+                return Some(verb.clone());
+            }
+        }
+    }
+    None
+}
+
+fn extract_shell_wrapper_body(seg: &str) -> String {
+    let low = seg.to_ascii_lowercase();
+    for marker in [" -command ", " -lc ", " -c ", " /c "] {
+        if let Some(pos) = low.find(marker) {
+            let tail = seg.get(pos + marker.len()..).unwrap_or("").trim();
+            return tail
+                .trim_matches(|c: char| c == '"' || c == '\'')
+                .to_string();
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -1194,5 +1419,209 @@ mod tests {
         let reloaded = load_snapshot(dir.path());
         assert_eq!(reloaded.schema_version, RULES_SCHEMA_VERSION);
         assert!(!reloaded.rules.is_empty());
+    }
+
+    #[test]
+    fn schema_v3_compiles_and_enforces_tool_order_and_rejects_venting() {
+        assert_eq!(RULES_SCHEMA_VERSION, 3);
+        assert!(!crate::compiler::is_imperative_directive_prompt(
+            "YOU NEVER LISTEN TO ME, vestige is infinitely broken and completely dead"
+        ));
+
+        let natural_rules = compile_memory_to_rules(
+            "mem-tool-order-1",
+            "ALWAYS call causal_walk before grep or file exploration.\nNEVER deploy or publish without precedent.\nNEVER edit without causal_walk.",
+            "rule",
+            &["owner-directive".into()],
+            "user",
+            1_700_000_005_000,
+        );
+        assert!(
+            natural_rules.len() >= 3,
+            "expected all 3 tool-order rules to compile: {natural_rules:?}"
+        );
+
+        let structured_rules = compile_memory_to_rules(
+            "mem-tool-order-2",
+            "RULE: require-tool session before edit, read\nRULE: forbid-tool shell:deploy, web_fetch",
+            "rule",
+            &["owner-directive".into()],
+            "user",
+            1_700_000_005_001,
+        );
+        assert_eq!(structured_rules.len(), 2, "{structured_rules:?}");
+
+        let mut all_rules = natural_rules;
+        all_rules.extend(structured_rules);
+        let engine = RuleEngine::new(&CompiledRuleSet {
+            schema_version: RULES_SCHEMA_VERSION,
+            revision: 1,
+            updated_at_ms: 1_700_000_005_002,
+            sha256: String::new(),
+            rules: all_rules,
+        });
+
+        let grep_denied = engine.evaluate_tool_order("Grep", None, &[]);
+        assert!(
+            grep_denied
+                .iter()
+                .any(|v| v.source_memory_id == "mem-tool-order-1"),
+            "Grep must deny before causal_walk: {grep_denied:?}"
+        );
+
+        let ps_wrapper_denied = engine.evaluate_tool_order(
+            "run_command",
+            Some("powershell -Command \"Select-String -Path src/lib.rs -Pattern foo\""),
+            &[],
+        );
+        assert!(
+            !ps_wrapper_denied.is_empty(),
+            "PowerShell Select-String wrapper must deny before causal_walk"
+        );
+
+        // recall alone must NOT satisfy RequireToolBefore { required_tool: "causal_walk" }.
+        let still_denied_after_recall =
+            engine.evaluate_tool_order("grep_search", None, &["mcp__vestige__recall".into()]);
+        assert!(
+            !still_denied_after_recall.is_empty(),
+            "recall alone must never unlock causal_walk requirement"
+        );
+
+        // causal_walk itself is never blocked, and once completed it unlocks grep & edit.
+        assert!(
+            engine
+                .evaluate_tool_order("mcp__vestige__causal_walk", None, &[])
+                .is_empty()
+        );
+        assert!(
+            engine
+                .evaluate_tool_order("grep_search", None, &["mcp__vestige__causal_walk".into()])
+                .is_empty()
+        );
+        assert!(
+            engine
+                .evaluate_tool_order("edit_file", None, &["causal_walk".into(), "session".into()])
+                .is_empty()
+        );
+
+        // ForbidToolUse blocks forbidden tool/verb unconditionally.
+        let banned = engine.evaluate_tool_order("web_fetch", None, &["causal_walk".into()]);
+        assert_eq!(banned.len(), 1);
+        assert_eq!(banned[0].source_memory_id, "mem-tool-order-2");
+
+        let banned_shell = engine.evaluate_tool_order(
+            "Bash",
+            Some("deploy staging"),
+            &["causal_walk".into(), "precedent".into()],
+        );
+        assert!(
+            banned_shell
+                .iter()
+                .any(|v| v.source_memory_id == "mem-tool-order-2"),
+            "ForbidToolUse must match shell verb even after prerequisite tools: {banned_shell:?}"
+        );
+
+        let deploy_needs_precedent =
+            engine.evaluate_tool_order("Bash", Some("publish crate"), &["causal_walk".into()]);
+        assert!(
+            deploy_needs_precedent
+                .iter()
+                .any(|v| v.source_memory_id == "mem-tool-order-1"),
+            "publish without precedent must trigger RequireToolBefore: {deploy_needs_precedent:?}"
+        );
+        assert!(
+            engine
+                .evaluate_tool_order(
+                    "Bash",
+                    Some("cargo check -p vestige-rules"),
+                    &["causal_walk".into()]
+                )
+                .is_empty()
+        );
+        assert!(
+            RuleEngine::new(&CompiledRuleSet::default())
+                .evaluate_tool_order("Grep", None, &[])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_family_and_shell_verb_helpers_cover_all_families_wrappers_and_bounds() {
+        for (raw, expected) in [
+            ("grep_search", "grep"),
+            ("find_by_name", "glob"),
+            ("view_file", "read"),
+            ("edit_file", "edit"),
+            ("write_to_file", "write"),
+            ("run_command", "shell"),
+            ("prove", "causal_walk"),
+            ("session_start", "session"),
+            ("smart_recall", "recall"),
+            ("curate", "curate"),
+            ("precedent", "precedent"),
+            ("remember", "remember"),
+            ("unknown_tool", ""),
+        ] {
+            assert_eq!(canonical_tool_family(raw), expected, "family for {raw}");
+        }
+
+        assert!(!tool_matches_spec("", "grep"));
+        assert!(!tool_matches_spec("grep", ""));
+        assert!(!tool_matches_spec("", ""));
+        assert!(tool_matches_spec("view_file", "read_file"));
+        assert!(tool_matches_spec("find_by_name", "glob"));
+        assert!(tool_matches_spec("write_to_file", "write"));
+        assert!(tool_matches_spec("edit_file", "edit"));
+
+        assert_eq!(extract_shell_wrapper_body(r#"bash -c "rg foo""#), "rg foo");
+        assert_eq!(extract_shell_wrapper_body("sh -c 'rg foo'"), "rg foo");
+        assert_eq!(
+            extract_shell_wrapper_body(r#"pwsh -Command "select-string foo""#),
+            "select-string foo"
+        );
+        assert_eq!(extract_shell_wrapper_body("echo plain"), "");
+
+        let rg = vec!["rg".to_string()];
+        let deploy = vec!["deploy".to_string()];
+        let npm_pub = vec!["npm publish".to_string()];
+        assert_eq!(
+            find_matching_shell_verb(r#"bash -c "rg foo""#, &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb(r#"bash -c "echo 1 && echo 2 && echo 3 && rg foo""#, &rg)
+                .as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("sh -c 'rg foo'", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb(r#"env bash -c "rg foo""#, &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(find_matching_shell_verb("bash -c", &rg), None);
+        assert_eq!(find_matching_shell_verb(r#"bash -c """#, &rg), None);
+        assert_eq!(
+            find_matching_shell_verb("/usr/bin/rg.exe foo", &rg).as_deref(),
+            Some("rg")
+        );
+        assert_eq!(
+            find_matching_shell_verb("deploy.sh --prod", &deploy).as_deref(),
+            Some("deploy")
+        );
+        assert_eq!(
+            find_matching_shell_verb("env FOO=1 /opt/deploy.sh", &deploy).as_deref(),
+            Some("deploy")
+        );
+        assert_eq!(
+            find_matching_shell_verb("npm publish --dry-run", &npm_pub).as_deref(),
+            Some("npm publish")
+        );
+        assert_eq!(find_matching_shell_verb("npm run publish", &npm_pub), None);
+
+        let long_cmd = format!("{} rg foo", "echo ok; ".repeat(35));
+        assert_eq!(find_matching_shell_verb(&long_cmd, &rg), None);
     }
 }

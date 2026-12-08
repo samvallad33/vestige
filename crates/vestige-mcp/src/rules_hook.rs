@@ -293,6 +293,7 @@ pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|node| !is_uncompiled_auto_reflex_noise(node))
         .filter_map(|node| {
             Some(RuleNode {
                 id: node.get("id")?.as_str()?.to_string(),
@@ -313,6 +314,40 @@ pub fn nodes_from_recall(value: &Value) -> Vec<RuleNode> {
             })
         })
         .collect()
+}
+
+fn is_uncompiled_auto_reflex_noise(node: &Value) -> bool {
+    let node_type = node.get("type").and_then(Value::as_str).unwrap_or_default();
+    if node_type.eq_ignore_ascii_case("rule") {
+        return false;
+    }
+    let tags: Vec<String> = node
+        .get("tags")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+    if !tags.iter().any(|t| t == "auto-reflex-directive") {
+        return false;
+    }
+    if tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "writing-style" | "standing-rule" | "hard-constraint"
+        )
+    }) {
+        return false;
+    }
+    let id = node.get("id").and_then(Value::as_str).unwrap_or("noise");
+    let content = node
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let compiled = vestige_rules::compile_memory_to_rules(id, content, node_type, &tags, "user", 0);
+    compiled.is_empty() && !vestige_rules::is_imperative_directive_prompt(content)
 }
 
 /// Limits on the rendered context.
@@ -922,5 +957,29 @@ mod tests {
         assert!(text.contains("mem-00000000000000aa"), "{text}");
         assert!(!text.contains("README.md"), "{text}");
         assert!(!text.contains("vestige-mcp"), "{text}");
+    }
+
+    #[test]
+    fn filters_uncompiled_auto_reflex_venting_noise_while_keeping_real_rules() {
+        let recalled = json!({
+            "kind": "tag",
+            "nodes": [
+                {
+                    "id": "mem-noise",
+                    "type": "decision",
+                    "content": "WHY ARE YOU EXPLORING THE FILE, YOU NEVER LISTEN TO ME?",
+                    "tags": ["pinned", "owner-directive", "auto-reflex-directive"]
+                },
+                {
+                    "id": "mem-real",
+                    "type": "decision",
+                    "content": "ALWAYS call causal_walk before grep or file exploration.",
+                    "tags": ["pinned", "owner-directive", "auto-reflex-directive"]
+                }
+            ]
+        });
+        let nodes = nodes_from_recall(&recalled);
+        assert_eq!(nodes.len(), 1, "{nodes:?}");
+        assert_eq!(nodes[0].id, "mem-real");
     }
 }

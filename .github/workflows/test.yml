@@ -159,7 +159,7 @@ jobs:
         run: |
           cargo build -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bins
-      - name: Run ALL 8 live-binary hook E2E suites (zero unexpected skips)
+      - name: Run ALL 10 live-binary hook E2E suites (zero unexpected skips)
         shell: bash
         run: |
           ext=""
@@ -178,6 +178,8 @@ jobs:
           node scripts/ci-node-test.mjs \
             --require-no-skips \
             --allow-skip-pattern "2\\. Live Antigravity installation" \
+            packages/vestige-init/test/zero-nudge-audit.test.js \
+            packages/vestige-init/test/agent-compliance-monster-e2e.test.js \
             packages/vestige-init/test/antigravity-hooks-liveness.test.js \
             packages/vestige-init/test/multi-runtime-hooks.test.js \
             packages/vestige-init/test/nervous-system-5-organs-e2e.test.js \
@@ -263,7 +265,8 @@ jobs:
             packages/vestige-init/test/replay.test.js \
             packages/vestige-init/test/six-tool-memory-hooks.test.js \
             packages/vestige-init/test/stage.test.js \
-            packages/vestige-init/test/story.test.js
+            packages/vestige-init/test/story.test.js \
+            packages/vestige-init/test/zero-nudge-audit.test.js
 
   coverage:
     name: Code Coverage

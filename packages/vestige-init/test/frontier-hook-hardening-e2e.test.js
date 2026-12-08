@@ -79,7 +79,7 @@ function createSandbox() {
     fs.writeFileSync(path.join(repoDir, 'src', `mod_${i}.rs`), `pub fn fn_${i}() -> u32 { ${i} }\n`);
   }
 
-  for (const f of ['memory.cjs', 'reflex.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+  for (const f of ['memory.cjs', 'reflex.cjs', 'hard-gates.cjs', 'guard.cjs', 'stop-memory.cjs']) {
     fs.copyFileSync(path.join(HOOKS_DIR, f), path.join(hooksCopy, f));
   }
   fs.copyFileSync(path.join(LIB_DIR, 'memory-triggers.cjs'), path.join(libCopy, 'memory-triggers.cjs'));
@@ -434,8 +434,8 @@ test('FRONTIER 3: 12-way parallel PreToolUse/PostToolUse burst preserves turnSta
     const results = await Promise.all(burst);
     const deniedCount = results.filter((r) => r.decision === 'deny' && /CAUSAL-FIRST/i.test(String(r.reason || ''))).length;
     const allowedCount = results.filter((r) => r.decision === 'allow').length;
-    assert.equal(allowedCount, 2, `blind read cap leaked under 12-way concurrency: allowed=${allowedCount} denied=${deniedCount}`);
-    assert.equal(deniedCount, 10, `expected exact 10 CAUSAL-FIRST denials in 12-way blind read burst, got denied=${deniedCount}`);
+    assert.equal(allowedCount, 1, `blind read cap leaked under 12-way concurrency: allowed=${allowedCount} denied=${deniedCount}`);
+    assert.equal(deniedCount, 11, `expected exact 11 CAUSAL-FIRST denials in 12-way blind read burst, got denied=${deniedCount}`);
 
     // Parallel PostToolUse taint burst: private data read + untrusted web fetch must BOTH survive without clobbering.
     const convTaint = 'parallel-taint-session';

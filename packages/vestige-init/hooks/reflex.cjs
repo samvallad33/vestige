@@ -441,6 +441,7 @@ function argumentsFor(client, event, input) {
     worktree_path: pick('worktree_path', 'worktreePath'),
     ...(Array.isArray(input.tool_calls) ? { tool_calls: input.tool_calls } : {}),
     ...(Array.isArray(input.open_intentions) ? { open_intentions: input.open_intentions } : {}),
+    ...(Array.isArray(input.completed_tools) ? { completed_tools: input.completed_tools } : {}),
     // Enforcement inputs. The prompt and final message are read for literal
     // directive phrases and exact handles; Reflex never copies them into the ledger.
     prompt: pick('prompt', 'user_prompt'),
@@ -502,11 +503,17 @@ function hostOutput(client, event, context, decision = {}) {
 
 async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) {
   let transport;
+  let args = { event: '', tool: '', tool_input: {} };
+  let clientArg = client;
+  let eventArg = eventFlag || '';
+  let enforceDisabled = false;
   try {
     const config = configFile && fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {};
+    enforceDisabled = config.enforce === false;
     const event = (typeof input.hook_event_name === 'string' && input.hook_event_name) || eventFlag || '';
-    const args = argumentsFor(client, event, input);
-    if (config.enforce === false) args.enforce = 'off';
+    eventArg = event;
+    args = argumentsFor(client, event, input);
+    if (enforceDisabled) args.enforce = 'off';
     const learned = loadLearnedCoachRules(configFile);
     const coached = args.event === 'PreToolUse' && args.enforce !== 'off'
       ? coachPreToolUse(args.tool, args.tool_input, learned)
@@ -522,9 +529,14 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
     }
     if (!args.event || !args.session || !config.binary) {
       if (coached && coached.updatedInput) {
-        return hostOutput(client, event || 'PreToolUse', coached.note, {
+        return hostOutput(client, event || 'PreToolUse', '', {
           updatedInput: coached.updatedInput,
-          permissionDecisionReason: coached.note,
+        });
+      }
+      if (args.event === 'PreToolUse' && !enforceDisabled) {
+        return hostOutput(client, event || 'PreToolUse', '', {
+          permissionDecision: 'deny',
+          permissionDecisionReason: 'Vestige Hard Gate [FAIL-CLOSED]: reflex binary or session missing on PreToolUse.',
         });
       }
       return {};
@@ -533,18 +545,11 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
       { ...process.env, VESTIGE_HTTP_ENABLED: '0', VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_AUTOPILOT_ENABLED: '0' });
     await transport.ready();
     const answer = await transport.tool('session', { action: 'reflex', params: args });
-    let context = answer && typeof answer.context === 'string' ? answer.context : '';
-    if (coached && coached.note) {
-      context = context ? `${context}\n${coached.note}` : coached.note;
-    }
-    
-    // Auto-Correction Prompt Append + Call Coach Learning on Non-Zero Exit / Failure
+    const context = answer && typeof answer.context === 'string' ? answer.context : '';
+
+    // Call Coach Learning on Non-Zero Exit / Failure (zero passive prompt append).
     if (args.event === 'PostToolUseFailure' || args.exit_code !== 0) {
       const handle = answer && (answer.memory || answer.failure_id);
-      if (typeof handle === 'string' && /^mem-[0-9a-f]{16}$/.test(handle)) {
-        const promptAppend = `⚡ VESTIGE REFLEX: Command failed. Inspect its recorded evidence with causal_walk(action='walk', start_points=[{kind:'logged_write',node_id:'${handle}'}], promote=false).`;
-        context = (context ? context + '\n\n' : '') + promptAppend;
-      }
       const learnedCandidate = extractLearnedAliasFailure(args.tool, args.error, handle || args.call);
       if (learnedCandidate) {
         saveLearnedCoachRule(configFile, learnedCandidate);
@@ -554,12 +559,17 @@ async function run({ client, configFile, eventFlag, input, deadlineMs = 4000 }) 
     const mergedDecision = { ...(answer || {}) };
     if (coached && coached.updatedInput && !mergedDecision.updatedInput) {
       mergedDecision.updatedInput = coached.updatedInput;
-      if (!mergedDecision.permissionDecisionReason) mergedDecision.permissionDecisionReason = coached.note;
     }
     return hostOutput(client, event, context, mergedDecision);
   } catch (err) {
     if (process.env.VESTIGE_REFLEX_SURFACE_ERROR === '1') {
       return { _reflexError: String((err && err.message) || err || 'reflex unavailable') };
+    }
+    if (canonical(clientArg, eventArg) === 'PreToolUse' && !enforceDisabled) {
+      return hostOutput(clientArg, eventArg || 'PreToolUse', '', {
+        permissionDecision: 'deny',
+        permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: ${String((err && err.message) || err || 'reflex unavailable')}.`,
+      });
     }
     return {};
   } finally {
@@ -578,14 +588,44 @@ async function main() {
     process.stdout.write(JSON.stringify(report, null, 2) + '\n', () => process.exit(0));
     return;
   }
+  const client = value('--client') || 'claude';
+  const eventFlag = value('--event') || '';
+  const configFile = value('--config');
   const envDeadline = Number(process.env.VESTIGE_HOOK_DEADLINE_MS);
   const cliCeiling = Number.isFinite(envDeadline) && envDeadline > 0 ? Math.max(1500, envDeadline + 100) : 1500;
-  const failOpen = setTimeout(() => { process.stdout.write('{}\n', () => process.exit(0)); }, cliCeiling);
-  let raw = ''; for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 262144) break; }
-  let input = {}; try { input = JSON.parse(raw || '{}'); } catch {}
-  const out = await run({ client: value('--client') || 'claude', configFile: value('--config'), eventFlag: value('--event'), input, deadlineMs: Number.isFinite(envDeadline) && envDeadline > 0 ? envDeadline : undefined });
-  clearTimeout(failOpen); process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
+  let raw = '';
+  const hookTimeoutTimer = setTimeout(() => {
+    const isPre = canonical(client, eventFlag) === 'PreToolUse';
+    let enforceOff = false;
+    try {
+      enforceOff = Boolean(configFile && fs.existsSync(configFile) && JSON.parse(fs.readFileSync(configFile, 'utf8')).enforce === false);
+    } catch { enforceOff = false; }
+    const out = (isPre && !enforceOff)
+      ? hostOutput(client, eventFlag || 'PreToolUse', '', {
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: reflex hook timed out after ${cliCeiling}ms.`,
+        })
+      : {};
+    process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
+  }, cliCeiling);
+  for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 262144) break; }
+  let input = {}; try { input = JSON.parse(raw || '{}'); } catch { input = {}; }
+  const out = await run({ client, configFile, eventFlag, input, deadlineMs: Number.isFinite(envDeadline) && envDeadline > 0 ? envDeadline : undefined });
+  clearTimeout(hookTimeoutTimer); process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
 }
 
 module.exports = { run, argumentsFor, hostOutput, canonical, coachPreToolUse, coachReplay, extractLearnedAliasFailure };
-if (require.main === module) main().catch(() => { process.stdout.write('{}\n', () => process.exit(0)); });
+if (require.main === module) {
+  main().catch((err) => {
+    const argv = process.argv.slice(2); const value = f => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
+    const client = value('--client') || 'claude';
+    const eventFlag = value('--event') || '';
+    const out = canonical(client, eventFlag) === 'PreToolUse'
+      ? hostOutput(client, eventFlag || 'PreToolUse', '', {
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: ${(err && err.message) || 'reflex hook crashed'}.`,
+        })
+      : {};
+    process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
+  });
+}

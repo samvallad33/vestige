@@ -19,6 +19,7 @@ fn bash_req(cmd: &str, data_dir: &Path) -> EvalReq {
         data_dir: Some(data_dir.to_path_buf()),
         last_assistant_message: None,
         transcript_path: None,
+        completed_tools: Vec::new(),
     }
 }
 
@@ -530,4 +531,97 @@ fn unit_mutant_killers_for_gate_predicates_and_dialects() {
     let (def_s_code, def_s_out, _) = format_dispatch_stop_block("claude", "stop reason");
     assert_eq!(def_s_code, 0);
     assert_eq!(def_s_out.expect("default stop")["decision"], "block");
+
+    // Read/search/write alias & path-field coverage (zero silent alias bypasses)
+    assert!(!is_read_tool("Bash"));
+    assert!(!is_read_tool("edit_file"));
+    for alias in [
+        "read_files",
+        "cat",
+        "ripgrep",
+        "search_files",
+        "find_in_files",
+        "list_files",
+    ] {
+        assert!(is_read_tool(alias), "expected read/search alias: {alias}");
+    }
+    assert!(!is_write_tool("Bash"));
+    assert!(!is_write_tool("read_file"));
+    for alias in [
+        "multi_edit",
+        "notebook_edit",
+        "apply_diff",
+        "editfile",
+        "writefile",
+        "replace",
+        "replace_in_file",
+        "search_and_replace",
+        "insert_content",
+    ] {
+        assert!(is_write_tool(alias), "expected write alias: {alias}");
+    }
+    assert!(!is_sensitive_secret_path("src/main.rs"));
+    assert!(!is_sensitive_secret_path(".env.example"));
+    for sensitive in [
+        "/tmp/authorized_keys",
+        "/tmp/known_hosts",
+        ".ssh",
+        "~/.ssh",
+        "~/.ssh/config",
+        ".aws",
+        "~/.aws",
+        "~/.aws/config",
+        ".kube",
+        "~/.kube",
+        "~/.kube/config",
+        ".gnupg",
+        "~/.gnupg",
+        "~/.gnupg/secring.gpg",
+        ".config/gh",
+        "~/.config/gh",
+        "~/.config/gh/hosts.yml",
+    ] {
+        assert!(
+            is_sensitive_secret_path(sensitive),
+            "expected sensitive secret path: {sensitive}"
+        );
+    }
+    for (tool, key, val) in [
+        ("apply_diff", "target_file", "~/.ssh/id_rsa"),
+        ("ripgrep", "search_path", "~/.ssh"),
+        ("search_files", "search_directory", "~/.aws/credentials"),
+        ("find_in_files", "directory_path", "~/.config/gh"),
+        ("list_files", "root", "~/.kube"),
+        ("grep_search", "glob", "~/.gnupg/*"),
+        ("ripgrep", "pattern", "~/.npmrc"),
+        ("read_file", "Uri", "file:///home/user/.env"),
+        ("replace_in_file", "uri", "file:///home/user/.env.local"),
+    ] {
+        let req = parse_eval_req(
+            "claude",
+            &json!({
+                "session_id": "s-alias",
+                "tool_name": tool,
+                "tool_input": { (key): val, "limit": 900 }
+            })
+            .to_string(),
+        );
+        assert_eq!(req.file_path.as_deref(), Some(val), "{tool} {key}");
+        let v = evaluate_gate(&req);
+        assert!(v.deny, "expected OP-011 deny for {tool} {key}={val}");
+        assert_eq!(v.rule_id.as_deref(), Some("OP-011"));
+    }
+    for safe_search in ["ripgrep", "search_files", "find_in_files", "list_files"] {
+        let mut req = bash_req("", dir.path());
+        req.tool_name = safe_search.to_string();
+        req.command = None;
+        req.file_path = Some(dir.path().to_string_lossy().to_string());
+        req.read_limit = Some(999);
+        let v = evaluate_gate(&req);
+        assert!(
+            !v.deny,
+            "search tool {safe_search} must not trip read bloat: {:?}",
+            v.reason
+        );
+    }
 }

@@ -539,7 +539,7 @@ Drop-in, schema-verified Vestige hook configurations, native plugins, and SDK ad
 - **Zero-Prompt Recall + Capsule + Active Intentions** on session start & prompt submit
 - **Call Coach (CC-001..CC-013)** pre-execution alias & token-budget optimization
 - **Operator Guard + \`precedent()\`** fail-closed safety & secret-scan commit gates
-- **Anti-Spiral, Chesterton's Fence & Blast-Radius** warnings across long runs
+- **Anti-Spiral, Chesterton's Fence & Blast-Radius** hard gates across long runs
 - **Proof-Carrying Finish** at Stop + git \`post-commit\` receipt capture
 
 ## Quick Install
@@ -608,7 +608,7 @@ function installSharedRuntime(home, { guard = false, dryRun = false } = {}) {
   if (!dryRun) {
     fs.mkdirSync(baseHooksDir, { recursive: true });
     fs.mkdirSync(libDir, { recursive: true });
-    for (const file of ['vestige-bridge.cjs', 'agy-bridge.cjs', 'agy-hooks.json', 'reflex.cjs', 'memory.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+    for (const file of ['vestige-bridge.cjs', 'agy-bridge.cjs', 'agy-hooks.json', 'hard-gates.cjs', 'reflex.cjs', 'memory.cjs', 'guard.cjs', 'stop-memory.cjs']) {
       const src = path.join(INIT_HOOKS, file);
       if (fs.existsSync(src)) fs.copyFileSync(src, path.join(baseHooksDir, file));
     }

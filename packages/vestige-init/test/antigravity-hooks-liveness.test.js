@@ -87,7 +87,7 @@ function createIsolatedBridgeEnv() {
   }
   fs.writeFileSync(path.join(opHome, 'mode'), 'enforce\n');
 
-  for (const f of ['memory.cjs', 'reflex.cjs', 'guard.cjs', 'stop-memory.cjs']) {
+  for (const f of ['memory.cjs', 'reflex.cjs', 'hard-gates.cjs', 'guard.cjs', 'stop-memory.cjs']) {
     fs.copyFileSync(path.join(HOOKS_DIR, f), path.join(hooksCopyDir, f));
   }
   fs.copyFileSync(path.join(LIB_DIR, 'memory-triggers.cjs'), path.join(libCopyDir, 'memory-triggers.cjs'));
@@ -273,6 +273,7 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
     assert.ok(fs.existsSync(path.join(agyDir, 'hooks.json')));
     assert.ok(fs.existsSync(path.join(agyDir, 'bridge', 'agy-bridge.cjs')));
     assert.ok(fs.existsSync(path.join(agyDir, 'bridge', 'hooks', 'reflex.cjs')));
+    assert.ok(fs.existsSync(path.join(agyDir, 'bridge', 'hooks', 'hard-gates.cjs')));
     assert.ok(fs.existsSync(path.join(agyDir, 'bridge', 'hooks', 'memory.cjs')));
 
     const bCfg = JSON.parse(fs.readFileSync(path.join(agyDir, 'bridge', 'bridge.json'), 'utf8'));
@@ -283,7 +284,7 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
     const insp = await setup.inspect(tmpHome, 5000);
     assert.ok(insp.clients.some(c => c.id === 'antigravity'));
     const agyChecks = insp.checks.filter(c => c.name.startsWith('Antigravity plugin:'));
-    assert.equal(agyChecks.length, 11);
+    assert.equal(agyChecks.length, 12);
     assert.ok(agyChecks.every(c => c.ok), JSON.stringify(agyChecks));
 
     const again = setup.plan({ home: tmpHome, bin: fakeBin, platform: process.platform, clients: ['antigravity'] });
@@ -504,7 +505,11 @@ test('7. UNDENIABLE E2E: Mid-Conversation Anti-Spiral forces causal_walk/recall 
       cwd: REPO_ROOT,
       lastUserInput: 'Fix cargo test failure.',
     });
-    assert.match(stage2Notice.injectSteps?.[0]?.systemMessage?.systemMessage || '', /Anti-Spiral \[Stage 2\]/);
+    assert.equal(
+      (stage2Notice.injectSteps?.[0]?.systemMessage?.systemMessage || '').includes('Anti-Spiral'),
+      false,
+      'PreInvocation must emit zero passive Anti-Spiral nudges before PreToolUse hard-blocks'
+    );
 
     const editStage2 = env.callBridge('PreToolUse', {
       conversationId: sid,
@@ -515,6 +520,7 @@ test('7. UNDENIABLE E2E: Mid-Conversation Anti-Spiral forces causal_walk/recall 
     });
     assert.equal(editStage2.decision, 'deny');
     assert.match(editStage2.reason, /Anti-Spiral \[Stage 2\]/);
+    assert.match(editStage2.reason, /search_web/);
 
     // search_web clears Stage 2 escalation; passing run clears spiral completely
     env.callBridge('PostToolUse', {

@@ -17,7 +17,7 @@ const MAX_READ_BODY_FILE_BYTES: usize = 256 * 1024;
 
 /// Active schema version for `compiled_rules.json`. Snapshots with an older
 /// `schema_version` are treated as stale so upgrades recompile cleanly from Strata.
-pub const RULES_SCHEMA_VERSION: u32 = 2;
+pub const RULES_SCHEMA_VERSION: u32 = 3;
 
 /// Canonical path to the active compiled rule snapshot inside `data_dir`.
 pub fn rules_snapshot_path(data_dir: &Path) -> PathBuf {
