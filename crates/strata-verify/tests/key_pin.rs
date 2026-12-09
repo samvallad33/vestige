@@ -117,8 +117,8 @@ fn resign_receipt(log_dir: &Path, new_key: &SigningKey) {
         .filter(|path| path.extension().is_some_and(|ext| ext == "seg") && path != &seg)
         .collect();
     later.sort();
-    for path in later {
-        let mut bytes = std::fs::read(&path).unwrap();
+    for path in &later {
+        let mut bytes = std::fs::read(path).unwrap();
         assert_eq!(
             bytes.len(),
             HEADER_WIRE_SIZE,
@@ -128,6 +128,22 @@ fn resign_receipt(log_dir: &Path, new_key: &SigningKey) {
         header.prev_segment_hash = segment_hash;
         bytes = borsh::to_vec(&header).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+    if let Some(prev_sig) = strata::read_active_head_sig(log_dir).unwrap() {
+        let last_seg = later.last().expect("at least one active segment");
+        let last_bytes = std::fs::read(last_seg).unwrap();
+        let last_header: SegmentHeader = borsh::from_slice(&last_bytes).unwrap();
+        assert_eq!(prev_sig.segment_id, last_header.segment_id);
+        let new_sig = strata::ActiveHeadSig::sign(
+            &strata_key,
+            prev_sig.segment_no,
+            prev_sig.segment_id,
+            prev_sig.total_seq,
+            prev_sig.segment_frame_count,
+            header_hash(&last_header),
+            merkle_root(&[]),
+        );
+        std::fs::write(log_dir.join("head.sig"), borsh::to_vec(&new_sig).unwrap()).unwrap();
     }
 }
 

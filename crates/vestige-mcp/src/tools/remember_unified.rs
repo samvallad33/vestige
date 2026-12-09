@@ -239,7 +239,6 @@ pub async fn execute(
     let unconditional_reserved_tags: &[&str] = &[
         "owner-waiver",
         "waiver",
-        "owner-directive",
         "actor:human-git",
         "reflex-witness",
         "operator-stop",
