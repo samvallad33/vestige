@@ -130,6 +130,9 @@ pub struct ParkedConcern {
 pub struct ClearingSpaceReport {
     /// Total unresolved items observed across categories.
     pub total_unresolved: usize,
+    /// Highest-priority actionable concern selected for immediate Focusing attention
+    /// (prefers non-dormant stoppages/tangles/open cruxes before dormant intentions).
+    pub lead_crux: Option<ParkedConcern>,
     /// Number of items surfaced cleanly under the titration budget.
     pub parked: Vec<ParkedConcern>,
     /// Number of remaining lower-priority items left safely outside the window.
@@ -254,6 +257,11 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
             .then_with(|| a.handle.cmp(&b.handle))
     });
 
+    let lead_crux = ranked
+        .iter()
+        .find(|p| p.kind != ConcernKind::DormantIntention)
+        .or_else(|| ranked.first())
+        .cloned();
     let total_unresolved = ranked.len();
     let deferred_count = total_unresolved.saturating_sub(cap);
     ranked.truncate(cap);
@@ -266,6 +274,7 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
 
     ClearingSpaceReport {
         total_unresolved,
+        lead_crux,
         parked: ranked,
         deferred_count,
         counts_by_kind,
@@ -393,11 +402,42 @@ pub struct CarryingForwardOutcome {
     pub retroactive_affected_handles: Vec<String>,
 }
 
+/// Read-only diagnostic projection of an active [`FocusingProcess`] exposing every
+/// Direct Referent, handle proposal/rejection, and concrete evidence facet field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusingProcessSummary {
+    /// Current state in the 6-movement cycle.
+    pub state: MovementState,
+    /// Cleared-space basis-point ratio captured at Movement 1 entry when started via [`FocusingProcess::from_cleared_space`].
+    pub cleared_space_ratio_bps: Option<u32>,
+    /// Exact unresolved handle in Strata.
+    pub referent_handle: String,
+    /// Concrete failure/observation instance (*TAE Step 1*).
+    pub anchor_instance: String,
+    /// Explicit paradox or tension (*TAE Step 2*).
+    pub crux_tension: String,
+    /// Active candidate phrasing under resonance testing.
+    pub active_handle: Option<HandleCandidate>,
+    /// Explicitly rejected formulations with recorded insufficiency reasons (*TAE Step 3*).
+    pub rejected_handles: Vec<HandleCandidate>,
+    /// Concrete supporting and resisting facets with observations and witness handles (*TAE Step 6*).
+    pub facets: Vec<EvidenceFacet>,
+    /// Count of supporting concrete facets currently attached.
+    pub supporting_facets_count: usize,
+    /// Handles of unreconciled falsifying facets currently talking back.
+    pub resisting_facet_ids: Vec<String>,
+    /// Consecutive stagnant retries without facet differentiation.
+    pub stagnant_probe_count: u32,
+}
+
 /// Stateful deterministic Focusing process linking a Direct Referent to a verified Felt Shift.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusingProcess {
     /// Current state in the 6-movement cycle.
     pub state: MovementState,
+    /// Cleared-space availability recorded when transitioned from Movement 1.
+    #[serde(default)]
+    pub cleared_space_ratio_bps: Option<u32>,
     /// Direct referent anchored in Strata.
     pub referent: DirectReferent,
     /// Active candidate handle currently being resonated.
@@ -414,9 +454,10 @@ impl FocusingProcess {
     /// Movement 1 -> 2 bridge: begin a Focusing process from a completed *Clearing a Space*
     /// inventory with a chosen Direct Referent ready for attention.
     #[must_use]
-    pub fn from_cleared_space(_report: &ClearingSpaceReport, referent: DirectReferent) -> Self {
+    pub fn from_cleared_space(report: &ClearingSpaceReport, referent: DirectReferent) -> Self {
         Self {
             state: MovementState::ClearedSpace,
+            cleared_space_ratio_bps: Some(report.clear_space_ratio_bps),
             referent,
             active_handle: None,
             rejected_handles: Vec::new(),
@@ -430,11 +471,38 @@ impl FocusingProcess {
     pub fn anchor(referent: DirectReferent) -> Self {
         Self {
             state: MovementState::DirectReferentAnchored,
+            cleared_space_ratio_bps: None,
             referent,
             active_handle: None,
             rejected_handles: Vec::new(),
             facets: Vec::new(),
             stagnant_probe_count: 0,
+        }
+    }
+
+    /// Produce a deterministic read-only diagnostic projection of this process.
+    #[must_use]
+    pub fn summary(&self) -> FocusingProcessSummary {
+        let supporting_facets_count = self.facets.iter().filter(|f| f.supports).count();
+        let mut resisting_facet_ids: Vec<String> = self
+            .facets
+            .iter()
+            .filter(|f| !f.supports && !f.reconciled)
+            .map(|f| f.facet_id.clone())
+            .collect();
+        resisting_facet_ids.sort();
+        FocusingProcessSummary {
+            state: self.state,
+            cleared_space_ratio_bps: self.cleared_space_ratio_bps,
+            referent_handle: self.referent.referent_handle.clone(),
+            anchor_instance: self.referent.anchor_instance.clone(),
+            crux_tension: self.referent.crux_tension.clone(),
+            active_handle: self.active_handle.clone(),
+            rejected_handles: self.rejected_handles.clone(),
+            facets: self.facets.clone(),
+            supporting_facets_count,
+            resisting_facet_ids,
+            stagnant_probe_count: self.stagnant_probe_count,
         }
     }
 
@@ -1041,6 +1109,10 @@ mod tests {
         assert_eq!(report.parked.len(), 3);
         assert_eq!(report.deferred_count, 1);
         // Same score tie breaks deterministically ascending by handle ID.
+        assert_eq!(
+            report.lead_crux.as_ref().map(|c| c.handle.as_str()),
+            Some("mem-fail-a")
+        );
         assert_eq!(report.parked[0].handle, "mem-fail-a");
         assert_eq!(report.parked[1].handle, "mem-fail-b");
         assert_eq!(report.parked[2].handle, "mem-tangle");
@@ -1227,8 +1299,19 @@ mod tests {
             },
         );
         assert_eq!(proc.state, MovementState::ClearedSpace);
+        assert_eq!(proc.cleared_space_ratio_bps, Some(10_000));
         proc.focus_referent();
         assert_eq!(proc.state, MovementState::DirectReferentAnchored);
+        let snap = proc.summary();
+        assert_eq!(snap.referent_handle, "fail-blank-guard");
+        assert_eq!(
+            snap.anchor_instance,
+            "Snapshot digest mismatched after parallel run"
+        );
+        assert_eq!(
+            snap.crux_tension,
+            "Pure read path drifted without write mutation"
+        );
 
         // Blank candidate_id or phrasing must fail closed.
         assert!(

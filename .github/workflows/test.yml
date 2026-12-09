@@ -34,7 +34,7 @@ jobs:
   operator-lite:
     name: Native Rust Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +54,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run native Rust gate, rules & proptest suites via cargo-nextest (zero skips)
+      - name: Run native Rust gate, rules, proptest & crash-consistency suites (zero skips)
         shell: bash
         run: |
           cargo nextest run --profile ci -p vestige-hook -p vestige-rules
@@ -62,18 +62,37 @@ jobs:
           command -v python3 >/dev/null 2>&1 || PY=python
           "$PY" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
           cargo test -p vestige-mcp --lib native_
-      - name: Build vestige CLI and enforce offline gate + release latency budget
+          cargo test -p vestige-mcp --test crash_consistency_and_locks -- --test-threads=1
+      - name: Build release binaries and enforce offline gate, size ceilings & latency budget
         shell: bash
         run: |
           cargo build --release -p vestige-hook --bin vestige-hook
-          cargo build -p vestige-mcp --bin vestige
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            cargo build --release -p vestige-mcp --bin vestige
+            cargo build --release -p vestige-mcp --bin vestige-mcp
+            VESTIGE_CLI="$PWD/target/release/vestige${ext}"
+          else
+            cargo build -p vestige-mcp --bin vestige
+            VESTIGE_CLI="$PWD/target/debug/vestige${ext}"
+          fi
           export VESTIGE_HOOK_BIN="$PWD/target/release/vestige-hook${ext}"
           "$VESTIGE_HOOK_BIN" --version
-          node scripts/check-hook-latency.mjs
-          "./target/debug/vestige${ext}" gate test
-          "./target/debug/vestige${ext}" gate status
+          node scripts/check-binary-size-and-perf.mjs --bin-dir "$PWD/target/release" --profile release
+          "$VESTIGE_CLI" gate test
+          "$VESTIGE_CLI" gate status
+      - name: Upload Linux release binaries for zero-toolchain clean-room install E2E
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vestige-cleanroom-bins
+          path: |
+            target/release/vestige-hook
+            target/release/vestige
+            target/release/vestige-mcp
+          retention-days: 1
+          if-no-files-found: error
 
   unit-tests:
     name: Unit Tests
@@ -90,14 +109,17 @@ jobs:
   mcp-tests:
     name: MCP E2E Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
-      - run: |
+      - env:
+          SHUTTLE_SEED: "20261209"
+          SHUTTLE_ITERATIONS: "8"
+        run: |
           cargo test -p vestige-mcp \
             --test boot_no_network \
             --test stdio_shutdown \
@@ -109,7 +131,10 @@ jobs:
             --test attach_stdio \
             --test v3_dispatch \
             --test six_tool_surface \
-            --test unified_hook_surface
+            --test unified_hook_surface \
+            --test differential_parser_corpus \
+            --test deterministic_concurrency_sim \
+            --test metamorphic_retrieval_and_dag
 
   journey-tests:
     name: User Journey Tests
@@ -143,7 +168,7 @@ jobs:
   antigravity-hooks-e2e:
     name: Antigravity 6-Tool E2E Hooks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -164,7 +189,7 @@ jobs:
         run: |
           cargo build -p vestige-hook --bin vestige-hook
           cargo build -p vestige-mcp --bins
-      - name: Run ALL 11 live-binary hook E2E suites (zero unexpected skips)
+      - name: Run ALL 15 live-binary hook E2E suites (zero unexpected skips)
         shell: bash
         run: |
           ext=""
@@ -193,7 +218,11 @@ jobs:
             packages/vestige-init/test/frontier-hook-hardening-e2e.test.js \
             packages/vestige-init/test/hard-gate-compliance-gauntlet.test.js \
             packages/vestige-init/test/memory-native.test.js \
-            packages/vestige-init/test/memory-edge.test.js
+            packages/vestige-init/test/memory-edge.test.js \
+            packages/vestige-init/test/decision-why-backfill-seed-e2e.test.js \
+            packages/vestige-init/test/zero-false-positive-e2e.test.js \
+            packages/vestige-init/test/six-tool-hook-roundtrip-contract.test.js \
+            packages/vestige-init/test/os-shell-parity-e2e.test.js
 
   mutants-hook:
     name: PR-Diff Mutation Gate (vestige-hook & vestige-rules)
@@ -242,6 +271,107 @@ jobs:
             -p vestige-hook \
             -p vestige-rules
 
+  mutants-mcp-gates:
+    name: PR-Diff Mutation Gate (vestige-mcp security gates)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check if vestige-mcp security gate files changed
+        id: diff
+        shell: bash
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" -- \
+            crates/vestige-mcp/src/native_gate.rs \
+            crates/vestige-mcp/src/seed_provider.rs \
+            crates/vestige-mcp/src/tools/reflex/enforce.rs \
+            crates/vestige-mcp/src/tools/remember_unified.rs > pr-mcp-gates.diff
+          if [ -s pr-mcp-gates.diff ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.diff.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - if: steps.diff.outputs.changed == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.diff.outputs.changed == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-mutants
+      - if: steps.diff.outputs.changed == 'true'
+        name: Run PR-diff mutation testing on modified vestige-mcp gate predicates
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "1"
+        run: |
+          LIST_OUT=$(cargo mutants \
+            --list \
+            --in-diff pr-mcp-gates.diff \
+            --package vestige-mcp \
+            --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands')
+          COUNT=$(printf '%s\n' "$LIST_OUT" | sed '/^[[:space:]]*$/d' | wc -l)
+          echo "Matched vestige-mcp PR-diff mutants: $COUNT"
+          if [ "$COUNT" -gt 0 ]; then
+            cargo mutants \
+              --no-shuffle \
+              -j 1 \
+              --timeout 60 \
+              -vV \
+              --in-diff pr-mcp-gates.diff \
+              --package vestige-mcp \
+              --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands' \
+              --cargo-arg=--lib \
+              --test-tool nextest \
+              -- -E 'test(native_gate)|test(remember_unified)|test(pantheon_anokhin_von_holst)'
+          else
+            echo "No targeted security-predicate lines modified in pr-mcp-gates.diff."
+          fi
+
+  supply-chain:
+    name: Supply-Chain Gate (cargo-deny & Cargo.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Verify Cargo.lock is strictly in sync with workspace manifests
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Enforce deny.toml advisories, licenses, bans & sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  clean-room-install:
+    name: Clean-Room Zero-Toolchain Install/Upgrade/Uninstall E2E
+    needs: [operator-lite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download prebuilt Linux release binaries (no Rust toolchain installed)
+        uses: actions/download-artifact@v4
+        with:
+          name: vestige-cleanroom-bins
+          path: cleanroom-bins
+      - name: Run zero-toolchain clean-room npm pack, setup, hooks, backfill & uninstall E2E
+        shell: bash
+        run: |
+          chmod +x "$PWD/cleanroom-bins/"*
+          node scripts/clean-room-install-e2e.mjs --bin-dir "$PWD/cleanroom-bins"
+
   dashboard:
     name: Dashboard Build
     runs-on: ubuntu-latest
@@ -255,17 +385,17 @@ jobs:
         with:
           node-version: 22
       - run: pnpm install --frozen-lockfile && pnpm --filter @vestige/dashboard build
-      - name: "@vestige/init: unit, setup & contract suites (zero unexpected skips)"
+      - name: "@vestige/init: unit, setup, mutation & contract suites (zero skips)"
         run: |
           node scripts/ci-node-test.mjs \
             --require-no-skips \
-            --allow-skip-pattern "receipts|story" \
             packages/vestige-init/test/album-share.test.js \
             packages/vestige-init/test/booking.test.js \
             packages/vestige-init/test/call-coach.test.js \
             packages/vestige-init/test/direct-attach.test.js \
             packages/vestige-init/test/guard-deny.test.js \
             packages/vestige-init/test/init-modes.test.js \
+            packages/vestige-init/test/js-hooks-mutation-gate.test.js \
             packages/vestige-init/test/kernel.test.js \
             packages/vestige-init/test/memory-capture.test.js \
             packages/vestige-init/test/memory-rsb-shape.test.js \
@@ -299,7 +429,7 @@ jobs:
   test-pass:
     name: Test Suite Gate
     if: always()
-    needs: [hook-tests, operator-lite, unit-tests, mcp-tests, journey-tests, antigravity-hooks-e2e, dashboard, mutants-hook]
+    needs: [hook-tests, operator-lite, unit-tests, mcp-tests, journey-tests, antigravity-hooks-e2e, dashboard, mutants-hook, mutants-mcp-gates, supply-chain, clean-room-install]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every required job passed without silent skip
@@ -307,7 +437,7 @@ jobs:
         with:
           script: |
             const needs = ${{ toJson(needs) }};
-            const optionalOnPush = new Set(['mutants-hook']);
+            const optionalOnPush = new Set(['mutants-hook', 'mutants-mcp-gates']);
             const failed = [];
             for (const [name, info] of Object.entries(needs)) {
               const res = info && info.result;

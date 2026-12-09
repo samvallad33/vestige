@@ -10,13 +10,13 @@
     "id": "1141662059",
     "subfolder": "packages/vestige-mcp-npm"
   },
-  "version": "7.1.1",
+  "version": "7.2.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "vestige-mcp-server",
-      "version": "7.1.1",
+      "version": "7.2.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

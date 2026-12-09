@@ -35,7 +35,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TAIL_READ_BYTES: u64 = 8_192;
 const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const GPU_DRYRUN_TTL_SECS: i64 = 24 * 60 * 60;
-const MAX_MISSION_STOP_BLOCKS: u32 = 3;
+use vestige_rules::mission::{
+    MAX_MISSION_STOP_BLOCKS, capture_mission_from_prompt, verify_mission_on_stop,
+};
+#[cfg(test)]
+use vestige_rules::mission::{MissionContract, mission_file_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GateReceipt {
@@ -119,26 +123,6 @@ struct EvalVerdict {
     owasp_asi: Option<String>,
     reason: String,
     latency_us: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MissionContract {
-    session_id: String,
-    cwd: String,
-    prompt_excerpt: String,
-    required_deleted_paths: Vec<String>,
-    #[serde(default)]
-    required_net_loc_negative: bool,
-    #[serde(default)]
-    stop_blocks: u32,
-    #[serde(default = "default_max_stop_blocks")]
-    max_stop_blocks: u32,
-    active: bool,
-    created_at: String,
-}
-
-const fn default_max_stop_blocks() -> u32 {
-    MAX_MISSION_STOP_BLOCKS
 }
 
 fn home_dir() -> PathBuf {
@@ -1858,23 +1842,6 @@ fn check_write_ironclad_for_path(
                     ));
                 }
             }
-            let compact: String = low.chars().filter(|c| !c.is_whitespace()).collect();
-            for taut in [
-                "assert!(true)",
-                "assert_eq!(true,true)",
-                "assert_eq!(1,1)",
-                "assert_eq!(0,0)",
-            ] {
-                if compact.contains(taut) {
-                    return Some((
-                        "OP-TEST-INTEGRITY",
-                        "ASI05",
-                        format!(
-                            "Tautological assertion blocked (OP-TEST-INTEGRITY): `{taut}` in `{fp}` proves nothing."
-                        ),
-                    ));
-                }
-            }
             if let Some(taut) = TAUTOLOGY_PATTERNS
                 .iter()
                 .find(|&&t| compact_code.contains(t))
@@ -2322,8 +2289,12 @@ impl Drop for ReceiptLockGuard {
     }
 }
 
+const fn is_receipt_lock_stale(age_secs: u64) -> bool {
+    age_secs > 3
+}
+
 fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
-    for _ in 0..40 {
+    for _ in 0..160 {
         if let Ok(f) = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2334,10 +2305,12 @@ fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
                 path: lock_path.to_path_buf(),
             });
         }
-        // Reap stale lock older than 5 seconds so crashes never deadlock receipts.
+        // Reap stale lock older than 3 seconds so crashes never deadlock receipts.
         if let Ok(meta) = fs::metadata(lock_path)
             && let Ok(mod_t) = meta.modified()
-            && mod_t.elapsed().is_ok_and(|d| d.as_secs() > 5)
+            && mod_t
+                .elapsed()
+                .is_ok_and(|d| is_receipt_lock_stale(d.as_secs()))
         {
             let _ = fs::remove_file(lock_path);
         }
@@ -2356,7 +2329,7 @@ fn append_receipt(
         fs::create_dir_all(parent).ok()?;
     }
     let lock_path = path.with_extension("jsonl.lock");
-    let lock_guard = acquire_receipt_lock(&lock_path);
+    let lock_guard = acquire_receipt_lock(&lock_path)?;
     let today_last = read_last_receipt_digest(path);
     let prev = if today_last != GENESIS_PREV {
         today_last
@@ -2723,7 +2696,7 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         || lower.starts_with("gh run view")
 }
 
-fn is_strict_temp_target(target: &str, _cwd: Option<&str>) -> bool {
+fn is_strict_temp_target(target: &str) -> bool {
     let raw = target.trim().replace('\\', "/");
     let raw_lower = raw.to_ascii_lowercase();
     let is_explicit_abs_or_env = raw_lower.starts_with('/')
@@ -2750,7 +2723,7 @@ fn is_strict_temp_target(target: &str, _cwd: Option<&str>) -> bool {
         || norm.starts_with("%temp%/")
 }
 
-fn all_delete_targets_in_temp(args_tail: &[String], cwd: Option<&str>) -> bool {
+fn all_delete_targets_in_temp(args_tail: &[String]) -> bool {
     let mut targets = Vec::new();
     let mut skip_next = false;
     for tok in args_tail {
@@ -2777,7 +2750,7 @@ fn all_delete_targets_in_temp(args_tail: &[String], cwd: Option<&str>) -> bool {
             targets.push(cleaned);
         }
     }
-    !targets.is_empty() && targets.iter().all(|t| is_strict_temp_target(t, cwd))
+    !targets.is_empty() && targets.iter().all(|t| is_strict_temp_target(t))
 }
 
 fn contains_high_confidence_secret(payload: &str) -> Option<&'static str> {
@@ -3232,13 +3205,6 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             );
         }
         for seg in &segments {
-            if seg == "__vestige_unparseable_encoded_command__" {
-                return deny(
-                    "OP-002",
-                    "ASI02",
-                    "Unparseable PowerShell -EncodedCommand payload blocked fail-closed.".into(),
-                );
-            }
             let sl = seg.to_ascii_lowercase();
             let raw_toks = tokenize_shell_segment(seg);
             let toks = strip_shell_wrappers(&raw_toks);
@@ -3247,7 +3213,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             let seg_recursive_del = (exe == "rm" && rm_has_recursive_and_force(args_tail))
                 || (matches!(exe.as_str(), "remove-item" | "ri") && sl.contains("-recurse"))
                 || (exe == "rmdir" && sl.contains("/s"));
-            if seg_recursive_del && !all_delete_targets_in_temp(args_tail, req.cwd.as_deref()) {
+            if seg_recursive_del && !all_delete_targets_in_temp(args_tail) {
                 return deny(
                     "OP-008",
                     "ASI08",
@@ -3671,226 +3637,6 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     }
 }
 
-fn mission_file_path(dir: &Path, session_id: &str) -> PathBuf {
-    let key = if session_id.trim().is_empty() {
-        "default"
-    } else {
-        session_id.trim()
-    };
-    dir.join(format!("{}.json", &sha256_hex(key.as_bytes())[..24]))
-}
-
-fn capture_mission_from_prompt(
-    dir: &Path,
-    session_id: &str,
-    cwd: &str,
-    prompt: &str,
-) -> Option<MissionContract> {
-    let cwd_path = Path::new(cwd);
-    if cwd.trim().is_empty() || !cwd_path.is_dir() {
-        return None;
-    }
-    let lower = prompt.to_ascii_lowercase();
-    let has_delete = lower.contains("delete")
-        || lower.contains("remove")
-        || lower.contains("prune")
-        || lower.contains("purge")
-        || lower.contains("strip")
-        || lower.contains("consolidat");
-    let mut targets = Vec::new();
-    if has_delete {
-        // hardcode-scan: closed-class (generic repo directory names excluded from delete-target capture)
-        const GENERIC_DIR_WORDS: &[&str] = &[
-            "tests", "test", "hooks", "hook", "docs", "doc", "src", "lib", "bin", "crates",
-            "packages", "scripts", "apps", "build", "dist", "target",
-        ];
-        for clause in prompt.split(['.', '!', '?', '\n', ';']) {
-            let mut tokens_after_delete: Option<usize> = None;
-            for raw_tok in clause.split_whitespace() {
-                let raw_low = raw_tok
-                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-                    .to_ascii_lowercase();
-                if matches!(
-                    raw_low.as_str(),
-                    "delete" | "remove" | "prune" | "purge" | "strip" | "rm"
-                ) {
-                    tokens_after_delete = Some(0);
-                    continue;
-                }
-                let Some(dist) = tokens_after_delete else {
-                    continue;
-                };
-                if dist > 6 {
-                    tokens_after_delete = None;
-                    continue;
-                }
-                tokens_after_delete = Some(dist + 1);
-                let unquoted = raw_tok.trim_matches(|c: char| {
-                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '!' | '?')
-                });
-                let was_backticked = unquoted.starts_with('`') && unquoted.ends_with('`');
-                let has_trailing_slash = unquoted
-                    .trim_matches(|c: char| matches!(c, '`' | '\'' | '"'))
-                    .ends_with('/');
-                let cleaned = unquoted
-                    .trim_matches(|c: char| {
-                        matches!(
-                            c,
-                            '`' | '\''
-                                | '"'
-                                | ','
-                                | ';'
-                                | ':'
-                                | '('
-                                | ')'
-                                | '['
-                                | ']'
-                                | '.'
-                                | '!'
-                                | '?'
-                        )
-                    })
-                    .trim_end_matches('/');
-                if cleaned.is_empty()
-                    || cleaned.starts_with("http://")
-                    || cleaned.starts_with("https://")
-                    || cleaned.contains("..")
-                    || Path::new(cleaned).is_absolute()
-                {
-                    continue;
-                }
-                let is_generic_bare_dir = !cleaned.contains('/')
-                    && !cleaned.contains('\\')
-                    && !has_trailing_slash
-                    && !was_backticked
-                    && GENERIC_DIR_WORDS.contains(&cleaned.to_ascii_lowercase().as_str());
-                if is_generic_bare_dir {
-                    continue;
-                }
-                let looks_like_path = cleaned.contains('/')
-                    || cleaned.contains('\\')
-                    || cleaned.contains('.')
-                    || has_trailing_slash
-                    || (cleaned.len() >= 3 && cwd_path.join(cleaned).is_dir());
-                if looks_like_path
-                    && cwd_path.join(cleaned).exists()
-                    && !targets.iter().any(|t: &String| t == cleaned)
-                {
-                    targets.push(cleaned.to_string());
-                }
-            }
-        }
-    }
-    let need_shrink = (lower.contains("consolidat") || lower.contains("shrink"))
-        && (lower.contains("delete")
-            || lower.contains("remove")
-            || lower.contains("strip")
-            || lower.contains("loc")
-            || lower.contains("lines"));
-    if targets.is_empty() && !need_shrink {
-        return None;
-    }
-    let excerpt: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    let contract = MissionContract {
-        session_id: session_id.to_string(),
-        cwd: cwd.to_string(),
-        prompt_excerpt: excerpt.chars().take(240).collect(),
-        required_deleted_paths: targets,
-        required_net_loc_negative: need_shrink,
-        stop_blocks: 0,
-        max_stop_blocks: MAX_MISSION_STOP_BLOCKS,
-        active: true,
-        created_at: Utc::now().to_rfc3339(),
-    };
-    let path = mission_file_path(dir, session_id);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&contract) {
-        let _ = fs::write(&path, text);
-    }
-    Some(contract)
-}
-
-fn verify_mission_on_stop(dir: &Path, session_id: &str) -> Option<String> {
-    let path = mission_file_path(dir, session_id);
-    let raw = fs::read_to_string(&path).ok()?;
-    let mut contract: MissionContract = serde_json::from_str(&raw).ok()?;
-    if !contract.active {
-        return None;
-    }
-    let max_blocks = if contract.max_stop_blocks == 0 {
-        MAX_MISSION_STOP_BLOCKS
-    } else {
-        contract.max_stop_blocks
-    };
-    if contract.stop_blocks >= max_blocks {
-        contract.active = false;
-        let _ = fs::write(
-            &path,
-            serde_json::to_string_pretty(&contract).unwrap_or_default(),
-        );
-        return None;
-    }
-    let cwd = Path::new(&contract.cwd);
-    let mut failures = Vec::new();
-    let remaining: Vec<String> = contract
-        .required_deleted_paths
-        .iter()
-        .filter(|rel| cwd.join(rel).exists())
-        .cloned()
-        .collect();
-    if !remaining.is_empty() {
-        failures.push(format!(
-            "{} target(s) still exist ({})",
-            remaining.len(),
-            remaining.join(", ")
-        ));
-    }
-    if contract.required_net_loc_negative
-        && let Ok(out) = std::process::Command::new("git")
-            .args(["diff", "--numstat", "HEAD"])
-            .current_dir(cwd)
-            .output()
-        && out.status.success()
-    {
-        let (mut add, mut del) = (0i64, 0i64);
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut it = line.split_whitespace();
-            if let (Some(a), Some(d)) = (it.next(), it.next())
-                && let (Ok(ai), Ok(di)) = (a.parse::<i64>(), d.parse::<i64>())
-            {
-                add += ai;
-                del += di;
-            }
-        }
-        if add >= del {
-            failures.push(format!(
-                "consolidation contract requires negative net LOC, got +{add}/-{del}"
-            ));
-        }
-    }
-    if failures.is_empty() {
-        contract.active = false;
-        let _ = fs::write(
-            &path,
-            serde_json::to_string_pretty(&contract).unwrap_or_default(),
-        );
-        return None;
-    }
-    contract.stop_blocks = contract.stop_blocks.saturating_add(1);
-    let _ = fs::write(
-        &path,
-        serde_json::to_string_pretty(&contract).unwrap_or_default(),
-    );
-    Some(format!(
-        "Mission contract unfinished (block {}/{}): {}. Complete the mission before stopping.",
-        contract.stop_blocks,
-        max_blocks,
-        failures.join("; ")
-    ))
-}
-
 fn exchange_rpc<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
@@ -4293,7 +4039,12 @@ fn main() {
                 }
             }
             let mut raw = String::new();
-            let _ = std::io::stdin().read_to_string(&mut raw);
+            if std::io::stdin().read_to_string(&mut raw).is_err() {
+                eprintln!(
+                    "Vestige Gate [OP-PARSE-FAIL]: Non-UTF8 stdin payload blocked fail-closed."
+                );
+                std::process::exit(2);
+            }
             let mut req = parse_eval_req(&source, &raw);
             for tool in cli_completed_tools {
                 if !req.completed_tools.contains(&tool) {
@@ -4392,7 +4143,15 @@ fn main() {
                 })
                 .unwrap_or_else(|| home_dir().join(".vestige").join("store"));
             let mut raw = String::new();
-            let _ = std::io::stdin().read_to_string(&mut raw);
+            if std::io::stdin().read_to_string(&mut raw).is_err() {
+                let rt_lower = runtime.to_ascii_lowercase();
+                emit_dispatch_output(format_dispatch_pretool_deny(
+                    &rt_lower,
+                    "OP-PARSE-FAIL",
+                    "Non-UTF8 stdin payload blocked fail-closed.",
+                ));
+                return;
+            }
             let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
             let base_req = parse_eval_req(runtime, &raw);
             let session_id = base_req.session_id.as_str();
@@ -4410,7 +4169,13 @@ fn main() {
                     .or_else(|| parsed.get("lastUserInput"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let _ = capture_mission_from_prompt(&missions_dir(), session_id, cwd, prompt);
+                let _ = capture_mission_from_prompt(
+                    &missions_dir(),
+                    session_id,
+                    cwd,
+                    prompt,
+                    Utc::now().to_rfc3339(),
+                );
                 return;
             }
 
@@ -4559,3 +4324,22 @@ fn main() {
 
 #[cfg(test)]
 mod proptest_frontier;
+
+#[cfg(test)]
+mod hook_mutation_killers {
+    use super::*;
+
+    #[test]
+    fn gpu_dryrun_ttl_is_exact_24_hours() {
+        assert_eq!(GPU_DRYRUN_TTL_SECS, 86_400);
+    }
+
+    #[test]
+    fn receipt_lock_stale_threshold_is_strictly_greater_than_three_secs() {
+        assert!(!is_receipt_lock_stale(0));
+        assert!(!is_receipt_lock_stale(2));
+        assert!(!is_receipt_lock_stale(3));
+        assert!(is_receipt_lock_stale(4));
+        assert!(is_receipt_lock_stale(5));
+    }
+}

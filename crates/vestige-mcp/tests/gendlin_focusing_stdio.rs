@@ -197,6 +197,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             "files": ["src/cli.rs"],
             "tags": ["assumption", "hold-conflict"],
             "links": [{ "kind": "derived_from", "to": fail_1_id }],
+            "decision_why": {
+                "root_cause": "Guessed CLI flag syntax after first --mode error.",
+                "invariant": "Check CLI --help output before proposing CLI flags.",
+                "rejected_alternatives": [{ "alternative": "Retry `--mode` blindly", "why_rejected": "Fails parser validation without --help." }],
+                "verification": "pending --help check"
+            },
             "outputProfile": "compact"
         }),
     );
@@ -296,6 +302,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
                 { "kind": "closes", "to": fail_2_id },
                 { "kind": "supersedes", "to": claim_id }
             ],
+            "decision_why": {
+                "root_cause": "src/cli.rs rejected unknown --mode flag.",
+                "invariant": "Inspect --help before passing subcommand options.",
+                "rejected_alternatives": [{ "alternative": "Pass `--mode` without parser flag", "why_rejected": "Rejected with exit code 2." }],
+                "verification": "cargo test --test gendlin_focusing_stdio"
+            },
             "outputProfile": "compact"
         }),
     );
@@ -333,6 +345,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             "files": ["src/cli.rs"],
             "tags": ["verified", "provisional-pole"],
             "links": [{ "kind": "derived_from", "to": fix_id }],
+            "decision_why": {
+                "root_cause": "Initial CLI rule applied globally to empty and populated argv.",
+                "invariant": "Separate empty-argv and populated-argv dispatch contracts.",
+                "rejected_alternatives": [{ "alternative": "Single unscoped argv rule", "why_rejected": "Collides with empty-slice fallback." }],
+                "verification": "cargo test --test gendlin_focusing_stdio"
+            },
             "outputProfile": "compact"
         }),
     );
@@ -350,6 +368,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             "files": ["src/cli.rs"],
             "tags": ["verified", format!("conflict:{pole_b_id}")],
             "links": [{ "kind": "derived_from", "to": fix_id }],
+            "decision_why": {
+                "root_cause": "Populated argv requires scoped dispatch separate from provisional pole.",
+                "invariant": "Enforce scoped CLI dispatch on non-empty argv.",
+                "rejected_alternatives": [{ "alternative": "Keep provisional pole unscoped", "why_rejected": "Creates active conflict hold on src/cli.rs." }],
+                "verification": "cargo test --test gendlin_focusing_stdio"
+            },
             "outputProfile": "compact"
         }),
     );
@@ -378,6 +402,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             "files": ["src/cli.rs"],
             "tags": ["verified", "scoped-pole"],
             "links": [{ "kind": "supersedes", "to": pole_b_id }],
+            "decision_why": {
+                "root_cause": "Provisional pole conflicted with scoped argv rule.",
+                "invariant": "Retire provisional pole via explicit scoped replacement.",
+                "rejected_alternatives": [{ "alternative": "Leave both poles active", "why_rejected": "Leaves unresolved tangle_conflict in Clearing a Space." }],
+                "verification": "cargo test --test gendlin_focusing_stdio"
+            },
             "outputProfile": "compact"
         }),
     );
@@ -426,6 +456,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
                 { "kind": "supersedes", "to": baseline_id },
                 { "kind": "evidence_of", "to": fix_id }
             ],
+            "decision_why": {
+                "root_cause": "Proposed parser rewrite without running execution witness.",
+                "invariant": "Require execution witness before claiming Stage6FeltShift.",
+                "rejected_alternatives": [{ "alternative": "Skip witness check", "why_rejected": "Triggers EXP premature closure risk." }],
+                "verification": "unwitnessed-speculative-check"
+            },
             "outputProfile": "compact"
         }),
     );
@@ -479,5 +515,187 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             .iter()
             .any(|p| p["handle"] == fix_id && p["kind"] == "open_felt_crux"),
         "reopened link must resurface falsified fix {fix_id} as open_felt_crux: {after_reopen}"
+    );
+
+    // 8. `session(action="start")` surfaces non-null `focusing_space.lead_crux` scoped to "user".
+    let boot = s.call_tool("session", json!({ "action": "start", "cwd": repo_str }));
+    assert!(
+        boot["focusing_space"]["lead_crux"].is_object(),
+        "session(action='start') must populate non-null lead_crux when concerns exist: {boot}"
+    );
+    assert_eq!(
+        boot["focusing_space"]["lead_crux"]["handle"], reopened_id,
+        "lead_crux must prioritize the highest-salience stopped_process: {boot}"
+    );
+
+    // 9. Explicit 6-movement cycle via `curate(action="focus", params={...})`:
+    //    open -> propose_handle -> reject_handle -> propose_handle -> attach_facet -> cross_facets -> untangle -> carry_forward.
+    let opened = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "open",
+                "referent_handle": reopened_id,
+                "anchor_instance": "CLI --mode error reappeared on empty argument slice",
+                "crux_tension": "Fix handled populated argv but failed on empty slice"
+            }
+        }),
+    );
+    assert_eq!(
+        opened["process"]["state"], "direct_referent_anchored",
+        "{opened}"
+    );
+    assert!(
+        opened["process"]["cleared_space_ratio_bps"].is_number(),
+        "{opened}"
+    );
+
+    let prop_bad = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "propose_handle",
+                "referent_handle": reopened_id,
+                "candidate_id": "cand-bad",
+                "phrasing": "Disable --mode parser entirely"
+            }
+        }),
+    );
+    assert_eq!(prop_bad["process"]["state"], "handle_probing", "{prop_bad}");
+
+    let rejected = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "reject_handle",
+                "referent_handle": reopened_id,
+                "reason": "Disabling --mode breaks valid callers"
+            }
+        }),
+    );
+    assert!(
+        rejected["nodeId"].is_string(),
+        "reject_handle records trace note: {rejected}"
+    );
+    assert_eq!(
+        rejected["process"]["rejected_handles"][0]["rejection_reason"],
+        "Disabling --mode breaks valid callers"
+    );
+
+    let prop_good = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "propose_handle",
+                "referent_handle": reopened_id,
+                "candidate_id": "cand-good",
+                "phrasing": "Guard empty slice before --mode token dispatch"
+            }
+        }),
+    );
+    assert_eq!(
+        prop_good["process"]["state"], "handle_probing",
+        "{prop_good}"
+    );
+
+    let f1 = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "attach_facet",
+                "referent_handle": reopened_id,
+                "facet_id": "facet-empty-argv",
+                "observation": "Empty argv unit test reproduces panic at slice index 0",
+                "witness_handles": ["src/cli.rs", reopened_id],
+                "supports": true,
+                "reconciled": true
+            }
+        }),
+    );
+    assert_eq!(f1["resonance"], "resonates", "{f1}");
+
+    let _f2 = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "attach_facet",
+                "referent_handle": reopened_id,
+                "facet_id": "facet-nonempty-argv",
+                "observation": "Populated argv test continues passing with bounds guard",
+                "witness_handles": ["src/cli.rs", fix_id],
+                "supports": true,
+                "reconciled": true
+            }
+        }),
+    );
+
+    let crossed = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "cross_facets",
+                "referent_handle": reopened_id,
+                "primary_facet_id": "facet-empty-argv",
+                "lens_facet_id": "facet-nonempty-argv",
+                "inherent_link": "Both paths share slice head inspection in src/cli.rs",
+                "emergent_pattern": "Use .first() pattern match before flag dispatch"
+            }
+        }),
+    );
+    assert_eq!(
+        crossed["crossing"]["shared_anchors"],
+        json!(["src/cli.rs"]),
+        "{crossed}"
+    );
+
+    let untangled_stance = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "untangle",
+                "pole_a_handle": pole_a_id,
+                "pole_b_handle": fix_id,
+                "scope_a": "empty argv",
+                "scope_b": "populated argv"
+            }
+        }),
+    );
+    assert!(
+        untangled_stance["stance"]["disidentified_a"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&pole_a_id),
+        "{untangled_stance}"
+    );
+
+    let carried = s.call_tool(
+        "curate",
+        json!({
+            "action": "focus",
+            "params": {
+                "mode": "carry_forward",
+                "referent_handle": reopened_id,
+                "execution_receipt": "rcpt-cli-empty-argv-verified",
+                "statement": "Use .first() slice guard in src/cli.rs before --mode dispatch",
+                "retroactive_affected_handles": [fix_id]
+            }
+        }),
+    );
+    assert!(carried["nodeId"].is_string(), "{carried}");
+    assert_eq!(carried["reconsolidated"], true, "{carried}");
+    assert!(
+        carried["stateTransition"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&reopened_id),
+        "{carried}"
     );
 }

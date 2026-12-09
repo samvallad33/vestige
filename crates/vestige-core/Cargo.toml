@@ -38,7 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Error handling
-thiserror = "2"
+thiserror.workspace = true
 
 # Platform-specific directories
 directories = "6"
@@ -70,8 +70,6 @@ aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
 # Behind the `cloud-sync` feature — the default local-first build links neither.
 chacha20poly1305 = { version = "0.11", optional = true }
 argon2 = { version = "0.6", optional = true }
-# System CSPRNG for salt/nonce material (rand_core 0.10 dropped OsRng).
-getrandom = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

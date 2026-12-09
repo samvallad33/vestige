@@ -57,7 +57,6 @@ use vestige_core::{OutputConfig, Storage};
 
 use crate::cognitive::CognitiveEngine;
 
-pub mod auto_bind;
 mod compaction;
 mod enforce;
 pub mod lease;

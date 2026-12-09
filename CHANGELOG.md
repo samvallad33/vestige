@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.2.0] - 2026-12-08
+
+### Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing & Local Vestige-SEED Guard
+- **Full 4-Organ Hardening, 9 External Audit Exploits Closed, Swarm Quarantine & Stdio EOF Fix from PR #886:**
+  - Closed all 9 external audit bypasses across `crates/vestige-hook`, `crates/vestige-rules`, and `packages/vestige-init/hooks`: multi-path patch smuggling, shell wrapper and subshell evasion, Unicode tag smuggling, relative temp-dir path tricks, sensitive auth and secret source edits via `SENSITIVE_EDIT_RE` requiring `precedent` secret scans, and single-use permit replay.
+  - Wired Swarm OS `SubagentStop` quarantine across all 24 runtime adapters so tainted subagent state is sealed before returning to the parent agent.
+  - Fixed the `biased;` EOF shutdown race in `crates/vestige-mcp/src/protocol/stdio.rs` so piped Linux glibc 2.35 release smoke checks terminate deterministically without truncating final JSON-RPC responses.
+  - Achieved 0 missed mutants on `PR-Diff Mutation Gate` across `vestige-hook` and `vestige-rules` and added `hard-gate-compliance-gauntlet.test.js` alongside all 11 live-binary Node E2E suites verified across Linux, macOS, and Windows.
+- **Zero-Nudge Hard Gates & Compiled Tool-Order Enforcement from PR #882:**
+  - Replaced passive prompt reminders with single-source shared `packages/vestige-init/hooks/hard-gates.cjs` consumed identically across Antigravity, `@vestige/init`, and all 24 coding-agent runtimes.
+  - Upgraded `crates/vestige-rules` to schema version 3 with `RequireToolBefore` and `ForbidToolUse` predicates, strict `causal_walk`-only `[CAUSAL-FIRST]` and `[FENCE/LABILE]` clearance, and `agent-compliance-monster-e2e.test.js` plus `zero-nudge-audit.test.js` enforced under zero-skip CI.
+- **Gendlin Focusing 6-Movement Engine, Pantheon 7-Organ Chassis & Line-by-Line Audit from PR #881 and PR #887:**
+  - Wired all 6 Gendlin Focusing movements end to end through `curate(action="focus")`, `session(action="status", view="focusing")`, `ClearingSpaceReport.lead_crux`, `FocusingProcessSummary`, `Modification::Explicate`, `StateTransitionReason::FeltShift`, `kernel-runtime.json` cold-start hydration, and live `curate(action="suppress")` untangling.
+  - Wired core Pantheon hard-gate organs across `vestige-mcp` and `vestige-rules`: Matzinger 2-signal immune co-stimulation, Anokhin zero-test hollow-run detection, von Holst efference-diff collateral isolation, Tinbergen supernormal decoy and displacement guards, Bartlett anomaly pins across compaction, Galperin OBA standing-rule crystallization, and the unified `vestige_rules::mission` contract with Bateson double-bind escape.
+  - Pruned dead modules including `auto_bind.rs` and `pairing::save_gate` and removed unused dependencies across 11 `Cargo.toml` manifests for zero-warning Rust compilation and zero-warning Clippy checks.
+- **Function-Level AST Ingestion, Mandatory Decision-Why Schemas & `OP-REJECTED-ALT` Guard for Issue #874:**
+  - Added deterministic function-level AST symbol span extraction across Rust, JS, TS, Python, and Go in `crates/vestige-core/src/codebase/anchor.rs`, `repo_ingest.rs`, and `remember_unified.rs`, indexing `symbol:<file>::<fn>` handles and causal edges.
+  - Added structured `DecisionWhy` schemas in `crates/vestige-core/src/codebase/decision_why.rs` enforced on engineering `decision` and `pattern` saves under `CAUSAL_COMPLETENESS_REJECTED`, hydrated without 180-char or 400-char truncation across `seed_provider.rs`, `projection.rs`, `recall.rs`, and `causal_frontier.rs`, and guarded pre-edit against counterfactual re-introduction via `OP-REJECTED-ALT` in both `enforce.rs` and `native_gate.rs`.
+  - Expanded `agent-compliance-monster-e2e.test.js` to 18 live-binary scenarios covering all 7 organs and all 4 pillars of Issue #874.
+- **Optional Local Vestige-SEED v3.0 Sanhedrin 2.0 Guard Provider from PR #885:**
+  - Added pure-Rust `crates/vestige-mcp/src/seed_provider.rs`, dormant by default unless `VESTIGE_SEED_URL` is configured, strictly restricted to loopback URLs, with Ring-0 Unicode tag smuggling defenses, full Strata store hydration, and fail-closed PC2 airlock enforcement.
+- **RocketRide `tool_vestige` Integration from PR #884:**
+  - Added the 6-tool RocketRide pipeline ledger node and live smoke harness under `integrations/rocketride-tool-vestige/`.
+- **Interactive 102-Rule Firewall Playground, Authless Remote MCP & Discovery Pack from PRs #866 to #873:**
+  - Shipped global store auto-registry, taxa zero-overlap hijack guards, interactive 4-tab Proof Hub and 102-rule Firewall Playground on GitHub Pages, authless Cloudflare Remote MCP worker, `CITATION.cff`, `.well-known` MCP and A2A cards, Dev Container Feature, Coder module, MCP gateway manifests, and IndexNow sitemap notifications.
+
 ## [7.1.1] - 2026-12-03
 
 ### Active Memory Rules, Lightspeed O(1) Engine & Linux Release Build Fix

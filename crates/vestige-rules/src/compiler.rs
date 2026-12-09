@@ -8,10 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::automaton::normalize_for_scan;
 use crate::{CompiledPredicate, CompiledRule, RuleSurface};
 
-const RULE_KEYWORDS: &[&str] = &[
-    "never", "always", "forbid", "ban", "avoid", "must", "minimum", "maximum", "below", "under",
-    "above",
-];
+const PROHIBITION_LEADS: &[&str] = &["never", "forbid", "ban", "avoid"];
 
 // hardcode-scan: protocol — tags that mark rule/directive memories eligible for compiler intake
 const COMPILE_ELIGIBLE_TAGS: &[&str] = &[
@@ -278,7 +275,7 @@ pub fn compile_memory_to_rules(
         });
 
     let norm_content = normalize_for_scan(content, false);
-    let global_surface = infer_memory_surface(&norm_content, tags);
+    let global_surface = infer_memory_surface(tags);
     let mut out: Vec<CompiledRule> = Vec::new();
 
     // 1. Parse explicit structured `RULE:` lines first (authoritative syntax).
@@ -382,7 +379,7 @@ fn make_rule(
     }
 }
 
-fn infer_memory_surface(_content: &str, tags: &[String]) -> RuleSurface {
+fn infer_memory_surface(tags: &[String]) -> RuleSurface {
     if tags.iter().any(|t| t == "public-copy-only") {
         return RuleSurface::PublicCopy;
     }
@@ -749,9 +746,10 @@ fn extract_natural_clause_rules(
     out: &mut Vec<CompiledRule>,
 ) {
     let low = clause.to_ascii_lowercase();
-    let has_prohibition = RULE_KEYWORDS.iter().any(|k| {
-        matches!(*k, "never" | "forbid" | "ban" | "avoid") && contains_clause_lead(&low, k)
-    }) || low.contains("do not ")
+    let has_prohibition = PROHIBITION_LEADS
+        .iter()
+        .any(|k| contains_clause_lead(&low, k))
+        || low.contains("do not ")
         || low.contains("don't ")
         || low.contains("must not ")
         || low.contains("zero ");

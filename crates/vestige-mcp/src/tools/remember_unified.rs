@@ -59,6 +59,22 @@ pub fn schema() -> Value {
                 "items": { "type": "string" },
                 "description": "Source file anchors (e.g. ['src/auth.rs#verify_token'])."
             },
+            "symbols": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional symbol handles (e.g. ['src/auth.rs::verify_token'])."
+            },
+            "decision_why": {
+                "type": "object",
+                "description": "Mandatory for engineering decision/pattern saves: root_cause, invariant, rejected_alternatives ([{alternative, why_rejected}]), verification."
+            },
+            "root_cause": { "type": "string", "description": "Triggering failure or constraint." },
+            "invariant": { "type": "string", "description": "Non-negotiable condition to preserve." },
+            "rejected_alternatives": {
+                "type": "array",
+                "description": "Counterfactual options and concrete failure reasons."
+            },
+            "verification": { "type": "string", "description": "Test, command, or receipt proving invariant." },
             "allow_secrets": { "type": "boolean", "default": false, "description": "Override refusal for secret-shaped content." },
             "scope": { "type": "string", "default": "user", "description": "Project or user namespace." }
         }
@@ -93,6 +109,7 @@ struct RememberArgs {
     tags: Option<Vec<String>>,
     repo_path: Option<String>,
     files: Option<Vec<String>>,
+    symbols: Option<Vec<String>>,
     #[serde(default)]
     allow_secrets: bool,
     scope: Option<String>,
@@ -137,6 +154,9 @@ pub async fn execute(
     let machine_receipt = is_machine_receipt(&raw_args, &parsed);
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
+    let mut extracted_symbol_anchors: Vec<String> = Vec::new();
+    let mut anchor_drafts: Vec<vestige_core::codebase::AnchorDraft> = Vec::new();
+    let repo_dir_opt = fence_base_dir(&raw_args, &parsed);
 
     if is_codebase && let Some(files) = &parsed.files {
         for f in files {
@@ -146,17 +166,92 @@ pub async fn execute(
                 if !extra_tags.contains(&tag) {
                     extra_tags.push(tag);
                 }
+                let draft = vestige_core::codebase::AnchorDraft::parse(&f.replace('\\', "/"));
+                if let Some(ref sym) = draft.symbol {
+                    let sh = vestige_core::codebase::symbol_handle(&norm, sym);
+                    if !extra_tags.contains(&sh) {
+                        extra_tags.push(sh.clone());
+                    }
+                    if !extracted_symbol_anchors.contains(&sh) {
+                        extracted_symbol_anchors.push(sh);
+                    }
+                }
+                if !anchor_drafts.contains(&draft) && anchor_drafts.len() < 24 {
+                    anchor_drafts.push(draft);
+                }
+            }
+        }
+    }
+    if let Some(symbols) = &parsed.symbols {
+        for raw_sym in symbols {
+            let trimmed = raw_sym.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sh = if trimmed.starts_with("symbol:") {
+                trimmed.to_string()
+            } else if let Some((file, sym)) = trimmed.split_once("::") {
+                vestige_core::codebase::symbol_handle(&normalize_file_anchor(file), sym.trim())
+            } else {
+                format!("symbol:{trimmed}")
+            };
+            if !extra_tags.contains(&sh) {
+                extra_tags.push(sh.clone());
+            }
+            if !extracted_symbol_anchors.contains(&sh) {
+                extracted_symbol_anchors.push(sh);
             }
         }
     }
     if let Some(content) = raw_args.get("content").and_then(Value::as_str) {
-        for path in extract_inline_file_anchors(content) {
+        for (path, start_line, end_line) in extract_inline_file_spans(content) {
             let tag = format!("file:{path}");
             if !extra_tags.contains(&tag) {
                 extra_tags.push(tag);
             }
             if !extracted_file_anchors.contains(&path) {
-                extracted_file_anchors.push(path);
+                extracted_file_anchors.push(path.clone());
+            }
+            let span_draft =
+                vestige_core::codebase::AnchorDraft::new(&path).with_lines(start_line, end_line);
+            if !anchor_drafts.contains(&span_draft) && anchor_drafts.len() < 24 {
+                anchor_drafts.push(span_draft);
+            }
+            if let Some(repo_root) = repo_dir_opt
+                && let Ok(source) = std::fs::read_to_string(Path::new(repo_root).join(&path))
+            {
+                for sym in vestige_core::codebase::symbols_overlapping_lines(
+                    &path, &source, start_line, end_line,
+                ) {
+                    if !extra_tags.contains(&sym.handle) {
+                        extra_tags.push(sym.handle.clone());
+                    }
+                    if !extracted_symbol_anchors.contains(&sym.handle) {
+                        extracted_symbol_anchors.push(sym.handle);
+                    }
+                    let sym_draft =
+                        vestige_core::codebase::AnchorDraft::new(&path).with_symbol(&sym.name);
+                    if !anchor_drafts.contains(&sym_draft) && anchor_drafts.len() < 24 {
+                        anchor_drafts.push(sym_draft);
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_content_str = raw_args
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let validated_decision_why = if machine_receipt {
+        None
+    } else {
+        vestige_core::codebase::DecisionWhy::from_args_or_content(&raw_args, raw_content_str)
+    };
+    if let Some(ref dw) = validated_decision_why {
+        for dw_tag in dw.index_tags() {
+            if !extra_tags.contains(&dw_tag) {
+                extra_tags.push(dw_tag);
             }
         }
     }
@@ -214,6 +309,17 @@ pub async fn execute(
                 }
             }
         }
+        if let Some(ref dw) = validated_decision_why
+            && let Some(cur_content) = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        {
+            obj.insert(
+                "content".to_string(),
+                Value::String(dw.embed_into_content(&cur_content)),
+            );
+        }
     }
 
     // Hard-Fail Causal Completeness Gate: reject incomplete engineering/codebase saves BEFORE
@@ -256,6 +362,28 @@ pub async fn execute(
             if let Some(nid) = item.get("nodeId").and_then(Value::as_str) {
                 new_node_ids.push(nid.to_string());
             }
+        }
+    }
+
+    // Record self-verifying BLAKE3 AST symbol / line CodeAnchors in Strata when repo_dir exists.
+    if let Some(repo_root) = repo_dir_opt
+        && Path::new(repo_root).is_dir()
+        && !anchor_drafts.is_empty()
+    {
+        let root_path = Path::new(repo_root);
+        let mut captured_anchors = Vec::new();
+        for nid in &new_node_ids {
+            for draft in &anchor_drafts {
+                let mut anchor = vestige_core::codebase::capture_anchor(nid, root_path, draft);
+                if anchor.is_verifiable() {
+                    anchor.last_status = Some(vestige_core::codebase::AnchorStatus::Verified);
+                    anchor.last_verified_at = Some(anchor.captured_at);
+                    captured_anchors.push(anchor);
+                }
+            }
+        }
+        if !captured_anchors.is_empty() {
+            let _ = storage.record_code_anchors(&captured_anchors);
         }
     }
 
@@ -480,7 +608,13 @@ pub async fn execute(
         if !standing_policies.is_empty() {
             obj.insert("standing_policies".to_string(), json!(standing_policies));
         }
-        if head_lineage.is_some() || !extracted_file_anchors.is_empty() {
+        if let Some(ref dw) = validated_decision_why {
+            obj.insert("decision_why".to_string(), json!(dw));
+        }
+        if head_lineage.is_some()
+            || !extracted_file_anchors.is_empty()
+            || !extracted_symbol_anchors.is_empty()
+        {
             let (head_commit, head_receipt_id) = match &head_lineage {
                 Some((sha, rid)) => (Some(sha.as_str()), rid.as_deref()),
                 None => (None, None),
@@ -492,6 +626,7 @@ pub async fn execute(
                     "head_receipt_id": head_receipt_id,
                     "auto_linked": auto_linked_head_receipt.is_some(),
                     "extracted_file_anchors": extracted_file_anchors,
+                    "extracted_symbol_anchors": extracted_symbol_anchors,
                 }),
             );
         }
@@ -556,6 +691,13 @@ fn content_mentions_source_file(content: &str) -> bool {
     content.split_whitespace().any(token_is_source_file)
 }
 
+fn effective_node_type(raw: &Value) -> &str {
+    raw.get("node_type")
+        .or_else(|| raw.get("nodeType"))
+        .and_then(Value::as_str)
+        .unwrap_or("note")
+}
+
 fn requires_causal_completeness(raw: &Value, parsed: &RememberArgs) -> bool {
     if parsed.scope.as_deref() == Some("personal") {
         return false;
@@ -567,9 +709,7 @@ fn requires_causal_completeness(raw: &Value, parsed: &RememberArgs) -> bool {
     {
         return true;
     }
-    if let Some(nt) = raw.get("node_type").and_then(Value::as_str)
-        && matches!(nt, "decision" | "pattern")
-    {
+    if matches!(effective_node_type(raw), "decision" | "pattern") {
         return true;
     }
     if parsed.tags.as_ref().is_some_and(|tags| {
@@ -768,6 +908,33 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         ));
     }
 
+    // 6. Mandatory Decision-Why rationale for engineering `decision` and `pattern` records (Issue #874)
+    if matches!(effective_node_type(ctx.raw), "decision" | "pattern") {
+        let content_str = ctx.raw.get("content").and_then(Value::as_str).unwrap_or("");
+        if let Err(missing_why) =
+            vestige_core::codebase::DecisionWhy::validate_required(ctx.raw, content_str)
+        {
+            for code in missing_why {
+                let detail = match code {
+                    "MISSING_DECISION_WHY_ROOT_CAUSE" => {
+                        "pass `decision_why.root_cause` (or `root_cause`) naming the concrete failure, bug, or constraint that forced this decision."
+                    }
+                    "MISSING_DECISION_WHY_INVARIANT" => {
+                        "pass `decision_why.invariant` (or `invariant`) stating the non-negotiable condition future edits must preserve."
+                    }
+                    "MISSING_DECISION_WHY_REJECTED_ALTERNATIVES" => {
+                        "pass `decision_why.rejected_alternatives` (`[{\"alternative\": \"`bad_fn`\", \"why_rejected\": \"concrete failure reason\"}]`) with at least one rejected option and its concrete failure reason."
+                    }
+                    "MISSING_DECISION_WHY_VERIFICATION" => {
+                        "pass `decision_why.verification` (or `verification`) naming the exact test, command, or receipt proving the invariant holds."
+                    }
+                    _ => "complete all structured Decision-Why fields.",
+                };
+                violations.push(format!("{code}: {detail}"));
+            }
+        }
+    }
+
     if violations.is_empty() {
         Ok(())
     } else {
@@ -779,27 +946,38 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
     }
 }
 
-/// Extract exact repo-relative `path:line` / `path:start-end` code frames written in `content`
-/// so `causal_walk(start_points=[{kind: "stack_frame", ...}])` has deterministic `file:` anchors.
-fn extract_inline_file_anchors(content: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// Extract exact repo-relative `(path, start_line, end_line)` code frames written in `content`.
+fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
+    let mut out: Vec<(String, u32, u32)> = Vec::new();
     for raw in content.split_whitespace() {
-        let cleaned = raw.trim_end_matches('.').trim_matches(|c: char| {
-            matches!(
-                c,
-                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
-            )
-        });
+        let cleaned = raw
+            .trim_end_matches(['.', ':'])
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+                )
+            })
+            .trim_end_matches(['.', ':']);
         let Some((path_raw, line_part)) = cleaned.rsplit_once(':') else {
             continue;
         };
         let path_part = path_raw.strip_prefix("./").unwrap_or(path_raw);
-        let line_clean = line_part.trim_end_matches('.');
-        let valid_line = !line_clean.is_empty()
-            && line_clean
-                .split('-')
-                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
-        if !valid_line || path_part.is_empty() || path_part.contains("://") {
+        let line_clean = line_part.trim_end_matches(['.', ':']);
+        let (start_opt, end_opt) = if let Some((a, b)) = line_clean.split_once('-') {
+            (a.parse::<u32>().ok(), b.parse::<u32>().ok())
+        } else {
+            let s = line_clean.parse::<u32>().ok();
+            (s, s)
+        };
+        let (Some(start_line), Some(end_line)) = (start_opt, end_opt) else {
+            continue;
+        };
+        if start_line == 0
+            || end_line < start_line
+            || path_part.is_empty()
+            || path_part.contains("://")
+        {
             continue;
         }
         let lower = path_part.to_ascii_lowercase();
@@ -811,11 +989,25 @@ fn extract_inline_file_anchors(content: &str) -> Vec<String> {
             continue;
         }
         let normalized = path_part.replace('\\', "/");
-        if !out.contains(&normalized) {
-            out.push(normalized);
+        if !out
+            .iter()
+            .any(|(p, s, e)| p == &normalized && *s == start_line && *e == end_line)
+        {
+            out.push((normalized, start_line, end_line));
             if out.len() >= 16 {
                 break;
             }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn extract_inline_file_anchors(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (p, _, _) in extract_inline_file_spans(content) {
+        if !out.contains(&p) {
+            out.push(p);
         }
     }
     out
@@ -1097,6 +1289,15 @@ mod tests {
                 "repo_path": repo.path().display().to_string(),
                 "files": ["src/auth.rs"],
                 "tags": ["auth"],
+                "decision_why": {
+                    "root_cause": "Missing expiry validation allowed stale bearer tokens in check().",
+                    "invariant": "Every check() call must validate token signature and exp claim.",
+                    "rejected_alternatives": [{
+                        "alternative": "Skip exp check using `allow_expired_token`",
+                        "why_rejected": "Reopens replay window across rotated sessions."
+                    }],
+                    "verification": "cargo test -p vestige-mcp remember_unified"
+                }
             })),
         )
         .await
@@ -1223,6 +1424,15 @@ mod tests {
                 "files": ["src/real.rs"],
                 "tags": ["bugfix"],
                 "links": [{ "kind": "closes", "to": seed_id }],
+                "decision_why": {
+                    "root_cause": "Unchecked unwrap panicked when real() received empty input.",
+                    "invariant": "real() must return deterministic Result without panicking.",
+                    "rejected_alternatives": [{
+                        "alternative": "Use `unwrap_unchecked` for speed",
+                        "why_rejected": "Causes UB on empty slices from untrusted callers."
+                    }],
+                    "verification": "cargo test -p vestige-mcp completeness_gate"
+                }
             })),
         )
         .await

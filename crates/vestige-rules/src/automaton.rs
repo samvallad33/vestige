@@ -592,20 +592,20 @@ fn parse_currency_literal(s: &str) -> Option<(f64, usize, PeriodUnit)> {
         }
     }
     let tail = s.get(end..).unwrap_or("").trim_start();
-    let (period, extra_advance) =
-        if tail.starts_with("/mo") || tail.starts_with("per month") || tail.starts_with("/month") {
-            let adv = s.len() - tail.len() - end + 3;
-            (PeriodUnit::Monthly, adv)
-        } else if tail.starts_with("/yr")
-            || tail.starts_with("/year")
-            || tail.starts_with("per year")
-            || tail.starts_with("/annual")
-        {
-            let adv = s.len() - tail.len() - end + 3;
-            (PeriodUnit::Annual, adv)
-        } else {
-            (PeriodUnit::Unspec, 0)
-        };
+    let ws_between = s.len().saturating_sub(tail.len()).saturating_sub(end);
+    let (period, extra_advance) = if let Some(m) = ["per month", "/month", "/mo"]
+        .into_iter()
+        .find(|pat| tail.starts_with(pat))
+    {
+        (PeriodUnit::Monthly, ws_between + m.len())
+    } else if let Some(m) = ["per year", "/annual", "/year", "/yr"]
+        .into_iter()
+        .find(|pat| tail.starts_with(pat))
+    {
+        (PeriodUnit::Annual, ws_between + m.len())
+    } else {
+        (PeriodUnit::Unspec, 0)
+    };
     Some((base * mult, (end + extra_advance).min(s.len()), period))
 }
 
@@ -615,5 +615,30 @@ fn normalize_period_value(val: f64, literal_period: PeriodUnit, rule_unit: &str)
         val * 12.0
     } else {
         val
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_currency_literal_tracks_exact_end_offset_with_whitespace_and_periods() {
+        assert_eq!(
+            parse_currency_literal("$2,000 per month"),
+            Some((2_000.0, 16, PeriodUnit::Monthly))
+        );
+        assert_eq!(
+            parse_currency_literal("$500/mo"),
+            Some((500.0, 7, PeriodUnit::Monthly))
+        );
+        assert_eq!(
+            parse_currency_literal("$100k per year"),
+            Some((100_000.0, 14, PeriodUnit::Annual))
+        );
+        assert_eq!(
+            parse_currency_literal("$100k/yr"),
+            Some((100_000.0, 8, PeriodUnit::Annual))
+        );
     }
 }

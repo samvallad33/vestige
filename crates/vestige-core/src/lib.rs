@@ -141,7 +141,6 @@ pub use memory::{
     ConsolidationResult,
     // GOD TIER 2026: New types
     EdgeType,
-    EmbeddingResult,
     IngestInput,
     KnowledgeEdge,
     KnowledgeNode,
@@ -154,7 +153,6 @@ pub use memory::{
     SchemaIntrospection,
     SearchMode,
     SearchResult,
-    SimilarityResult,
     SourceEnvelope,
     TableIntrospection,
     TemporalRange,
@@ -229,7 +227,7 @@ pub use storage::{
     ACCESS_LOG_RETENTION_DAYS, ClassificationResult, DEFAULT_MEMORY_SCOPE, Domain, HealthStatus,
     LocalMemoryStore, MemoryEdge, MemoryRecord, MemoryStore, MemoryStoreError, MemoryStoreResult,
     MemoryStoreSend, ModelSignature, SchedulingState, SearchQuery, Storage, StorageError,
-    StoreStats, default_db_path, open_storage,
+    StoreStats, open_storage,
 };
 // v3 SQLite guard: refuses the legacy engine at every 4.0 entry point
 // (ungated — the refusal must fire in Strata-only builds too).
@@ -309,7 +307,6 @@ pub use storage::{
     SynapticSignalSnapshot,
     TagVocabulary,
     commit_sha_of,
-    db_path_for_data_dir,
     private_evidence_digest,
     replay_evidence_slot,
     replay_idempotency_key,
@@ -356,9 +353,10 @@ pub use neuroscience::{
 pub use focusing::{
     CarryingForwardOutcome, ClearingSpaceReport, ConcernKind, CornellTangle, DirectReferent,
     DisidentifiedStance, EvidenceFacet, ExpAssessment, ExpStage, FOCUSING_CLAIM_BOUNDARY,
-    FOCUSING_PROTOCOL_VERSION, FacetCrossing, FocusingAuditError, FocusingProcess, HandleCandidate,
-    MovementState, ParkedConcern, ResonanceVerdict, SpaceCandidate, StructuralProcessEvidence,
-    assess_exp_stage, clear_a_space, cross_facets, untangle_conflict,
+    FOCUSING_PROTOCOL_VERSION, FacetCrossing, FocusingAuditError, FocusingProcess,
+    FocusingProcessSummary, HandleCandidate, MovementState, ParkedConcern, ResonanceVerdict,
+    SpaceCandidate, StructuralProcessEvidence, assess_exp_stage, clear_a_space, cross_facets,
+    untangle_conflict,
 };
 
 // ============================================================================

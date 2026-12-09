@@ -184,6 +184,7 @@ struct SessionArgs {
     #[serde(default = "default_action")]
     action: String,
     cwd: Option<String>,
+    root: Option<String>,
     #[serde(default)]
     repo_tag: bool,
     view: Option<String>,
@@ -220,6 +221,7 @@ pub async fn execute(
         None => SessionArgs {
             action: default_action(),
             cwd: None,
+            root: None,
             repo_tag: false,
             view: None,
             intention: None,
@@ -260,8 +262,14 @@ pub async fn execute(
                 max_bytes: crate::rules_hook::DEFAULT_MAX_BYTES,
             };
             let context = crate::rules_hook::render_context(&resolved, "startup", limits);
+            let start_scope = raw_args
+                .as_ref()
+                .and_then(|v| v.get("scope"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let focusing_space =
-                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), None, 4)
+                crate::cognitive_kernel::build_focusing_inventory(storage.as_ref(), start_scope, 4)
                     .ok()
                     .map(|inv| {
                         json!({
@@ -365,18 +373,20 @@ pub async fn execute(
             let action = if args.write { "write" } else { "preview" };
             let format = args.format.unwrap_or_else(|| "claude-md".to_string());
             let target_path = args.path.unwrap_or_else(|| "CLAUDE.md".to_string());
-            tools::project::execute(
-                storage,
-                Some(json!({
-                    "action": action,
-                    "format": format,
-                    "path": target_path,
-                    "confirm": args.confirm,
-                    "min_retention": args.min_retention,
-                    "max_items": args.max_items,
-                })),
-            )
-            .await
+            let mut payload = json!({
+                "action": action,
+                "format": format,
+                "path": target_path,
+                "confirm": args.confirm,
+                "min_retention": args.min_retention,
+                "max_items": args.max_items,
+            });
+            if let Some(root) = args.root.or(args.cwd)
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("root".to_string(), Value::String(root));
+            }
+            tools::project::execute(storage, Some(payload)).await
         }
         other => Err(format!(
             "unknown session action '{other}'; use start, status, set_intention, check_intentions, complete_intention, or project"
@@ -423,5 +433,41 @@ mod tests {
         .expect("all_scopes focusing status succeeds");
         assert_eq!(all["view"], "focusing");
         assert!(all["scope"].is_null());
+    }
+
+    #[tokio::test]
+    async fn project_action_forwards_root_and_cwd_to_project_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        let storage = crate::strata_memory::open(dir.path()).expect("open strata store");
+        let cognitive = Arc::new(Mutex::new(CognitiveEngine::new()));
+
+        let via_root = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "action": "project",
+                "format": "claude-md",
+                "root": repo.path().display().to_string(),
+                "write": false
+            })),
+        )
+        .await
+        .expect("project with explicit root succeeds");
+        assert!(via_root.is_object(), "{via_root}");
+
+        let via_cwd = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "action": "project",
+                "format": "claude-md",
+                "cwd": repo.path().display().to_string(),
+                "write": false
+            })),
+        )
+        .await
+        .expect("project with cwd fallback succeeds");
+        assert!(via_cwd.is_object(), "{via_cwd}");
     }
 }

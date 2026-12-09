@@ -32,6 +32,12 @@ const BIN_NAME = process.platform === 'win32' ? 'vestige-mcp.exe' : 'vestige-mcp
 const CANDIDATE_BINS = [
   process.env.VESTIGE_TEST_MCP_BIN,
   process.env.VESTIGE_MCP_BIN,
+  ...(process.env.CARGO_TARGET_DIR
+    ? [
+        path.join(process.env.CARGO_TARGET_DIR, 'debug', BIN_NAME),
+        path.join(process.env.CARGO_TARGET_DIR, 'release', BIN_NAME),
+      ]
+    : []),
   path.resolve(PKG_ROOT, '..', '..', 'target', 'debug', BIN_NAME),
   path.resolve(PKG_ROOT, '..', '..', 'target', 'release', BIN_NAME),
   path.join(HOME, '.vestige', 'bin', BIN_NAME),
@@ -254,6 +260,12 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
       entities: ['person:Sam', 'file:crates/vestige-core/src/lib.rs'],
       files: ['crates/vestige-core/src/lib.rs'],
       links: [{ kind: 'derived_from', to: seedId }],
+      decision_why: {
+        root_cause: 'Frontend checks alone missed uncompiled Rust routes.',
+        invariant: 'Run cargo check before tagging any release.',
+        rejected_alternatives: [{ alternative: 'Frontend-only CI gate', why_rejected: 'Misses Rust handler compile failures.' }],
+        verification: 'cargo check -p vestige-mcp',
+      },
     });
     d1Id = d1.nodeId || d1.echoNodeId;
     const d2 = await srv.tool('remember', {
@@ -264,6 +276,12 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
       entities: ['person:Sam', 'symbol:torrens'],
       files: ['crates/vestige-core/src/retrieval/mod.rs'],
       links: [{ kind: 'derived_from', to: d1Id }],
+      decision_why: {
+        root_cause: 'Zeroing short clauses dropped multi-turn spatial recall bridges.',
+        invariant: 'Preserve Torrens spatial turn chains across short clauses.',
+        rejected_alternatives: [{ alternative: 'Zero short-clause weights', why_rejected: 'Breaks multi-hop turn recall.' }],
+        verification: 'node vestige-organs-e2e.test.js',
+      },
     });
     d2Id = d2.nodeId || d2.echoNodeId;
 

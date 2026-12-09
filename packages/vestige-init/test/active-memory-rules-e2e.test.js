@@ -104,7 +104,7 @@ function createGauntletHarness(opts = {}) {
 
   const memCfgPath = path.join(bridgeDir, 'memory-config.json');
   fs.writeFileSync(memCfgPath, JSON.stringify({
-    version: '7.1.1',
+    version: '7.2.0',
     binary: VESTIGE_MCP,
     binaryArgs: ['--data-dir', dataDir],
     triggers: triggersJson,
@@ -395,6 +395,12 @@ test('GAUNTLET 1: Never calling Vestige, blind file-reading spirals, shell bypas
       repo_path: h.repoDir,
       files: ['src/settlement.rs'],
       tags: ['pinned', 'file:src/settlement.rs'],
+      decision_why: {
+        root_cause: 'Inverting mutex order deadlocked concurrent settlement workers.',
+        invariant: 'Always acquire mutex A before mutex B in src/settlement.rs.',
+        rejected_alternatives: [{ alternative: 'Use `spin_try_lock` loop', why_rejected: 'Livelocks under contention.' }],
+        verification: 'node active-memory-rules-e2e.test.js',
+      },
     });
     assert.ok(savedInv.nodeId, `saved invariant receipt: ${JSON.stringify(savedInv)}`);
     bootSession(h, fenceConv);

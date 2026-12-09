@@ -4,14 +4,28 @@
     <title>Vestige Releases, Benchmarks, and Security Notes</title>
     <link>https://samvallad33.github.io/vestige/</link>
     <atom:link href="https://samvallad33.github.io/vestige/rss.xml" rel="self" type="application/rss+xml" />
-    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks (2026-12-03, https://github.com/samvallad33/vestige).</description>
+    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks from 2026-12-08 at https://github.com/samvallad33/vestige.</description>
     <language>en-us</language>
     <item>
-      <title>Vestige v7.1.1: Active Memory-Compiled Rule Enforcement, Lightspeed O(1) Engine & Linux Build Fix</title>
+      <title>Vestige v7.2.0: Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing &amp; Local Vestige-SEED Guard</title>
+      <link>https://samvallad33.github.io/vestige/playground/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/playground/</guid>
+      <pubDate>Tue, 08 Dec 2026 17:30:00 GMT</pubDate>
+      <description>Vestige v7.2.0 ships single-source zero-nudge hard gates across 24 coding-agent runtimes, closes 9 external audit bypass vectors at 0 missed PR-diff mutants, adds Swarm OS SubagentStop quarantine, Gendlin Focusing protocol, optional local loopback Vestige-SEED v3.0 guard provider, RocketRide tool_vestige node, and the interactive Firewall Playground.</description>
+    </item>
+    <item>
+      <title>Vestige v7.1.1: Active Memory-Compiled Rule Enforcement, Lightspeed O(1) Engine &amp; Linux Build Fix</title>
       <link>https://samvallad33.github.io/vestige/hooks/</link>
       <guid isPermaLink="true">https://samvallad33.github.io/vestige/hooks/</guid>
       <pubDate>Thu, 03 Dec 2026 19:45:00 GMT</pubDate>
       <description>Vestige v7.1.1 adds O(1) active memory-compiled rule enforcement in PreToolUse and Stop hooks via vestige-rules, advances local retrieval pipelines, hardens Iron Wall lint checks, and updates Ubuntu 22.04 release builds to stock toolchain packages.</description>
+    </item>
+    <item>
+      <title>Vestige vs Cognee, claude-mem, Supermemory, Letta, and MCP Security Scanners</title>
+      <link>https://samvallad33.github.io/vestige/vs/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/vs/</guid>
+      <pubDate>Thu, 03 Dec 2026 19:30:00 GMT</pubDate>
+      <description>Side-by-side architecture and benchmark breakdown comparing Vestige against Mem0, Zep, Graphiti, Cognee MCP, claude-mem, Supermemory, Letta, nono, Skylos, and Snyk agent-scan.</description>
     </item>
     <item>
       <title>Vestige v7.1.0: Native Rust Hooks, Windows Named Pipes, and CPU-Only Benchmarks</title>

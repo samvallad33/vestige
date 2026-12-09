@@ -171,10 +171,6 @@ const MAX_RATE_LIMIT_BACKOFF: std::time::Duration = std::time::Duration::from_se
 /// One page fetch with rate-limit respect: a single bounded retry after the
 /// server's `Retry-After` when that wait is short enough to sleep through.
 /// Anything longer (or a second consecutive 429) aborts so the caller decides.
-#[allow(
-    dead_code,
-    reason = "used by optional HTTP connector backends when enabled"
-)]
 async fn fetch_page_with_retry<C: Connector>(
     connector: &C,
     since: Option<DateTime<Utc>>,

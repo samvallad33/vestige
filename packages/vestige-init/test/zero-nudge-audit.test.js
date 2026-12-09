@@ -214,7 +214,7 @@ test('Zero-empty-catch & silent Call Coach audit in hard-gates.cjs and reflex.cj
   fs.writeFileSync(path.join(cursorHome, '.cursor', 'hooks.json'), JSON.stringify({ version: 1, hooks: {} }));
   const fakeBin = path.join(cursorHome, '.vestige', 'bin', process.platform === 'win32' ? 'vestige-mcp.cmd' : 'vestige-mcp');
   fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
-  fs.writeFileSync(fakeBin, process.platform === 'win32' ? '@echo off\r\necho vestige-mcp 7.1.1\r\n' : '#!/bin/sh\necho "vestige-mcp 7.1.1"\n', { mode: 0o755 });
+  fs.writeFileSync(fakeBin, process.platform === 'win32' ? '@echo off\r\necho vestige-mcp 7.2.0\r\n' : '#!/bin/sh\necho "vestige-mcp 7.2.0"\n', { mode: 0o755 });
   const planned = SETUP.plan({
     home: cursorHome,
     platform: process.platform,

@@ -36,6 +36,13 @@ pub(super) struct Checkpoint {
     /// so the next session does not redo them.
     #[serde(default)]
     pub done: Vec<DoneEntry>,
+    /// Bartlett Anomaly Pins: rare schema-defying handles, error/rule codes, commit SHAs,
+    /// and `file:line` anchors pinned verbatim so LLM compaction schema-smoothing cannot drop them.
+    #[serde(default)]
+    pub anomaly_pins: Vec<String>,
+    /// Subset of `anomaly_pins` dropped by the PostCompact summary.
+    #[serde(default)]
+    pub dropped_anomalies: Option<Vec<String>>,
 }
 
 /// One finished tool effect. The receipt is the compaction checkpoint or
@@ -57,6 +64,65 @@ pub(super) fn ids_in(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Extract Bartlett Anomaly Pins (rare exact handles, rule/compiler error codes, `file:line`
+/// anchors, and commit SHAs) that LLM compaction summaries tend to smooth away.
+pub(super) fn extract_bartlett_anomaly_pins(
+    done: &[DoneEntry],
+    extra_texts: &[&str],
+) -> Vec<String> {
+    let mut pins: Vec<String> = Vec::new();
+    let mut push_pin = |tok: &str| {
+        if pins.len() < 16 && !tok.is_empty() && !pins.iter().any(|p| p == tok) {
+            pins.push(tok.to_string());
+        }
+    };
+    let mut scan_text = |text: &str| {
+        for raw in text.split_whitespace() {
+            let clean = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+                )
+            });
+            let clean = clean.trim_end_matches('.');
+            if clean.is_empty() {
+                continue;
+            }
+            let is_handle = is_memory_id(clean)
+                || clean.starts_with("eff-")
+                || clean.starts_with("fail-")
+                || clean.starts_with("pass-");
+            let is_rule_or_err = clean.starts_with("OP-")
+                || (clean.starts_with("E0")
+                    && clean.len() == 5
+                    && clean[2..].bytes().all(|b| b.is_ascii_digit()));
+            let is_file_line = clean.rsplit_once(':').is_some_and(|(lhs, rhs)| {
+                !lhs.is_empty()
+                    && (lhs.contains('/') || lhs.contains('.'))
+                    && !lhs.starts_with("http")
+                    && !rhs.is_empty()
+                    && rhs.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    && rhs.bytes().any(|b| b.is_ascii_digit())
+            });
+            let is_hex_sha = (7..=40).contains(&clean.len())
+                && clean.bytes().all(|b| b.is_ascii_hexdigit())
+                && clean.bytes().any(|b| b.is_ascii_digit())
+                && clean.bytes().any(|b| b.is_ascii_alphabetic());
+            if is_handle || is_rule_or_err || is_file_line || is_hex_sha {
+                push_pin(clean);
+            }
+        }
+    };
+    for d in done {
+        scan_text(&d.file);
+        scan_text(&d.command);
+    }
+    for extra in extra_texts {
+        scan_text(extra);
+    }
+    pins
 }
 
 fn checkpoint_item(inp: &Input, ids: &[String]) -> Value {
@@ -222,6 +288,7 @@ fn note_done(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) {
             false
         } else {
             checkpoint.done.push(entry);
+            checkpoint.anomaly_pins = extract_bartlett_anomaly_pins(&checkpoint.done, &[]);
             true
         }
     };
@@ -249,19 +316,27 @@ fn redo_line(global: &Arc<std::sync::Mutex<Global>>, inp: &Input) -> Option<Stri
 }
 
 fn ledger_lines(cp: &Checkpoint) -> Vec<String> {
+    let mut lines = Vec::new();
+    let pins_to_restore = cp.dropped_anomalies.as_ref().unwrap_or(&cp.anomaly_pins);
+    if !pins_to_restore.is_empty() {
+        lines.push(format!(
+            "Bartlett Anomaly Pins (preserved across compaction): {}",
+            pins_to_restore.join(", ")
+        ));
+    }
     if cp.done.is_empty() {
-        return Vec::new();
+        return lines;
     }
     let receipt = cp
         .audit
         .clone()
         .or_else(|| cp.node.clone())
         .unwrap_or_else(|| "unreceipted".into());
-    let mut lines = vec![format!(
+    lines.push(format!(
         "Done ledger: {} finished effect{} in this session. Do not redo them. Receipt `{receipt}`.",
         cp.done.len(),
         if cp.done.len() == 1 { "" } else { "s" }
-    )];
+    ));
     for done in &cp.done {
         if done.file.is_empty() {
             lines.push(format!(
@@ -294,14 +369,43 @@ pub(super) async fn on_event(
     note_done(global, inp);
     match inp.event.as_str() {
         "PreCompact" => {
-            let (ids, turn, prior_done) = {
+            let (ids, turn, prior_done, anomaly_pins) = {
                 let Ok(mut g) = global.lock() else {
                     return (wrote, tell);
                 };
                 let s = g.session(&inp.session);
+                let s_turn = s.turn;
                 let ids = s.contexts.get("").map_or_default(Context::ids);
                 let prior_done = s.checkpoint.clone().map_or_default(|cp| cp.done);
-                (ids, s.turn, prior_done)
+                let mut extra_signals: Vec<String> =
+                    s.open_failures.iter().map(|f| f.sig.clone()).collect();
+                if !s.ledger.spiral_sig.is_empty() {
+                    extra_signals.push(s.ledger.spiral_sig.clone());
+                }
+                if !inp.summary.is_empty() {
+                    extra_signals.push(inp.summary.clone());
+                }
+                let refs: Vec<&str> = extra_signals.iter().map(String::as_str).collect();
+                let mut pins = extract_bartlett_anomaly_pins(&prior_done, &refs);
+                if let Some(existing_cp) = s.checkpoint.as_ref() {
+                    for p in &existing_cp.anomaly_pins {
+                        if pins.len() < 16 && !pins.contains(p) {
+                            pins.push(p.clone());
+                        }
+                    }
+                }
+                if ids.is_empty() && (!prior_done.is_empty() || !pins.is_empty()) {
+                    s.checkpoint = Some(Checkpoint {
+                        ids: Vec::new(),
+                        turn: s_turn,
+                        node: None,
+                        done: prior_done.clone(),
+                        anomaly_pins: pins.clone(),
+                        ..Checkpoint::default()
+                    });
+                    g.dirty = true;
+                }
+                (ids, s_turn, prior_done, pins)
             };
             if ids.is_empty() {
                 return (wrote, tell);
@@ -316,6 +420,7 @@ pub(super) async fn on_event(
                     turn,
                     node,
                     done: prior_done,
+                    anomaly_pins,
                     ..Checkpoint::default()
                 });
                 g.dirty = true;
@@ -337,6 +442,12 @@ pub(super) async fn on_event(
             let found = ids_in(&inp.summary);
             let (kept, dropped): (Vec<String>, Vec<String>) =
                 cp.ids.iter().cloned().partition(|id| found.contains(id));
+            let dropped_anomalies: Vec<String> = cp
+                .anomaly_pins
+                .iter()
+                .filter(|pin| !inp.summary.contains(pin.as_str()))
+                .cloned()
+                .collect();
             let audit = match &cp.node {
                 Some(n) => ingest(ctx, audit_item(inp, n, &kept, &dropped)).await.ok(),
                 None => None,
@@ -347,6 +458,7 @@ pub(super) async fn on_event(
             if let Ok(mut g) = global.lock() {
                 if let Some(c) = g.session(&inp.session).checkpoint.as_mut() {
                     c.dropped = Some(dropped);
+                    c.dropped_anomalies = Some(dropped_anomalies);
                     c.audit = audit;
                 }
                 g.dirty = true;
@@ -482,5 +594,22 @@ mod tests {
             .unwrap_or("");
         assert!(redo_text.contains("Redo flagged"), "{redo_text}");
         assert!(redo_text.contains("src/a.rs"), "{redo_text}");
+    }
+
+    #[test]
+    fn bartlett_anomaly_pins_extract_handles_error_codes_shas_and_file_lines() {
+        let done = vec![DoneEntry {
+            tool: "Bash".into(),
+            file: "crates/vestige-mcp/src/server.rs:155-161".into(),
+            command: "git show 3ef492f813a2 && cargo check # OP-TEST-INTEGRITY E0425".into(),
+            call: "c1".into(),
+        }];
+        let pins = extract_bartlett_anomaly_pins(&done, &["fail-891a2b mem-0000000000015100"]);
+        assert!(pins.contains(&"crates/vestige-mcp/src/server.rs:155-161".to_string()));
+        assert!(pins.contains(&"3ef492f813a2".to_string()));
+        assert!(pins.contains(&"OP-TEST-INTEGRITY".to_string()));
+        assert!(pins.contains(&"E0425".to_string()));
+        assert!(pins.contains(&"fail-891a2b".to_string()));
+        assert!(pins.contains(&"mem-0000000000015100".to_string()));
     }
 }

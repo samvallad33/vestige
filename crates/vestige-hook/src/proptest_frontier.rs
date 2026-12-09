@@ -1047,27 +1047,23 @@ fn unit_pr_diff_mutation_gate_killers() {
     assert!(!is_protected_kernel_path("src/main.rs"));
 
     // 6. is_strict_temp_target full matrix.
-    assert!(is_strict_temp_target("/tmp/work/out", None));
-    assert!(is_strict_temp_target("/private/tmp/work", None));
-    assert!(is_strict_temp_target("/var/tmp/work", None));
+    assert!(is_strict_temp_target("/tmp/work/out"));
+    assert!(is_strict_temp_target("/private/tmp/work"));
+    assert!(is_strict_temp_target("/var/tmp/work"));
     assert!(is_strict_temp_target(
-        "C:\\profiles\\ci\\AppData\\Local\\Temp\\work",
-        None
+        "C:\\profiles\\ci\\AppData\\Local\\Temp\\work"
     ));
-    assert!(is_strict_temp_target("C:\\temp\\work", None));
-    assert!(is_strict_temp_target("$env:TEMP\\work", None));
-    assert!(is_strict_temp_target("%TEMP%\\work", None));
-    assert!(!is_strict_temp_target("", None));
-    assert!(!is_strict_temp_target("/", None));
-    assert!(!is_strict_temp_target("/tmp", None));
-    assert!(!is_strict_temp_target("/var/tmp", None));
-    assert!(!is_strict_temp_target("C:\\work\\repo", None));
-    assert!(!is_strict_temp_target("relative/tmp/work", Some("/tmp")));
-    assert!(!is_strict_temp_target(
-        "relative/appdata/local/temp/work",
-        None
-    ));
-    assert!(!is_strict_temp_target("1:/temp/work", None));
+    assert!(is_strict_temp_target("C:\\temp\\work"));
+    assert!(is_strict_temp_target("$env:TEMP\\work"));
+    assert!(is_strict_temp_target("%TEMP%\\work"));
+    assert!(!is_strict_temp_target(""));
+    assert!(!is_strict_temp_target("/"));
+    assert!(!is_strict_temp_target("/tmp"));
+    assert!(!is_strict_temp_target("/var/tmp"));
+    assert!(!is_strict_temp_target("C:\\work\\repo"));
+    assert!(!is_strict_temp_target("relative/tmp/work"));
+    assert!(!is_strict_temp_target("relative/appdata/local/temp/work"));
+    assert!(!is_strict_temp_target("1:/temp/work"));
 
     // 7. evaluate_gate: OP-005 sed -i / redirect / rm, OP-008 Remove-Item / rmdir, extra_paths break.
     let dir = TempDir::new().expect("tempdir");

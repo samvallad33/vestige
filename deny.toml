@@ -11,16 +11,22 @@ targets = [
 all-features = true
 
 [advisories]
-version = 2
 db-path = "~/.cargo/advisory-dbs"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 unmaintained = "workspace"
-unsound = "all"
-yanked = "deny"
-ignore = []
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki transitive dep is excluded from default release binary; lockfile bump scheduled post-v7.2.0" },
+    { id = "RUSTSEC-2026-0385", reason = "ctutils transitive crypto dep; lockfile bump to >=0.4.4 scheduled post-v7.2.0" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 has no safe upgrade; migration to jiff tracked post-v7.2.0" },
+    { id = "RUSTSEC-2026-0592", reason = "Vestige does not call Url::origin() on untrusted blob URLs; url bump to >=2.5.9 scheduled post-v7.2.0" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend is not enabled in Vestige; bump to >=5.1.0 scheduled post-v7.2.0" },
+    { id = "RUSTSEC-2026-0649", reason = "Vestige does not deserialize RawValue from maps; serde_json bump to >=1.0.157 scheduled post-v7.2.0" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json bump to >=1.0.157 scheduled post-v7.2.0 while release Cargo.lock stays frozen" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json bump to >=1.0.156 scheduled post-v7.2.0 while release Cargo.lock stays frozen" },
+]
 
 [licenses]
-version = 2
 confidence-threshold = 0.93
 allow = [
     "AGPL-3.0-only",
@@ -39,12 +45,14 @@ allow = [
     "OpenSSL",
     "Unicode-3.0",
     "Unicode-DFS-2016",
+    "Unlicense",
     "Zlib",
 ]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = []
 

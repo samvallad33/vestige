@@ -164,17 +164,53 @@ test('extra sources come from the environment', () => {
   assert.ok(!sources.has('bad name!'));
 });
 
-test('real log: every story is safe to show (counts only)', { skip: !fs.existsSync(story.receiptsDir()) }, () => {
-  const stories = story.listStories();
+test('real log: every story is safe to show (counts only)', () => {
   const home = os.homedir();
   const user = os.userInfo().username;
-  let leaks = 0;
-  for (const s of stories) {
-    assert.match(s.action, /^[\x20-\x7e…]{1,80}$/);
-    if (s.action.includes(home) || new RegExp(`(^|[^A-Za-z0-9_])${user}(?![A-Za-z0-9_])`).test(s.action)) leaks++;
+  const escapedUser = user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const userRe = user && user.length > 2 ? new RegExp(`(^|[^A-Za-z0-9_])${escapedUser}(?![A-Za-z0-9_])`) : null;
+
+  const verifySafeStories = (stories, label) => {
+    let leaks = 0;
+    for (const s of stories) {
+      assert.match(s.action, /^[\x20-\x7e…]{1,80}$/);
+      if ((home && home.length > 1 && s.action.includes(home)) || (userRe && userRe.test(s.action))) {
+        leaks++;
+      }
+    }
+    assert.equal(leaks, 0, `${label}: expected 0 home/username leaks, found ${leaks}`);
+  };
+
+  // Always run deterministic leak-safety verification against a fixture receipts directory in OUT
+  // so fresh CI runners without a pre-existing ~/.operator/receipts never skip this test.
+  const fixtureDir = writeLog('host-leak-fixture', [
+    base({
+      digest: hex('e1'),
+      prev: hex('e0'),
+      action_preview: `rm -rf ${path.join(home, 'projects', 'demo')}`,
+    }),
+    base({
+      digest: hex('e2'),
+      prev: hex('e1'),
+      action_preview: `chown ${user} ${path.join(home, 'workspace', 'file.txt')}`,
+    }),
+    base({
+      digest: hex('e3'),
+      prev: hex('e2'),
+      action_preview: 'git reset --hard HEAD~3',
+    }),
+  ]);
+  const fixtureStories = story.listStories({ dir: fixtureDir });
+  assert.equal(fixtureStories.length, 3, 'fixture receipts must yield 3 eligible stories');
+  verifySafeStories(fixtureStories, 'fixture log');
+
+  if (fs.existsSync(story.receiptsDir())) {
+    const realStories = story.listStories();
+    verifySafeStories(realStories, 'real log');
+    console.log(`real log: ${realStories.length} stories checked, 0 contain the home path or user name`);
+  } else {
+    console.log(`fixture log: ${fixtureStories.length} stories checked, 0 contain the home path or user name`);
   }
-  assert.equal(leaks, 0);
-  console.log(`real log: ${stories.length} stories checked, 0 contain the home path or user name`);
 });
 
 // Security review 2026-10-18, finding 1: passwords in the forms CLI tools take refuse the card.

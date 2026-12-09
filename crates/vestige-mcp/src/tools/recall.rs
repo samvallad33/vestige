@@ -934,14 +934,22 @@ fn node_payload_with_detail(node: &KnowledgeNode, detail_level: &str) -> Value {
             "tags": node.tags,
             "createdAt": node.created_at.to_rfc3339(),
         }),
-        "summary" => serde_json::json!({
-            "id": node.id,
-            "stability": node.stability,
-            "type": node.node_type,
-            "content": truncate_content(&node.content, 240),
-            "tags": node.tags,
-            "createdAt": node.created_at.to_rfc3339(),
-        }),
+        "summary" => {
+            let parsed_why = vestige_core::codebase::DecisionWhy::parse_from_content(&node.content);
+            let content_cap = if parsed_why.is_some() { 2_400 } else { 240 };
+            let mut summary_obj = serde_json::json!({
+                "id": node.id,
+                "stability": node.stability,
+                "type": node.node_type,
+                "content": truncate_content(&node.content, content_cap),
+                "tags": node.tags,
+                "createdAt": node.created_at.to_rfc3339(),
+            });
+            if let (Some(dw), Some(map)) = (parsed_why, summary_obj.as_object_mut()) {
+                map.insert("decisionWhy".to_string(), serde_json::json!(dw));
+            }
+            summary_obj
+        }
         _ => serde_json::json!({
             "id": node.id,
             "stability": node.stability,

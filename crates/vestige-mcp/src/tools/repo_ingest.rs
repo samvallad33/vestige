@@ -87,7 +87,10 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde_json::{Value, json};
 use vestige_core::advanced::git_records::{self, GitCommit};
-use vestige_core::codebase::{AnchorDraft, AnchorStatus, CodeAnchor, capture_anchor};
+use vestige_core::codebase::{
+    AnchorDraft, AnchorStatus, CodeAnchor, MAX_ANCHORED_FILE_BYTES, capture_anchor, symbol_handle,
+    symbols_overlapping_lines,
+};
 use vestige_core::{ConnectionRecord, IngestInput, SourceEnvelope, Storage, StorageError};
 
 /// Commits read per call unless the caller says otherwise.
@@ -398,6 +401,7 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
         },
         "edges": {
             (if req.dry_run { "wouldRecord" } else { "recorded" }): edges.touched
+                + edges.symbols
                 + edges.parents
                 + edges.reverts
                 + edges.packages
@@ -406,6 +410,7 @@ fn run(storage: &Arc<Storage>, req: Request) -> Result<Value, String> {
                 + edges.fixes
                 + edges.patch_ids,
             "touched": edges.touched,
+            "symbols": edges.symbols,
             "parents": edges.parents,
             "reverts": edges.reverts,
             "packages": edges.packages,
@@ -613,6 +618,58 @@ impl AnchorCounts {
     }
 }
 
+/// Extract canonical `symbol:<file>::<name>` handles touched by `commit` using both
+/// git diff hunk-header contexts and deterministic AST span overlap on `commit.hunks`.
+fn commit_symbol_handles(commit: &GitCommit, root: &Path) -> Vec<String> {
+    fn push_unique(handles: &mut Vec<String>, h: String) {
+        if !handles.contains(&h) && handles.len() < MAX_ANCHORS_PER_COMMIT {
+            handles.push(h);
+        }
+    }
+
+    let mut handles: Vec<String> = Vec::new();
+    for qualified in &commit.symbols {
+        if let Some((file, sym)) = qualified.rsplit_once('/')
+            && !file.is_empty()
+            && !sym.is_empty()
+        {
+            push_unique(&mut handles, symbol_handle(file, sym));
+        }
+    }
+    let mut source_cache: HashMap<&str, Option<String>> = HashMap::new();
+    for hunk in &commit.hunks {
+        if handles.len() >= MAX_ANCHORS_PER_COMMIT || hunk.len == 0 {
+            continue;
+        }
+        if let Some(ref sym) = hunk.symbol
+            && !sym.is_empty()
+        {
+            push_unique(&mut handles, symbol_handle(&hunk.file, sym));
+        }
+        let cached = source_cache.entry(hunk.file.as_str()).or_insert_with(|| {
+            if presence_of(root, &hunk.file) != Presence::Present {
+                return None;
+            }
+            let full = root.join(&hunk.file);
+            let meta = std::fs::metadata(&full).ok()?;
+            if !meta.is_file() || meta.len() > MAX_ANCHORED_FILE_BYTES {
+                return None;
+            }
+            std::fs::read_to_string(full).ok()
+        });
+        if let Some(source) = cached.as_deref() {
+            let end_line = hunk
+                .start
+                .saturating_add(hunk.len.saturating_sub(1))
+                .max(hunk.start);
+            for sym in symbols_overlapping_lines(&hunk.file, source, hunk.start, end_line) {
+                push_unique(&mut handles, sym.handle);
+            }
+        }
+    }
+    handles
+}
+
 /// The change record for one commit.
 fn change_record(
     commit: &GitCommit,
@@ -627,18 +684,24 @@ fn change_record(
     envelope.source_project = Some(codebase.to_string());
     envelope.source_type = Some("commit".to_string());
     envelope.source_updated_at = Some(commit.time);
+    let mut tags = vec![
+        git_records::COMMIT_TAG.to_string(),
+        format!("codebase:{codebase}"),
+        commit_tag(&commit.sha),
+        format!("{GIT_ROOT_PREFIX}{}", root.display()),
+    ];
+    for sym_tag in commit_symbol_handles(commit, root) {
+        if !tags.contains(&sym_tag) {
+            tags.push(sym_tag);
+        }
+    }
     IngestInput {
         content: git_records::record_content(commit),
         node_type: "event".to_string(),
         source: Some(git_records::SOURCE_SYSTEM.to_string()),
         sentiment_score: 0.0,
         sentiment_magnitude: 0.0,
-        tags: vec![
-            git_records::COMMIT_TAG.to_string(),
-            format!("codebase:{codebase}"),
-            commit_tag(&commit.sha),
-            format!("{GIT_ROOT_PREFIX}{}", root.display()),
-        ],
+        tags,
         // A future author date would make the record "not yet valid" and hide it.
         valid_from: Some(commit.time.min(now)),
         valid_until: None,
@@ -963,6 +1026,7 @@ fn commit_object_exists(root: &Path, sha: &str) -> bool {
 #[derive(Default)]
 struct EdgeStats {
     touched: usize,
+    symbols: usize,
     parents: usize,
     reverts: usize,
     packages: usize,
@@ -1020,6 +1084,16 @@ fn record_git_edges(
                 "touched",
                 ctx.dry_run,
                 &mut out.touched,
+            );
+        }
+        for sym_handle in commit_symbol_handles(commit, ctx.root) {
+            note_edge(
+                ctx.storage,
+                source,
+                &sym_handle,
+                "touched",
+                ctx.dry_run,
+                &mut out.symbols,
             );
         }
         for parent in &commit.parents {

@@ -27,15 +27,16 @@ const VALID_TOOL_KEYS = {
   ]),
   remember: new Set([
     'acceptedTagSuggestions', 'action', 'allowSecrets', 'allow_secrets', 'attributes',
-    'batchMergePolicy', 'content', 'entities', 'files', 'forceCreate', 'intent_id', 'items',
-    'links', 'nodeType', 'node_type', 'outputProfile', 'params', 'previewTagSuggestions',
-    'provenance', 'repo_path', 'role', 'scope', 'source', 'supersedes', 'tags', 'validFrom',
-    'validUntil', 'valid_from', 'valid_until',
+    'batchMergePolicy', 'content', 'decision_why', 'entities', 'files', 'forceCreate',
+    'intent_id', 'invariant', 'items', 'links', 'nodeType', 'node_type', 'outputProfile',
+    'params', 'previewTagSuggestions', 'provenance', 'rejected_alternatives', 'repo_path',
+    'role', 'root_cause', 'scope', 'source', 'supersedes', 'symbols', 'tags', 'validFrom',
+    'validUntil', 'valid_from', 'valid_until', 'verification',
   ]),
   recall: new Set([
     'abstain_floor', 'detail_level', 'handle', 'id', 'includeCrossScope', 'include_retired',
     'include_superseded', 'include_suppressed', 'limit', 'min_retention', 'mode', 'node_type',
-    'offset', 'query', 'scope', 'sort', 'valid_at',
+    'offset', 'query', 'scope', 'sort', 'tags', 'valid_at',
   ]),
   causal_walk: new Set([
     'action', 'check_working_tree', 'commit', 'direction', 'expected_id', 'file', 'files',
@@ -45,7 +46,8 @@ const VALID_TOOL_KEYS = {
   ]),
   curate: new Set([
     'action', 'confirm', 'content', 'id', 'identity_a', 'identity_b', 'link_type', 'memoryId',
-    'note', 'params', 'reason', 'role', 'scope', 'source', 'source_id', 'target_id',
+    'mode', 'note', 'params', 'process_key', 'reason', 'referent_handle', 'role', 'scope',
+    'source', 'source_id', 'target_id',
   ]),
   precedent: new Set([
     'agent', 'commit', 'cwd', 'decision', 'failure_id', 'limit', 'out', 'params', 'query',
@@ -57,6 +59,7 @@ const VALID_TOOL_KEYS = {
 const PRECEDENT_QUERIES = new Set([
   'stops', 'receipt', 'replay', 'prove', 'forgotten_lesson',
   'verify_log', 'scan_secrets', 'selftest', 'reopen_triangle',
+  'rules', 'lint_text',
 ]);
 
 function vestigeLeaf(toolName) {

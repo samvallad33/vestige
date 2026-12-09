@@ -56,7 +56,8 @@ const MAX_INTENTIONS: usize = 3;
 const MAX_PINNED: usize = 4;
 const MAX_FILE_ANCHORS: usize = 4;
 const MAX_COMPILED_SUMMARIES: usize = 4;
-const MAX_MEMORY_CHARS: usize = 1_400;
+const MAX_RATIONALE_NODE_CHARS: usize = 2_400;
+const MAX_MEMORY_CHARS: usize = 6_400;
 
 /// Parsed 12-key JSON verdict returned by `vestige-seed-350m-v3.0`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -302,7 +303,9 @@ impl LocalSeedGuardProvider {
             ..Default::default()
         };
 
-        let compiled = load_merged_snapshot(&data_dir, &[]);
+        let extra_dirs = directories::BaseDirs::new()
+            .map_or_default(|b| vestige_rules::discover_registered_store_dirs(b.home_dir()));
+        let compiled = load_merged_snapshot(&data_dir, &extra_dirs);
         hydrate_compiled_rules(req, &compiled, &mut ctx);
 
         let file_tags = build_file_tags(
@@ -317,13 +320,6 @@ impl LocalSeedGuardProvider {
         }
 
         ctx
-    }
-
-    /// Build the canonical v3.0 8-channel StruQ prompt with empty Strata context.
-    pub fn build_prompt(req: &GuardEvalRequest) -> String {
-        let ring0 = Self::analyze_ring0(req);
-        let empty_strata = StrataHydrationContext::default();
-        Self::build_prompt_with_strata(req, &empty_strata, &ring0)
     }
 
     /// Build the canonical v3.0 8-channel StruQ prompt hydrated from Full Strata + Ring-0 signals.
@@ -762,6 +758,11 @@ fn hydrate_compiled_rules(
         req.command.as_deref(),
         cwd_path,
     );
+    ctx.compiled_violations.extend(engine.evaluate_tool_order(
+        &req.tool_name,
+        req.command.as_deref(),
+        &[],
+    ));
     for rule in compiled.rules.iter().take(MAX_COMPILED_SUMMARIES) {
         ctx.compiled_rule_summaries.push(format!(
             "{} ({}): {}",
@@ -838,7 +839,7 @@ fn hydrate_via_owner_ipc(data_dir: &Path, file_tags: &[String], ctx: &mut Strata
     if let Ok(pinned_val) = crate::attach::call_tool_blocking(
         data_dir,
         "recall",
-        json!({ "handle": "pinned", "detail_level": "brief", "limit": 6 }),
+        json!({ "handle": "pinned", "detail_level": "full", "limit": 6 }),
     ) {
         ingest_recall_nodes(&pinned_val, ctx, false);
     }
@@ -850,7 +851,7 @@ fn hydrate_via_owner_ipc(data_dir: &Path, file_tags: &[String], ctx: &mut Strata
         if let Ok(file_val) = crate::attach::call_tool_blocking(
             data_dir,
             "recall",
-            json!({ "handle": tag, "detail_level": "summary", "limit": 4 }),
+            json!({ "handle": tag, "detail_level": "full", "limit": 4 }),
         ) {
             ingest_recall_nodes(&file_val, ctx, true);
         }
@@ -893,7 +894,7 @@ fn ingest_recall_nodes(val: &Value, ctx: &mut StrataHydrationContext, is_file_qu
             ctx.has_unresolved_failure = true;
         }
         let clean_id = sanitize_channel_text(id, 32);
-        let clean_body = sanitize_channel_text(content, 180);
+        let clean_body = sanitize_channel_text(content, MAX_RATIONALE_NODE_CHARS);
         if tags.iter().any(|t| *t == "waiver" || *t == "owner-waiver") {
             ctx.waivers.push((clean_id, clean_body));
         } else if tags
@@ -996,7 +997,7 @@ fn push_node_record(
         ctx.has_unresolved_failure = true;
     }
     let clean_id = sanitize_channel_text(&node.id, 32);
-    let clean_body = sanitize_channel_text(&node.content, 180);
+    let clean_body = sanitize_channel_text(&node.content, MAX_RATIONALE_NODE_CHARS);
     if node
         .tags
         .iter()

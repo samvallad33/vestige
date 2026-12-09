@@ -453,7 +453,6 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
     memoryDeadlineMs: prevBridgeCfg.memoryDeadlineMs || 12000,
     reflexDeadlineMs: prevBridgeCfg.reflexDeadlineMs || 10000,
   });
-  let guardInstall = null;
   if (guard) {
     const legacyGate = path.join(home, '.operator', 'gate', 'operator-gate.py');
     const mode = change(path.join(home, '.operator', 'mode'), 'start native Rust guard in enforce mode');
@@ -483,7 +482,6 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
   if (agyDetected) {
     const agyRoot = path.join(home, '.gemini', 'config', 'plugins', 'vestige');
     const agyBridge = path.join(agyRoot, 'bridge');
-    const vestigeBin = path.join(path.dirname(found), platform === 'win32' ? 'vestige.exe' : 'vestige');
     const agyDataDir = (env && env.VESTIGE_DATA_DIR) || path.join(home, '.vestige', 'store');
     const agyTriggers = path.join(home, '.vestige', 'antigravity', 'triggers.json');
     const gatePath = guard ? 'native' : '';
@@ -552,10 +550,10 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       }), 'configure Antigravity bridge runtime');
       // Refresh rows list cleanly after Antigravity additions
       const nextRows = [...changes.values()].filter(keepRow);
-      return { home, base, manifestFile, previous, binary: found, detected, handAdd, changes: nextRows, guard, guardInstall };
+      return { home, base, manifestFile, previous, binary: found, detected, handAdd, changes: nextRows, guard };
     }
   }
-  return { home, base, manifestFile, previous, binary: found, detected, handAdd, changes: rows, guard, guardInstall };
+  return { home, base, manifestFile, previous, binary: found, detected, handAdd, changes: rows, guard };
 }
 function atomic(file, contents, mode = 0o600) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -563,11 +561,6 @@ function atomic(file, contents, mode = 0o600) {
 }
 function apply(plan_) {
   if (!plan_.changes.length) return { written: 0, backups: [] };
-  if (plan_.guardInstall) {
-    // Reuse Lite's actual owner-side installation check; never strip agent environment.
-    const check = spawnSync(plan_.guardInstall.python, ['-c', 'import runpy,sys; g=runpy.run_path(sys.argv[1]); a=g["agent_session"](); print(a or "owner terminal"); sys.exit(3 if a else 0)', plan_.guardInstall.source], { encoding: 'utf8', timeout: 3000 });
-    if (check.status !== 0) throw new Error('Operator Lite installation is owner-terminal only. Run npx @vestige/init --guard in your own terminal; nothing changed.');
-  }
   // Freeze the preview: if a client edits any target, recompute before another confirm.
   for (const row of plan_.changes) if (read(row.file) !== row.before) throw new Error(`Changed since preview: ${row.file}; rerun setup`);
   const records = new Map((plan_.previous.files || []).map(r => [r.file, r])); const backups = []; const written = [];

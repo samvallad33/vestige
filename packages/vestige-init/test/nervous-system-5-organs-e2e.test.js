@@ -24,18 +24,30 @@ function findBin(names, envVar) {
   if (process.env[envVar] && fs.existsSync(process.env[envVar])) return process.env[envVar];
   const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
   const targetRoot = process.env.CARGO_TARGET_DIR;
-  const dirs = [
-    ...(targetRoot ? [path.join(targetRoot, 'bench-fast'), path.join(targetRoot, 'release'), path.join(targetRoot, 'debug')] : []),
-    path.join(REPO_ROOT, 'target', 'bench-fast'),
-    path.join(REPO_ROOT, 'target', 'release'),
+  const primaryDirs = [
+    ...(targetRoot ? [path.join(targetRoot, 'debug'), path.join(targetRoot, 'release'), path.join(targetRoot, 'bench-fast')] : []),
     path.join(REPO_ROOT, 'target', 'debug'),
-    path.join(home, '.vestige', 'bin'),
+    path.join(REPO_ROOT, 'target', 'release'),
+    path.join(REPO_ROOT, 'target', 'bench-fast'),
   ];
-  for (const d of dirs) {
+  let best = null;
+  let bestMtime = -1;
+  for (const d of primaryDirs) {
     for (const n of names) {
       const p = path.join(d, n);
-      if (fs.existsSync(p)) return p;
+      try {
+        const st = fs.statSync(p);
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs;
+          best = p;
+        }
+      } catch {}
     }
+  }
+  if (best) return best;
+  for (const n of names) {
+    const fallback = path.join(home, '.vestige', 'bin', n);
+    if (fs.existsSync(fallback)) return fallback;
   }
   return null;
 }
@@ -101,7 +113,7 @@ function createRealHarness() {
 
   const memCfgPath = path.join(bridgeDir, 'memory-config.json');
   fs.writeFileSync(memCfgPath, JSON.stringify({
-    version: '7.1.1',
+    version: '7.2.0',
     binary: VESTIGE_MCP,
     binaryArgs: ['--data-dir', dataDir],
     triggers: triggersJson,
@@ -248,6 +260,12 @@ test('ORGAN 2 (Working Memory): tight <=2000-char delta recall, whole records >2
       repo_path: h.repoDir,
       links: [{ kind: 'derived_from', to: h.seedAnchorId }],
       tags: ['pinned', 'acme-payments'],
+      decision_why: {
+        root_cause: 'Stripe v14 retry workers deadlocked when lock acquisition inverted.',
+        invariant: 'Acquire account_lock before ledger_lock in src/settlement.rs.',
+        rejected_alternatives: [{ alternative: 'Global coarse mutex', why_rejected: 'Serializes unrelated merchant settlements.' }],
+        verification: 'cargo test settlement_deadlock_regression',
+      },
     });
     assert.ok(saved.nodeId, `remember failed: ${JSON.stringify(saved)}`);
 
@@ -386,6 +404,12 @@ test('ORGAN 3 (Hard Reflexes — ZERO Nudges): BOOT, INTENTION, FENCE/LABILE, CU
       repo_path: h.repoDir,
       links: [{ kind: 'derived_from', to: h.seedAnchorId }],
       tags: ['pinned', 'acme-payments'],
+      decision_why: {
+        root_cause: 'Retry worker lock inversion caused ABBA deadlock.',
+        invariant: 'Keep lock order A -> B across settlement retries.',
+        rejected_alternatives: [{ alternative: 'Drop lock during retry sleep', why_rejected: 'Allows double-settlement race.' }],
+        verification: 'node nervous-system-5-organs-e2e.test.js',
+      },
     });
     assert.ok(fenceSaved.nodeId, `fence remember failed: ${JSON.stringify(fenceSaved)}`);
     const fenceDeny = h.callHook('PreToolUse', {
@@ -598,6 +622,12 @@ test('ORGAN 4 (Closed Learning Loop): Stop blocks unanchored edits (no fake auto
       repo_path: h.repoDir,
       links: [{ kind: 'derived_from', to: h.seedAnchorId }],
       tags: ['acme-payments', 'refactor'],
+      decision_why: {
+        root_cause: 'Legacy entrypoint a() lacked versioned symbol separation.',
+        invariant: 'Export a_v2() from src/a.rs for v2 callers.',
+        rejected_alternatives: [{ alternative: 'In-place breaking signature change', why_rejected: 'Breaks v1 callers.' }],
+        verification: 'node nervous-system-5-organs-e2e.test.js',
+      },
     });
     assert.ok(saved.nodeId, `organ 4 remember failed: ${JSON.stringify(saved)}`);
     fs.writeFileSync(h.txPath, JSON.stringify({ step_index: 3, type: 'GENERIC', content: JSON.stringify({ nodeId: saved.nodeId, success: true }) }) + '\n');
@@ -800,6 +830,12 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
       repo_path: h.repoDir,
       links: [{ kind: 'derived_from', to: h.seedAnchorId }],
       tags: ['pinned'],
+      decision_why: {
+        root_cause: 'Line-range edits must respect lock order guard.',
+        invariant: 'Preserve mutex A -> B order in lines 1-4.',
+        rejected_alternatives: [{ alternative: 'Unfenced line-range edit', why_rejected: 'Bypasses Chesterton Fence.' }],
+        verification: 'node nervous-system-5-organs-e2e.test.js',
+      },
     });
     const fDeny = h.callHook('PreToolUse', {
       conversationId: sid, workspacePaths: [h.repoDir], cwd: h.repoDir, stepIdx: 10,
@@ -843,6 +879,12 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
       repo_path: h.repoDir,
       links: [{ kind: 'derived_from', to: h.seedAnchorId }],
       tags: ['pinned', 'hooks'],
+      decision_why: {
+        root_cause: 'PostInvocation dropped continue=false halt signals when batch forwarding was missing.',
+        invariant: 'Forward PostToolBatch continue=false through PostInvocation and guard PreToolUse.',
+        rejected_alternatives: [{ alternative: 'Ignore batch halt in PostInvocation', why_rejected: 'Allows halted sessions to keep executing.' }],
+        verification: 'node nervous-system-5-organs-e2e.test.js',
+      },
     });
     assert.ok(hookSaved.nodeId, `hook invariant save failed: ${JSON.stringify(hookSaved)}`);
     const relSid = `adv-rel-${Date.now()}`;

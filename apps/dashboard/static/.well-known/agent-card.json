@@ -1,7 +1,7 @@
 {
   "protocolVersion": "0.3.0",
   "name": "Vestige",
-  "version": "7.1.1",
+  "version": "7.2.0",
   "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic zero-vector causal memory for AI coding agents.",
   "url": "https://samvallad33.github.io/vestige/",
   "documentationUrl": "https://samvallad33.github.io/vestige/llms.txt",

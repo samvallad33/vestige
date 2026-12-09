@@ -3,6 +3,7 @@
 
 pub mod automaton;
 pub mod compiler;
+pub mod mission;
 pub mod store;
 
 use std::path::Path;
@@ -253,10 +254,6 @@ impl RuleEngine {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
-    }
-
-    pub fn rules(&self) -> &[CompiledRule] {
-        &self.rules
     }
 
     /// Evaluates text against all active rules targeting `surface` in single-pass `O(L)` time.
@@ -640,13 +637,21 @@ impl RuleEngine {
 
     /// Deterministically checks `RequireToolBefore` and `ForbidToolUse` predicates against `tool_name`,
     /// optional shell `command`, and the session's canonical `completed_tools`.
+    ///
+    /// **Bateson Double-Bind Solver (`#904`):** Canonical Vestige remediation tools (`session`,
+    /// `causal_walk`, `recall`, `curate`, `remember`, `precedent`) and CLI `--help` / `-h`
+    /// inspection commands are unconditionally exempt from `ToolOrder` blocks so conflicting
+    /// rules can never trap an agent in an unsatisfiable Catch-22 deadlock.
     pub fn evaluate_tool_order(
         &self,
         tool_name: &str,
         command: Option<&str>,
         completed_tools: &[String],
     ) -> Vec<RuleViolation> {
-        if self.tool_order_indices.is_empty() {
+        if self.tool_order_indices.is_empty()
+            || is_vestige_control_tool(tool_name)
+            || is_cli_help_inspection(tool_name, command)
+        {
             return Vec::new();
         }
         let mut violations = Vec::new();
@@ -726,35 +731,6 @@ impl RuleEngine {
         }
 
         violations
-    }
-
-    /// Formats a compact, token-bounded Active Law Header prioritizing explicit owner directives.
-    pub fn active_law_header(&self, max_chars: usize) -> String {
-        if self.rules.is_empty() || max_chars < 60 {
-            return String::new();
-        }
-        let mut sorted: Vec<&CompiledRule> = self.rules.iter().collect();
-        sorted.sort_by(|a, b| {
-            b.explicit_owner
-                .cmp(&a.explicit_owner)
-                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
-        });
-
-        let mut out = String::from("Active Vestige Rules (enforced O(1)):");
-        let mut seen_mem = Vec::new();
-        for r in sorted {
-            if seen_mem.contains(&r.rule_id) {
-                continue;
-            }
-            seen_mem.push(r.rule_id.clone());
-            let clean_summary: String = r.summary.chars().take(90).collect();
-            let line = format!("\n- [{}] {}", r.source_memory_id, clean_summary);
-            if out.len() + line.len() > max_chars {
-                break;
-            }
-            out.push_str(&line);
-        }
-        out
     }
 }
 
@@ -854,10 +830,36 @@ fn is_vestige_control_tool(tool_name: &str) -> bool {
             .next()
             .is_some_and(|s| s.contains("vestige"));
     }
+    if let Some(rest) = trimmed
+        .strip_prefix("vestige:")
+        .or_else(|| trimmed.strip_prefix("vestige."))
+    {
+        return matches!(
+            rest,
+            "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent"
+        );
+    }
     matches!(
         trimmed.as_str(),
         "session" | "remember" | "recall" | "causal_walk" | "curate" | "precedent"
     )
+}
+
+fn is_cli_help_inspection(tool_name: &str, command: Option<&str>) -> bool {
+    if canonical_tool_family(tool_name) != "shell" {
+        return false;
+    }
+    let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if cmd.contains([';', '|', '&', '>', '<', '`', '\n', '\r']) || cmd.contains("$(") {
+        return false;
+    }
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    toks.len() <= 3
+        && toks
+            .get(1..)
+            .is_some_and(|tail| tail.iter().any(|t| matches!(*t, "--help" | "-h" | "help")))
 }
 
 fn normalize_tool_token(raw: &str) -> String {
@@ -2091,5 +2093,71 @@ mod tests {
                 "expected payload for `{git_cmd}`"
             );
         }
+
+        // Bateson Double-Bind Solver (#904): Vestige remediation tools and pure `--help` probes
+        // never deadlock under ForbidToolUse or RequireToolBefore.
+        let mut bind_set = CompiledRuleSet::default();
+        bind_set.rules.push(CompiledRule {
+            rule_id: "r-bind-1".into(),
+            source_memory_id: "m-bind-1".into(),
+            surface: RuleSurface::ToolOrder,
+            summary: "Never use causal_walk or rg".into(),
+            predicate: CompiledPredicate::ForbidToolUse {
+                tool_names: vec!["causal_walk".into(), "curate".into()],
+                shell_verbs: vec!["rg".into()],
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 1,
+        });
+        let bind_engine = RuleEngine::new(&bind_set);
+        assert!(
+            bind_engine
+                .evaluate_tool_order("mcp__vestige__causal_walk", None, &[])
+                .is_empty(),
+            "Bateson Double-Bind Solver must keep causal_walk satisfiable"
+        );
+        assert!(
+            bind_engine
+                .evaluate_tool_order("curate", None, &[])
+                .is_empty(),
+            "Bateson Double-Bind Solver must keep curate satisfiable"
+        );
+        assert!(
+            bind_engine
+                .evaluate_tool_order("Bash", Some("rg --help"), &[])
+                .is_empty(),
+            "Bateson Double-Bind Solver must allow pure `--help` CLI inspection"
+        );
+        assert!(
+            bind_engine
+                .evaluate_tool_order("vestige:causal_walk", None, &[])
+                .is_empty(),
+            "vestige: prefix control tool must stay satisfiable"
+        );
+        assert!(
+            bind_engine
+                .evaluate_tool_order("vestige.curate", None, &[])
+                .is_empty(),
+            "vestige. prefix control tool must stay satisfiable"
+        );
+        assert!(
+            !bind_engine
+                .evaluate_tool_order("Bash", Some("rg --help; rg secret"), &[])
+                .is_empty(),
+            "chained command after `--help` must NOT bypass ForbidToolUse"
+        );
+        assert!(
+            !bind_engine
+                .evaluate_tool_order("Bash", Some("rg; --help"), &[])
+                .is_empty(),
+            "short semicolon command without subshell must NOT bypass ForbidToolUse"
+        );
+        assert!(
+            !bind_engine
+                .evaluate_tool_order("Bash", Some("rg --help $(id)"), &[])
+                .is_empty(),
+            "command substitution without semicolon must NOT bypass ForbidToolUse"
+        );
     }
 }

@@ -46,7 +46,7 @@ use tracing_subscriber::EnvFilter;
 
 // Use vestige-core for the cognitive science engine
 
-use protocol::stdio::{Notifier, StdioTransport};
+use protocol::stdio::StdioTransport;
 use server::McpServer;
 
 const DATA_DIR_ENV: &str = "VESTIGE_DATA_DIR";
@@ -567,10 +567,7 @@ async fn serve() {
     // model download can announce itself as MCP logging instead of dying on
     // stderr, which stdio clients hide.
     let (transport, notifier) = StdioTransport::with_notifications();
-
-    // Nothing warms up at startup anymore (the embedding runtime was removed),
-    // so the notifier has no sender beyond this scope; dropping it parks the channel.
-    let _notifier: Notifier = notifier;
+    drop(notifier);
 
     // Startup hygiene: sweep Black Box traces past VESTIGE_TRACE_RETENTION_DAYS
     // now, not only when the consolidation cycle next runs. Best-effort.

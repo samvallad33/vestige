@@ -18,10 +18,10 @@ pub fn schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["promote", "demote", "edit", "link", "bridge", "connect_identities", "suppress", "memory", "graph", "ghostlink", "dream", "maintain"],
-                "description": "'promote'/'demote': FSRS-6 review updates; 'edit': replace node content with successor; 'link': add typed edge; 'bridge': ghostlink cross-domain connection; 'connect_identities': unify identifiers; 'suppress': hide node from reads."
+                "enum": ["promote", "demote", "edit", "link", "bridge", "connect_identities", "suppress", "focus", "memory", "graph", "ghostlink", "dream", "maintain"],
+                "description": "'promote'/'demote': FSRS-6 review updates; 'edit': replace node content with successor; 'link': add typed edge; 'bridge': ghostlink cross-domain connection; 'connect_identities': unify identifiers; 'suppress': hide node from reads; 'focus': Gendlin 6-movement Focusing cycle."
             },
-            "params": {"type":"object", "description":"Complete native payload for memory, graph, ghostlink, dream, or maintain, including its own action/mode."},
+            "params": {"type":"object", "description":"Complete native payload for focus, memory, graph, ghostlink, dream, or maintain, including its own action/mode."},
             "scope": {"type":"string", "default":"user", "description":"Both link endpoints must be live in this namespace."},
             "id": { "type": "string", "description": "Target memory ID." },
             "source_id": { "type": "string", "description": "Source memory ID for link/bridge." },
@@ -38,7 +38,44 @@ pub fn schema() -> Value {
     });
     // hardcode-scan: protocol (JSON-RPC / JSON-schema keys)
     if let Some(obj) = schema.as_object_mut() {
+        let focus_subschema = json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["open", "propose_handle", "reject_handle", "attach_facet", "cross_facets", "untangle", "carry_forward", "status"],
+                    "description": "Gendlin Focusing movement: open DirectReferent from cleared space, propose/reject candidate handles, attach/cross concrete evidence facets, untangle Cornell conflicts, or carry_forward with an execution receipt."
+                },
+                "process_key": { "type": "string", "description": "Optional Focusing process key; defaults to referent_handle." },
+                "referent_handle": { "type": "string", "description": "Exact Strata handle anchored as the Direct Referent." },
+                "anchor_instance": { "type": "string", "description": "[open] Concrete failure or observation instance." },
+                "crux_tension": { "type": "string", "description": "[open] Paradoxical crux where rules or expectations collide." },
+                "candidate_id": { "type": "string", "description": "[propose_handle] Candidate handle identifier." },
+                "phrasing": { "type": "string", "description": "[propose_handle] Provisional conceptual phrasing." },
+                "reason": { "type": "string", "description": "[reject_handle] Why the active phrasing misses the referent." },
+                "facet_id": { "type": "string", "description": "[attach_facet] Concrete evidence facet identifier." },
+                "observation": { "type": "string", "description": "[attach_facet] Factual observation summary." },
+                "witness_handles": { "type": "array", "items": { "type": "string" }, "description": "[attach_facet] Exact file/memory/receipt witness handles." },
+                "supports": { "type": "boolean", "description": "[attach_facet] True if supporting, false if falsifying talk-back." },
+                "reconciled": { "type": "boolean", "description": "[attach_facet] True once a counter-facet talk-back discrepancy is resolved." },
+                "primary_facet_id": { "type": "string", "description": "[cross_facets] Primary facet ID." },
+                "lens_facet_id": { "type": "string", "description": "[cross_facets] Lens facet ID." },
+                "inherent_link": { "type": "string", "description": "[cross_facets] Shared structural middle." },
+                "emergent_pattern": { "type": "string", "description": "[cross_facets] Fresh crossed invariant." },
+                "pole_a_handle": { "type": "string", "description": "[untangle] First conflicting constraint handle." },
+                "pole_b_handle": { "type": "string", "description": "[untangle] Second conflicting constraint handle." },
+                "protective_concern_a": { "type": "string", "description": "[untangle] Invariant protected by pole A." },
+                "protective_concern_b": { "type": "string", "description": "[untangle] Invariant protected by pole B." },
+                "scope_a": { "type": "string", "description": "[untangle] Scope governed by pole A." },
+                "scope_b": { "type": "string", "description": "[untangle] Scope governed by pole B." },
+                "execution_receipt": { "type": "string", "description": "[carry_forward] Execution receipt ID witnessing the Felt Shift." },
+                "statement": { "type": "string", "description": "[carry_forward] Carried-forward resolution text." },
+                "retroactive_affected_handles": { "type": "array", "items": { "type": "string" }, "description": "[carry_forward] Handles retroactively re-contextualized by the shift." }
+            },
+            "required": ["mode"]
+        });
         let rules = [
+            ("focus", focus_subschema),
             ("memory", tools::memory_unified::schema()),
             ("graph", tools::graph_unified::schema()),
             ("ghostlink", tools::ghostlink::schema()),
@@ -57,6 +94,7 @@ pub fn schema() -> Value {
 #[derive(Debug, Deserialize)]
 struct CurateArgs {
     action: String,
+    params: Option<Value>,
     #[serde(alias = "memoryId", alias = "memory_id", alias = "node_id")]
     id: Option<String>,
     source_id: Option<String>,
@@ -185,6 +223,7 @@ pub async fn execute(
             )
             .await?;
             let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), &id);
             if let Some(entries) = res
                 .pointer("/cascadeDerivedFrom/entries")
                 .and_then(Value::as_array)
@@ -194,6 +233,7 @@ pub async fn execute(
                         && let Some(cid) = entry.get("id").and_then(Value::as_str)
                     {
                         let _ = vestige_rules::remove_memory_rules(storage.data_dir(), cid);
+                        crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), cid);
                     }
                 }
             }
@@ -290,8 +330,21 @@ pub async fn execute(
                 "links": links,
             }))
         }
+        "focus" => {
+            let scope = args.scope.as_deref().unwrap_or("user").trim();
+            let params = args
+                .params
+                .ok_or("focus requires 'params' object with 'mode'")?;
+            let mut cog = cognitive.lock().await;
+            crate::cognitive_kernel::execute_focusing_movement(
+                storage.as_ref(),
+                Some(&mut *cog),
+                scope,
+                &params,
+            )
+        }
         other => Err(format!(
-            "unknown curate action '{other}'; use promote, demote, edit, link, bridge, connect_identities, or suppress"
+            "unknown curate action '{other}'; use promote, demote, edit, link, bridge, connect_identities, suppress, or focus"
         )),
     }
 }

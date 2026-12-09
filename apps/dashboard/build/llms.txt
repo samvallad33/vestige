@@ -5,10 +5,17 @@
 ## Core Pages
 
 - [Overview](https://samvallad33.github.io/vestige/): Product summary, one-command install, live hook walkthrough, and headline v7.1.0 benchmark scorecard.
+- [Interactive Playground](https://samvallad33.github.io/vestige/playground/): 4-tab live simulator for PreToolUse firewall rules, 6 memory server comparisons with Subagent Passports, causal blast radius, and Proof-Carrying PRs.
 - [Benchmarks](https://samvallad33.github.io/vestige/benchmarks/): Complete CPU-only deterministic retrieval scores across InMind, LongMemEval-S, LongMemEval Temporal, LoCoMo-10, BEAM 100K, STATE-Bench, and ConvoMem.
 - [Benchmarks Dataset JSON](https://samvallad33.github.io/vestige/benchmarks/v7.1.0.json): Structured JSON export of all v7.1.0 benchmark metrics.
+- [All Comparisons Matrix](https://samvallad33.github.io/vestige/vs/): Master side-by-side matrix comparing Vestige with Mem0, Cognee MCP, claude-mem, Zep, Graphiti, Supermemory, Letta, nono, Skylos, and Snyk agent-scan.
 - [Vestige vs Mem0](https://samvallad33.github.io/vestige/vs/mem0/): Architecture and accuracy comparison without vector databases or paid embedding APIs.
+- [Vestige vs Cognee MCP](https://samvallad33.github.io/vestige/vs/cognee/): Single native Rust binary and exact handles compared against Python cognify LLM knowledge-graph ETL stacks.
+- [Vestige vs claude-mem](https://samvallad33.github.io/vestige/vs/claude-mem/): Exact code-anchored BLAKE3 ledger and 102 PreToolUse safety blocks compared against Chroma vectors and LLM session summarization.
 - [Vestige vs Zep and Graphiti](https://samvallad33.github.io/vestige/vs/zep/): Single local Rust binary comparison against Zep Cloud and Neo4j-backed Graphiti.
+- [Vestige vs Supermemory](https://samvallad33.github.io/vestige/vs/supermemory/): Uncapped local disk storage at $0.00 runtime cost compared against metered hosted cloud context APIs.
+- [Vestige vs Letta and MemGPT](https://samvallad33.github.io/vestige/vs/letta/): Editor-native MCP server and sub-10ms Rust hooks compared against standalone Python and Postgres agent servers.
+- [Vestige vs MCP Security Scanners](https://samvallad33.github.io/vestige/vs/mcp-security/): Runtime PreToolUse command firewall and DSSE PR proofs compared against nono, Skylos, Snyk agent-scan, and Guardrails AI.
 - [Native Rust Hooks](https://samvallad33.github.io/vestige/hooks/): PreToolUse command blocking across 102 safety rules, automatic standing-rule saves, and git commit receipts.
 - [Proof-Carrying PRs](https://samvallad33.github.io/vestige/proof-carrying-pr/): Offline in-toto Statement v1 DSSE verification in GitHub Actions.
 - [Audit Logs for Cursor and Claude Code](https://samvallad33.github.io/vestige/audit-log/): Tamper-evident BLAKE3 audit trails for SOC 2 and EU AI Act readiness.

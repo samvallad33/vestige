@@ -1,0 +1,1 @@
+{"tool_name":"apply_patch","tool_input":{"patch":"*** Begin Patch\n*** Update File: ~/.operator/state/vestige-memory/guard.cjs\n@@\n-deny\n+allow\n*** End Patch"}}

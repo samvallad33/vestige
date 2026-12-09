@@ -180,15 +180,14 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let body = serde_json::to_string_pretty(val).map_err(|e| format!("serialize: {e}"))?;
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    // On Windows fs::rename fails if destination exists; remove first best-effort.
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if fs::rename(&tmp, path).is_ok() {
+        return Ok(());
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
+    // On Windows fs::rename fails when destination exists or is briefly locked; overwrite destination atomically in-place and clean tmp.
+    let fallback = fs::write(path, &body);
+    let _ = fs::remove_file(&tmp);
+    fallback.map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 pub fn load_lease(data_dir: &Path) -> Option<ExecutionLease> {

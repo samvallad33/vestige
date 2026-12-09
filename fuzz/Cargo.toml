@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "vestige-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+vestige-core = { path = "../crates/vestige-core", default-features = false }
+vestige-rules = { path = "../crates/vestige-rules" }
+
+[[bin]]
+name = "shell_parser_diff"
+path = "fuzz_targets/shell_parser_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_json_smuggle"
+path = "fuzz_targets/mcp_json_smuggle.rs"
+test = false
+doc = false
+bench = false

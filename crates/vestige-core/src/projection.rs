@@ -101,6 +101,9 @@ const DURABLE_TAGS: [&str; 3] = ["rule", "preference", "convention"];
 const CANDIDATE_LIMIT: i32 = 500;
 /// Longest single projected line before it is cut.
 const MAX_LINE_CHARS: usize = 400;
+/// Extended budget for structured `[DECISION-WHY]` rationale lines so `Invariant`,
+/// `Rejected Alternatives`, and `Verification` are never silently chopped at 400 chars.
+const MAX_DECISION_WHY_LINE_CHARS: usize = 2_400;
 
 /// Pick the durable subset of `opts.scope`.
 pub fn select_durable(
@@ -181,8 +184,18 @@ fn render_line(item: &ProjectedItem) -> String {
         .join(" ")
         .replace("<!--", "&lt;!--")
         .replace("-->", "--&gt;");
-    let mut text: String = collapsed.chars().take(MAX_LINE_CHARS).collect();
-    if collapsed.chars().count() > MAX_LINE_CHARS {
+    let has_decision_why = item.content.contains(crate::codebase::DECISION_WHY_HEADER)
+        || item
+            .tags
+            .iter()
+            .any(|t| t == crate::codebase::HAS_DECISION_WHY_TAG);
+    let budget = if has_decision_why {
+        MAX_DECISION_WHY_LINE_CHARS
+    } else {
+        MAX_LINE_CHARS
+    };
+    let mut text: String = collapsed.chars().take(budget).collect();
+    if collapsed.chars().count() > budget {
         text.push('…');
     }
     format!("- {text} <!-- vestige:{} -->", item.id)
@@ -614,6 +627,24 @@ mod tests {
         assert!(line.chars().count() < 450, "{}", line.chars().count());
         assert!(line.ends_with("<!-- vestige:id -->"));
         assert!(line.contains('…'));
+    }
+
+    #[test]
+    fn decision_why_rationale_survives_above_400_chars_without_truncation() {
+        let rationale = format!(
+            "Enforced lock order in src/settlement.rs:1. {}\n\n[DECISION-WHY]\nRoot Cause: Retry workers inverted account and ledger locks.\nInvariant: Acquire account_lock before ledger_lock on every path.\nRejected Alternatives:\n- `RwLock::try_write` => REJECTED: Starves concurrent settlement retries under burst load.\nVerification: cargo test settlement_deadlock_regression",
+            "Context detail ".repeat(24)
+        );
+        assert!(rationale.chars().count() > 600);
+        let line = render_line(&item("mem-dw1", "decision", &rationale));
+        assert!(
+            line.contains("Verification: cargo test settlement_deadlock_regression"),
+            "Decision-Why verification was truncated: {line}"
+        );
+        assert!(
+            !line.contains('…'),
+            "Decision-Why within 2400 chars must not truncate: {line}"
+        );
     }
 
     #[test]

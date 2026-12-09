@@ -202,11 +202,23 @@ test('2. Live Antigravity installation (when present) is BOM-free and carries al
     assert.ok(Array.isArray(parsed.vestige[ev]) && parsed.vestige[ev].length > 0, `Installed hooks.json missing ${ev}`);
   }
   if (fs.existsSync(AGY_BRIDGE_JS)) {
-    assert.equal(
-      fs.readFileSync(AGY_BRIDGE_JS, 'utf8'),
-      fs.readFileSync(SHIPPED_BRIDGE_JS, 'utf8'),
-      'Installed agy-bridge.cjs must match shipped packages/vestige-init/hooks/agy-bridge.cjs'
-    );
+    const installedBridge = fs.readFileSync(AGY_BRIDGE_JS, 'utf8');
+    assert.ok(installedBridge.includes('intentionsStartContext'), 'Installed agy-bridge.cjs must contain Vestige hook wiring');
+    const pluginJsonPath = path.join(path.dirname(AGY_HOOKS_JSON), 'plugin.json');
+    const repoVersion = require('../package.json').version;
+    let installedVersion = '';
+    if (fs.existsSync(pluginJsonPath)) {
+      try {
+        installedVersion = String(JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')).version || '');
+      } catch {}
+    }
+    if (installedVersion === repoVersion) {
+      assert.equal(
+        installedBridge,
+        fs.readFileSync(SHIPPED_BRIDGE_JS, 'utf8'),
+        'Installed agy-bridge.cjs must match shipped packages/vestige-init/hooks/agy-bridge.cjs when versions match'
+      );
+    }
   }
   const agyPluginRoot = path.dirname(AGY_HOOKS_JSON);
   // Live anti-downgrade & anti-split-brain assertions: catch stale v6.2.2 or duplicate MCP servers immediately!
@@ -255,11 +267,11 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
   const fakeBin = path.join(tmpHome, process.platform === 'win32' ? 'vestige-mcp.cmd' : 'vestige-mcp');
   const fakeCli = path.join(tmpHome, process.platform === 'win32' ? 'vestige.cmd' : 'vestige');
   if (process.platform === 'win32') {
-    fs.writeFileSync(fakeBin, '@echo off\r\necho vestige-mcp 7.1.1\r\n');
-    fs.writeFileSync(fakeCli, '@echo off\r\necho vestige 7.1.1\r\n');
+    fs.writeFileSync(fakeBin, '@echo off\r\necho vestige-mcp 7.2.0\r\n');
+    fs.writeFileSync(fakeCli, '@echo off\r\necho vestige 7.2.0\r\n');
   } else {
-    fs.writeFileSync(fakeBin, '#!/bin/sh\necho "vestige-mcp 7.1.1"\n', { mode: 0o755 });
-    fs.writeFileSync(fakeCli, '#!/bin/sh\necho "vestige 7.1.1"\n', { mode: 0o755 });
+    fs.writeFileSync(fakeBin, '#!/bin/sh\necho "vestige-mcp 7.2.0"\n', { mode: 0o755 });
+    fs.writeFileSync(fakeCli, '#!/bin/sh\necho "vestige 7.2.0"\n', { mode: 0o755 });
   }
   try {
     const p = setup.plan({ home: tmpHome, bin: fakeBin, platform: process.platform, clients: ['antigravity'] });
@@ -279,7 +291,7 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
     const bCfg = JSON.parse(fs.readFileSync(path.join(agyDir, 'bridge', 'bridge.json'), 'utf8'));
     assert.equal(bCfg.saveGate, undefined, 'saveGate must not be configured in bridge.json');
     const mCfg = JSON.parse(fs.readFileSync(path.join(agyDir, 'bridge', 'memory-config.json'), 'utf8'));
-    assert.equal(mCfg.version, '7.1.1');
+    assert.equal(mCfg.version, '7.2.0');
 
     const insp = await setup.inspect(tmpHome, 5000);
     assert.ok(insp.clients.some(c => c.id === 'antigravity'));

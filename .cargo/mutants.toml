@@ -6,6 +6,10 @@ minimum_test_timeout = 15
 examine_globs = [
   "crates/vestige-hook/src/**/*.rs",
   "crates/vestige-rules/src/**/*.rs",
+  "crates/vestige-mcp/src/native_gate.rs",
+  "crates/vestige-mcp/src/seed_provider.rs",
+  "crates/vestige-mcp/src/tools/reflex/enforce.rs",
+  "crates/vestige-mcp/src/tools/remember_unified.rs",
 ]
 exclude_globs = [
   "crates/vestige-hook/src/proptest_frontier.rs",

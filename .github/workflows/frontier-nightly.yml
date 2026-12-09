@@ -61,10 +61,10 @@ jobs:
             packages/vestige-init/test/active-memory-rules-e2e.test.js
 
   full-crate-mutants:
-    name: Full-Crate Mutation Sweep (vestige-hook & vestige-rules)
+    name: Full-Crate Mutation Sweep (vestige-hook, vestige-rules & vestige-mcp gates)
     if: ${{ github.event_name == 'schedule' || inputs.run_mutants == true }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -84,3 +84,45 @@ jobs:
             --test-tool nextest \
             -p vestige-hook \
             --re 'split_shell_segments|tokenize_shell_segment|is_strictly_readonly_shell|rm_has_recursive_and_force|strip_shell_wrappers|format_dispatch_'
+      - name: Run targeted mutation sweep on vestige-mcp security gates
+        run: |
+          cargo mutants \
+            --no-shuffle \
+            -vV \
+            -j 4 \
+            --timeout 45 \
+            --test-tool nextest \
+            -p vestige-mcp \
+            --file 'crates/vestige-mcp/src/native_gate.rs' \
+            --file 'crates/vestige-mcp/src/seed_provider.rs' \
+            --file 'crates/vestige-mcp/src/tools/reflex/enforce.rs' \
+            --file 'crates/vestige-mcp/src/tools/remember_unified.rs' \
+            -- --lib
+
+  deep-concurrency-and-fuzz:
+    name: Deep Deterministic Concurrency (64 iters) + Differential LibFuzzer Sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run deep 64-iteration deterministic async concurrency & metamorphic sweep
+        env:
+          SHUTTLE_SEED: "20261209"
+          SHUTTLE_ITERATIONS: "64"
+        run: |
+          cargo test -p vestige-mcp --test deterministic_concurrency_sim
+          cargo test -p vestige-mcp --test metamorphic_retrieval_and_dag
+          cargo test -p vestige-mcp --test differential_parser_corpus
+          cargo test -p vestige-mcp --test crash_consistency_and_locks -- --test-threads=1
+      - name: Install nightly toolchain & cargo-fuzz for libFuzzer corpus sweep
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+      - name: Fuzz shell_parser_diff and mcp_json_smuggle (60s each)
+        run: |
+          cargo +nightly fuzz run --fuzz-dir fuzz shell_parser_diff -- -max_total_time=60
+          cargo +nightly fuzz run --fuzz-dir fuzz mcp_json_smuggle -- -max_total_time=60

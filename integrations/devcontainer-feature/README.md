@@ -10,7 +10,7 @@ Once published to GHCR at `ghcr.io/samvallad33/devcontainer-features/vestige`:
 {
   "features": {
     "ghcr.io/samvallad33/devcontainer-features/vestige:7": {
-      "version": "7.1.1"
+      "version": "7.2.0"
     }
   }
 }

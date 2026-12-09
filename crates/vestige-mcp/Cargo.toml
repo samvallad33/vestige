@@ -62,7 +62,7 @@ path = "src/bin/memory_arena.rs"
 # `legacy-sqlite` feature so `--no-default-features` builds a sqlite-free
 # crate (build/t5-legacy-isolation). `embeddings` and `vector-search` are
 # always-off stubs (w1b).
-vestige-core = { version = "7.1.1", path = "../vestige-core", default-features = false }
+vestige-core = { version = "7.2.0", path = "../vestige-core", default-features = false }
 vestige-rules = { path = "../vestige-rules" }
 # Witness records, DSSE envelopes and tree hashes for proof-carrying PRs. The
 # same crate builds the standalone offline verifier.
@@ -107,7 +107,6 @@ daachorse.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-unicode-normalization = "0.1"
 
 # Date/Time
 chrono.workspace = true
@@ -126,7 +125,6 @@ subtle = "2"
 getrandom = "0.4"
 
 # Error handling
-thiserror.workspace = true
 anyhow = "1"
 
 # Logging
@@ -170,9 +168,6 @@ sha2 = "0.11"
 tempfile = "3"
 serde_json = "1"
 strata-store = { path = "../strata-store" }
-# Test-only: plant a superseded node under a permissive gate so memory_graph
-# can prove retired records stay out of the recorded subgraph.
-strata-crypto = { path = "../strata-crypto" }
 strata-gate = { path = "../strata-gate" }
 
 # Integration tests drive the Storage-backed server/tools; the e2e binary

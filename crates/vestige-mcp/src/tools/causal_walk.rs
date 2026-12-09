@@ -265,6 +265,30 @@ struct Hop {
 /// causes come first and a truncated walk says so.
 const DEFAULT_SCAN_LIMIT: i32 = 25;
 
+/// Walk-only defaults that PreToolUse Call Coach / Reflex hooks may inject into
+/// `causal_walk` arguments before dispatch. Stripped only when forwarding
+/// `action="prove"` to `receipt::execute` (whose `ReceiptArgs` enforces
+/// `#[serde(deny_unknown_fields)]`), while genuinely unknown keys still fail
+/// closed.
+const HOOK_INJECTED_WALK_KEYS: &[&str] = &[
+    "scan_limit",
+    "scanLimit",
+    "detail_level",
+    "detailLevel",
+    "limit",
+];
+
+fn strip_hook_injected_walk_defaults(args: Option<Value>) -> Option<Value> {
+    args.map(|mut value| {
+        if let Some(map) = value.as_object_mut() {
+            for key in HOOK_INJECTED_WALK_KEYS {
+                map.remove(*key);
+            }
+        }
+        value
+    })
+}
+
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
     // Check action
     let action = args
@@ -302,7 +326,12 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         // handler validates the absolute repository path and output selector,
         // runs blocking Git work off the async worker, and reports unwitnessed
         // or failed claims without manufacturing a VERIFIED status.
-        return super::receipt::execute(storage, args).await;
+        // Strip hook-injected walk-only defaults (`scan_limit`, `detail_level`,
+        // `limit`) so PreToolUse Call Coach rewrites never trip `ReceiptArgs`'s
+        // `#[serde(deny_unknown_fields)]`, while genuinely unknown keys still
+        // fail closed inside `receipt::execute`.
+        let cleaned_args = strip_hook_injected_walk_defaults(args);
+        return super::receipt::execute(storage, cleaned_args).await;
     }
     if action == "fence" {
         return super::causal_frontier::execute_fence(storage, args).await;
@@ -4630,6 +4659,106 @@ mod strata_walk {
         assert!(
             clean["ingest_hints"].is_null(),
             "clean derived_from walk must emit null ingest_hints: {clean}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prove_strips_hook_injected_walk_defaults_but_rejects_unknown_keys() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let root = repo.path();
+        let day = "2024-04-01T00:00:00Z";
+        git_at(root, &["init", "-q"], day);
+        std::fs::write(root.join("lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+        git_at(root, &["add", "-A"], day);
+        git_at(root, &["commit", "-q", "-m", "initial commit"], day);
+        let head = git_at(root, &["rev-parse", "HEAD"], day);
+        let repo_str = root.display().to_string();
+
+        let (storage, _log) = open();
+
+        // Hook-injected walk-only defaults (`scan_limit`, `detail_level`, `limit`)
+        // must be stripped cleanly before forwarding to `receipt::execute`.
+        let out = execute(
+            &storage,
+            Some(json!({
+                "action": "prove",
+                "repoPath": repo_str,
+                "out": "none",
+                "scan_limit": 25,
+                "detail_level": "summary",
+                "limit": 10
+            })),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("prove with hook-injected defaults failed: {err}"));
+        assert_eq!(
+            out.get("action").and_then(Value::as_str),
+            Some("prove"),
+            "{out}"
+        );
+        assert_eq!(
+            out.get("commit").and_then(Value::as_str),
+            Some(head.as_str()),
+            "{out}"
+        );
+
+        // Genuinely unknown keys must still fail closed inside `ReceiptArgs`.
+        let err = execute(
+            &storage,
+            Some(json!({
+                "action": "prove",
+                "repoPath": repo_str,
+                "out": "none",
+                "totally_bogus_field": 1
+            })),
+        )
+        .await
+        .expect_err("prove must reject genuinely unknown keys");
+        assert!(
+            err.contains("unknown field") && err.contains("totally_bogus_field"),
+            "unexpected error for bogus field: {err}"
+        );
+
+        // Forwarded frontier actions (`fence`, `why_not`) also accept hook-injected
+        // walk defaults without failing deserialization.
+        let fence_out = execute(
+            &storage,
+            Some(json!({
+                "action": "fence",
+                "repoPath": repo_str,
+                "targets": ["lib.rs"],
+                "scan_limit": 500,
+                "detail_level": "summary",
+                "limit": 10
+            })),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("fence with hook-injected defaults failed: {err}"));
+        assert_eq!(
+            fence_out.get("action").and_then(Value::as_str),
+            Some("fence"),
+            "{fence_out}"
+        );
+
+        let n1 = put(&storage, "user", "first node for why_not");
+        let n2 = put(&storage, "user", "second node for why_not");
+        let why_not_out = execute(
+            &storage,
+            Some(json!({
+                "action": "why_not",
+                "from_handle": n1,
+                "expected_id": n2,
+                "scan_limit": 500,
+                "detail_level": "summary",
+                "limit": 10
+            })),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("why_not with hook-injected defaults failed: {err}"));
+        assert_eq!(
+            why_not_out.get("action").and_then(Value::as_str),
+            Some("why_not"),
+            "{why_not_out}"
         );
     }
 }

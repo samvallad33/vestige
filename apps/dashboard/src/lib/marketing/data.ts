@@ -1,8 +1,8 @@
 export const SITE_URL = 'https://samvallad33.github.io/vestige';
 export const REPO_URL = 'https://github.com/samvallad33/vestige';
 export const ACTION_REPO_URL = 'https://github.com/samvallad33/proof-carrying-pr-action';
-export const RELEASE_VERSION = '7.1.1';
-export const RELEASE_DATE = '2026-12-03';
+export const RELEASE_VERSION = '7.2.0';
+export const RELEASE_DATE = '2026-12-08';
 
 export interface BenchmarkRow {
 	suite: string;

@@ -1,6 +1,6 @@
 {
   "name": "vestige",
-  "version": "7.1.1",
+  "version": "7.2.0",
   "description": "Local Rust command guardrails, signed audit logs, and cross-session memory that stop AI coding agents from breaking your repo or forgetting decisions.",
   "mcpServers": {
     "vestige": {

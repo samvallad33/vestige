@@ -8,7 +8,7 @@
     "url": "https://github.com/samvallad33/vestige",
     "source": "github"
   },
-  "version": "7.1.1",
+  "version": "7.2.0",
   "remotes": [
     {
       "type": "streamable-http",
