@@ -406,13 +406,20 @@ fn data_dir_of(db_path: &Path) -> PathBuf {
     }
 }
 
+/// True only when `log_dir` contains at least one segment file with actual frames
+/// beyond the 58-byte segment header. A bare `strata.key` or header-only empty segment
+/// (for example from an accidental early open) must NOT suppress a real v3 SQLite import.
 pub fn strata_log_ready(log_dir: &Path) -> bool {
+    const MIN_POPULATED_SEG_BYTES: u64 = 59; // HEADER_WIRE_SIZE (58) + at least 1 frame byte
     let Ok(entries) = fs::read_dir(log_dir) else {
         return false;
     };
     entries.flatten().any(|entry| {
         let name = entry.file_name();
-        name == "strata.key" || Path::new(&name).extension().and_then(|e| e.to_str()) == Some("seg")
+        Path::new(&name).extension().and_then(|e| e.to_str()) == Some("seg")
+            && entry
+                .metadata()
+                .is_ok_and(|meta| meta.len() >= MIN_POPULATED_SEG_BYTES)
     })
 }
 
@@ -619,7 +626,45 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     Some(avail.saturating_mul(frsize))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Win32 GetDiskFreeSpaceExW queries available filesystem bytes before upgrade"
+)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if wide.is_empty() {
+        return None;
+    }
+    wide.push(0);
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    // Safety: `wide` is NUL-terminated UTF-16 and all three out pointers are valid stack locals.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut avail,
+            &raw mut total,
+            &raw mut total_free,
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
@@ -657,4 +702,38 @@ fn fail(log_path: &Path, detail: impl Into<String>) -> UpgradeError {
     };
     append_log(log_path, &err.to_string());
     err
+}
+
+#[cfg(test)]
+mod upgrade_audit_tests {
+    use super::{free_bytes, strata_log_ready};
+
+    #[test]
+    fn strata_log_ready_requires_populated_segment_not_bare_key_or_empty_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_dir = dir.path().join("log");
+        std::fs::create_dir_all(&log_dir).expect("mkdir");
+        assert!(!strata_log_ready(&log_dir));
+
+        // Bare strata.key alone must NOT suppress v3 SQLite migration.
+        std::fs::write(log_dir.join("strata.key"), [0u8; 32]).expect("write key");
+        assert!(!strata_log_ready(&log_dir));
+
+        // Empty 58-byte header-only segment must NOT suppress migration.
+        let seg = log_dir.join("00000000-00000000000000000000000000000000.seg");
+        std::fs::write(&seg, [0u8; 58]).expect("write empty seg");
+        assert!(!strata_log_ready(&log_dir));
+
+        // Segment with frame bytes (>= 59) IS ready.
+        std::fs::write(&seg, [0u8; 128]).expect("write populated seg");
+        assert!(strata_log_ready(&log_dir));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn free_bytes_returns_nonzero_for_temp_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let avail = free_bytes(dir.path()).expect("OS free_bytes should succeed");
+        assert!(avail > 0);
+    }
 }

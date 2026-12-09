@@ -1072,6 +1072,41 @@ function extractCommandFailKey(cmd) {
   return { exe, sub, target, fullKey };
 }
 
+// Mirrors the Rust Reflex fixed table (`pairing::classify` + `spiral_counts_failure`):
+// a failed call opens the CAUSAL-FIRST failure lock only when it is a real build,
+// test, or runtime failure. A probe that answers by failing (`where.exe`, `rg` with no
+// match or no binary, `git diff --quiet`, `Test-Path`), an interrupt, a refusal, a gate
+// stop, or an argument error on Vestige's own MCP tools does not lock reads: those
+// locked every later read behind causal_walk, including reads of the tool's own schema.
+const FAIL_LOCK_PROBE_EXES = new Set([
+  'ls', 'test', '[', 'stat', 'which', 'where', 'get-command', 'gcm', 'test-path',
+  'type', 'command', 'file', 'readlink', 'realpath',
+  'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'pgrep', 'pidof', 'diff', 'cmp',
+  'select-string', 'findstr',
+]);
+const FAIL_LOCK_REFUSED_RE = /doesn't want to proceed|user rejected|request interrupted|permission denied by user|hook error|operator: stopped|blocked by hook|denied by pre-tool hook/i;
+const FAIL_LOCK_MISSING_RE = /no such file|not found|could not find|not recognized|commandnotfoundexception/i;
+
+function countsAsFailLock(toolName, command, errorText) {
+  const tool = String(toolName || '').trim();
+  if (!tool) return false;
+  if (/^mcp__[^_]*vestige[^_]*__/i.test(tool) || /^(?:session|remember|recall|causal_walk|curate|precedent)$/i.test(tool)) return false;
+  const text = String(errorText || '');
+  if (FAIL_LOCK_REFUSED_RE.test(text)) return false;
+  if (tool !== 'Bash') return true;
+  const exitMatch = /(?:^|\n)\s*(?:Exit code|Command exited with code)\s+(\d+)/i.exec(text);
+  const exit = exitMatch ? Number(exitMatch[1]) : null;
+  const missing = FAIL_LOCK_MISSING_RE.test(text);
+  const { exe, sub } = extractCommandFailKey(command);
+  const prog = String(exe || '').toLowerCase().replace(/\.exe$/, '');
+  if (FAIL_LOCK_PROBE_EXES.has(prog)) return !(missing || exit === 1);
+  if (prog === 'git' && exit === 1) {
+    const raw = String(command || '');
+    if (sub === 'grep' || (sub === 'diff' && /--quiet|--exit-code/.test(raw))) return false;
+  }
+  return true;
+}
+
 function doesPassingCommandClearFailLock(cmd, failKey) {
   const cmdRaw = String(cmd || '').trim().toLowerCase();
   if (!cmdRaw) return false;
@@ -1519,6 +1554,7 @@ function extractShellSensitiveEditPath(cmd) {
 }
 
 module.exports = {
+  countsAsFailLock,
   extractSourceEditPaths,
   extractConflictHoldIds,
   doesCurateActionResolveContradictions,

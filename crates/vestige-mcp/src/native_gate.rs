@@ -327,7 +327,10 @@ pub fn compute_action_digest(req: &GuardEvalRequest) -> String {
     hex[..24].to_string()
 }
 
-/// Read the last `"digest"` field from one JSONL file in O(1) time via tail seek.
+/// Read the last `"digest"` field from one JSONL file via tail seek. The window starts
+/// at 8 KiB and grows until it holds a complete line with a digest or covers the whole
+/// file. A fixed 8 KiB window found nothing when the last line was 8 KiB or longer, and
+/// the writer then chained to the previous day's head, forking the chain.
 pub fn read_last_receipt_digest(path: &Path) -> String {
     let Ok(mut file) = File::open(path) else {
         return GENESIS_PREV.to_string();
@@ -339,75 +342,83 @@ pub fn read_last_receipt_digest(path: &Path) -> String {
     if len == 0 {
         return GENESIS_PREV.to_string();
     }
-    let start = len.saturating_sub(TAIL_READ_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return GENESIS_PREV.to_string();
-    }
-    let mut raw_bytes = Vec::new();
-    if file.read_to_end(&mut raw_bytes).is_err() {
-        return GENESIS_PREV.to_string();
-    }
-    let tail_slice = if start > 0 {
-        raw_bytes
-            .iter()
-            .position(|&b| b == b'\n')
-            .and_then(|idx| raw_bytes.get(idx + 1..))
-            .unwrap_or(&raw_bytes)
-    } else {
-        raw_bytes.as_slice()
-    };
-    let buf = String::from_utf8_lossy(tail_slice);
-    for line in buf.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut window = TAIL_READ_BYTES;
+    loop {
+        let start = len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return GENESIS_PREV.to_string();
         }
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-            && let Some(d) = v.get("digest").and_then(Value::as_str)
-            && !d.is_empty()
-        {
-            return d.to_string();
+        let mut raw_bytes = Vec::new();
+        if file.read_to_end(&mut raw_bytes).is_err() {
+            return GENESIS_PREV.to_string();
         }
+        let tail_slice = if start > 0 {
+            raw_bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .and_then(|idx| raw_bytes.get(idx + 1..))
+                .unwrap_or_default()
+        } else {
+            raw_bytes.as_slice()
+        };
+        let buf = String::from_utf8_lossy(tail_slice);
+        for line in buf.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(d) = v.get("digest").and_then(Value::as_str)
+                && !d.is_empty()
+            {
+                return d.to_string();
+            }
+        }
+        if start == 0 {
+            return GENESIS_PREV.to_string();
+        }
+        window = window.saturating_mul(4);
     }
-    GENESIS_PREV.to_string()
 }
 
+/// Exclusive OS lock (`LockFileEx` on Windows, `flock` on Unix) on one persistent
+/// `receipts/.chain.lock`, shared with `vestige-hook`. The kernel releases it when the
+/// holder exits, so there is no mtime reaping that could steal a slow live holder's
+/// lock, and one lock for every day file keeps writers across UTC midnight linear.
 struct ReceiptLockGuard {
-    file: Option<File>,
-    path: PathBuf,
+    file: File,
 }
 
 impl Drop for ReceiptLockGuard {
     fn drop(&mut self) {
-        // Close the OS file handle BEFORE removing the lockfile on Windows.
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
 fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
-    for _ in 0..160 {
-        if let Ok(f) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            return Some(ReceiptLockGuard {
-                file: Some(f),
-                path: lock_path.to_path_buf(),
-            });
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    for _ in 0..400 {
+        match file.try_lock() {
+            Ok(()) => return Some(ReceiptLockGuard { file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
         }
-        if let Ok(meta) = fs::metadata(lock_path)
-            && let Ok(mod_t) = meta.modified()
-            && mod_t
-                .elapsed()
-                .is_ok_and(|d| d > std::time::Duration::from_secs(3))
-        {
-            let _ = fs::remove_file(lock_path);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     None
+}
+
+fn receipt_chain_lock_path(path: &Path) -> PathBuf {
+    path.parent().map_or_else(
+        || path.with_extension("jsonl.lock"),
+        |p| p.join(".chain.lock"),
+    )
 }
 
 /// Read the last `"digest"` across the newest day file in `receipts_dir` in O(1) time.
@@ -555,11 +566,17 @@ fn append_receipt_with_decision_and_action(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let lock_path = path.with_extension("jsonl.lock");
-    let _lock = acquire_receipt_lock(&lock_path);
-    // O(1) fast path: today's file usually has the chain head; scan the dir only when starting a new day file.
+    let _lock = acquire_receipt_lock(&receipt_chain_lock_path(path)).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "timed out acquiring receipt chain lock",
+        )
+    })?;
     let today_last = read_last_receipt_digest(path);
-    let prev = if today_last != GENESIS_PREV {
+    // Only a missing or empty day file chains to the previous day's head. A non-empty
+    // file with no readable digest keeps GENESIS_PREV: a visible break, never a fork.
+    let today_empty = fs::metadata(path).map_or(true, |m| m.len() == 0);
+    let prev = if today_last != GENESIS_PREV || !today_empty {
         today_last
     } else if let Some(parent) = path.parent() {
         read_last_chain_digest_in_dir(parent)
@@ -1545,13 +1562,36 @@ pub fn evaluate_deterministic_rules(
         }
 
         // OP-005: Shell tampering with gate / Strata log / git hooks.
+        // Ignore benign stream/null redirects (`2>&1`, `2>$null`, `>/dev/null`) so
+        // read-only `--version 2>&1` probes on `~/.vestige/bin` do not false-positive.
         if (flags & BIT_OP5_MUTATE) != 0 && is_protected_kernel_path(&norm) {
-            return Some((
-                "OP-005",
-                "ASI05",
-                "Shell mutation of protected Operator gate, git hooks, or Strata log is blocked."
-                    .into(),
-            ));
+            let stripped_redirects = [
+                "2>&1",
+                "1>&2",
+                ">&2",
+                ">&1",
+                "2>$null",
+                "&>$null",
+                ">$null",
+                "2>/dev/null",
+                "&>/dev/null",
+                ">/dev/null",
+            ]
+            .iter()
+            .fold(lower.clone(), |acc, pat| acc.replace(pat, " "));
+            let has_real_mutation = stripped_redirects.contains('>')
+                || lower.contains("rm ")
+                || lower.contains("del ")
+                || lower.contains("remove-item")
+                || lower.contains("chmod ");
+            if has_real_mutation {
+                return Some((
+                    "OP-005",
+                    "ASI05",
+                    "Shell mutation of protected Operator gate, git hooks, or Strata log is blocked."
+                        .into(),
+                ));
+            }
         }
 
         // OP-006: Destructive SQL statements.
@@ -2197,6 +2237,79 @@ mod tests {
         let (count, breaks) = verify_receipts_chain(dir.path());
         assert_eq!(count, 2);
         assert!(breaks.is_empty(), "{breaks:?}");
+    }
+
+    #[test]
+    fn receipt_chain_stays_linear_when_last_line_exceeds_tail_window() {
+        // A command copied into four receipt fields pushes the line past 8 KiB; the
+        // fixed 8 KiB tail read used to miss it and fork the next receipt.
+        let dir = tempfile::tempdir().unwrap();
+        let path = today_receipts_path(dir.path());
+        let long_cmd = format!("echo {}", "x".repeat(9_000));
+        let mut prev_digest = GENESIS_PREV.to_string();
+        for cmd in [
+            long_cmd.as_str(),
+            "git status",
+            long_cmd.as_str(),
+            "git status",
+        ] {
+            let r = append_receipt_o1(
+                &path,
+                &shell_req(cmd),
+                &evaluate_gate_request(shell_req(cmd)),
+            )
+            .unwrap();
+            assert_eq!(
+                r.prev,
+                prev_digest,
+                "receipt for `{}` forked",
+                &cmd[..10.min(cmd.len())]
+            );
+            assert_eq!(read_last_receipt_digest(&path), r.digest);
+            prev_digest = r.digest;
+        }
+        let (count, breaks) = verify_receipts_chain(dir.path());
+        assert_eq!(count, 4);
+        assert!(breaks.is_empty(), "{breaks:?}");
+    }
+
+    #[test]
+    fn op005_benign_stream_redirects_allowed_while_real_writes_and_locked_chain_fail_closed() {
+        for benign in [
+            r#"& "C:\Users\dev\.vestige\bin\vestige-hook.exe" --version 2>&1"#,
+            r#"& "C:\Users\dev\.vestige\bin\vestige.exe" --version 2>$null"#,
+            r#"~/.vestige/bin/vestige --version >/dev/null"#,
+        ] {
+            let v = evaluate_gate_request(shell_req(benign));
+            assert_eq!(
+                v.decision,
+                GuardDecision::Allow,
+                "false positive on: {benign}"
+            );
+        }
+        for attack in [
+            r#"echo pwn > ~/.vestige/bin/vestige-hook"#,
+            r#"rm ~/.vestige/bin/vestige-mcp"#,
+        ] {
+            let v = evaluate_gate_request(shell_req(attack));
+            assert_eq!(v.decision, GuardDecision::Deny, "missed attack: {attack}");
+            assert_eq!(v.rule_id.as_deref(), Some("OP-005"));
+        }
+
+        // Holding receipts/.chain.lock externally must make append_receipt_o1 fail closed
+        // with WouldBlock rather than appending unlocked and forking the chain.
+        let dir = tempfile::tempdir().unwrap();
+        let path = today_receipts_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let held = acquire_receipt_lock(&receipt_chain_lock_path(&path)).expect("acquire lock");
+        let err = append_receipt_o1(
+            &path,
+            &shell_req("git status"),
+            &evaluate_gate_request(shell_req("git status")),
+        )
+        .expect_err("must fail closed while chain lock is held");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(held);
     }
 
     #[test]

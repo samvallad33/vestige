@@ -81,13 +81,14 @@ mod tests;
 pub use error::{HaltDetail, StrataError};
 pub use format::{
     FRAME_FIXED_WIRE_SIZE, Frame, FrameRecord, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE,
-    SEGMENT_MAGIC, SEGMENT_VERSION, SegmentHeader, SegmentTrailer, TRAILER_WIRE_SIZE,
-    consistency_proof, frame_hash, header_hash, merkle_root, parse_frame, payload_blake3,
-    signature_message, verify_consistency,
+    MAX_FRAME_PAYLOAD_BYTES, SEGMENT_MAGIC, SEGMENT_VERSION, SegmentHeader, SegmentTrailer,
+    TRAILER_WIRE_SIZE, consistency_proof, frame_hash, header_hash, merkle_root, parse_frame,
+    payload_blake3, signature_message, verify_consistency,
 };
 pub use log::{
-    GROUP_COMMIT_WINDOW_MS, HeadInfo, LogReport, MAX_BATCH_FRAMES, SealInfo, SeqAck, StrataLog,
-    TailReport, TrailerCheck, read_head_state,
+    ACTIVE_HEAD_SIG_DOMAIN, ActiveHeadSig, GROUP_COMMIT_WINDOW_MS, HeadInfo, LogReport,
+    MAX_BATCH_FRAMES, SealInfo, SeqAck, StrataLog, TailReport, TrailerCheck, read_active_head_sig,
+    read_head_state,
 };
 pub use mesh_head::{MESH_HEAD_DOMAIN, SignedHead, head_message, sign_head, verify_head};
 pub use replica::{ReplicaLog, ReplicaStep, read_replica_frames};

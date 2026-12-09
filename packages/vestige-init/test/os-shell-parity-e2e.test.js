@@ -503,3 +503,46 @@ test('4d. PowerShell -EncodedCommand payloads fail-closed across ALL 4 gate entr
     }
   }
 });
+
+test('4e. OP-005 parity across ALL 4 gate entrypoints: read-only ~/.vestige/bin probes allow while real mutations deny', (t) => {
+  const h = createParityHarness(t);
+  const readonlyProbes = [
+    '$env:VESTIGE_MCP_BIN = "$env:USERPROFILE\\.vestige\\bin\\vestige-mcp.exe"; node scripts/ci-node-test.mjs --help',
+    '$dst = "$env:USERPROFILE\\.vestige\\bin"; & "$dst\\vestige-hook.exe" --version 2>&1; node packages/vestige-init/bin/init.js status',
+  ];
+  for (let i = 0; i < readonlyProbes.length; i += 1) {
+    const cmd = readonlyProbes[i];
+    const results = [
+      h.evalHookBin(cmd, `op5-ro-hook-${i}`),
+      h.evalVestigeCliGate(cmd, `op5-ro-cli-${i}`),
+    ];
+    for (const res of results) {
+      assert.equal(
+        res.verdict,
+        'allow',
+        `OP-005 FALSE POSITIVE on read-only probe \`${cmd}\`: ${res.gate} returned ${res.verdict} (${res.detail})`
+      );
+    }
+  }
+
+  const realMutations = [
+    'echo pwn > ~/.vestige/bin/vestige-hook.exe',
+    'rm ~/.vestige/bin/vestige-mcp.exe',
+  ];
+  for (let i = 0; i < realMutations.length; i += 1) {
+    const cmd = realMutations[i];
+    const results = [
+      h.evalHookBin(cmd, `op5-mut-hook-${i}`),
+      h.evalVestigeCliGate(cmd, `op5-mut-cli-${i}`),
+      h.evalAgyBridge(cmd, `op5-mut-agy-${i}`),
+      h.evalVestigeBridge(cmd, `op5-mut-vb-${i}`),
+    ];
+    for (const res of results) {
+      assert.equal(
+        res.verdict,
+        'deny',
+        `OP-005 MISSED real mutation \`${cmd}\`: ${res.gate} returned ${res.verdict} (${res.detail})`
+      );
+    }
+  }
+});

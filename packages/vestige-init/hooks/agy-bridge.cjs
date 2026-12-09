@@ -1404,7 +1404,11 @@ async function postToolUse(cfg, input) {
 
   if (payload.session_id) {
     const tFail = turnState(payload.session_id);
-    if (failed) {
+    const failCmd = String((payload.tool_input && payload.tool_input.command) || '');
+    const failText = `${payload.error || ''}\n${(payload.tool_response && payload.tool_response.stderr) || ''}`;
+    if (failed && !hardGates.countsAsFailLock(payload.tool_name, failCmd, failText)) {
+      // Probe, gate stop, or Vestige tool argument error: not a failure lock.
+    } else if (failed) {
       const failKey = payload.tool_name === 'Bash'
         ? hardGates.extractCommandFailKey((payload.tool_input && payload.tool_input.command) || '')
         : { exe: String(payload.tool_name || '').toLowerCase(), sub: '', target: '', fullKey: String(payload.tool_name || '').toLowerCase() };

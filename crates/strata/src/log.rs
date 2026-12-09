@@ -32,6 +32,119 @@ const GROUP_COMMIT_WINDOW: Duration = Duration::from_millis(GROUP_COMMIT_WINDOW_
 const KEY_FILE: &str = "strata.key";
 const HEAD_STATE: &str = "head.state";
 const HEAD_STATE_TMP: &str = "head.state.tmp";
+const HEAD_SIG: &str = "head.sig";
+const HEAD_SIG_TMP: &str = "head.sig.tmp";
+
+/// Domain separator for [`ActiveHeadSig`] Ed25519 signatures over the unsealed active segment.
+pub const ACTIVE_HEAD_SIG_DOMAIN: &[u8] = b"vestige.strata.active-head.v1\0";
+
+/// Ed25519 signature over the current unsealed active segment head, written atomically
+/// to `head.sig` on every acked commit and segment roll. Closes the unsealed-tail gap
+/// so `strata-verify` checks a live Ed25519 signature even before `seal()` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ActiveHeadSig {
+    pub segment_no: u32,
+    pub segment_id: [u8; 16],
+    pub total_seq: u64,
+    pub segment_frame_count: u64,
+    pub last_frame_hash: [u8; 32],
+    pub merkle_root: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl ActiveHeadSig {
+    /// Canonical signing transcript for the active segment head.
+    pub fn signing_message(
+        segment_no: u32,
+        segment_id: &[u8; 16],
+        total_seq: u64,
+        segment_frame_count: u64,
+        last_frame_hash: &[u8; 32],
+        merkle_root: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(ACTIVE_HEAD_SIG_DOMAIN.len() + 4 + 16 + 8 + 8 + 32 + 32);
+        msg.extend_from_slice(ACTIVE_HEAD_SIG_DOMAIN);
+        msg.extend_from_slice(&segment_no.to_le_bytes());
+        msg.extend_from_slice(segment_id);
+        msg.extend_from_slice(&total_seq.to_le_bytes());
+        msg.extend_from_slice(&segment_frame_count.to_le_bytes());
+        msg.extend_from_slice(last_frame_hash);
+        msg.extend_from_slice(merkle_root);
+        msg
+    }
+
+    pub fn sign(
+        signing: &SigningKey,
+        segment_no: u32,
+        segment_id: [u8; 16],
+        total_seq: u64,
+        segment_frame_count: u64,
+        last_frame_hash: [u8; 32],
+        merkle_root: [u8; 32],
+    ) -> Self {
+        let msg = Self::signing_message(
+            segment_no,
+            &segment_id,
+            total_seq,
+            segment_frame_count,
+            &last_frame_hash,
+            &merkle_root,
+        );
+        let signature = signing.sign(&msg).to_bytes();
+        Self {
+            segment_no,
+            segment_id,
+            total_seq,
+            segment_frame_count,
+            last_frame_hash,
+            merkle_root,
+            signature,
+        }
+    }
+
+    pub fn verify_strict(&self, verifying: &ed25519_dalek::VerifyingKey) -> bool {
+        let sig = Signature::from_bytes(&self.signature);
+        let msg = Self::signing_message(
+            self.segment_no,
+            &self.segment_id,
+            self.total_seq,
+            self.segment_frame_count,
+            &self.last_frame_hash,
+            &self.merkle_root,
+        );
+        verifying.verify_strict(&msg, &sig).is_ok()
+    }
+}
+
+/// Read the active segment head signature `head.sig`, or `None` for legacy logs
+/// written before active-head signing. A corrupt file is [`StrataError::Corrupt`].
+pub fn read_active_head_sig(dir: &Path) -> Result<Option<ActiveHeadSig>, StrataError> {
+    match fs::read(dir.join(HEAD_SIG)) {
+        Ok(b) => {
+            let sig: ActiveHeadSig = borsh::from_slice(&b)
+                .map_err(|e| StrataError::Corrupt(format!("{HEAD_SIG}: {e}")))?;
+            Ok(Some(sig))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
+    let tmp = dir.join(HEAD_SIG_TMP);
+    let staged = (|| {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&borsh::to_vec(sig)?)?;
+        sync::sync_file(&f, SyncPurpose::Metadata)
+    })();
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, dir.join(HEAD_SIG))?;
+    sync::sync_dir(dir)?;
+    Ok(())
+}
 
 /// Acknowledgement for one durably committed frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1021,6 +1134,7 @@ impl WriterSnapshot {
 /// fail-stop.
 fn commit_batch(
     dir: &Path,
+    signing: &SigningKey,
     w: &mut WriterState,
     batch: Vec<PendingFrame>,
     watermark_before: u64,
@@ -1126,6 +1240,20 @@ fn commit_batch(
     }
     if let Err(e) = publish_head_state(dir) {
         fail_stop_io(watermark_before, "watermark", &e);
+    }
+    let head_sig = ActiveHeadSig::sign(
+        signing,
+        w.segment_no,
+        w.segment_id,
+        new_watermark,
+        w.frame_count,
+        w.last_frame_hash,
+        format::merkle_root(&w.leaves),
+    );
+    if let Err(e) = write_active_head_sig(dir, &head_sig)
+        && !is_storage_full(&e)
+    {
+        fail_stop_io(new_watermark, "head-sig", &e);
     }
 
     // ACK (returned to callers only after verify + watermark).
@@ -1618,7 +1746,13 @@ impl StrataLog {
             let (result, tail_seq) = {
                 let mut files = self.inner.lock_files();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    commit_batch(&self.inner.dir, &mut files, batch, watermark_before)
+                    commit_batch(
+                        &self.inner.dir,
+                        &self.inner.signing,
+                        &mut files,
+                        batch,
+                        watermark_before,
+                    )
                 }));
                 (result, files.frames_total + 1)
             };
@@ -1685,7 +1819,13 @@ impl StrataLog {
             let (result, tail_seq) = {
                 let mut files = self.inner.lock_files();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    commit_batch(&self.inner.dir, &mut files, batch, watermark_before)
+                    commit_batch(
+                        &self.inner.dir,
+                        &self.inner.signing,
+                        &mut files,
+                        batch,
+                        watermark_before,
+                    )
                 }));
                 (result, files.frames_total + 1)
             };
@@ -1852,6 +1992,16 @@ impl StrataLog {
         files.frame_count = 0;
         files.last_frame_hash = format::header_hash(&header);
         files.leaves = Vec::new();
+        let rolled_sig = ActiveHeadSig::sign(
+            &self.inner.signing,
+            files.segment_no,
+            files.segment_id,
+            wm,
+            0,
+            files.last_frame_hash,
+            format::merkle_root(&[]),
+        );
+        let _ = write_active_head_sig(&self.inner.dir, &rolled_sig);
         drop(files);
 
         let mut g = self.inner.lock_group();

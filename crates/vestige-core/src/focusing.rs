@@ -185,7 +185,6 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
     }
 
     let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    let mut weighted_burden: u64 = 0;
     let mut ranked: Vec<ParkedConcern> = Vec::with_capacity(deduped.len());
 
     for item in deduped.values() {
@@ -199,7 +198,6 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
             .min(10)
             .saturating_mul(25);
         let priority_score = item.kind.triage_weight().saturating_add(repeat_bonus);
-        weighted_burden = weighted_burden.saturating_add(u64::from(priority_score));
 
         let mut sorted_anchors: BTreeSet<String> = BTreeSet::new();
         for a in &item.anchors {
@@ -266,7 +264,14 @@ pub fn clear_a_space(candidates: &[SpaceCandidate], titration_cap: usize) -> Cle
     let deferred_count = total_unresolved.saturating_sub(cap);
     ranked.truncate(cap);
 
-    // Normalize burden conservatively against a 2_000-point working-attention ceiling.
+    // Dormant intentions are explicitly deferred outside active attention and must not
+    // saturate working space. Compute burden over the active working window (top `cap`
+    // non-dormant concerns) against a 2_000-point attention ceiling.
+    let weighted_burden: u64 = ranked
+        .iter()
+        .filter(|p| p.kind != ConcernKind::DormantIntention)
+        .map(|p| u64::from(p.priority_score))
+        .fold(0_u64, u64::saturating_add);
     let penalty_bps = (weighted_burden.saturating_mul(5)).min(10_000);
     let penalty_u32 = u32::try_from(penalty_bps).unwrap_or(10_000);
     let clear_space_ratio_bps = 10_000_u32.saturating_sub(penalty_u32);
@@ -1477,6 +1482,21 @@ mod tests {
         let sat = clear_a_space(&heavy, 8);
         assert!(sat.clear_space_ratio_bps < 4_000);
         assert!(sat.space_saturated);
+
+        // Dormant intentions are parked outside active attention and never saturate space.
+        let dormant_only: Vec<SpaceCandidate> = (0..15)
+            .map(|idx| SpaceCandidate {
+                handle: format!("intent-{idx}"),
+                kind: ConcernKind::DormantIntention,
+                label: "Deferred roadmap task".into(),
+                repeat_count: 1,
+                anchors: Vec::new(),
+                counterpart_handle: None,
+            })
+            .collect();
+        let clear = clear_a_space(&dormant_only, 8);
+        assert_eq!(clear.clear_space_ratio_bps, 10_000);
+        assert!(!clear.space_saturated);
     }
 
     #[test]

@@ -2172,23 +2172,58 @@ fn read_tail_utf8_safe(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn read_last_receipt_digest(path: &Path) -> String {
-    let Some(buf) = read_tail_utf8_safe(path, TAIL_READ_BYTES) else {
-        return GENESIS_PREV.to_string();
-    };
-    for line in buf.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-            && let Some(d) = v.get("digest").and_then(Value::as_str)
-            && !d.is_empty()
-        {
-            return d.to_string();
-        }
+/// Read the tail of `path` starting at `start`, dropping the partial first line when the
+/// window does not begin at offset 0. Returns the text and whether the window reached
+/// the start of the file.
+fn read_tail_from(path: &Path, max_bytes: u64) -> Option<(String, bool)> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return Some((String::new(), true));
     }
-    GENESIS_PREV.to_string()
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).ok()?;
+    let slice = if start > 0 {
+        raw.iter()
+            .position(|&b| b == b'\n')
+            .and_then(|idx| raw.get(idx + 1..))
+            .unwrap_or_default()
+    } else {
+        raw.as_slice()
+    };
+    Some((String::from_utf8_lossy(slice).into_owned(), start == 0))
+}
+
+/// Digest of the last receipt in `path`. The tail window starts at 8 KiB and grows
+/// until it holds a complete line with a digest or covers the whole file. A fixed
+/// 8 KiB window found nothing when the last line was 8 KiB or longer (a long command
+/// is copied into four fields), and the writer then chained to the previous day's
+/// head: every such receipt forked the chain (29 live breaks on 7.1.0..7.2.0).
+fn read_last_receipt_digest(path: &Path) -> String {
+    let mut window = TAIL_READ_BYTES;
+    loop {
+        let Some((buf, reached_start)) = read_tail_from(path, window) else {
+            return GENESIS_PREV.to_string();
+        };
+        for line in buf.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(d) = v.get("digest").and_then(Value::as_str)
+                && !d.is_empty()
+            {
+                return d.to_string();
+            }
+        }
+        if reached_start {
+            return GENESIS_PREV.to_string();
+        }
+        window = window.saturating_mul(4);
+    }
 }
 
 fn read_last_chain_digest_in_dir(receipts_dir: &Path) -> String {
@@ -2276,47 +2311,46 @@ fn try_consume_single_use_permit(op_home: &Path, action_digest: &str) -> bool {
     .is_ok()
 }
 
+/// Exclusive OS lock (`LockFileEx` on Windows, `flock` on Unix) on one persistent
+/// `receipts/.chain.lock`. The kernel releases it when the holder exits, so there is
+/// no mtime reaping that could steal a slow live holder's lock, and one lock for every
+/// day file keeps writers that straddle UTC midnight on a single linear chain.
 struct ReceiptLockGuard {
-    file: Option<File>,
-    path: PathBuf,
+    file: File,
 }
 
 impl Drop for ReceiptLockGuard {
     fn drop(&mut self) {
-        // Close handle before unlink on Windows so subsequent lock acquisitions never hit sharing/delete-pending conflicts.
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
-const fn is_receipt_lock_stale(age_secs: u64) -> bool {
-    age_secs > 3
-}
+const RECEIPT_LOCK_ATTEMPTS: u32 = 400;
 
 fn acquire_receipt_lock(lock_path: &Path) -> Option<ReceiptLockGuard> {
-    for _ in 0..160 {
-        if let Ok(f) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            return Some(ReceiptLockGuard {
-                file: Some(f),
-                path: lock_path.to_path_buf(),
-            });
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    for _ in 0..RECEIPT_LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Some(ReceiptLockGuard { file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
         }
-        // Reap stale lock older than 3 seconds so crashes never deadlock receipts.
-        if let Ok(meta) = fs::metadata(lock_path)
-            && let Ok(mod_t) = meta.modified()
-            && mod_t
-                .elapsed()
-                .is_ok_and(|d| is_receipt_lock_stale(d.as_secs()))
-        {
-            let _ = fs::remove_file(lock_path);
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
     None
+}
+
+fn receipt_chain_lock_path(path: &Path) -> PathBuf {
+    path.parent().map_or_else(
+        || path.with_extension("jsonl.lock"),
+        |p| p.join(".chain.lock"),
+    )
 }
 
 fn append_receipt(
@@ -2328,10 +2362,12 @@ fn append_receipt(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok()?;
     }
-    let lock_path = path.with_extension("jsonl.lock");
-    let lock_guard = acquire_receipt_lock(&lock_path)?;
+    let lock_guard = acquire_receipt_lock(&receipt_chain_lock_path(path))?;
     let today_last = read_last_receipt_digest(path);
-    let prev = if today_last != GENESIS_PREV {
+    // Only a missing or empty day file chains to the previous day's head. A non-empty
+    // file with no readable digest keeps GENESIS_PREV: a visible break, never a fork.
+    let today_empty = fs::metadata(path).map_or(true, |m| m.len() == 0);
+    let prev = if today_last != GENESIS_PREV || !today_empty {
         today_last
     } else if let Some(parent) = path.parent() {
         read_last_chain_digest_in_dir(parent)
@@ -3115,7 +3151,39 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         if let Some(reason) = check_trifecta_exfil_shell(cmd) {
             return deny("OP-TRIFECTA-EGRESS", "ASI03", reason);
         }
-        let mutates_kernel_via_shell = lower.contains('>')
+        let strip_benign_redirects = |s: &str| -> String {
+            let mut out = s.to_string();
+            for pat in [
+                "2>&1",
+                "1>&2",
+                ">&2",
+                ">&1",
+                "2>$null",
+                "&>$null",
+                ">$null",
+                "2>/dev/null",
+                "&>/dev/null",
+                ">/dev/null",
+            ] {
+                out = out.replace(pat, " ");
+            }
+            out
+        };
+        let has_file_redirect = strip_benign_redirects(&lower).contains('>');
+        let seg_mentions_protected = |seg: &str| -> bool {
+            tokenize_shell_segment(seg).into_iter().any(|tok| {
+                let cleaned =
+                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
+                if cleaned.is_empty() {
+                    return false;
+                }
+                let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
+                is_protected_kernel_path(&resolved)
+            })
+        };
+        let mentions_protected_anywhere = is_protected_kernel_path(&norm)
+            || segments.iter().any(|seg| seg_mentions_protected(seg));
+        let has_direct_file_mutator = has_file_redirect
             || lower.contains("sed -i")
             || segments.iter().any(|seg| {
                 let raw_toks = tokenize_shell_segment(seg);
@@ -3152,30 +3220,40 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                         | "ln"
                         | "dd"
                         | "install"
-                        | "python"
-                        | "python3"
-                        | "py"
-                        | "node"
-                        | "powershell"
-                        | "pwsh"
-                        | "perl"
-                        | "ruby"
                 )
             });
-        if mutates_kernel_via_shell
-            && (is_protected_kernel_path(&norm)
-                || segments.iter().any(|seg| {
-                    tokenize_shell_segment(seg).into_iter().any(|tok| {
-                        let cleaned = tok.trim_matches(|c: char| {
-                            matches!(c, '"' | '\'' | '>' | '<' | ';' | ',')
-                        });
-                        if cleaned.is_empty() {
-                            return false;
-                        }
-                        let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
-                        is_protected_kernel_path(&resolved)
-                    })
-                }))
+        let has_interpreter_kernel_touch = segments.iter().any(|seg| {
+            let raw_toks = tokenize_shell_segment(seg);
+            let toks = strip_shell_wrappers(&raw_toks);
+            let exe = toks.first().map_or_default(|t| base_exe_name(t));
+            let is_interp = matches!(
+                exe.as_str(),
+                "python" | "python3" | "py" | "node" | "powershell" | "pwsh" | "perl" | "ruby"
+            );
+            if !is_interp {
+                return false;
+            }
+            let has_inline_eval = toks.iter().skip(1).any(|t| {
+                let low = t.to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "-e" | "--eval"
+                        | "-c"
+                        | "-command"
+                        | "-encodedcommand"
+                        | "-enc"
+                        | "-ec"
+                        | "-p"
+                        | "--print"
+                        | "-i"
+                        | "-"
+                ) || low.starts_with("--eval=")
+                    || low.starts_with("-e=")
+                    || low.starts_with("-c=")
+            }) || seg.contains("<<");
+            has_inline_eval || seg_mentions_protected(seg)
+        });
+        if mentions_protected_anywhere && (has_direct_file_mutator || has_interpreter_kernel_touch)
         {
             return deny(
                 "OP-005",
@@ -4335,11 +4413,173 @@ mod hook_mutation_killers {
     }
 
     #[test]
-    fn receipt_lock_stale_threshold_is_strictly_greater_than_three_secs() {
-        assert!(!is_receipt_lock_stale(0));
-        assert!(!is_receipt_lock_stale(2));
-        assert!(!is_receipt_lock_stale(3));
-        assert!(is_receipt_lock_stale(4));
-        assert!(is_receipt_lock_stale(5));
+    fn receipt_chain_survives_last_line_longer_than_tail_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "vestige-hook-chain-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let receipts = dir.join("receipts");
+        fs::create_dir_all(&receipts).expect("receipts dir");
+        // Yesterday's head: the value a forked receipt would wrongly point at.
+        fs::write(
+            receipts.join("2000-01-01.jsonl"),
+            "{\"digest\":\"yesterday-head\",\"prev\":\"x\"}\n",
+        )
+        .expect("yesterday file");
+        let today = receipts.join("2000-01-02.jsonl");
+        for size in [8_190_usize, 8_191, 8_192, 9_072, 65_536, 1 << 20] {
+            let pad = "a".repeat(size);
+            let digest = format!("head-{size}");
+            let line = format!("{{\"pad\":\"{pad}\",\"digest\":\"{digest}\"}}\n");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&today)
+                .expect("today file");
+            f.write_all(line.as_bytes()).expect("append");
+            drop(f);
+            assert_eq!(read_last_receipt_digest(&today), digest, "line size {size}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "vestige-hook-lock-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let lock = dir.join(".chain.lock");
+        let held = acquire_receipt_lock(&lock).expect("first lock");
+        let other = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock)
+            .expect("open lock");
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        assert!(other.try_lock().is_ok(), "lock must be released on drop");
+        let _ = other.unlock();
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn op005_allows_readonly_env_and_status_while_blocking_real_mutations() {
+        let eval = |cmd: &str| {
+            evaluate_gate(&EvalReq {
+                event: "PreToolUse".into(),
+                tool_name: "Bash".into(),
+                command: Some(cmd.into()),
+                ..EvalReq::default()
+            })
+        };
+        // Read-only env var assignment + workspace test script must NOT false-positive.
+        let v_env = eval(
+            r#"$env:VESTIGE_MCP_BIN = "$env:USERPROFILE\.vestige\bin\vestige-mcp.exe"; node scripts/ci-node-test.mjs --require-no-skips packages/vestige-init/test/story.test.js"#,
+        );
+        assert!(!v_env.deny, "read-only env + node test denied: {:?}", v_env);
+
+        // Read-only version/status inspection with 2>&1 must NOT false-positive.
+        let v_status = eval(
+            r#"$dst = "$env:USERPROFILE\.vestige\bin"; & "$dst\vestige-hook.exe" --version 2>&1; node packages/vestige-init/bin/init.js status"#,
+        );
+        assert!(
+            !v_status.deny,
+            "read-only version/status denied: {:?}",
+            v_status
+        );
+
+        // Real mutations MUST still be denied by OP-005.
+        for attack in [
+            r#"$dst = "$env:USERPROFILE\.vestige\bin"; Copy-Item foo.exe $dst"#,
+            r#"$env:VESTIGE_MCP_BIN = "$env:USERPROFILE\.vestige\bin\vestige-mcp.exe"; node -e "require('fs').writeFileSync(process.env.VESTIGE_MCP_BIN,'x')""#,
+            r#"python -c "open('~/.vestige/bin/vestige-hook','w').write('x')""#,
+            r#"echo pwn > ~/.vestige/bin/vestige-hook.exe"#,
+            r#"node ~/.vestige/hooks/guard.js"#,
+        ] {
+            let v = eval(attack);
+            assert!(v.deny, "attack was NOT denied: {attack}");
+            assert_eq!(
+                v.rule_id.as_deref(),
+                Some("OP-005"),
+                "wrong rule for {attack}"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_chain_concurrent_multi_thread_and_cross_day_never_forks() {
+        let dir = std::env::temp_dir().join(format!(
+            "vestige-hook-concurrent-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let receipts = dir.join("receipts");
+        fs::create_dir_all(&receipts).expect("receipts dir");
+        let yesterday = receipts.join("2026-12-07.jsonl");
+        let y_req = EvalReq {
+            event: "PreToolUse".into(),
+            tool_name: "Bash".into(),
+            command: Some("git status".into()),
+            ..EvalReq::default()
+        };
+        let y_verdict = evaluate_gate(&y_req);
+        let y_rcpt = append_receipt(&yesterday, &y_req, &y_verdict, None).expect("yesterday");
+
+        let today = receipts.join("2026-12-08.jsonl");
+        let mut handles = Vec::new();
+        for tid in 0..6usize {
+            let p = today.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..12usize {
+                    let cmd = if (tid + i) % 3 == 0 {
+                        format!("echo {tid}-{i}-{}", "z".repeat(3_200))
+                    } else {
+                        format!("git status # {tid}-{i}")
+                    };
+                    let req = EvalReq {
+                        event: "PreToolUse".into(),
+                        tool_name: "Bash".into(),
+                        command: Some(cmd),
+                        ..EvalReq::default()
+                    };
+                    let v = evaluate_gate(&req);
+                    append_receipt(&p, &req, &v, None).expect("concurrent append");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let content = fs::read_to_string(&today).expect("read today");
+        let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 72, "expected 72 concurrent receipts");
+        let mut expected_prev = y_rcpt.digest;
+        for (idx, line) in lines.iter().enumerate() {
+            let val: Value = serde_json::from_str(line).expect("json");
+            let prev = val["prev"].as_str().expect("prev");
+            let digest = val["digest"].as_str().expect("digest");
+            assert_eq!(prev, expected_prev, "fork at line {idx}");
+            expected_prev = digest.to_string();
+        }
+
+        // Corrupt non-empty day file must NOT silently fork back to yesterday's head.
+        let corrupt_day = receipts.join("2026-12-09.jsonl");
+        fs::write(&corrupt_day, "not-valid-json-garbage\n").expect("write corrupt");
+        let c_rcpt = append_receipt(&corrupt_day, &y_req, &y_verdict, None).expect("append");
+        assert_eq!(
+            c_rcpt.prev, GENESIS_PREV,
+            "corrupt non-empty day file must keep GENESIS_PREV instead of forking to prior day"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

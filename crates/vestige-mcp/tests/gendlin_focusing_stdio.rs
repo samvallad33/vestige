@@ -231,7 +231,9 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
             .len(),
         1
     );
-    assert_eq!(titrated_one["clearingSpace"]["deferred_count"], 2);
+    // Titration cap: limit=1 parks only the single highest-salience stoppage (collapsing
+    // both repeats of `fail-cli-empty-argv` into 1 concern with repeat_count=2) and defers the tangle.
+    assert_eq!(titrated_one["clearingSpace"]["deferred_count"], 1);
 
     // Verify Clearing a Space surfaces the repeated stopped process & conflict tangle,
     // and EXP flags the unverified decision claim as premature closure without leaking
@@ -244,12 +246,12 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
     let mid_parked = mid["clearingSpace"]["parked"]
         .as_array()
         .expect("parked concerns");
-    assert!(
+    assert_eq!(
         mid["clearingSpace"]["total_unresolved"]
             .as_u64()
-            .unwrap_or(0)
-            >= 3,
-        "expected unclosed failures + hold-conflict tangle in Clearing a Space: {mid}"
+            .unwrap_or(0),
+        2,
+        "expected 1 deduplicated repeated-failure concern + 1 hold-conflict tangle in Clearing a Space: {mid}"
     );
     assert_eq!(mid_parked[0]["kind"], "stopped_process", "{mid}");
     assert_eq!(mid_parked[0]["repeat_count"], 2, "{mid}");

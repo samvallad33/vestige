@@ -236,10 +236,8 @@ impl ActaRetrievalReceipt {
         let key_id = key_id.into();
         let query_handle = query_handle.into();
         let mmr_root_hex = blake3::Hash::from_bytes(*mmr_root).to_hex().to_string();
-        let transcript = format!(
-            "ACTA-1.0|{key_id}|{query_handle}|{}|{mmr_root_hex}",
-            returned_memory_ids.join(",")
-        );
+        let ids_encoded = encode_length_prefixed_ids(&returned_memory_ids);
+        let transcript = format!("ACTA-1.0|{key_id}|{query_handle}|{ids_encoded}|{mmr_root_hex}");
         let signature_hex = blake3::keyed_hash(signing_key, transcript.as_bytes())
             .to_hex()
             .to_string();
@@ -254,19 +252,33 @@ impl ActaRetrievalReceipt {
     }
 
     pub fn verify(&self, signing_key: &[u8; 32]) -> bool {
+        let ids_encoded = encode_length_prefixed_ids(&self.returned_memory_ids);
         let transcript = format!(
             "{}|{}|{}|{}|{}",
-            self.acta_version,
-            self.key_id,
-            self.query_handle,
-            self.returned_memory_ids.join(","),
-            self.mmr_root_hex
+            self.acta_version, self.key_id, self.query_handle, ids_encoded, self.mmr_root_hex
         );
-        let expected = blake3::keyed_hash(signing_key, transcript.as_bytes())
-            .to_hex()
-            .to_string();
-        expected == self.signature_hex
+        let expected = blake3::keyed_hash(signing_key, transcript.as_bytes()).to_hex();
+        let a = expected.as_bytes();
+        let b = self.signature_hex.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
     }
+}
+
+/// Unambiguous length-prefixed encoding so `["a,b"]` and `["a","b"]` can never collide.
+fn encode_length_prefixed_ids(ids: &[String]) -> String {
+    use std::fmt::Write;
+    let mut out = format!("{}:", ids.len());
+    for id in ids {
+        let _ = write!(out, "{}:{id};", id.len());
+    }
+    out
 }
 
 /// Crypto-erasure with per-memory data keys (#402):
@@ -471,5 +483,27 @@ impl HybridPqEnvelope {
     pub fn verify_hybrid(&self, classical_key: &[u8; 32], pq_seed: &[u8; 32], msg: &[u8]) -> bool {
         let expected = Self::sign_hybrid(classical_key, pq_seed, msg);
         self == &expected
+    }
+}
+
+#[cfg(test)]
+mod acta_ambiguity_tests {
+    use super::ActaRetrievalReceipt;
+
+    #[test]
+    fn acta_receipt_length_prefix_prevents_comma_boundary_collision() {
+        let key = [0x42u8; 32];
+        let root = [0x11u8; 32];
+        let r1 = ActaRetrievalReceipt::issue("k1", &key, "q", vec!["a,b".into()], &root);
+        let r2 = ActaRetrievalReceipt::issue("k1", &key, "q", vec!["a".into(), "b".into()], &root);
+        assert_ne!(
+            r1.signature_hex, r2.signature_hex,
+            "[\"a,b\"] and [\"a\",\"b\"] must never collide"
+        );
+        assert!(r1.verify(&key));
+        assert!(r2.verify(&key));
+        let mut forged = r1;
+        forged.returned_memory_ids = vec!["a".into(), "b".into()];
+        assert!(!forged.verify(&key));
     }
 }
