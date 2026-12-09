@@ -319,10 +319,9 @@ jobs:
             -vV \
             --in-diff pr-mcp-gates.diff \
             --package vestige-mcp \
-            --lib \
             --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands' \
             --test-tool nextest \
-            -- -E 'test(native_gate)|test(remember_unified)|test(pantheon_anokhin_von_holst)'
+            -- --lib -E 'test(native_gate)|test(remember_unified)|test(pantheon_anokhin_von_holst)'
 
   supply-chain:
     name: Supply-Chain Gate (cargo-deny & Cargo.lock)

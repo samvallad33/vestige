@@ -93,11 +93,11 @@ jobs:
             --timeout 45 \
             --test-tool nextest \
             -p vestige-mcp \
-            --lib \
             --file 'crates/vestige-mcp/src/native_gate.rs' \
             --file 'crates/vestige-mcp/src/seed_provider.rs' \
             --file 'crates/vestige-mcp/src/tools/reflex/enforce.rs' \
-            --file 'crates/vestige-mcp/src/tools/remember_unified.rs'
+            --file 'crates/vestige-mcp/src/tools/remember_unified.rs' \
+            -- --lib
 
   deep-concurrency-and-fuzz:
     name: Deep Deterministic Concurrency (64 iters) + Differential LibFuzzer Sweep
