@@ -312,16 +312,27 @@ jobs:
         env:
           CARGO_INCREMENTAL: "1"
         run: |
-          cargo mutants \
-            --no-shuffle \
-            -j 4 \
-            --timeout 45 \
-            -vV \
+          LIST_OUT=$(cargo mutants \
+            --list \
             --in-diff pr-mcp-gates.diff \
             --package vestige-mcp \
-            --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands' \
-            --test-tool nextest \
-            -- --lib -E 'test(native_gate)|test(remember_unified)|test(pantheon_anokhin_von_holst)'
+            --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands')
+          COUNT=$(printf '%s\n' "$LIST_OUT" | sed '/^[[:space:]]*$/d' | wc -l)
+          echo "Matched vestige-mcp PR-diff mutants: $COUNT"
+          if [ "$COUNT" -gt 0 ]; then
+            cargo mutants \
+              --no-shuffle \
+              -j 4 \
+              --timeout 45 \
+              -vV \
+              --in-diff pr-mcp-gates.diff \
+              --package vestige-mcp \
+              --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands' \
+              --test-tool nextest \
+              -- --lib -E 'test(native_gate)|test(remember_unified)|test(pantheon_anokhin_von_holst)'
+          else
+            echo "No targeted security-predicate lines modified in pr-mcp-gates.diff."
+          fi
 
   supply-chain:
     name: Supply-Chain Gate (cargo-deny & Cargo.lock)
