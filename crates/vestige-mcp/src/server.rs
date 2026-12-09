@@ -1714,6 +1714,7 @@ impl McpServer {
         // inspect every state-mutating MCP call (remember, curate, session,
         // intention, memory, ghostlink, project, backfill, smart_ingest, ingest)
         // before it can write bytes into Strata or project into rule files.
+        // hardcode-scan: protocol — state-mutating MCP operation names
         if matches!(
             operation_name.as_str(),
             "remember"
@@ -1721,6 +1722,8 @@ impl McpServer {
                 | "session"
                 | "intention"
                 | "memory"
+                | "graph"
+                | "maintain"
                 | "ghostlink"
                 | "project"
                 | "backfill"

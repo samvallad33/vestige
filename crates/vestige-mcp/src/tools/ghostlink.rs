@@ -546,6 +546,7 @@ fn gh_json(args: &[&str]) -> Result<Value, String> {
 /// (exit code as classification, output bytes). Classification: 0 = ran and
 /// passed, 1 = ran and failed, 2 = could not run.
 fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String) {
+    // hardcode-scan: protocol — closed-class test runner binaries permitted in ghostlink heal
     const ALLOWED_TEST_RUNNERS: &[&str] = &[
         "forge", "npx", "cargo", "npm", "pnpm", "yarn", "pytest", "go",
     ];

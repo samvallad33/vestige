@@ -221,9 +221,22 @@ pub async fn execute(
         }
     }
 
+    // Invisible Unicode Concealment & Trojan Source Firewall: recursively inspect every
+    // string field in raw_args (`content`, `items`, `tags`, `decision_why`, `source`, etc.)
+    // before writing any bytes.
+    scan_value_for_concealed_unicode(&raw_args, "")?;
+
+    let is_codebase =
+        parsed.repo_path.is_some() || parsed.files.as_ref().is_some_and(|f| !f.is_empty());
+    let machine_receipt = is_machine_receipt(&raw_args, &parsed);
+
     // Reject reserved system/authority tags on public MCP remember writes so an
     // untrusted agent cannot self-mint waivers, human-git authority, or operator receipts.
-    let reserved_authority_tags: &[&str] = &[
+    // `commit-receipt` / `commit-receipt-auto` are permitted ONLY on top-level `event`
+    // writes that passed `is_machine_receipt` (`git rev-parse --verify <sha>^{commit}`)
+    // so `vestige hook post-commit` works over daemon-attach IPC while `vestige-mcp` runs.
+    // hardcode-scan: protocol — reserved authority and machine-receipt tag handles
+    let unconditional_reserved_tags: &[&str] = &[
         "owner-waiver",
         "waiver",
         "owner-directive",
@@ -231,13 +244,16 @@ pub async fn execute(
         "reflex-witness",
         "operator-stop",
         "operator-rule",
-        "commit-receipt",
-        "commit-receipt-auto",
     ];
-    let check_reserved_tags = |tags: &[String]| -> Result<(), String> {
+    let commit_receipt_tags: &[&str] = &["commit-receipt", "commit-receipt-auto"];
+    let check_reserved_tags = |tags: &[String],
+                               allow_verified_commit_receipt: bool|
+     -> Result<(), String> {
         for tag in tags {
             let low = tag.trim().to_ascii_lowercase();
-            if reserved_authority_tags.contains(&low.as_str()) {
+            if unconditional_reserved_tags.contains(&low.as_str())
+                || (!allow_verified_commit_receipt && commit_receipt_tags.contains(&low.as_str()))
+            {
                 return Err(format!(
                     "Reserved system/authority tag '{tag}' cannot be minted via public MCP remember."
                 ));
@@ -246,7 +262,7 @@ pub async fn execute(
         Ok(())
     };
     if let Some(tags) = parsed.tags.as_deref() {
-        check_reserved_tags(tags)?;
+        check_reserved_tags(tags, machine_receipt)?;
     }
     if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
         for item in items {
@@ -256,19 +272,10 @@ pub async fn execute(
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
-                check_reserved_tags(&tag_strs)?;
+                check_reserved_tags(&tag_strs, false)?;
             }
         }
     }
-
-    // Invisible Unicode Concealment & Trojan Source Firewall: recursively inspect every
-    // string field in raw_args (`content`, `items`, `tags`, `decision_why`, `source`, etc.)
-    // before writing any bytes.
-    scan_value_for_concealed_unicode(&raw_args, "")?;
-
-    let is_codebase =
-        parsed.repo_path.is_some() || parsed.files.as_ref().is_some_and(|f| !f.is_empty());
-    let machine_receipt = is_machine_receipt(&raw_args, &parsed);
     let mut extra_tags = Vec::new();
     let mut extracted_file_anchors = Vec::new();
     let mut extracted_symbol_anchors: Vec<String> = Vec::new();
