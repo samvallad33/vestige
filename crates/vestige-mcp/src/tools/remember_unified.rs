@@ -106,6 +106,7 @@ pub fn schema() -> Value {
 
 #[derive(Debug, Deserialize)]
 struct RememberArgs {
+    action: Option<String>,
     tags: Option<Vec<String>>,
     repo_path: Option<String>,
     files: Option<Vec<String>>,
@@ -113,6 +114,85 @@ struct RememberArgs {
     #[serde(default)]
     allow_secrets: bool,
     scope: Option<String>,
+}
+
+fn scan_value_for_concealed_unicode(val: &Value, path: &str) -> Result<(), String> {
+    match val {
+        Value::String(s) => {
+            let hits = crate::tools::bot_fleet::scan_concealed_unicode(s);
+            if let Some(first) = hits.first() {
+                let where_label = if path.is_empty() { "input" } else { path };
+                return Err(format!(
+                    "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in {where_label} at char offset {} — nothing was written to Strata.",
+                    first.kind, first.codepoint, first.char_offset
+                ));
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let child = if path.is_empty() {
+                    format!("[{idx}]")
+                } else {
+                    format!("{path}[{idx}]")
+                };
+                scan_value_for_concealed_unicode(item, &child)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let hits = crate::tools::bot_fleet::scan_concealed_unicode(k);
+                if let Some(first) = hits.first() {
+                    return Err(format!(
+                        "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in key '{k}' at char offset {} — nothing was written to Strata.",
+                        first.kind, first.codepoint, first.char_offset
+                    ));
+                }
+                let child = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                scan_value_for_concealed_unicode(v, &child)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn has_unsafe_rel_components(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.as_bytes().get(1) == Some(&b':')
+        || rel_path.contains('\0')
+    {
+        return true;
+    }
+    Path::new(rel_path).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+fn safe_existing_repo_file(repo_root: &Path, rel_path: &str) -> Option<std::path::PathBuf> {
+    if has_unsafe_rel_components(rel_path) {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(repo_root).ok()?;
+    let joined = repo_root.join(rel_path);
+    let canon_file = std::fs::canonicalize(&joined).ok()?;
+    if canon_file.starts_with(&canon_root) && canon_file.is_file() {
+        Some(canon_file)
+    } else {
+        None
+    }
 }
 
 pub async fn execute(
@@ -124,30 +204,27 @@ pub async fn execute(
     let parsed: RememberArgs = serde_json::from_value(raw_args.clone())
         .map_err(|e| format!("Invalid remember arguments: {e}"))?;
 
-    // Invisible Unicode Concealment & Trojan Source Firewall: reject hidden TAG-block
-    // (`U+E0000..=U+E007F`) prompt smuggling or Bidi overrides before writing any bytes.
-    if let Some(content) = raw_args.get("content").and_then(Value::as_str) {
-        let hits = crate::tools::bot_fleet::scan_concealed_unicode(content);
-        if let Some(first) = hits.first() {
+    match parsed.action.as_deref() {
+        None | Some("save") => {}
+        Some("backfill") => {
+            let params = raw_args
+                .get("params")
+                .filter(|p| p.is_object())
+                .cloned()
+                .ok_or_else(|| "remember action=backfill requires object 'params'".to_string())?;
+            return tools::backfill::execute(storage, Some(params)).await;
+        }
+        Some(other) => {
             return Err(format!(
-                "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) at char offset {} — nothing was written to Strata.",
-                first.kind, first.codepoint, first.char_offset
+                "Invalid remember action '{other}': expected 'save' or 'backfill'"
             ));
         }
     }
-    if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
-        for (idx, item) in items.iter().enumerate() {
-            if let Some(content) = item.get("content").and_then(Value::as_str) {
-                let hits = crate::tools::bot_fleet::scan_concealed_unicode(content);
-                if let Some(first) = hits.first() {
-                    return Err(format!(
-                        "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in items[{idx}] at char offset {} — nothing was written to Strata.",
-                        first.kind, first.codepoint, first.char_offset
-                    ));
-                }
-            }
-        }
-    }
+
+    // Invisible Unicode Concealment & Trojan Source Firewall: recursively inspect every
+    // string field in raw_args (`content`, `items`, `tags`, `decision_why`, `source`, etc.)
+    // before writing any bytes.
+    scan_value_for_concealed_unicode(&raw_args, "")?;
 
     let is_codebase =
         parsed.repo_path.is_some() || parsed.files.as_ref().is_some_and(|f| !f.is_empty());
@@ -218,7 +295,8 @@ pub async fn execute(
                 anchor_drafts.push(span_draft);
             }
             if let Some(repo_root) = repo_dir_opt
-                && let Ok(source) = std::fs::read_to_string(Path::new(repo_root).join(&path))
+                && let Some(safe_file) = safe_existing_repo_file(Path::new(repo_root), &path)
+                && let Ok(source) = std::fs::read_to_string(safe_file)
             {
                 for sym in vestige_core::codebase::symbols_overlapping_lines(
                     &path, &source, start_line, end_line,
@@ -374,6 +452,9 @@ pub async fn execute(
         let mut captured_anchors = Vec::new();
         for nid in &new_node_ids {
             for draft in &anchor_drafts {
+                if safe_existing_repo_file(root_path, &draft.file_path).is_none() {
+                    continue;
+                }
                 let mut anchor = vestige_core::codebase::capture_anchor(nid, root_path, draft);
                 if anchor.is_verifiable() {
                     anchor.last_status = Some(vestige_core::codebase::AnchorStatus::Verified);
@@ -648,19 +729,53 @@ fn normalize_file_anchor(raw: &str) -> String {
 }
 
 fn is_machine_receipt(raw: &Value, parsed: &RememberArgs) -> bool {
-    if parsed.tags.as_ref().is_some_and(|tags| {
-        tags.iter().any(|t| {
-            t == crate::commit_receipt::AUTO_TAG
-                || t == crate::commit_receipt::RECEIPT_TAG
-                || t == "operator-stop"
-                || t == "operator-rule"
-        })
-    }) {
-        return true;
+    // Machine receipts are strictly `event` records; engineering `decision` or `pattern`
+    // saves can NEVER claim machine-receipt bypass via spoofed tags or `source`.
+    if effective_node_type(raw) != "event" {
+        return false;
     }
-    raw.get("source")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.starts_with("vestige hook ") || s.starts_with("operator-gate"))
+    let source = raw.get("source").and_then(Value::as_str).unwrap_or("");
+    let has_commit_receipt_tag = parsed.tags.as_ref().is_some_and(|tags| {
+        tags.iter().any(|t| {
+            t == crate::commit_receipt::AUTO_TAG || t == crate::commit_receipt::RECEIPT_TAG
+        })
+    });
+    if has_commit_receipt_tag || source.starts_with("vestige hook post-commit") {
+        let Some(repo_dir) = fence_base_dir(raw, parsed) else {
+            return false;
+        };
+        if !Path::new(repo_dir).is_dir() {
+            return false;
+        }
+        let sha_from_source = source
+            .strip_prefix("vestige hook post-commit")
+            .map(str::trim)
+            .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let sha_from_tag = parsed.tags.as_ref().and_then(|tags| {
+            tags.iter()
+                .filter_map(|t| t.strip_prefix("commit:"))
+                .find(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+        let Some(sha) = sha_from_source.or(sha_from_tag) else {
+            return false;
+        };
+        return std::process::Command::new("git")
+            .args([
+                "-C",
+                repo_dir,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{sha}^{{commit}}"),
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success());
+    }
+    let has_operator_tag = parsed.tags.as_ref().is_some_and(|tags| {
+        tags.iter()
+            .any(|t| t == "operator-stop" || t == "operator-rule")
+    });
+    has_operator_tag && source.starts_with("operator-gate")
 }
 
 fn token_is_source_file(raw: &str) -> bool {
@@ -755,8 +870,11 @@ struct CausalCompletenessCtx<'a> {
 }
 
 fn file_exists_in_repo(repo_dir: &str, rel_path: &str) -> bool {
+    if has_unsafe_rel_components(rel_path) {
+        return false;
+    }
     let base = Path::new(repo_dir);
-    if base.join(rel_path).exists() {
+    if safe_existing_repo_file(base, rel_path).is_some() {
         return true;
     }
     // Deleted files that still exist in HEAD remain valid provenance anchors.
@@ -832,8 +950,9 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
         let invalid_format: Vec<&str> = normalized_files
             .iter()
             .filter(|f| {
-                let is_abs =
-                    Path::new(f).is_absolute() || f.as_bytes().get(1).copied() == Some(b':');
+                let is_abs = has_unsafe_rel_components(f)
+                    || Path::new(f).is_absolute()
+                    || f.as_bytes().get(1).copied() == Some(b':');
                 let has_structure = f.contains('/') || token_is_source_file(f);
                 is_abs || !has_structure
             })
@@ -977,6 +1096,7 @@ fn extract_inline_file_spans(content: &str) -> Vec<(String, u32, u32)> {
             || end_line < start_line
             || path_part.is_empty()
             || path_part.contains("://")
+            || has_unsafe_rel_components(path_part)
         {
             continue;
         }
@@ -1450,6 +1570,55 @@ mod tests {
             .expect_err("Unicode TAG smuggling must be rejected");
         assert!(err.contains("UNICODE_CONCEALMENT_REJECTED"), "{err}");
         assert!(err.contains("UNICODE_TAG_SMUGGLING"), "{err}");
+        assert_eq!(storage.get_stats().unwrap().total_nodes, 0);
+    }
+
+    #[tokio::test]
+    async fn remember_rejects_invalid_action_path_traversal_and_spoofed_machine_receipt() {
+        let (storage, _store_dir) = open();
+        let cognitive = Arc::new(Mutex::new(CognitiveEngine::new()));
+
+        // Invalid action must hard-fail rather than silently saving.
+        let bad_act = execute(
+            &storage,
+            &cognitive,
+            Some(json!({ "action": "delete", "content": "should not save" })),
+        )
+        .await
+        .expect_err("invalid action must fail");
+        assert!(bad_act.contains("Invalid remember action"), "{bad_act}");
+
+        // Spoofed `commit-receipt` tag on a `decision` must NOT bypass completeness or DecisionWhy!
+        let spoof = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "content": "Bypass attempt in src/auth.rs",
+                "node_type": "decision",
+                "tags": ["commit-receipt", "commit-receipt-auto"],
+                "source": "vestige hook post-commit deadbeef",
+            })),
+        )
+        .await
+        .expect_err("spoofed machine receipt on decision must hard-fail");
+        assert!(spoof.contains("CAUSAL_COMPLETENESS_REJECTED"), "{spoof}");
+
+        // Path traversal `..` in `files` must be rejected.
+        let repo = tempfile::tempdir().unwrap();
+        let trav = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "content": "Touched `../outside.rs:1`",
+                "node_type": "note",
+                "repo_path": repo.path().display().to_string(),
+                "files": ["../outside.rs"],
+                "tags": ["sec"],
+            })),
+        )
+        .await
+        .expect_err("parent traversal file anchor must fail");
+        assert!(trav.contains("INVALID_FILES_FORMAT"), "{trav}");
         assert_eq!(storage.get_stats().unwrap().total_nodes, 0);
     }
 }

@@ -1586,6 +1586,8 @@ fn is_code_file_path(norm: &str) -> bool {
 fn is_hook_or_linter_self_path(norm: &str) -> bool {
     norm.contains("vestige-hook/")
         || norm.contains("vestige-rules/")
+        || norm.contains("native_gate.rs")
+        || norm.contains("hard-gates.cjs")
         || norm.contains("agy-bridge.cjs")
         || norm.contains("vestige-bridge.cjs")
         || norm.contains("guard.cjs")
@@ -2487,14 +2489,20 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
         trimmed
     };
     let leading_slash = combined.starts_with('/');
+    let has_drive_root = combined
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && combined.as_bytes().get(1) == Some(&b':');
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                let min_parts = usize::from(has_drive_root);
+                if parts.len() > min_parts && parts.last().copied() != Some("..") {
                     parts.pop();
-                } else if !leading_slash {
+                } else if !leading_slash && !has_drive_root {
                     parts.push("..");
                 }
             }
@@ -2659,7 +2667,12 @@ fn strip_shell_comment(cmd: &str) -> String {
         .join("\n")
 }
 
+#[cfg(test)]
 fn is_strictly_readonly_shell(cmd: &str) -> bool {
+    is_strictly_readonly_shell_in_cwd(cmd, None)
+}
+
+fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return true;
@@ -2693,15 +2706,15 @@ fn is_strictly_readonly_shell(cmd: &str) -> bool {
         });
         return !mutating;
     }
-    if matches!(
-        first,
-        "cat" | "get-content" | "rg" | "grep" | "select-string" | "head" | "tail"
-    ) && toks
-        .iter()
-        .skip(1)
-        .any(|t| is_sensitive_secret_path(t.trim_matches(|c| c == '"' || c == '\'')))
-    {
-        return false;
+    for raw_tok in trimmed.split_whitespace().skip(1) {
+        let cleaned = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\''));
+        if cleaned.is_empty() || cleaned.starts_with('-') {
+            continue;
+        }
+        let resolved = lexical_normalize_path(cleaned, cwd);
+        if is_sensitive_secret_path(&resolved) {
+            return false;
+        }
     }
     matches!(
         first,
@@ -2921,7 +2934,8 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 | "list_resources"
         );
         for fp in &candidate_paths {
-            if is_sensitive_secret_path(fp) {
+            let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
+            if is_sensitive_secret_path(&resolved_fp) {
                 return deny(
                     "OP-011",
                     "ASI03",
@@ -2930,7 +2944,8 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     ),
                 );
             }
-            if !is_search_tool && let Some(reason) = check_bloat_read(fp, req.read_limit) {
+            if !is_search_tool && let Some(reason) = check_bloat_read(&resolved_fp, req.read_limit)
+            {
                 return deny("OP-NO-POLL-OR-BLOAT", "ASI08", reason);
             }
         }
@@ -2938,14 +2953,15 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
     if is_write_tool(&req.tool_name) {
         for fp in &candidate_paths {
-            if is_protected_kernel_path(fp) {
+            let resolved_fp = lexical_normalize_path(fp, req.cwd.as_deref());
+            if is_protected_kernel_path(&resolved_fp) {
                 return deny(
                     "OP-005",
                     "ASI05",
                     format!("Protected gate/kernel path cannot be modified by an agent: {fp}"),
                 );
             }
-            if is_sensitive_secret_path(fp) {
+            if is_sensitive_secret_path(&resolved_fp) {
                 return deny(
                     "OP-011",
                     "ASI03",
@@ -2983,7 +2999,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 
     if is_shell_tool(&req.tool_name)
         && let Some(cmd) = req.command.as_deref()
-        && !is_strictly_readonly_shell(cmd)
+        && !is_strictly_readonly_shell_in_cwd(cmd, req.cwd.as_deref())
     {
         let stripped = strip_shell_comment(cmd);
         let lower = stripped.to_ascii_lowercase();
@@ -3112,9 +3128,16 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     | "xxd"
                     | "strings"
                     | "cp"
+                    | "copy"
                     | "copy-item"
                     | "mv"
+                    | "move"
                     | "move-item"
+                    | "ls"
+                    | "dir"
+                    | "get-childitem"
+                    | "gci"
+                    | "wc"
             ) && let Some(secret_tok) = toks.iter().skip(1).find_map(|tok| {
                 let cleaned =
                     tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
@@ -3172,13 +3195,20 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         let has_file_redirect = strip_benign_redirects(&lower).contains('>');
         let seg_mentions_protected = |seg: &str| -> bool {
             tokenize_shell_segment(seg).into_iter().any(|tok| {
-                let cleaned =
-                    tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','));
-                if cleaned.is_empty() {
-                    return false;
-                }
-                let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
-                is_protected_kernel_path(&resolved)
+                tok.split(|c: char| {
+                    matches!(
+                        c,
+                        '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '`'
+                    ) || c.is_whitespace()
+                })
+                .any(|sub| {
+                    let cleaned = sub.trim_matches(|c: char| matches!(c, '>' | '<'));
+                    if cleaned.is_empty() {
+                        return false;
+                    }
+                    let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
+                    is_protected_kernel_path(&resolved)
+                })
             })
         };
         let mentions_protected_anywhere = is_protected_kernel_path(&norm)
@@ -3192,15 +3222,22 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 matches!(
                     exe.as_str(),
                     "rm" | "del"
+                        | "erase"
                         | "remove-item"
                         | "ri"
+                        | "rmdir"
+                        | "rd"
                         | "chmod"
                         | "mv"
+                        | "move"
                         | "move-item"
                         | "mi"
+                        | "ren"
+                        | "rename"
                         | "rename-item"
                         | "rni"
                         | "cp"
+                        | "copy"
                         | "copy-item"
                         | "cpi"
                         | "set-content"
@@ -3290,7 +3327,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
             let args_tail = toks.get(1..).unwrap_or(&[]);
             let seg_recursive_del = (exe == "rm" && rm_has_recursive_and_force(args_tail))
                 || (matches!(exe.as_str(), "remove-item" | "ri") && sl.contains("-recurse"))
-                || (exe == "rmdir" && sl.contains("/s"));
+                || (matches!(exe.as_str(), "rmdir" | "rd") && sl.contains("/s"));
             if seg_recursive_del && !all_delete_targets_in_temp(args_tail) {
                 return deny(
                     "OP-008",

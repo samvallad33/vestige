@@ -71,8 +71,10 @@ function collapsePath(lead, rest) {
   // long-token pass no longer catches, so such a token is redacted whole instead
   const whole = lead + rest;
   if (/^[A-Za-z0-9+/=]{24,}$/.test(whole) && /[A-Za-z]/.test(whole) && /\d/.test(whole)) return '<redacted>';
-  const base = rest.slice(rest.lastIndexOf('/') + 1);
-  return `${lead}/…/${base}`;
+  const sepIdx = Math.max(rest.lastIndexOf('/'), rest.lastIndexOf('\\'));
+  const sep = sepIdx >= 0 ? rest[sepIdx] : '/';
+  const base = rest.slice(sepIdx + 1);
+  return `${lead}${sep}…${sep}${base}`;
 }
 
 function redactAction(input, { home = os.homedir(), user = os.userInfo().username } = {}) {
@@ -88,11 +90,17 @@ function redactAction(input, { home = os.homedir(), user = os.userInfo().usernam
   text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/"'?#]+)([^\s"']*)/gi, (_m, scheme, host, tail) => (tail ? `${scheme}${host}/…` : scheme + host));
   text = text.replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '<email>');
   text = text.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ip>');
-  if (home && home.length > 1) text = text.split(home).join('~');
-  text = text.replace(/\/(?:Users|home)\/[^/\s"']+/g, '~');
-  if (user && user.length > 2) text = text.replace(new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(user)}(?![A-Za-z0-9_])`, 'g'), '$1user');
-  text = text.replace(/(["'])((?:~|\.{1,2})?)((?:\/[^"'/]+){3,})\1/g, (_m, quote, lead, rest) => quote + collapsePath(lead, rest) + quote);
-  text = text.replace(/(^|[\s=:(,])((?:~|\.{1,2}|[\w.-]+)?)((?:\/[^\s"'/:;|&<>()]+){3,})/g, (_m, pre, lead, rest) => pre + collapsePath(lead, rest));
+  if (home && home.length > 1) {
+    const homeFwd = home.replace(/\\/g, '/');
+    const homeBack = home.replace(/\//g, '\\');
+    for (const variant of new Set([home, homeFwd, homeBack])) {
+      text = text.replace(new RegExp(escapeRegExp(variant), 'gi'), '~');
+    }
+  }
+  text = text.replace(/(?:[A-Za-z]:)?[\\/](?:Users|home)[\\/][^\\/\s"']+/gi, '~');
+  if (user && user.length > 2) text = text.replace(new RegExp(`(^|[^A-Za-z0-9_])${escapeRegExp(user)}(?![A-Za-z0-9_])`, 'gi'), '$1user');
+  text = text.replace(/(["'])((?:~|[A-Za-z]:|\.{1,2})?)((?:[\\/][^"'\\/]+){3,})\1/g, (_m, quote, lead, rest) => quote + collapsePath(lead, rest) + quote);
+  text = text.replace(/(^|[\s=:(,])((?:~|[A-Za-z]:|\.{1,2}|[\w.-]+)?)((?:[\\/][^\s"'\\/:;|&<>()]+){3,})/g, (_m, pre, lead, rest) => pre + collapsePath(lead, rest));
   text = text.replace(/[A-Za-z0-9+/_=-]{24,}/g, (run) => (/[A-Za-z]/.test(run) && /\d/.test(run) ? '<redacted>' : run));
   text = [...text].map((ch) => (ch === '…' || (ch >= ' ' && ch <= '~') ? ch : '?')).join('').replace(/\s+/g, ' ').trim();
   if (!text) return { refused: true, reason: 'empty' };

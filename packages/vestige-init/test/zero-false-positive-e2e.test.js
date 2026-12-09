@@ -1067,6 +1067,16 @@ test('1h. Windows probes, hook denials, and Vestige MCP arg errors never set act
       args: { Path: readmePath },
       error: 'Encountered error in tool execution: tool call denied by pre-tool hook: Vestige Hard Gate [CAUSAL-FIRST]',
     },
+    {
+      name: 'read_file',
+      args: { Path: path.join(h.repoDir, 'nonexistent_probe.rs') },
+      error: 'Encountered error in tool execution: file does not exist',
+    },
+    {
+      name: 'run_command',
+      args: { CommandLine: 'Get-ChildItem crates\\strata\\tests' },
+      toolResult: "Command exited with code 1.\n\nCommand output:\nGet-ChildItem : Cannot find path 'C:\\repo\\crates\\strata\\tests' because it does not exist.",
+    },
   ];
 
   for (let i = 0; i < nonLockingFailures.length; i += 1) {

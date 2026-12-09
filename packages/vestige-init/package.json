@@ -51,7 +51,8 @@
     "hooks/stop-memory.cjs",
     "hooks/memory.cjs",
     "hooks/reflex.cjs",
-    "hooks/guard.cjs"
+    "hooks/guard.cjs",
+    "hooks/runtimes"
   ],
   "scripts": {
     "test": "node --test --test-concurrency=4 test/*.test.js"

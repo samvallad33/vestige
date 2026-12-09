@@ -265,7 +265,9 @@ function runNpmPack(packDir) {
 
 function unpackTarball(tgzPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
-  const res = spawnSync('tar', ['-xzf', tgzPath, '-C', destDir], {
+  const winSysTar = 'C:\\Windows\\System32\\tar.exe';
+  const tarCmd = IS_WIN && fs.existsSync(winSysTar) ? winSysTar : 'tar';
+  const res = spawnSync(tarCmd, ['-xzf', tgzPath, '-C', destDir], {
     encoding: 'utf8',
     timeout: 30000,
     windowsHide: true,

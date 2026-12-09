@@ -165,7 +165,6 @@ pub fn schema() -> Value {
                 "minimum": 1,
                 "maximum": MAX_DURATION_MINUTES,
                 "default": 30,
-                "minimum": 1, "maximum": 525_600,
                 "description": "[update] Minutes to snooze for (when status is 'snooze')"
             },
             // CHECK action parameters
@@ -960,14 +959,19 @@ fn validate_inputs(args: &UnifiedIntentionArgs) -> Result<(), String> {
             );
         }
     }
-    if args.limit.is_some_and(|limit| !(1..=200).contains(&limit)) {
-        return Err("limit must be between 1 and 200".into());
+    if args
+        .limit
+        .is_some_and(|limit| !(1..=MAX_LIST_LIMIT).contains(&limit))
+    {
+        return Err(format!("limit must be between 1 and {MAX_LIST_LIMIT}"));
     }
     if args
         .snooze_minutes
-        .is_some_and(|minutes| !(1..=525_600).contains(&minutes))
+        .is_some_and(|minutes| !(1..=MAX_DURATION_MINUTES).contains(&minutes))
     {
-        return Err("snooze_minutes must be between 1 and 525600".into());
+        return Err(format!(
+            "snooze_minutes must be between 1 and {MAX_DURATION_MINUTES}"
+        ));
     }
     if args
         .priority
@@ -1002,9 +1006,11 @@ fn validate_inputs(args: &UnifiedIntentionArgs) -> Result<(), String> {
         }
         if trigger
             .in_minutes
-            .is_some_and(|minutes| !(0..=525_600).contains(&minutes))
+            .is_some_and(|minutes| !(0..=MAX_DURATION_MINUTES).contains(&minutes))
         {
-            return Err("trigger.in_minutes must be between 0 and 525600".into());
+            return Err(format!(
+                "trigger.in_minutes must be between 0 and {MAX_DURATION_MINUTES}"
+            ));
         }
         for text in [
             &trigger.codebase,
@@ -1051,6 +1057,14 @@ fn execute_set(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result<Va
 
     if description.len() > 100_000 {
         return Err("Description too large (max 100KB)".to_string());
+    }
+
+    let concealed = crate::tools::bot_fleet::scan_concealed_unicode(description);
+    if let Some(first) = concealed.first() {
+        return Err(format!(
+            "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) in intention description at char offset {}",
+            first.kind, first.codepoint, first.char_offset
+        ));
     }
 
     let now = Utc::now();
@@ -1412,6 +1426,20 @@ fn execute_update(storage: &Arc<Storage>, args: &UnifiedIntentionArgs) -> Result
         .status
         .as_ref()
         .ok_or("Missing 'status' for update action")?;
+
+    if let Some(req_scope) = requested_scope(args) {
+        let Some(current) = storage
+            .get_intention(intention_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(format!("Intention not found: {intention_id}"));
+        };
+        if current.effective_scope() != req_scope {
+            return Err(format!(
+                "Intention not found in scope '{req_scope}': {intention_id}"
+            ));
+        }
+    }
 
     match status.as_str() {
         "complete" => {

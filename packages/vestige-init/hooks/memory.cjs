@@ -219,9 +219,16 @@ function rpc(binary, args = [], timeoutMs = 210, env = process.env) {
     if (lines) lines.close();
     if (socket) { socket.destroy(); socket = null; }
     if (child) {
-      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      child.unref();
+      const logCloseErr = (step, err) => {
+        if (process.env.VESTIGE_DEBUG_HOOK === '1' && err) process.stderr.write(`memory transport ${step}: ${err.message}\n`);
+      };
+      try { child.stdin.destroy(); } catch (err) { logCloseErr('stdin.destroy', err); }
+      try { child.stdout.destroy(); } catch (err) { logCloseErr('stdout.destroy', err); }
+      try { child.stderr.destroy(); } catch (err) { logCloseErr('stderr.destroy', err); }
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch (err) { logCloseErr('kill', err); }
+      }
+      try { child.unref(); } catch (err) { logCloseErr('unref', err); }
     }
   };
   const call = (method, params) => new Promise((resolve, reject) => {

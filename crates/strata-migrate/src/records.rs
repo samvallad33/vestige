@@ -332,7 +332,7 @@ impl MigrationReceipt {
 
     /// The signature proves authorship under the in-log verifying key.
     pub fn verify_signature(&self) -> bool {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        use ed25519_dalek::{Signature, VerifyingKey};
         let Ok(vk) = VerifyingKey::from_bytes(&self.verifying_key) else {
             return false;
         };
@@ -341,7 +341,7 @@ impl MigrationReceipt {
                 let mut msg = Vec::with_capacity(bytes.len() + RECEIPT_SIGNATURE_CONTEXT.len());
                 msg.extend_from_slice(RECEIPT_SIGNATURE_CONTEXT);
                 msg.extend_from_slice(&bytes);
-                vk.verify(&msg, &Signature::from_bytes(&self.signature))
+                vk.verify_strict(&msg, &Signature::from_bytes(&self.signature))
                     .is_ok()
             }
             Err(_) => false,

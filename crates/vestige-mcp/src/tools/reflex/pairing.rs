@@ -193,14 +193,21 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
             .map_or_default(|w| program(w))
             .to_ascii_lowercase();
         let missing = lower.contains("no such file")
+            || lower.contains("does not exist")
+            || lower.contains("cannot find path")
+            || lower.contains("cannot find the path")
+            || lower.contains("itemnotfoundexception")
+            || lower.contains("pathnotfound")
+            || lower.contains("enoent")
             || lower.contains("not found")
             || lower.contains("could not find")
             || lower.contains("not recognized")
             || lower.contains("commandnotfoundexception");
         let probe = match prog.as_str() {
-            "ls" | "test" | "[" | "stat" | "which" | "where" | "where.exe" | "get-command"
-            | "type" | "command" | "file" | "readlink" | "realpath" | "grep" | "egrep"
-            | "fgrep" | "rg" | "ag" | "ack" | "pgrep" | "pidof" | "diff" | "cmp" => {
+            "ls" | "dir" | "get-childitem" | "gci" | "test" | "[" | "test-path" | "stat"
+            | "which" | "where" | "where.exe" | "get-command" | "gcm" | "type" | "command"
+            | "file" | "readlink" | "realpath" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
+            | "ack" | "select-string" | "findstr" | "pgrep" | "pidof" | "diff" | "cmp" => {
                 missing || exit == Some(1)
             }
             "git" => {
@@ -215,7 +222,16 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
         if probe {
             return None;
         }
-    } else if tool == "Read" && lower.contains("does not exist") {
+    } else if matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "read" | "read_file" | "read_files" | "view" | "view_file" | "list_dir" | "list_files"
+    ) && (lower.contains("does not exist")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("cannot find path")
+        || lower.contains("cannot find the path")
+        || lower.contains("not found"))
+    {
         return None;
     }
     if line.is_empty() {

@@ -57,13 +57,16 @@ pub fn output_digest(stdout: &str, stderr: &str, error: Option<&str>) -> (String
     (sha256_hex(&bytes), bytes.len() as u64)
 }
 
-/// The exit code in a failed shell call's error text: its `Exit code N` line.
+/// The exit code in a failed shell call's error text (`Exit code N` or `Command exited with code N.`).
 pub fn exit_code_in(error: &str) -> Option<i64> {
     error
         .lines()
         .map(str::trim)
-        .find_map(|l| l.strip_prefix("Exit code "))
-        .and_then(|n| n.trim().parse().ok())
+        .find_map(|l| {
+            l.strip_prefix("Exit code ")
+                .or_else(|| l.strip_prefix("Command exited with code "))
+        })
+        .and_then(|n| n.trim().trim_end_matches('.').parse().ok())
 }
 
 impl WitnessRecord {
@@ -89,6 +92,9 @@ impl WitnessRecord {
             || !self.output_sha256.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return err("witness outputSha256 is not a SHA-256");
+        }
+        if self.ended_at.trim().is_empty() || self.ended_at.trim() != self.ended_at {
+            return err("witness endedAt is empty or carries surrounding whitespace");
         }
         Ok(())
     }

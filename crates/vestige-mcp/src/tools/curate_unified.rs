@@ -26,7 +26,7 @@ pub fn schema() -> Value {
             "id": { "type": "string", "description": "Target memory ID." },
             "source_id": { "type": "string", "description": "Source memory ID for link/bridge." },
             "target_id": { "type": "string", "description": "Target memory ID for link/bridge." },
-            "link_type": { "type": "string", "enum":["derived_from", "evidence_of", "closes", "supersedes"], "description": "Native declared edge kind. 'closes' records target -closed_by-> source. An edge alone does not retire a memory." },
+            "link_type": { "type": "string", "enum":["derived_from", "evidence_of", "closes", "supersedes", "reopened"], "description": "Native declared edge kind. 'closes' records target -closed_by-> source. An edge alone does not retire a memory." },
             "content": { "type": "string", "description": "New content for 'edit'." },
             "reason": { "type": "string", "description": "Reason for promote/demote/suppress." },
             "role": { "type": "string", "description": "Claimed role for promote/demote provenance." },
@@ -129,6 +129,12 @@ pub async fn execute(
     match args.action.as_str() {
         "promote" => {
             let id = args.id.ok_or("promote requires 'id'")?;
+            if let Some(ref sc) = args.scope
+                && storage.get_node(&id).ok().flatten().is_some()
+                && !storage.node_is_in_scope(&id, sc).unwrap_or(false)
+            {
+                return Err(format!("Memory '{id}' is not in scope '{sc}'"));
+            }
             tools::memory_unified::execute(
                 storage,
                 cognitive,
@@ -143,6 +149,12 @@ pub async fn execute(
         }
         "demote" => {
             let id = args.id.ok_or("demote requires 'id'")?;
+            if let Some(ref sc) = args.scope
+                && storage.get_node(&id).ok().flatten().is_some()
+                && !storage.node_is_in_scope(&id, sc).unwrap_or(false)
+            {
+                return Err(format!("Memory '{id}' is not in scope '{sc}'"));
+            }
             let res = tools::memory_unified::execute(
                 storage,
                 cognitive,
@@ -159,6 +171,12 @@ pub async fn execute(
         }
         "edit" => {
             let id = args.id.ok_or("edit requires 'id'")?;
+            if let Some(ref sc) = args.scope
+                && storage.get_node(&id).ok().flatten().is_some()
+                && !storage.node_is_in_scope(&id, sc).unwrap_or(false)
+            {
+                return Err(format!("Memory '{id}' is not in scope '{sc}'"));
+            }
             let content = args.content.ok_or("edit requires 'content'")?;
             let mut res = tools::memory_unified::execute(
                 storage,
@@ -177,7 +195,14 @@ pub async fn execute(
                 .unwrap_or(&id)
                 .to_string();
             if let Ok(Some(node)) = storage.get_node(&new_id) {
-                let scope_for_edit = args.scope.as_deref().unwrap_or("user");
+                let stored_scope = crate::strata_memory::read_store(storage.as_ref(), |store| {
+                    store.get_node(&node.id).map(|n| n.scope)
+                })
+                .flatten();
+                let scope_for_edit = stored_scope
+                    .as_deref()
+                    .or(args.scope.as_deref())
+                    .unwrap_or("user");
                 if let Ok(compiled) = vestige_rules::upsert_memory_rules(
                     storage.data_dir(),
                     &node.id,
@@ -213,6 +238,12 @@ pub async fn execute(
         }
         "suppress" => {
             let id = args.id.ok_or("suppress requires 'id'")?;
+            if let Some(ref sc) = args.scope
+                && storage.get_node(&id).ok().flatten().is_some()
+                && !storage.node_is_in_scope(&id, sc).unwrap_or(false)
+            {
+                return Err(format!("Memory '{id}' is not in scope '{sc}'"));
+            }
             let res = tools::suppress::execute(
                 storage,
                 Some(json!({
@@ -246,8 +277,9 @@ pub async fn execute(
                 .ok_or("link requires 'source_id' or 'id'")?;
             let tgt = args.target_id.ok_or("link requires 'target_id'")?;
             let ltype = args.link_type.ok_or("link requires 'link_type'")?;
-            let kind = crate::strata_memory::DeclaredLink::parse(&ltype)
-                .ok_or("link_type must be derived_from, evidence_of, closes, or supersedes")?;
+            let kind = crate::strata_memory::DeclaredLink::parse(&ltype).ok_or(
+                "link_type must be derived_from, evidence_of, closes, supersedes, or reopened",
+            )?;
             if src == tgt {
                 return Err("a memory cannot link to itself".into());
             }
@@ -265,17 +297,24 @@ pub async fn execute(
         "bridge" => {
             let src = args.source_id.or(args.id);
             let tgt = args.target_id;
-            tools::ghostlink::execute(
-                storage,
-                cognitive,
-                Some(json!({
-                    "mode": "propose",
-                    "lens": "bridge",
+            let payload = if src.is_some() || tgt.is_some() {
+                json!({
+                    "mode": "explore",
+                    "kind": "bridges",
                     "from": src,
                     "to": tgt,
-                })),
-            )
-            .await
+                })
+            } else {
+                let mut obj = json!({
+                    "mode": "propose",
+                    "lens": "bridge",
+                });
+                if let (Some(sc), Some(map)) = (args.scope, obj.as_object_mut()) {
+                    map.insert("scope".to_string(), json!(sc));
+                }
+                obj
+            };
+            tools::ghostlink::execute(storage, cognitive, Some(payload)).await
         }
         "connect_identities" => {
             let id_a = args

@@ -1079,13 +1079,15 @@ function extractCommandFailKey(cmd) {
 // stop, or an argument error on Vestige's own MCP tools does not lock reads: those
 // locked every later read behind causal_walk, including reads of the tool's own schema.
 const FAIL_LOCK_PROBE_EXES = new Set([
-  'ls', 'test', '[', 'stat', 'which', 'where', 'get-command', 'gcm', 'test-path',
+  'ls', 'dir', 'get-childitem', 'gci', 'test', '[', 'stat', 'which', 'where', 'get-command', 'gcm', 'test-path',
   'type', 'command', 'file', 'readlink', 'realpath',
   'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'pgrep', 'pidof', 'diff', 'cmp',
   'select-string', 'findstr',
 ]);
 const FAIL_LOCK_REFUSED_RE = /doesn't want to proceed|user rejected|request interrupted|permission denied by user|hook error|operator: stopped|blocked by hook|denied by pre-tool hook/i;
-const FAIL_LOCK_MISSING_RE = /no such file|not found|could not find|not recognized|commandnotfoundexception/i;
+const FAIL_LOCK_MISSING_RE = /no such file|does not exist|cannot find (?:the )?path|itemnotfoundexception|pathnotfound|enoent|not found|could not find|not recognized|commandnotfoundexception/i;
+const FAIL_LOCK_READ_TOOL_RE = /^(?:read|read_file|read_files|view|view_file|list_dir|list_files)$/i;
+const FAIL_LOCK_SHELL_TOOL_RE = /^(?:bash|shell|local_shell|exec|exec_command|execute|execute_command|container\.exec|run_shell_command|run_command|send_command_input|terminal|run_terminal_cmd|powershell)$/i;
 
 function countsAsFailLock(toolName, command, errorText) {
   const tool = String(toolName || '').trim();
@@ -1093,10 +1095,11 @@ function countsAsFailLock(toolName, command, errorText) {
   if (/^mcp__[^_]*vestige[^_]*__/i.test(tool) || /^(?:session|remember|recall|causal_walk|curate|precedent)$/i.test(tool)) return false;
   const text = String(errorText || '');
   if (FAIL_LOCK_REFUSED_RE.test(text)) return false;
-  if (tool !== 'Bash') return true;
+  const missing = FAIL_LOCK_MISSING_RE.test(text);
+  if (FAIL_LOCK_READ_TOOL_RE.test(tool) && missing) return false;
+  if (!FAIL_LOCK_SHELL_TOOL_RE.test(tool)) return true;
   const exitMatch = /(?:^|\n)\s*(?:Exit code|Command exited with code)\s+(\d+)/i.exec(text);
   const exit = exitMatch ? Number(exitMatch[1]) : null;
-  const missing = FAIL_LOCK_MISSING_RE.test(text);
   const { exe, sub } = extractCommandFailKey(command);
   const prog = String(exe || '').toLowerCase().replace(/\.exe$/, '');
   if (FAIL_LOCK_PROBE_EXES.has(prog)) return !(missing || exit === 1);

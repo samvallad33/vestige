@@ -113,11 +113,18 @@ fn memory(storage: &Storage) -> Result<Arc<StrataMemory>, String> {
         .ok_or_else(|| "ghostlink: the Strata log is not open in this process".to_string())
 }
 
-/// `mem-` ids keep their last 8 hex digits; other ids their first 8 chars.
+/// `mem-` ids keep their last 8 chars; other ids their first 8 chars.
 pub fn short_id(id: &str) -> String {
     match id.strip_prefix("mem-") {
-        Some(rest) if rest.len() > 8 => rest[rest.len() - 8..].to_string(),
-        _ => id.chars().take(8).collect(),
+        Some(rest) => {
+            let count = rest.chars().count();
+            if count > 8 {
+                rest.chars().skip(count - 8).collect()
+            } else {
+                id.chars().take(8).collect()
+            }
+        }
+        None => id.chars().take(8).collect(),
     }
 }
 
@@ -965,6 +972,31 @@ pub fn open(
         "GhostLink hypothesis {a} {b} commitment {hash}.\n{witness_line}\nClaim: {}\nBridge: {}\nDiscriminator: {}\nPredict if true: {}\nPredict if false: {}",
         card.claim, card.bridge, card.discriminator, card.predict_if_true, card.predict_if_false
     );
+    let tags = vec![
+        strata_store::GHOSTLINK_TAG.to_string(),
+        strata_store::HYPOTHESIS_TAG.to_string(),
+        commit_tag,
+        format!("hyp-a:{a}"),
+        format!("hyp-b:{b}"),
+    ];
+    if !crate::tools::bot_fleet::scan_concealed_unicode(&content).is_empty()
+        || tags
+            .iter()
+            .any(|t| !crate::tools::bot_fleet::scan_concealed_unicode(t).is_empty())
+    {
+        return Err(
+            "GhostLink open rejected: concealed Unicode TAG/Bidi characters are forbidden in Strata"
+                .into(),
+        );
+    }
+    let secret_texts: Vec<&str> = std::iter::once(content.as_str())
+        .chain(tags.iter().map(String::as_str))
+        .collect();
+    if !super::blocking_secrets_in(secret_texts).is_empty() {
+        return Err(
+            "GhostLink open rejected: high-confidence secret detected in hypothesis payload".into(),
+        );
+    }
     let now = Utc::now().timestamp_millis();
     let (record_id, effect) = store
         .ingest_in_scope_with_receipt(
@@ -977,13 +1009,7 @@ pub fn open(
                 }),
                 source_updated_at_ms: None,
                 node_type: strata_store::HYPOTHESIS_NODE_TYPE.to_string(),
-                tags: vec![
-                    strata_store::GHOSTLINK_TAG.to_string(),
-                    strata_store::HYPOTHESIS_TAG.to_string(),
-                    commit_tag,
-                    format!("hyp-a:{a}"),
-                    format!("hyp-b:{b}"),
-                ],
+                tags,
                 created_at_ms: Some(now),
                 valid_from_ms: None,
                 valid_until_ms: None,
@@ -1328,11 +1354,50 @@ pub fn weave_with(
             return Err(format!("hypothesis {id} is already closed"));
         }
     }
+    let content = composition_content(a, b, outcome_type, lens, evidence);
+    let tags: Vec<String> = [
+        strata_store::GHOSTLINK_TAG.to_string(),
+        strata_store::WEAVE_TAG.to_string(),
+        format!("{}{outcome_type}", strata_store::OUTCOME_TAG_PREFIX),
+        format!("{}{lens}", strata_store::LENS_TAG_PREFIX),
+    ]
+    .into_iter()
+    .chain(
+        evidence
+            .iter()
+            .map(|e| format!("{EVIDENCE_TAG_PREFIX}{}", e.sha256)),
+    )
+    .chain(evidence.iter().filter_map(|e| {
+        e.span_sha256
+            .as_ref()
+            .map(|span| format!("{SPAN_TAG_PREFIX}{span}"))
+    }))
+    .chain(hypothesis_id.map(|id| format!("closes:{id}")))
+    .collect();
+    if !crate::tools::bot_fleet::scan_concealed_unicode(&content).is_empty()
+        || tags
+            .iter()
+            .any(|t| !crate::tools::bot_fleet::scan_concealed_unicode(t).is_empty())
+    {
+        return Err(
+            "GhostLink weave rejected: concealed Unicode TAG/Bidi characters are forbidden in Strata"
+                .into(),
+        );
+    }
+    let secret_texts: Vec<&str> = std::iter::once(content.as_str())
+        .chain(tags.iter().map(String::as_str))
+        .collect();
+    if !super::blocking_secrets_in(secret_texts).is_empty() {
+        return Err(
+            "GhostLink weave rejected: high-confidence secret detected in composition/evidence payload"
+                .into(),
+        );
+    }
     let now = Utc::now().timestamp_millis();
     let (record_id, record_effect) = store
         .ingest_in_scope_with_receipt(
             strata_store::IngestInput {
-                content: composition_content(a, b, outcome_type, lens, evidence),
+                content,
                 source: Some(strata_store::SourceKey {
                     system: strata_store::weave_source(a, b),
                     project: String::new(),
@@ -1340,25 +1405,7 @@ pub fn weave_with(
                 }),
                 source_updated_at_ms: None,
                 node_type: strata_store::COMPOSITION_NODE_TYPE.to_string(),
-                tags: [
-                    strata_store::GHOSTLINK_TAG.to_string(),
-                    strata_store::WEAVE_TAG.to_string(),
-                    format!("{}{outcome_type}", strata_store::OUTCOME_TAG_PREFIX),
-                    format!("{}{lens}", strata_store::LENS_TAG_PREFIX),
-                ]
-                .into_iter()
-                .chain(
-                    evidence
-                        .iter()
-                        .map(|e| format!("{EVIDENCE_TAG_PREFIX}{}", e.sha256)),
-                )
-                .chain(evidence.iter().filter_map(|e| {
-                    e.span_sha256
-                        .as_ref()
-                        .map(|span| format!("{SPAN_TAG_PREFIX}{span}"))
-                }))
-                .chain(hypothesis_id.map(|id| format!("closes:{id}")))
-                .collect(),
+                tags,
                 created_at_ms: Some(now),
                 valid_from_ms: None,
                 valid_until_ms: None,

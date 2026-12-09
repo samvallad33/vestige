@@ -64,6 +64,7 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
     let mut frames = Vec::new();
     let last = segs.len() - 1;
     let mut active_tail: Option<(u32, SegmentHeader, ScannedTail)> = None;
+    let mut prev_sealed_summary: Option<(u32, [u8; 16], u64, [u8; 32])> = None;
 
     for (idx, (no, path)) in segs.iter().enumerate() {
         let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -80,6 +81,12 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
             Tail::Trailer { trailer } => {
                 validate_trailer(&trailer, &scanned, &header, &verifying)
                     .map_err(|reason| format!("segment {no}: {reason}"))?;
+                prev_sealed_summary = Some((
+                    *no,
+                    header.segment_id,
+                    scanned.frame_count,
+                    merkle_root(&scanned.leaves),
+                ));
                 prev_hash = *blake3::hash(&bytes).as_bytes();
             }
             Tail::Clean if is_last => {
@@ -116,33 +123,17 @@ pub(crate) fn scan_log(dir: &Path) -> Result<Scan, String> {
     if let Some((active_no, active_header, active_scanned)) = active_tail {
         match read_active_head_sig(dir) {
             Ok(Some(sig)) => {
-                if !sig.verify_strict(&verifying) {
-                    return Err("head.sig: Ed25519 signature does not match strata.key".into());
-                }
-                let total_frames = frames.len() as u64;
-                let rolled_empty_after_seal = active_scanned.frame_count == 0
-                    && sig.segment_no.saturating_add(1) == active_no
-                    && sig.total_seq == total_frames;
-                if !rolled_empty_after_seal {
-                    let active_root = merkle_root(&active_scanned.leaves);
-                    if sig.segment_no != active_no
-                        || sig.segment_id != active_header.segment_id
-                        || sig.total_seq != total_frames
-                        || sig.segment_frame_count != active_scanned.frame_count
-                        || sig.last_frame_hash != active_scanned.last_frame_hash
-                        || sig.merkle_root != active_root
-                    {
-                        return Err(format!(
-                            "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) != on-disk (seg={}, seq={}, frames={})",
-                            sig.segment_no,
-                            sig.total_seq,
-                            sig.segment_frame_count,
-                            active_no,
-                            total_frames,
-                            active_scanned.frame_count,
-                        ));
-                    }
-                }
+                sig.verify_active_tail(
+                    &verifying,
+                    active_no,
+                    &active_header.segment_id,
+                    &header_hash(&active_header),
+                    frames.len() as u64,
+                    active_scanned.frame_count,
+                    &active_scanned.leaves,
+                    &active_scanned.frame_hashes,
+                    prev_sealed_summary,
+                )?;
             }
             Ok(None) => {}
             Err(err) => return Err(format!("head.sig: {err}")),
@@ -217,7 +208,7 @@ fn parse_header(bytes: &[u8]) -> Option<SegmentHeader> {
 struct ScannedTail {
     frame_count: u64,
     leaves: Vec<[u8; 32]>,
-    last_frame_hash: [u8; 32],
+    frame_hashes: Vec<[u8; 32]>,
 }
 
 enum Tail {
@@ -234,6 +225,7 @@ fn scan_frames(
 ) -> Result<(Tail, ScannedTail), String> {
     let mut last_frame_hash = header_hash;
     let mut leaves = Vec::new();
+    let mut frame_hashes = Vec::new();
     let mut frame_count = 0u64;
     let mut off = HEADER_WIRE_SIZE;
     loop {
@@ -244,7 +236,7 @@ fn scan_frames(
                 ScannedTail {
                     frame_count,
                     leaves,
-                    last_frame_hash,
+                    frame_hashes,
                 },
             ));
         }
@@ -257,8 +249,10 @@ fn scan_frames(
                 && frame.payload_blake3 == payload_blake3(frame.kind, &frame.payload)
                 && frame.prev_frame_hash == last_frame_hash
             {
-                last_frame_hash = frame_hash(&frame);
+                let fh = frame_hash(&frame);
+                last_frame_hash = fh;
                 leaves.push(frame.payload_blake3);
+                frame_hashes.push(fh);
                 frames.push(ScannedFrame {
                     kind: frame.kind,
                     payload: frame.payload,
@@ -274,7 +268,7 @@ fn scan_frames(
                 ScannedTail {
                     frame_count,
                     leaves,
-                    last_frame_hash,
+                    frame_hashes,
                 },
             ));
         }
@@ -287,7 +281,7 @@ fn scan_frames(
                 ScannedTail {
                     frame_count,
                     leaves,
-                    last_frame_hash,
+                    frame_hashes,
                 },
             ));
         }
@@ -302,7 +296,7 @@ fn scan_frames(
                     ScannedTail {
                         frame_count,
                         leaves,
-                        last_frame_hash,
+                        frame_hashes,
                     },
                 ));
             }
@@ -316,7 +310,7 @@ fn scan_frames(
                 ScannedTail {
                     frame_count,
                     leaves,
-                    last_frame_hash,
+                    frame_hashes,
                 },
             ));
         }
@@ -329,12 +323,14 @@ fn scan_frames(
                 ScannedTail {
                     frame_count,
                     leaves,
-                    last_frame_hash,
+                    frame_hashes,
                 },
             ));
         }
-        last_frame_hash = frame_hash(&frame);
+        let fh = frame_hash(&frame);
+        last_frame_hash = fh;
         leaves.push(frame.payload_blake3);
+        frame_hashes.push(fh);
         frames.push(ScannedFrame {
             kind: frame.kind,
             payload: frame.payload,
@@ -479,5 +475,38 @@ mod active_head_sig_tests {
             oom_err.contains("damaged") || oom_err.contains("exceeds limit"),
             "{oom_err}"
         );
+    }
+
+    #[test]
+    fn crash_retained_durable_frame_above_head_sig_verifies_and_refreshes_on_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = StrataLog::open(dir.path()).expect("open");
+        log.append(1, b"frame-1").expect("append 1");
+        let sig_at_1 = std::fs::read(dir.path().join("head.sig")).expect("head.sig at 1");
+        let state_at_1 = std::fs::read(dir.path().join("head.state")).expect("head.state at 1");
+        log.append(1, b"frame-2-durable-unacked").expect("append 2");
+        drop(log);
+
+        // Simulate crash AFTER active segment fsync of frame 2, BEFORE head.state/head.sig update.
+        std::fs::write(dir.path().join("head.sig"), &sig_at_1).expect("rewind head.sig");
+        std::fs::write(dir.path().join("head.state"), &state_at_1).expect("rewind head.state");
+
+        // Read-only verifier MUST accept the signed prefix + 1 crash-retained tail frame.
+        let scan = scan_log(dir.path()).expect("crash-retained frame above head.sig must verify");
+        assert_eq!(scan.frames.len(), 2);
+
+        // Reopening StrataLog recovers frame 2 AND refreshes head.sig to frame 2.
+        let reopened = StrataLog::open(dir.path()).expect("reopen recovers durable frame 2");
+        assert_eq!(reopened.head().next_seq, 3);
+        assert_eq!(reopened.read_frames(1).expect("read frames").len(), 2);
+        drop(reopened);
+
+        let sig_after = std::fs::read(dir.path().join("head.sig")).expect("refreshed head.sig");
+        assert_ne!(
+            sig_after, sig_at_1,
+            "head.sig must refresh on crash recovery"
+        );
+        let scan2 = scan_log(dir.path()).expect("verify after reopen");
+        assert_eq!(scan2.frames.len(), 2);
     }
 }

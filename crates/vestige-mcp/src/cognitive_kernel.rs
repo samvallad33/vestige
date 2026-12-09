@@ -3017,7 +3017,7 @@ pub fn execute_focusing_movement(
                         .filter(|t| t.starts_with("fail-"))
                         .collect();
                     if !fail_sigs.is_empty()
-                        && let Ok(scope_nodes) = storage.get_all_nodes_in_scope(scope, 2000, 0)
+                        && let Ok(scope_nodes) = storage.get_all_nodes_in_scope(scope, i32::MAX, 0)
                     {
                         for sib in scope_nodes {
                             if sib.id != outcome.referent_handle
@@ -3025,6 +3025,19 @@ pub fn execute_focusing_movement(
                                 && sib.tags.iter().any(|t| fail_sigs.contains(&t))
                                 && !targets.contains(&sib.id)
                             {
+                                let already_closed = storage
+                                    .get_connections_for_memory(&sib.id)
+                                    .is_ok_and(|edges| {
+                                        edges.iter().any(|e| {
+                                            (e.source_id == sib.id && e.link_type == "closed_by")
+                                                || (e.target_id == sib.id
+                                                    && (e.link_type == "closes"
+                                                        || e.link_type == "supersedes"))
+                                        })
+                                    });
+                                if already_closed {
+                                    continue;
+                                }
                                 targets.push(sib.id);
                                 if targets.len() >= 64 {
                                     break;

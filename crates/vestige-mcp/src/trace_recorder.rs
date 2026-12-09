@@ -1326,43 +1326,38 @@ const REDACTED_SMART_INGEST_SECRET_ARGS_HASH: &str = "redacted_secret_input";
 fn trace_args_hash(tool: &str, args: Option<&Value>) -> String {
     if matches!(
         tool,
-        "smart_ingest" | "remember" | "ingest" | "session_checkpoint"
-    ) && smart_ingest_has_blocking_secret(args)
+        "smart_ingest"
+            | "remember"
+            | "ingest"
+            | "session_checkpoint"
+            | "curate"
+            | "memory"
+            | "session"
+            | "intention"
+    ) && value_has_blocking_secret(args)
     {
         return REDACTED_SMART_INGEST_SECRET_ARGS_HASH.to_string();
     }
     hash_args_ref(args)
 }
 
-/// Detect the fields `smart_ingest` passes to the credential-aware storage
-/// boundary. This mirrors its single and batch request shapes, so a rejected
-/// item cannot leave a raw-derived fingerprint behind in the opening trace.
-fn smart_ingest_has_blocking_secret(args: Option<&Value>) -> bool {
-    let Some(args) = args else {
+/// Recursively inspect every string value inside `args` so no write-capable
+/// tool (`remember`, `smart_ingest`, `curate`, `memory`, `session`, `intention`,
+/// etc.) can leave a brute-forceable FNV-1a hash of a rejected secret in trace
+/// rows, regardless of whether the secret sits in `content`, `decision_why`,
+/// `params`, `items`, `tags`, or nested fields.
+fn value_has_blocking_secret(val: Option<&Value>) -> bool {
+    let Some(val) = val else {
         return false;
     };
-
-    smart_ingest_input_has_blocking_secret(args)
-        || args
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flat_map(|items| items.iter())
-            .any(smart_ingest_input_has_blocking_secret)
-}
-
-fn smart_ingest_input_has_blocking_secret(input: &Value) -> bool {
-    let scalar_fields = ["content", "source"]
-        .into_iter()
-        .filter_map(|field| input.get(field).and_then(Value::as_str));
-    let tags = input
-        .get("tags")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flat_map(|tags| tags.iter())
-        .filter_map(Value::as_str);
-
-    scalar_fields.chain(tags).any(has_blocking_secret)
+    match val {
+        Value::String(s) => has_blocking_secret(s),
+        Value::Array(arr) => arr.iter().any(|item| value_has_blocking_secret(Some(item))),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| has_blocking_secret(k) || value_has_blocking_secret(Some(v))),
+        _ => false,
+    }
 }
 
 /// Persist one trace event and broadcast it to the dashboard. Best-effort:

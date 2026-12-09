@@ -573,6 +573,20 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
     if !dir.is_dir() {
         return None;
     }
+    let pinned_receipt_vk: Option<[u8; 32]> = {
+        let key_path = dir.join(records::RECEIPT_KEY_FILE);
+        if key_path.exists() {
+            let bytes = std::fs::read(&key_path).ok()?;
+            let seed: [u8; 32] = bytes.try_into().ok()?;
+            Some(
+                ed25519_dalek::SigningKey::from_bytes(&seed)
+                    .verifying_key()
+                    .to_bytes(),
+            )
+        } else {
+            None
+        }
+    };
     let mut segs: Vec<_> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
@@ -583,21 +597,35 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
     for path in segs {
         let bytes = std::fs::read(&path).ok()?;
         let mut cursor = bytes.as_slice();
-        if strata::SegmentHeader::deserialize_reader(&mut cursor).is_err() {
+        let Ok(header) = strata::SegmentHeader::deserialize_reader(&mut cursor) else {
             return None;
-        }
+        };
+        let mut expected_prev_frame = strata::header_hash(&header);
         loop {
             if cursor.is_empty() {
                 break;
             }
-            let Ok(frame) = strata::Frame::deserialize_reader(&mut cursor) else {
+            if cursor.len() == strata::TRAILER_WIRE_SIZE && strata::parse_frame(cursor).is_err() {
                 break;
+            }
+            let Ok(frame) = strata::Frame::deserialize_reader(&mut cursor) else {
+                return None;
             };
+            if frame.payload_blake3 != strata::payload_blake3(frame.kind, &frame.payload)
+                || frame.prev_frame_hash != expected_prev_frame
+            {
+                return None;
+            }
+            expected_prev_frame = strata::frame_hash(&frame);
             if frame.kind != records::KIND_MIGRATION_RECEIPT {
                 continue;
             }
             if let Ok(receipt) = records::decode_receipt(&frame.payload)
                 && receipt.body.source_blake3_before == source_blake3
+                && receipt.body.source_blake3_after == source_blake3
+                && receipt.verify_checksum()
+                && receipt.verify_signature()
+                && pinned_receipt_vk.is_none_or(|vk| vk == receipt.verifying_key)
             {
                 return Some(receipt);
             }

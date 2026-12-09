@@ -723,7 +723,9 @@ fn unified_operation(request: &CallToolRequest) -> Result<CallToolRequest, Strin
             obj.remove("action");
         }
     } else if name == "session"
-        && (action == "status" || action.is_empty())
+        && args
+            .as_ref()
+            .is_none_or(|a| a.get("action").is_none_or(|v| v.is_null() || v == "status"))
         && args
             .as_ref()
             .is_none_or(|a| a["view"] != "tools" && a["view"] != "memory_prs")
@@ -2188,11 +2190,27 @@ impl McpServer {
         request: CallToolRequest,
     ) -> Result<Result<serde_json::Value, String>, JsonRpcError> {
         let result = match request.name.as_str() {
-            "session" if request.arguments.as_ref().is_some_and(|a| (a["action"] == "status" || a.get("action").is_none()) && a["view"] == "tools") => {
+            "session" if request.arguments.as_ref().is_some_and(|a| a.get("action").is_none_or(|v| v.is_null() || v == "status") && a["view"] == "tools") => {
                 let catalog = self.handle_tools_list(None, Era::LegacyHandshake)?;
-                tools::memory_status::tool_guide(&catalog, request.arguments.as_ref().unwrap_or(&serde_json::Value::Null))
+                let mut guide = tools::memory_status::tool_guide(
+                    &catalog,
+                    request.arguments.as_ref().unwrap_or(&serde_json::Value::Null),
+                );
+                if crate::strata_memory::is_strata_backend(self.storage.as_ref())
+                    && let Ok(guide) = guide.as_mut()
+                    && let Some(entries) = guide["tools"].as_array_mut()
+                {
+                    for entry in entries.iter_mut() {
+                        let name = entry["name"].as_str().unwrap_or_default().to_string();
+                        if let Some(schema) = entry.get_mut("inputSchema") {
+                            strip_withheld_actions(&name, schema);
+                            describe_full_schema_for_strata(&name, schema);
+                        }
+                    }
+                }
+                guide
             }
-            "session" if request.arguments.as_ref().is_some_and(|a| (a["action"] == "status" || a.get("action").is_none()) && a["view"] == "memory_prs") => {
+            "session" if request.arguments.as_ref().is_some_and(|a| a.get("action").is_none_or(|v| v.is_null() || v == "status") && a["view"] == "memory_prs") => {
                 tools::session_unified::memory_prs(&self.storage, request.arguments.as_ref().unwrap_or(&serde_json::Value::Null))
             }
             "session" => tools::session_unified::execute(&self.storage, &self.cognitive, request.arguments).await,

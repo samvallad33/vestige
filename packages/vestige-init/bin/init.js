@@ -65,17 +65,22 @@ const IDE_CONFIGS = {
   'Claude Code': {
     detect: () => {
       try {
-        execSync('which claude', { stdio: 'ignore' });
+        execSync(PLATFORM === 'win32' ? 'where claude' : 'which claude', { stdio: 'ignore', windowsHide: true });
         return true;
-      } catch { return false; }
+      } catch (_err) {
+        return false;
+      }
     },
     configPath: () => path.join(HOME, '.claude', 'settings.json'),
     format: 'claude-code',
     inject: (binaryPath) => {
       try {
-        const result = execFileSync('claude', ['mcp', 'add', 'vestige', binaryPath, '-s', 'user'], {
+        const claudeBin = PLATFORM === 'win32' ? 'claude.cmd' : 'claude';
+        const result = execFileSync(claudeBin, ['mcp', 'add', 'vestige', binaryPath, '-s', 'user'], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
+          shell: PLATFORM === 'win32',
+          windowsHide: true,
         });
         if (result.includes('already exists')) {
           print('  [skip] Claude Code — already configured');
@@ -130,18 +135,18 @@ const IDE_CONFIGS = {
   'VS Code (Copilot)': {
     detect: () => {
       try {
-        execSync('which code', { stdio: 'ignore' });
+        execSync(PLATFORM === 'win32' ? 'where code' : 'which code', { stdio: 'ignore', windowsHide: true });
         return true;
-      } catch {
+      } catch (_err) {
         return PLATFORM === 'darwin' && fs.existsSync('/Applications/Visual Studio Code.app');
       }
     },
     configPath: () => {
       // User-level MCP config
       const paths = {
-        darwin: path.join(HOME, 'Library', 'Application Support', 'Code', 'User', 'settings.json'),
-        win32: path.join(process.env.APPDATA || '', 'Code', 'User', 'settings.json'),
-        linux: path.join(HOME, '.config', 'Code', 'User', 'settings.json'),
+        darwin: path.join(HOME, 'Library', 'Application Support', 'Code', 'User', 'mcp.json'),
+        win32: path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Code', 'User', 'mcp.json'),
+        linux: path.join(HOME, '.config', 'Code', 'User', 'mcp.json'),
       };
       return paths[PLATFORM];
     },
@@ -208,20 +213,27 @@ function findBinary() {
   const explicitBinary = process.env.VESTIGE_MCP_PATH;
   if (explicitBinary && fs.existsSync(explicitBinary)) return explicitBinary;
 
+  const exeSuffix = PLATFORM === 'win32' ? '.exe' : '';
   // Check common locations
   const candidates = [
-    path.join(HOME, '.local', 'bin', 'vestige-mcp'),
-    path.join('/usr', 'local', 'bin', 'vestige-mcp'),
-    path.join(HOME, '.cargo', 'bin', 'vestige-mcp'),
+    path.join(HOME, '.vestige', 'bin', `vestige-mcp${exeSuffix}`),
+    path.join(HOME, '.local', 'bin', `vestige-mcp${exeSuffix}`),
+    path.join('/usr', 'local', 'bin', `vestige-mcp${exeSuffix}`),
+    path.join(HOME, '.cargo', 'bin', `vestige-mcp${exeSuffix}`),
     // npm global install location
     (() => {
       try {
         const npmPrefix = execSync('npm prefix -g', {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
         }).trim();
-        return path.join(npmPrefix, 'bin', 'vestige-mcp');
-      } catch { return null; }
+        return PLATFORM === 'win32'
+          ? path.join(npmPrefix, `vestige-mcp${exeSuffix}`)
+          : path.join(npmPrefix, 'bin', 'vestige-mcp');
+      } catch (_err) {
+        return null;
+      }
     })(),
   ].filter(Boolean);
 
@@ -328,10 +340,29 @@ function writeJsonAtomic(filePath, value) {
   const backupPath = backupFile(filePath);
   const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tempPath, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tempPath, filePath);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      fs.renameSync(tempPath, filePath);
+      break;
+    } catch (err) {
+      if (attempt < 5 && err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+        const deadline = Date.now() + 25 * (attempt + 1);
+        while (Date.now() < deadline) { /* bounded spin for Windows AV/file-index release */ }
+        continue;
+      }
+      try {
+        fs.unlinkSync(tempPath);
+      } catch (unlinkErr) {
+        if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`cleanup ${tempPath}: ${unlinkErr.message}\n`);
+      }
+      throw err;
+    }
+  }
   try {
     fs.chmodSync(filePath, 0o600);
-  } catch {}
+  } catch (chmodErr) {
+    if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`chmod ${filePath}: ${chmodErr.message}\n`);
+  }
   return backupPath;
 }
 
@@ -397,14 +428,13 @@ function injectConfig(ide, ideName, binaryPath) {
     if (!config.projects['*'].mcpServers) config.projects['*'].mcpServers = {};
     config.projects['*'].mcpServers.vestige = xcodeConfig.projects['*'].mcpServers.vestige;
   } else if (ide.format === 'vscode') {
-    // VS Code uses "mcp" key in settings.json with "servers" subkey
-    if (!config.mcp) config.mcp = {};
-    if (!config.mcp.servers) config.mcp.servers = {};
-    if (config.mcp.servers.vestige) {
+    // VS Code User/mcp.json uses top-level "servers" key with stdio transport
+    if (!config.servers) config.servers = {};
+    if (config.servers.vestige) {
       print(`  [skip] ${ideName} — already configured`);
       return { status: 'skipped', backupPath: null };
     }
-    config.mcp.servers.vestige = buildVestigeConfig(binaryPath);
+    config.servers.vestige = { type: 'stdio', ...buildVestigeConfig(binaryPath) };
   } else if (ide.format === 'opencode') {
     // OpenCode uses top-level "mcp" entries with command arrays.
     if (!config.$schema) config.$schema = 'https://opencode.ai/config.json';

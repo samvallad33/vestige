@@ -206,20 +206,24 @@ fn failed_runs(storage: &Storage) -> Vec<(String, String)> {
 
 fn check_rules(
     storage: &Storage,
-    root: Option<&str>,
+    root_raw: Option<&str>,
     files: Option<&[String]>,
     region: &str,
 ) -> Result<Value, String> {
-    let root = match root {
-        Some(dir) => PathBuf::from(dir)
-            .canonicalize()
-            .map_err(|e| format!("root is not a readable directory: {e}"))?,
-        None => {
-            return Err("check needs root (the repository directory)".into());
-        }
+    let Some(root_str) = root_raw else {
+        return Err("check needs root (the repository directory)".into());
     };
+    let root = PathBuf::from(root_str)
+        .canonicalize()
+        .map_err(|e| format!("root is not a readable directory: {e}"))?;
     let paths: Vec<PathBuf> = match files {
-        Some(files) => files.iter().map(|file| root.join(file)).collect(),
+        Some(files) => {
+            let mut resolved = Vec::with_capacity(files.len());
+            for file in files {
+                resolved.push(resolve_target(Some(root_str), file)?);
+            }
+            resolved
+        }
         None => crate::rules_hook::RULES_FILENAMES
             .iter()
             .map(|name| root.join(name))
@@ -333,7 +337,7 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
         );
     }
 
-    if args.action == "write" && args.files.is_some() {
+    if args.action == "write" && args.files.as_ref().is_some_and(|f| !f.is_empty()) {
         if !args.confirm {
             return Err(
                 "Preview first, then pass confirm=true to write. Only the fenced region changes."
@@ -385,6 +389,13 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             "itemCount": projection.items.len(),
             "note": "The same fenced region was written to every named rules file.",
         }));
+    }
+
+    if args.action == "write"
+        && args.files.as_ref().is_some_and(std::vec::Vec::is_empty)
+        && args.path.is_none()
+    {
+        return Err("write needs path or non-empty files (a markdown file to update)".into());
     }
 
     match args.action.as_str() {

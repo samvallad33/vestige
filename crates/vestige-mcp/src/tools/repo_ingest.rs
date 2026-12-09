@@ -143,6 +143,21 @@ pub async fn execute(storage: &Arc<Storage>, req: Request) -> Result<Value, Stri
     .map_err(|e| format!("ingest_repo task failed: {e}"))?
 }
 
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn git_null_config_path() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "Request owns parsed ingest options"
@@ -688,7 +703,10 @@ fn change_record(
         git_records::COMMIT_TAG.to_string(),
         format!("codebase:{codebase}"),
         commit_tag(&commit.sha),
-        format!("{GIT_ROOT_PREFIX}{}", root.display()),
+        format!(
+            "{GIT_ROOT_PREFIX}{}",
+            strip_windows_verbatim(root).display()
+        ),
     ];
     for sym_tag in commit_symbol_handles(commit, root) {
         if !tags.contains(&sym_tag) {
@@ -1403,8 +1421,8 @@ fn patch_id_of(diff: &[u8]) -> Option<String> {
             "patch-id",
             "--stable",
         ])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", git_null_config_path())
+        .env("GIT_CONFIG_SYSTEM", git_null_config_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::piped())

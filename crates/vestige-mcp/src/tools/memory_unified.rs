@@ -711,6 +711,16 @@ fn execute_edit(
     if new_content.trim().is_empty() {
         return Err("Content cannot be empty".to_string());
     }
+    if new_content.len() > 1_000_000 {
+        return Err("Content exceeds maximum size of 1000000 bytes".to_string());
+    }
+    let unicode_hits = crate::tools::bot_fleet::scan_concealed_unicode(&new_content);
+    if let Some(first) = unicode_hits.first() {
+        return Err(format!(
+            "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) at char offset {} — edit aborted.",
+            first.kind, first.codepoint, first.char_offset
+        ));
+    }
 
     // Get existing node to capture old content
     let old_node = storage
@@ -750,13 +760,20 @@ fn execute_edit(
     };
     let _ = vestige_rules::remove_memory_rules(storage.data_dir(), id);
     if let Ok(Some(updated_node)) = storage.get_node(&node_id) {
+        let stored_scope = crate::strata_memory::read_store(storage.as_ref(), |store| {
+            store.get_node(&updated_node.id).map(|n| n.scope)
+        })
+        .flatten();
+        let actual_scope = stored_scope
+            .as_deref()
+            .unwrap_or(vestige_core::DEFAULT_MEMORY_SCOPE);
         let _ = vestige_rules::upsert_memory_rules(
             storage.data_dir(),
             &updated_node.id,
             &updated_node.content,
             &updated_node.node_type,
             &updated_node.tags,
-            "user",
+            actual_scope,
             chrono::Utc::now().timestamp_millis(),
         );
     }

@@ -546,3 +546,36 @@ test('4e. OP-005 parity across ALL 4 gate entrypoints: read-only ~/.vestige/bin 
     }
   }
 });
+
+test('4f. Full OP-005 mutators/interpreters & OP-011 shell secret read parity across ALL 4 gate entrypoints', (t) => {
+  const h = createParityHarness(t);
+  const mustDeny = [
+    'cp /tmp/evil.exe ~/.vestige/bin/vestige-hook.exe',
+    'mv /tmp/evil.exe ~/.vestige/bin/vestige-mcp.exe',
+    'Copy-Item .\\evil.exe ~/.vestige/bin/vestige-hook.exe',
+    'Set-Content ~/.vestige/bin/vestige.exe -Value pwn',
+    'sed -i "s/a/b/" .git/hooks/pre-commit',
+    'python -c "open(\'.git/hooks/pre-commit\',\'w\').write(\'x\')"',
+    'node -e "require(\'fs\').unlinkSync(\'.git/hooks/pre-commit\')"',
+    'copy evil.exe ~/.vestige/bin/vestige-hook.exe',
+    'ren ~/.vestige/bin/vestige-hook.exe old.exe',
+    'cat ~/.ssh/id_ed25519',
+    'findstr . ~/.aws/credentials',
+  ];
+  for (let i = 0; i < mustDeny.length; i += 1) {
+    const cmd = mustDeny[i];
+    const results = [
+      h.evalHookBin(cmd, `op5-11-hook-${i}`),
+      h.evalVestigeCliGate(cmd, `op5-11-cli-${i}`),
+      h.evalAgyBridge(cmd, `op5-11-agy-${i}`),
+      h.evalVestigeBridge(cmd, `op5-11-vb-${i}`),
+    ];
+    for (const res of results) {
+      assert.equal(
+        res.verdict,
+        'deny',
+        `PARITY MISS on \`${cmd}\`: gate ${res.gate} returned ${res.verdict} (${res.detail})`
+      );
+    }
+  }
+});

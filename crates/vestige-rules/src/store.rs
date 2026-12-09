@@ -265,10 +265,17 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
     let mut i = 0usize;
     while let Some(tok) = tokens.get(i) {
         let low = tok.to_ascii_lowercase();
+        let is_git_combined_m = is_git_commit
+            && low.starts_with('-')
+            && !low.starts_with("--")
+            && low.len() > 2
+            && low.chars().skip(1).all(|c| c.is_ascii_alphabetic())
+            && low.ends_with('m');
         if matches!(
             low.as_str(),
-            "--body" | "-b" | "--title" | "-t" | "-m" | "--message" | "--notes"
-        ) {
+            "--body" | "-b" | "--title" | "-t" | "-m" | "--message" | "--notes" | "--subject"
+        ) || is_git_combined_m
+        {
             if let Some(val) = tokens.get(i + 1) {
                 payloads.push((target_surface, val.clone()));
                 i += 2;
@@ -279,12 +286,12 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
             .or_else(|| tok.strip_prefix("--title="))
             .or_else(|| tok.strip_prefix("--message="))
             .or_else(|| tok.strip_prefix("--notes="))
+            .or_else(|| tok.strip_prefix("--subject="))
+            .or_else(|| tok.strip_prefix("-m="))
         {
             payloads.push((target_surface, val.to_string()));
-        } else if matches!(
-            low.as_str(),
-            "--body-file" | "-F" | "--notes-file" | "--file"
-        ) && let Some(path_str) = tokens.get(i + 1)
+        } else if (tok == "-F" || matches!(low.as_str(), "--body-file" | "--notes-file" | "--file"))
+            && let Some(path_str) = tokens.get(i + 1)
         {
             if let Some(contents) = read_bounded_payload_file(path_str, cwd) {
                 payloads.push((target_surface, contents));
@@ -294,6 +301,7 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
         } else if let Some(path_str) = tok
             .strip_prefix("--body-file=")
             .or_else(|| tok.strip_prefix("--notes-file="))
+            .or_else(|| tok.strip_prefix("--file="))
             && let Some(contents) = read_bounded_payload_file(path_str, cwd)
         {
             payloads.push((target_surface, contents));

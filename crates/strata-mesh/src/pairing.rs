@@ -7,10 +7,10 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use strata_store::{StrataStore, mesh_grant_context};
+use strata_store::{StrataStore, mesh_grant_context, writer_did as did_from_verifying_key};
 
 use crate::protocol::MeshError;
 
@@ -68,11 +68,13 @@ pub fn offer_ticket(
         &Identity::new(b"vestige-mesh-a"),
         &Identity::new(b"vestige-mesh-b"),
     );
-    let binding = binding_message(endpoint_id);
+    let writer_did = store.writer_did();
+    let verifying_key = store.verifying_key_bytes();
+    let binding = binding_message(&writer_did, &verifying_key, endpoint_id, addresses, &pake);
     let signature = store.sign_bytes(&binding);
     let body = TicketBody {
-        writer_did: store.writer_did(),
-        verifying_key: store.verifying_key_bytes(),
+        writer_did,
+        verifying_key,
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
@@ -126,6 +128,7 @@ pub fn respond_ticket(
     addresses: &[String],
 ) -> Result<PairingReply, MeshError> {
     let body = decode_ticket(ticket)?;
+    verify_binding(&body)?;
     let (state, ours) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
         &Identity::new(b"vestige-mesh-a"),
@@ -134,13 +137,12 @@ pub fn respond_ticket(
     let shared = state
         .finish(&body.pake)
         .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
-    let sas = sas(&shared);
+    let sas = sas_bound(&shared, &body.verifying_key, &store.verifying_key_bytes());
     if !confirm && !test_confirm() {
         return Err(MeshError::Export(
             "pairing was not confirmed; the grant was not written".into(),
         ));
     }
-    verify_binding(&body)?;
     store.grant_writer(
         body.verifying_key,
         Vec::new(),
@@ -171,13 +173,16 @@ pub fn accept_response(
     confirm: bool,
 ) -> Result<(String, PeerRecord), MeshError> {
     let body = decode_ticket(response)?;
-    let sas = finish_offer(state, &body.pake)?;
+    verify_binding(&body)?;
+    let shared = state
+        .finish(&body.pake)
+        .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
+    let sas = sas_bound(&shared, &store.verifying_key_bytes(), &body.verifying_key);
     if !confirm && !test_confirm() {
         return Err(MeshError::Export(
             "pairing was not confirmed; the grant was not written".into(),
         ));
     }
-    verify_binding(&body)?;
     store.grant_writer(
         body.verifying_key,
         Vec::new(),
@@ -201,11 +206,13 @@ fn signed_ticket(
     addresses: &[String],
     pake: Vec<u8>,
 ) -> Result<String, MeshError> {
-    let binding = binding_message(endpoint_id);
+    let writer_did = store.writer_did();
+    let verifying_key = store.verifying_key_bytes();
+    let binding = binding_message(&writer_did, &verifying_key, endpoint_id, addresses, &pake);
     let signature = store.sign_bytes(&binding);
     let body = TicketBody {
-        writer_did: store.writer_did(),
-        verifying_key: store.verifying_key_bytes(),
+        writer_did,
+        verifying_key,
         endpoint_id: endpoint_id.to_string(),
         addresses: addresses.to_vec(),
         pake,
@@ -227,6 +234,7 @@ pub fn accept_ticket(
     confirm: bool,
 ) -> Result<(String, PeerRecord), MeshError> {
     let body = decode_ticket(ticket)?;
+    verify_binding(&body)?;
     let (state, ours) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
         &Identity::new(b"vestige-mesh-a"),
@@ -235,13 +243,12 @@ pub fn accept_ticket(
     let shared = state
         .finish(&body.pake)
         .map_err(|err| MeshError::Export(format!("pake: {err}")))?;
-    let sas = sas(&shared);
+    let sas = sas_bound(&shared, &body.verifying_key, &store.verifying_key_bytes());
     if !confirm && !test_confirm() {
         return Err(MeshError::Export(
             "pairing was not confirmed; the grant was not written".into(),
         ));
     }
-    verify_binding(&body)?;
     store
         .grant_writer(
             body.verifying_key,
@@ -332,27 +339,74 @@ fn decode_ticket(ticket: &str) -> Result<TicketBody, MeshError> {
     serde_json::from_slice(&bytes).map_err(|err| MeshError::Export(err.to_string()))
 }
 
+fn push_len_bytes(buf: &mut Vec<u8>, slice: &[u8]) {
+    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(slice);
+}
+
 fn verify_binding(body: &TicketBody) -> Result<(), MeshError> {
+    if body.writer_did != did_from_verifying_key(&body.verifying_key) {
+        return Err(MeshError::Export(
+            "pairing writer_did does not match verifying_key".into(),
+        ));
+    }
     let key = VerifyingKey::from_bytes(&body.verifying_key)
         .map_err(|_| MeshError::Export("pairing key is not ed25519".into()))?;
     let signature = Signature::from_slice(&body.binding)
         .map_err(|_| MeshError::Export("pairing binding is not a signature".into()))?;
-    let message = binding_message(&body.endpoint_id);
-    key.verify(&message, &signature)
+    let message = binding_message(
+        &body.writer_did,
+        &body.verifying_key,
+        &body.endpoint_id,
+        &body.addresses,
+        &body.pake,
+    );
+    key.verify_strict(&message, &signature)
         .map_err(|_| MeshError::Export("endpoint binding did not verify".into()))?;
     Ok(())
 }
 
-fn binding_message(endpoint_id: &str) -> Vec<u8> {
+fn binding_message(
+    writer_did: &str,
+    verifying_key: &[u8; 32],
+    endpoint_id: &str,
+    addresses: &[String],
+    pake: &[u8],
+) -> Vec<u8> {
     let mut message = Vec::new();
     message.extend_from_slice(BINDING_DOMAIN);
-    message.extend_from_slice(endpoint_id.as_bytes());
+    push_len_bytes(&mut message, writer_did.as_bytes());
+    message.extend_from_slice(verifying_key);
+    push_len_bytes(&mut message, endpoint_id.as_bytes());
+    let addr_count = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
+    message.extend_from_slice(&addr_count.to_le_bytes());
+    for addr in addresses {
+        push_len_bytes(&mut message, addr.as_bytes());
+    }
+    push_len_bytes(&mut message, pake);
     message
 }
 
 fn sas(shared: &[u8]) -> String {
     let digest = blake3::hash(shared);
     hex32(digest.as_bytes().get(..4).unwrap_or_default())
+}
+
+fn sas_bound(shared: &[u8], initiator_vk: &[u8; 32], responder_vk: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"vestige.mesh.sas.v1\0");
+    push_len_bytes_hasher(&mut hasher, shared);
+    hasher.update(initiator_vk);
+    hasher.update(responder_vk);
+    let digest = hasher.finalize();
+    hex32(digest.as_bytes().get(..4).unwrap_or_default())
+}
+
+fn push_len_bytes_hasher(hasher: &mut blake3::Hasher, slice: &[u8]) {
+    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(slice);
 }
 
 fn hex32(bytes: &[u8]) -> String {
@@ -452,5 +506,35 @@ mod tests {
         );
         assert!(err.is_err());
         assert!(store.mesh_grants().is_empty());
+    }
+
+    #[test]
+    fn spoofed_writer_did_and_unbound_sas_are_rejected() {
+        let alice = StrataStore::open(dir("alice-spoof")).unwrap();
+        let mut bob = StrataStore::open(dir("bob-spoof")).unwrap();
+        let (offer, _state) =
+            offer_ticket(&alice, "desk", "endpoint-a", &["127.0.0.1:1".into()]).unwrap();
+        let mut body = decode_ticket(&offer.ticket).unwrap();
+        body.writer_did = "did:strata:forged".into();
+        let encoded = format!(
+            "{TICKET_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+        );
+        let err = respond_ticket(
+            &mut bob,
+            &encoded,
+            "desk",
+            true,
+            "endpoint-b",
+            &["127.0.0.1:2".into()],
+        )
+        .err()
+        .expect("forged writer_did must fail binding check");
+        assert!(err.to_string().contains("writer_did"), "{err}");
+
+        // Different verifying keys over the same shared secret must produce distinct SAS codes.
+        let s1 = sas_bound(b"shared", &[1u8; 32], &[2u8; 32]);
+        let s2 = sas_bound(b"shared", &[1u8; 32], &[3u8; 32]);
+        assert_ne!(s1, s2);
     }
 }

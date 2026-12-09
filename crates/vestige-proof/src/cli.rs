@@ -187,7 +187,10 @@ fn run_args(a: &Args) -> Result<(Report, String), String> {
     let tree = match &a.tree {
         Some(t) if crate::is_object_id(t) => t.clone(),
         Some(t) => return Err(format!("--tree {t:?} is not a git object id")),
-        None if a.bundle.is_some() && a.commit.is_none() && !repo.join(".git").exists() => {
+        None if a.bundle.is_some()
+            && a.commit.is_none()
+            && git::commit_id(&repo, "HEAD").is_err() =>
+        {
             String::new()
         }
         None => {

@@ -74,6 +74,7 @@ pub fn sweep(log: &dyn EventLog) -> Vec<GapRecord> {
                 }
             }
             RecordKind::Effect => {
+                let mut admitted_effect = false;
                 if let Some(effect) = ev.effect() {
                     let check_res = if effect.propose_seq >= ev.seq {
                         admission_check(log, &effect, ev.seq, None)
@@ -107,13 +108,27 @@ pub fn sweep(log: &dyn EventLog) -> Vec<GapRecord> {
                                 reason: reason.code(),
                             },
                         });
+                    } else {
+                        admitted_effect = true;
+                        if proposes
+                            .get(&effect.propose_seq)
+                            .is_some_and(|p| p.action_kind == ActionKindCode::WRITE)
+                        {
+                            created.insert(ev.seq);
+                        }
                     }
-                    if proposes
-                        .get(&effect.propose_seq)
-                        .is_some_and(|p| p.action_kind == ActionKindCode::WRITE)
-                    {
-                        created.insert(ev.seq);
-                    }
+                } else {
+                    work_gaps.push(GapRecord {
+                        duty: DutyKind::OrphanEffect,
+                        detail: GapDetail::OrphanEffect {
+                            effect_seq: ev.seq,
+                            propose_seq: 0,
+                            reason: Rejected::NoProposal.code(),
+                        },
+                    });
+                }
+                if !admitted_effect {
+                    return true;
                 }
             }
             _ => {}

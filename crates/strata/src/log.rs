@@ -114,6 +114,113 @@ impl ActiveHeadSig {
         );
         verifying.verify_strict(&msg, &sig).is_ok()
     }
+
+    /// Verify `head.sig` against an active segment's scanned frames, allowing
+    /// `0..=MAX_BATCH_FRAMES` durable hash-chained frames beyond `head.sig`
+    /// that survived a crash between `.seg` sync and `head.sig` rename.
+    ///
+    /// `prev_sealed` carries `(segment_no, segment_id, frame_count, merkle_root)`
+    /// for the immediately preceding sealed segment when `active_no > 0`, covering
+    /// a crash right after `seal()` created `active_no` before `head.sig` rolled.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "active segment header and scanned tail invariants verified atomically"
+    )]
+    pub fn verify_active_tail(
+        &self,
+        verifying: &ed25519_dalek::VerifyingKey,
+        active_no: u32,
+        active_id: &[u8; 16],
+        active_header_hash: &[u8; 32],
+        total_frames: u64,
+        active_frame_count: u64,
+        active_leaves: &[[u8; 32]],
+        active_frame_hashes: &[[u8; 32]],
+        prev_sealed: Option<(u32, [u8; 16], u64, [u8; 32])>,
+    ) -> Result<(), String> {
+        if !self.verify_strict(verifying) {
+            return Err("head.sig: Ed25519 signature does not match strata.key".into());
+        }
+        if self.segment_no == active_no {
+            if &self.segment_id != active_id {
+                return Err(format!(
+                    "head.sig mismatch on active segment {active_no}: signed segment_id differs from on-disk header"
+                ));
+            }
+            if active_frame_count < self.segment_frame_count || total_frames < self.total_seq {
+                return Err(format!(
+                    "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) exceeds on-disk (seg={}, seq={}, frames={})",
+                    self.segment_no,
+                    self.total_seq,
+                    self.segment_frame_count,
+                    active_no,
+                    total_frames,
+                    active_frame_count,
+                ));
+            }
+            let seg_delta = active_frame_count - self.segment_frame_count;
+            let total_delta = total_frames - self.total_seq;
+            if seg_delta != total_delta || seg_delta > MAX_BATCH_FRAMES as u64 {
+                return Err(format!(
+                    "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) != on-disk (seg={}, seq={}, frames={})",
+                    self.segment_no,
+                    self.total_seq,
+                    self.segment_frame_count,
+                    active_no,
+                    total_frames,
+                    active_frame_count,
+                ));
+            }
+            let signed_n = usize::try_from(self.segment_frame_count)
+                .map_err(|_| "head.sig segment_frame_count overflows usize".to_string())?;
+            let Some(prefix_leaves) = active_leaves.get(..signed_n) else {
+                return Err("head.sig prefix leaves out of bounds".into());
+            };
+            let expected_hash = if signed_n == 0 {
+                *active_header_hash
+            } else {
+                active_frame_hashes
+                    .get(signed_n - 1)
+                    .copied()
+                    .ok_or_else(|| "head.sig prefix frame_hashes out of bounds".to_string())?
+            };
+            let prefix_root = format::merkle_root(prefix_leaves);
+            if self.last_frame_hash != expected_hash || self.merkle_root != prefix_root {
+                return Err(format!(
+                    "head.sig mismatch on active segment {active_no}: signed digest/merkle root does not match committed prefix of {signed_n} frame(s)"
+                ));
+            }
+            return Ok(());
+        }
+        if self.segment_no.saturating_add(1) == active_no
+            && let Some((prev_no, prev_id, prev_frames, prev_root)) = prev_sealed
+        {
+            let total_delta = total_frames.checked_sub(self.total_seq).ok_or_else(|| {
+                format!(
+                    "head.sig mismatch after segment roll to {active_no}: signed seq {} exceeds on-disk {total_frames}",
+                    self.total_seq
+                )
+            })?;
+            if prev_no == self.segment_no
+                && prev_id == self.segment_id
+                && prev_frames == self.segment_frame_count
+                && prev_root == self.merkle_root
+                && active_frame_count == total_delta
+                && total_delta <= MAX_BATCH_FRAMES as u64
+            {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "head.sig mismatch on active segment {active_no}: signed (seg={}, seq={}, frames={}) != on-disk (seg={}, seq={}, frames={})",
+            self.segment_no,
+            self.total_seq,
+            self.segment_frame_count,
+            active_no,
+            total_frames,
+            active_frame_count,
+        ))
+    }
 }
 
 /// Read the active segment head signature `head.sig`, or `None` for legacy logs
@@ -130,20 +237,29 @@ pub fn read_active_head_sig(dir: &Path) -> Result<Option<ActiveHeadSig>, StrataE
     }
 }
 
-fn write_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
+fn stage_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
     let tmp = dir.join(HEAD_SIG_TMP);
     let staged = (|| {
+        sync::guard_space(Site::HeadState)?;
         let mut f = File::create(&tmp)?;
         f.write_all(&borsh::to_vec(sig)?)?;
         sync::sync_file(&f, SyncPurpose::Metadata)
     })();
-    if let Err(e) = staged {
+    if staged.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(e);
     }
-    fs::rename(&tmp, dir.join(HEAD_SIG))?;
+    staged
+}
+
+fn publish_active_head_sig(dir: &Path) -> io::Result<()> {
+    fs::rename(dir.join(HEAD_SIG_TMP), dir.join(HEAD_SIG))?;
     sync::sync_dir(dir)?;
     Ok(())
+}
+
+fn write_active_head_sig(dir: &Path, sig: &ActiveHeadSig) -> io::Result<()> {
+    stage_active_head_sig(dir, sig)?;
+    publish_active_head_sig(dir)
 }
 
 /// Acknowledgement for one durably committed frame.
@@ -702,6 +818,7 @@ pub(crate) struct ScanState {
     pub(crate) frame_count: u64,
     pub(crate) last_frame_hash: [u8; 32],
     pub(crate) leaves: Vec<[u8; 32]>,
+    pub(crate) frame_hashes: Vec<[u8; 32]>,
     /// End of the valid frame region (start of trailer / torn tail / EOF).
     pub(crate) end_offset: usize,
 }
@@ -723,6 +840,7 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
         frame_count: 0,
         last_frame_hash: header_hash,
         leaves: Vec::new(),
+        frame_hashes: Vec::new(),
         end_offset: HEADER_WIRE_SIZE,
     };
     let mut off = HEADER_WIRE_SIZE;
@@ -753,8 +871,10 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
                 _ => None,
             };
             if let Some((frame, used)) = chained {
-                st.last_frame_hash = format::frame_hash(&frame);
+                let fh = format::frame_hash(&frame);
+                st.last_frame_hash = fh;
                 st.leaves.push(frame.payload_blake3);
+                st.frame_hashes.push(fh);
                 st.frame_count += 1;
                 off += used;
                 continue;
@@ -819,8 +939,10 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
                         st,
                     );
                 }
-                st.last_frame_hash = format::frame_hash(&frame);
+                let fh = format::frame_hash(&frame);
+                st.last_frame_hash = fh;
                 st.leaves.push(frame.payload_blake3);
+                st.frame_hashes.push(fh);
                 st.frame_count += 1;
                 off += used;
             }
@@ -1229,7 +1351,20 @@ fn commit_batch(
         );
     };
     let new_watermark = last_written.seq;
-    if let Err(e) = stage_head_state(dir, new_watermark) {
+    let head_sig = ActiveHeadSig::sign(
+        signing,
+        w.segment_no,
+        w.segment_id,
+        w.frames_total,
+        w.frame_count,
+        w.last_frame_hash,
+        format::merkle_root(&w.leaves),
+    );
+    if let Err(e) =
+        stage_head_state(dir, new_watermark).and_then(|()| stage_active_head_sig(dir, &head_sig))
+    {
+        let _ = fs::remove_file(dir.join(HEAD_STATE_TMP));
+        let _ = fs::remove_file(dir.join(HEAD_SIG_TMP));
         if is_storage_full(&e) {
             // Nothing is published yet: the group was never acked, so it is
             // undone like a refused write.
@@ -1239,20 +1374,10 @@ fn commit_batch(
         fail_stop_io(watermark_before, "watermark", &e);
     }
     if let Err(e) = publish_head_state(dir) {
+        let _ = fs::remove_file(dir.join(HEAD_SIG_TMP));
         fail_stop_io(watermark_before, "watermark", &e);
     }
-    let head_sig = ActiveHeadSig::sign(
-        signing,
-        w.segment_no,
-        w.segment_id,
-        new_watermark,
-        w.frame_count,
-        w.last_frame_hash,
-        format::merkle_root(&w.leaves),
-    );
-    if let Err(e) = write_active_head_sig(dir, &head_sig)
-        && !is_storage_full(&e)
-    {
+    if let Err(e) = publish_active_head_sig(dir) {
         fail_stop_io(new_watermark, "head-sig", &e);
     }
 
@@ -1390,6 +1515,7 @@ impl StrataLog {
         // Missing head.state reads as watermark 0, but only a recorded
         // watermark lets recovery drop a damaged tail as never acked.
         let recorded_watermark = read_head_state(&dir)?;
+        let existing_head_sig = read_active_head_sig(&dir)?;
         let watermark_known = recorded_watermark.is_some();
         let last_acked_seq = recorded_watermark.unwrap_or(0);
 
@@ -1401,6 +1527,7 @@ impl StrataLog {
 
         let mut prev_hash_expected = GENESIS_PREV_SEGMENT_HASH;
         let mut frames_total: u64 = 0;
+        let mut prev_sealed_summary: Option<(u32, [u8; 16], u64, [u8; 32])> = None;
 
         let mut active: Option<ActiveSetup> = None;
 
@@ -1475,6 +1602,12 @@ impl StrataLog {
                         ));
                     }
                 }
+                prev_sealed_summary = Some((
+                    *no,
+                    header.segment_id,
+                    st.frame_count,
+                    format::merkle_root(&st.leaves),
+                ));
                 prev_hash_expected = format::hash_slice(&bytes);
                 frames_total += st.frame_count;
                 continue;
@@ -1528,6 +1661,12 @@ impl StrataLog {
                     }
                     // Sealed, but the follow-on segment was never created
                     // (crash between trailer sync and segment create).
+                    prev_sealed_summary = Some((
+                        *no,
+                        header.segment_id,
+                        st.frame_count,
+                        format::merkle_root(&st.leaves),
+                    ));
                     prev_hash_expected = format::hash_slice(&bytes);
                     frames_total += st.frame_count;
                     active = Some(ActiveSetup::New {
@@ -1602,6 +1741,44 @@ impl StrataLog {
                 "recovery did not terminate on an active segment",
             ));
         };
+        if let Some(ref sig) = existing_head_sig {
+            let verifying = signing.verifying_key();
+            let verify_res = match &active_setup {
+                ActiveSetup::Existing {
+                    no, header, state, ..
+                } => sig.verify_active_tail(
+                    &verifying,
+                    *no,
+                    &header.segment_id,
+                    &format::header_hash(header),
+                    frames_total,
+                    state.frame_count,
+                    &state.leaves,
+                    &state.frame_hashes,
+                    prev_sealed_summary,
+                ),
+                ActiveSetup::New { no, .. } => {
+                    // Before creating `no`, `head.sig` must match the sealed predecessor `no - 1`.
+                    sig.verify_active_tail(
+                        &verifying,
+                        *no,
+                        &[0u8; 16],
+                        &[0u8; 32],
+                        frames_total,
+                        0,
+                        &[],
+                        &[],
+                        prev_sealed_summary,
+                    )
+                }
+            };
+            if let Err(reason) = verify_res {
+                let seg_no = match &active_setup {
+                    ActiveSetup::Existing { no, .. } | ActiveSetup::New { no, .. } => *no,
+                };
+                return Err(halt_err(last_acked_seq, seg_no, 0, reason));
+            }
+        }
         let (w_no, w_path, w_header, w_state, w_file) = match active_setup {
             ActiveSetup::Existing {
                 no,
@@ -1619,11 +1796,30 @@ impl StrataLog {
                     frame_count: 0,
                     last_frame_hash: format::header_hash(&header),
                     leaves: Vec::new(),
+                    frame_hashes: Vec::new(),
                     end_offset: HEADER_WIRE_SIZE,
                 };
                 (no, path, header, state, file)
             }
         };
+
+        if let Some(prev_sig) = existing_head_sig
+            && (prev_sig.segment_no != w_no
+                || prev_sig.segment_id != w_header.segment_id
+                || prev_sig.total_seq != frames_total
+                || prev_sig.segment_frame_count != w_state.frame_count)
+        {
+            let refreshed = ActiveHeadSig::sign(
+                &signing,
+                w_no,
+                w_header.segment_id,
+                frames_total,
+                w_state.frame_count,
+                w_state.last_frame_hash,
+                format::merkle_root(&w_state.leaves),
+            );
+            let _ = write_active_head_sig(&dir, &refreshed);
+        }
 
         let writer = WriterState {
             file: w_file,
@@ -1996,7 +2192,7 @@ impl StrataLog {
             &self.inner.signing,
             files.segment_no,
             files.segment_id,
-            wm,
+            files.frames_total,
             0,
             files.last_frame_hash,
             format::merkle_root(&[]),

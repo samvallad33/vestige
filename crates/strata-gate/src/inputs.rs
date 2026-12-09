@@ -119,10 +119,12 @@ impl PrefixTracker {
                 }
             }
             RecordKind::LessonAlarm => {
-                if let Some(a) = ev.lesson_alarm()
-                    && a.retention_milli < FORGET_FLOOR_MILLI
-                {
-                    self.lessons.insert(a.lesson_id, a.retention_milli);
+                if let Some(a) = ev.lesson_alarm() {
+                    if a.retention_milli < FORGET_FLOOR_MILLI {
+                        self.lessons.insert(a.lesson_id, a.retention_milli);
+                    } else {
+                        self.lessons.remove(&a.lesson_id);
+                    }
                 }
             }
             RecordKind::Alert => {

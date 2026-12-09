@@ -10,8 +10,9 @@ pub fn dot_i32_scalar(weights: &[i32], tf_norms: &[i32]) -> i64 {
     weights
         .iter()
         .zip(tf_norms.iter())
-        .map(|(&w, &t)| i64::from(w) * i64::from(t))
-        .sum()
+        .fold(0i64, |acc, (&w, &t)| {
+            acc.wrapping_add(i64::from(w) * i64::from(t))
+        })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -54,14 +55,14 @@ unsafe fn dot_i32_avx2(weights: &[i32], tf_norms: &[i32]) -> i64 {
     let mut lanes = [0i64; 4];
     // SAFETY: `lanes` is a stack-allocated 4x i64 (32 bytes) buffer writable via unaligned store.
     unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), vacc) };
-    let mut acc: i64 = lanes.into_iter().sum();
+    let mut acc: i64 = lanes.into_iter().fold(0i64, i64::wrapping_add);
     for (w, t) in weights
         .iter()
         .take(n)
         .skip(i)
         .zip(tf_norms.iter().take(n).skip(i))
     {
-        acc += i64::from(*w) * i64::from(*t);
+        acc = acc.wrapping_add(i64::from(*w) * i64::from(*t));
     }
     acc
 }
@@ -103,7 +104,7 @@ unsafe fn dot_i32_neon(weights: &[i32], tf_norms: &[i32]) -> i64 {
         .skip(i)
         .zip(tf_norms.iter().take(n).skip(i))
     {
-        acc += i64::from(*w) * i64::from(*t);
+        acc = acc.wrapping_add(i64::from(*w) * i64::from(*t));
     }
     acc
 }
