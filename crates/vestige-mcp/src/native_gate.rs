@@ -1285,7 +1285,7 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
 fn decode_ps_encoded_command(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
-        .trim_matches(|c: char| c == '"' || c == '\'')
+        .trim_matches(['"', '\''])
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
@@ -1361,7 +1361,7 @@ fn expand_ps_encoded_commands(cmd: &str) -> Result<Option<String>, &'static str>
             continue;
         };
         let exe = first
-            .trim_matches(|c: char| c == '"' || c == '\'')
+            .trim_matches(['"', '\''])
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(first)
@@ -2242,11 +2242,21 @@ mod tests {
         assert_eq!(bad.decision, GuardDecision::Deny);
         assert_eq!(bad.rule_id.as_deref(), Some("OP-002"));
 
-        // UTF-16LE base64 for "rm -rf /" must decode and trigger OP-001.
-        let wipe =
-            evaluate_gate_request(shell_req("pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA=="));
-        assert_eq!(wipe.decision, GuardDecision::Deny);
-        assert_eq!(wipe.rule_id.as_deref(), Some("OP-001"));
+        // UTF-16LE base64 for "rm -rf /" must decode and trigger OP-001 (unquoted and quoted exe).
+        for cmd in [
+            "pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
+            "\"pwsh\" -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
+            "'pwsh' -EncodedCommand cgBtACAALQByAGYAIAAvAA==",
+        ] {
+            let wipe = evaluate_gate_request(shell_req(cmd));
+            assert_eq!(wipe.decision, GuardDecision::Deny, "expected deny on {cmd}");
+            assert_eq!(wipe.rule_id.as_deref(), Some("OP-001"));
+        }
+
+        // Missing payload after -EncodedCommand must fail closed.
+        let missing = evaluate_gate_request(shell_req("pwsh -EncodedCommand"));
+        assert_eq!(missing.decision, GuardDecision::Deny);
+        assert_eq!(missing.rule_id.as_deref(), Some("OP-002"));
 
         // UTF-16LE base64 for "echo ok" must decode cleanly and be allowed.
         let benign = evaluate_gate_request(shell_req("pwsh -EncodedCommand ZQBjAGgAbwAgAG8AawA="));
