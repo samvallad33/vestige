@@ -546,12 +546,56 @@ fn gh_json(args: &[&str]) -> Result<Value, String> {
 /// (exit code as classification, output bytes). Classification: 0 = ran and
 /// passed, 1 = ran and failed, 2 = could not run.
 fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String) {
+    const ALLOWED_TEST_RUNNERS: &[&str] = &[
+        "forge", "npx", "cargo", "npm", "pnpm", "yarn", "pytest", "go",
+    ];
     let (program, run_args): (String, Vec<String>) = match command {
         Some(explicit) => {
+            if explicit.chars().any(|c| {
+                matches!(
+                    c,
+                    '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\\' | '\n' | '\r'
+                )
+            }) {
+                return (
+                    (
+                        2,
+                        b"testCommand cannot contain shell quotes or metacharacters".to_vec(),
+                    ),
+                    String::new(),
+                );
+            }
             let mut words = explicit.split_whitespace().map(str::to_string);
             let program = words.next().unwrap_or_default();
             if program.is_empty() {
                 return ((2, b"testCommand cannot be empty".to_vec()), String::new());
+            }
+            if program.contains('/') || program.contains('\\') || program.starts_with('.') {
+                return (
+                    (
+                        2,
+                        b"testCommand program must be a bare executable name".to_vec(),
+                    ),
+                    String::new(),
+                );
+            }
+            let prog_base = program.to_ascii_lowercase();
+            let prog_base = prog_base
+                .strip_suffix(".exe")
+                .or_else(|| prog_base.strip_suffix(".cmd"))
+                .unwrap_or(&prog_base);
+            if !ALLOWED_TEST_RUNNERS.contains(&prog_base) {
+                return (
+                    (
+                        2,
+                        format!(
+                            "testCommand program '{program}' is not in allowed test runners ({})",
+                            ALLOWED_TEST_RUNNERS.join(", ")
+                        )
+                        .into_bytes(),
+                    ),
+                    String::new(),
+                );
             }
             (program, words.collect())
         }
@@ -594,14 +638,19 @@ fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String)
             cmd_line,
         );
     }
-    let child_res = std::process::Command::new(&program)
+    let mut cmd_builder = std::process::Command::new(&program);
+    cmd_builder
         .args(&run_args)
         .current_dir(repo_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    let mut child = match child_res {
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd_builder.process_group(0);
+    }
+    let mut child = match cmd_builder.spawn() {
         Ok(c) => c,
         Err(err) => {
             return (
@@ -610,23 +659,26 @@ fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String)
             );
         }
     };
+    let child_pid = child.id();
     let mut out_rx = child.stdout.take();
     let mut err_rx = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || {
+    let (out_tx, out_done) = std::sync::mpsc::channel();
+    let (err_tx, err_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = out_rx {
             use std::io::Read;
             let _ = r.take(4 * 1024 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let stderr_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = err_rx {
             use std::io::Read;
             let _ = r.take(4 * 1024 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let status = loop {
@@ -634,6 +686,18 @@ fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String)
             Ok(Some(st)) => break Ok(st),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &format!("-{child_pid}")])
+                            .status();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                            .status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break Err("suite timed out after 120s".to_string());
@@ -643,8 +707,9 @@ fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String)
             Err(e) => break Err(format!("wait failed: {e}")),
         }
     };
-    let mut bytes = stdout_thread.join().unwrap_or_default();
-    bytes.extend_from_slice(&stderr_thread.join().unwrap_or_default());
+    let pipe_wait = std::time::Duration::from_secs(2);
+    let mut bytes = out_done.recv_timeout(pipe_wait).unwrap_or_default();
+    bytes.extend_from_slice(&err_done.recv_timeout(pipe_wait).unwrap_or_default());
     match status {
         Ok(st) => {
             let code = u8::from(!st.success());
@@ -1186,7 +1251,13 @@ async fn execute_strata(storage: &Arc<Storage>, mode: &str, args: &Value) -> Res
         }
         "predict" => engine::predict(storage.as_ref(), args.get("context")),
         "harden" => harden(storage, true).await,
-        "heal" => heal(storage, args),
+        "heal" => {
+            let storage_cloned = Arc::clone(storage);
+            let args_cloned = args.clone();
+            tokio::task::spawn_blocking(move || heal(&storage_cloned, &args_cloned))
+                .await
+                .map_err(|e| format!("ghostlink heal task failed: {e}"))?
+        }
         other => Err(format!("Unknown mode '{other}'.")),
     }
 }

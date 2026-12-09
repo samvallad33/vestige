@@ -75,13 +75,22 @@ const IDE_CONFIGS = {
     format: 'claude-code',
     inject: (binaryPath) => {
       try {
-        const claudeBin = PLATFORM === 'win32' ? 'claude.cmd' : 'claude';
-        const result = execFileSync(claudeBin, ['mcp', 'add', 'vestige', binaryPath, '-s', 'user'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          shell: PLATFORM === 'win32',
-          windowsHide: true,
-        });
+        const result = PLATFORM === 'win32'
+          ? execFileSync(
+              process.env.ComSpec || 'cmd.exe',
+              ['/d', '/s', '/c', `"claude.cmd mcp add vestige "${String(binaryPath).replace(/"/g, '""')}" -s user"`],
+              {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe'],
+                windowsVerbatimArguments: true,
+                windowsHide: true,
+              },
+            )
+          : execFileSync('claude', ['mcp', 'add', 'vestige', binaryPath, '-s', 'user'], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            });
         if (result.includes('already exists')) {
           print('  [skip] Claude Code — already configured');
           return false;

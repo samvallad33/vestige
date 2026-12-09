@@ -1284,7 +1284,8 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
     if (respFailed && !hardGates.countsAsFailLock(payload.tool_name, failCmd, failText)) {
       // Probe, gate stop, or Vestige tool argument error: not a failure lock.
     } else if (respFailed) {
-      const failKey = payload.tool_name === 'Bash'
+      const isShellFail = hardGates.FAIL_LOCK_SHELL_TOOL_RE.test(String(payload.tool_name || ''));
+      const failKey = isShellFail
         ? hardGates.extractCommandFailKey((payload.tool_input && payload.tool_input.command) || '')
         : { exe: String(payload.tool_name || '').toLowerCase(), sub: '', target: '', fullKey: String(payload.tool_name || '').toLowerCase() };
       tFail.s.activeFailLock = `${payload.tool_name}: ${String(payload.error || payload.tool_response.stderr || 'failed').slice(0, 120)}`;
@@ -1299,7 +1300,7 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
         delete tFail.s.activeFailKey;
         tFail.save(tFail.s);
       }
-    } else if (payload.tool_name === 'Bash' && tFail.s.activeFailLock) {
+    } else if (hardGates.FAIL_LOCK_SHELL_TOOL_RE.test(String(payload.tool_name || '')) && tFail.s.activeFailLock) {
       const cmdRaw = String((payload.tool_input && payload.tool_input.command) || '');
       const failKey = tFail.s.activeFailKey || tFail.s.activeFailStem || '';
       if (hardGates.doesPassingCommandClearFailLock(cmdRaw, failKey)) {

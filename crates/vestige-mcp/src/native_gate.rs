@@ -724,14 +724,30 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
         || trimmed.contains("<(")
         || trimmed.contains(">(")
         || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('\\')
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
     {
         return false;
     }
     for tok in trimmed.split_whitespace().skip(1) {
         let unquoted = tok.trim_matches(|c: char| matches!(c, '"' | '\''));
-        if !unquoted.is_empty() && !unquoted.starts_with('-') {
-            let resolved = lexical_normalize_native_path_with_cwd(unquoted, cwd);
-            if is_sensitive_secret_path(&resolved) {
+        if unquoted.is_empty() {
+            continue;
+        }
+        let candidate = if let Some((_, rhs)) = unquoted.split_once('=') {
+            rhs
+        } else if let Some(rest) = unquoted.strip_prefix("-f").filter(|r| !r.is_empty()) {
+            rest
+        } else if unquoted.starts_with('-') {
+            continue;
+        } else {
+            unquoted
+        };
+        if !candidate.is_empty() {
+            let resolved = lexical_normalize_native_path_with_cwd(candidate, cwd);
+            if is_sensitive_secret_path(&resolved) || is_protected_kernel_path(&resolved) {
                 return false;
             }
         }
@@ -746,14 +762,32 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     {
         return false;
     }
+    if lower.starts_with("git ")
+        && lower
+            .split_whitespace()
+            .skip(1)
+            .any(|t| t == "-o" || t.starts_with("--output"))
+    {
+        return false;
+    }
     if lower.starts_with("git branch") {
-        let mutating = trimmed.split_whitespace().skip(2).any(|a| {
+        return lower.split_whitespace().skip(2).all(|a| {
             matches!(
                 a,
-                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--color"
+                    | "--no-color"
             )
         });
-        return !mutating;
     }
     matches!(
         first,
@@ -861,8 +895,71 @@ fn is_write_tool(tool: &str) -> bool {
     )
 }
 
+fn strip_native_ntfs_ads_and_trailing_dots(norm: &str) -> String {
+    let parts: Vec<&str> = norm.split('/').collect();
+    let last_idx = parts.len().saturating_sub(1);
+    let cleaned: Vec<&str> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            if seg == "." || seg == ".." || (idx == 0 && seg.len() == 2 && seg.ends_with(':')) {
+                return seg;
+            }
+            let no_ads = if idx == last_idx && !seg.starts_with("$env:") {
+                seg.split(':').next().unwrap_or(seg)
+            } else {
+                seg
+            };
+            no_ads.trim_end_matches(['.', ' '])
+        })
+        .collect();
+    cleaned.join("/")
+}
+
+fn has_native_file_redirect_target(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'>' {
+            if i > 0 && matches!(bytes.get(i - 1), Some(b'=' | b'-')) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'&') && matches!(bytes.get(j + 1), Some(b'1' | b'2')) {
+                i = j + 2;
+                continue;
+            }
+            while bytes.get(j).is_some_and(|ch| matches!(ch, b' ' | b'\t')) {
+                j += 1;
+            }
+            let rest = lower.get(j..).unwrap_or("");
+            let is_null_target = ["/dev/null", "$null"].iter().any(|null_dev| {
+                rest.strip_prefix(null_dev).is_some_and(|after| {
+                    after.is_empty()
+                        || after.as_bytes().first().is_some_and(|b| {
+                            b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b')' | b'}')
+                        })
+                })
+            });
+            if is_null_target {
+                i = j + 1;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_sensitive_secret_path(path: &str) -> bool {
-    let p = lexical_normalize_native_path(path).to_ascii_lowercase();
+    let p = strip_native_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_native_path(path).to_ascii_lowercase(),
+    );
     let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
     if matches!(
         leaf,
@@ -964,7 +1061,9 @@ fn lexical_normalize_native_path_with_cwd(raw: &str, cwd: Option<&str>) -> Strin
 }
 
 fn is_protected_kernel_path(path: &str) -> bool {
-    let p = lexical_normalize_native_path(path).to_ascii_lowercase();
+    let p = strip_native_ntfs_ads_and_trailing_dots(
+        &lexical_normalize_native_path(path).to_ascii_lowercase(),
+    );
     let rel = p.trim_start_matches("./");
     p.contains("/.operator/")
         || p.ends_with("/.operator")
@@ -1401,29 +1500,24 @@ fn is_ps_encoded_flag(flag_lower: &str) -> bool {
 fn expand_ps_encoded_commands(cmd: &str) -> Result<Option<String>, &'static str> {
     let mut decoded_parts = Vec::new();
     for seg in cmd.split([';', '\n', '\r', '|', '&']) {
-        let toks: Vec<&str> = seg.split_whitespace().collect();
-        let Some(&first) = toks.first() else {
+        let raw_toks = tokenize_native_shell_segment(seg);
+        let toks = strip_native_shell_wrappers(&raw_toks);
+        let Some(first) = toks.first() else {
             continue;
         };
-        let exe = first
-            .trim_matches(['"', '\''])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(first)
-            .to_ascii_lowercase();
-        let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
-        if !matches!(exe, "pwsh" | "powershell") {
+        let exe = native_base_exe_name(first);
+        if !matches!(exe.as_str(), "pwsh" | "powershell") {
             continue;
         }
         for idx in 1..toks.len() {
-            let Some(&tok) = toks.get(idx) else {
+            let Some(tok) = toks.get(idx) else {
                 break;
             };
             let flag = tok.to_ascii_lowercase();
             if !is_ps_encoded_flag(&flag) {
                 continue;
             }
-            let Some(&payload) = toks.get(idx + 1) else {
+            let Some(payload) = toks.get(idx + 1) else {
                 return Err("Missing PowerShell -EncodedCommand payload is blocked (fail-closed).");
             };
             match decode_ps_encoded_command(payload) {
@@ -2672,8 +2766,19 @@ pub fn evaluate_deterministic_rules(
                 if cleaned.is_empty() {
                     return None;
                 }
-                let resolved = lexical_normalize_native_path_with_cwd(cleaned, req.cwd.as_deref());
-                is_sensitive_secret_path(&resolved).then_some(cleaned.to_string())
+                let candidate = if let Some((_, rhs)) = cleaned.split_once('=') {
+                    rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','))
+                } else if let Some(rest) = cleaned.strip_prefix("-f").filter(|r| !r.is_empty()) {
+                    rest
+                } else {
+                    cleaned
+                };
+                if candidate.is_empty() {
+                    return None;
+                }
+                let resolved =
+                    lexical_normalize_native_path_with_cwd(candidate, req.cwd.as_deref());
+                is_sensitive_secret_path(&resolved).then_some(candidate.to_string())
             }) {
                 return Some((
                     "OP-011",
@@ -2720,21 +2825,7 @@ pub fn evaluate_deterministic_rules(
         }
 
         // OP-005: Shell tampering with gate / Strata log / git hooks (full parity with vestige-hook).
-        let stripped_redirects = [
-            "2>&1",
-            "1>&2",
-            ">&2",
-            ">&1",
-            "2>$null",
-            "&>$null",
-            ">$null",
-            "2>/dev/null",
-            "&>/dev/null",
-            ">/dev/null",
-        ]
-        .iter()
-        .fold(lower.clone(), |acc, pat| acc.replace(pat, " "));
-        let has_file_redirect = stripped_redirects.contains('>');
+        let has_file_redirect = has_native_file_redirect_target(&lower);
         let seg_mentions_protected = |seg: &str| -> bool {
             tokenize_native_shell_segment(seg).into_iter().any(|tok| {
                 tok.split(|c: char| {
@@ -2762,6 +2853,14 @@ pub fn evaluate_deterministic_rules(
                 let raw_toks = tokenize_native_shell_segment(seg);
                 let toks = strip_native_shell_wrappers(&raw_toks);
                 let exe = toks.first().map_or_default(|t| native_base_exe_name(t));
+                if exe == "git"
+                    && toks
+                        .iter()
+                        .skip(1)
+                        .any(|t| t == "-o" || t.to_ascii_lowercase().starts_with("--output"))
+                {
+                    return true;
+                }
                 matches!(
                     exe.as_str(),
                     "rm" | "del"

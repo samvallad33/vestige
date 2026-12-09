@@ -1521,7 +1521,18 @@ impl StrataLog {
 
         let mut segs = list_segments(&dir)?;
         if segs.is_empty() {
-            create_segment(&dir, 0, GENESIS_PREV_SEGMENT_HASH, seed.as_ref())?;
+            let (_, seg_header, _) =
+                create_segment(&dir, 0, GENESIS_PREV_SEGMENT_HASH, seed.as_ref())?;
+            let genesis_sig = ActiveHeadSig::sign(
+                &signing,
+                0,
+                seg_header.segment_id,
+                0,
+                0,
+                format::header_hash(&seg_header),
+                format::merkle_root(&[]),
+            );
+            write_active_head_sig(&dir, &genesis_sig)?;
             segs = list_segments(&dir)?;
         }
 
@@ -1758,18 +1769,31 @@ impl StrataLog {
                     prev_sealed_summary,
                 ),
                 ActiveSetup::New { no, .. } => {
-                    // Before creating `no`, `head.sig` must match the sealed predecessor `no - 1`.
-                    sig.verify_active_tail(
-                        &verifying,
-                        *no,
-                        &[0u8; 16],
-                        &[0u8; 32],
-                        frames_total,
-                        0,
-                        &[],
-                        &[],
-                        prev_sealed_summary,
-                    )
+                    if *no == 0
+                        && frames_total == 0
+                        && sig.segment_no == 0
+                        && sig.total_seq == 0
+                        && sig.segment_frame_count == 0
+                    {
+                        if sig.verify_strict(&verifying) {
+                            Ok(())
+                        } else {
+                            Err("head.sig: Ed25519 signature does not match strata.key".into())
+                        }
+                    } else {
+                        // Before creating `no`, `head.sig` must match the sealed predecessor `no - 1`.
+                        sig.verify_active_tail(
+                            &verifying,
+                            *no,
+                            &[0u8; 16],
+                            &[0u8; 32],
+                            frames_total,
+                            0,
+                            &[],
+                            &[],
+                            prev_sealed_summary,
+                        )
+                    }
                 }
             };
             if let Err(reason) = verify_res {
@@ -1818,7 +1842,7 @@ impl StrataLog {
                 w_state.last_frame_hash,
                 format::merkle_root(&w_state.leaves),
             );
-            let _ = write_active_head_sig(&dir, &refreshed);
+            write_active_head_sig(&dir, &refreshed)?;
         }
 
         let writer = WriterState {
@@ -2197,7 +2221,7 @@ impl StrataLog {
             files.last_frame_hash,
             format::merkle_root(&[]),
         );
-        let _ = write_active_head_sig(&self.inner.dir, &rolled_sig);
+        write_active_head_sig(&self.inner.dir, &rolled_sig)?;
         drop(files);
 
         let mut g = self.inner.lock_group();

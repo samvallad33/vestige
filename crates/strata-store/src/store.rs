@@ -3360,6 +3360,10 @@ impl StrataStore {
         let prev = self.checkpoints.last().map_or([0u8; 32], checkpoint_hash);
         let cp = Checkpoint::seal(ALGO_V2, log_seq, prev, &self.fsrs);
         let payload = borsh_vec(&cp)?;
+        // Stage a durable pending anchor before appending to the log so a crash
+        // during the very first checkpoint (before `store.meta` exists) can recover
+        // safely without relaxing fail-closed detection of a deleted `store.meta`.
+        self.stage_pending_anchor(&cp)?;
         self.log
             .append_batch(vec![(KIND_STORE_CHECKPOINT, payload)])?;
         // Push immediately once durable in the append-only log so a transient anchor
@@ -3371,6 +3375,31 @@ impl StrataStore {
 
     fn meta_path(&self) -> PathBuf {
         self.dir.join(META_NAME)
+    }
+
+    fn pending_meta_path(&self) -> PathBuf {
+        self.dir.join(format!("{META_NAME}.pending"))
+    }
+
+    fn stage_pending_anchor(&self, cp: &Checkpoint) -> Result<(), StoreError> {
+        let meta = StoreMeta {
+            magic: *b"STRSTME1",
+            head_checkpoint_hash: checkpoint_hash(cp),
+            head_log_seq: cp.log_seq,
+        };
+        let bytes = borsh_vec(&meta)?;
+        let tmp = self
+            .dir
+            .join(format!("{META_NAME}.pending.{}.tmp", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, self.pending_meta_path())?;
+        sync_dir(&self.dir)?;
+        Ok(())
     }
 
     fn write_anchor(&self, cp: &Checkpoint) -> Result<(), StoreError> {
@@ -3390,22 +3419,37 @@ impl StrataStore {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, self.meta_path())?;
+        let _ = std::fs::remove_file(self.pending_meta_path());
         sync_dir(&self.dir)?;
         Ok(())
     }
 
-    fn read_meta(&self) -> Option<StoreMeta> {
-        let bytes = std::fs::read(self.meta_path()).ok()?;
+    fn read_meta_from(path: &Path) -> Option<StoreMeta> {
+        let bytes = std::fs::read(path).ok()?;
         let meta = StoreMeta::try_from_slice(&bytes).ok()?;
         (meta.magic == *b"STRSTME1").then_some(meta)
     }
 
+    fn read_meta(&self) -> Option<StoreMeta> {
+        Self::read_meta_from(&self.meta_path())
+    }
+
+    fn read_pending_meta(&self) -> Option<StoreMeta> {
+        Self::read_meta_from(&self.pending_meta_path())
+    }
+
     /// Crash-safe open recovery for the narrow window where `seal_checkpoint` durably
     /// appended one checkpoint frame to the log and crashed before renaming `store.meta`.
-    /// Only recovers when `store.meta` already exists and matches the immediately preceding
-    /// checkpoint (`checkpoints[len - 2]`) AND full FSRS fold verification succeeds.
-    /// A completely deleted `store.meta` (`None`) still fails closed to detect tampering.
+    /// Recovers when:
+    /// 1) `store.meta` exists and matches `checkpoints[len - 2]` (1-behind), OR
+    /// 2) This was the very first checkpoint (`checkpoints.len() == 1`, genesis prev hash)
+    ///    and a matching `store.meta.pending` marker survived from `seal_checkpoint`.
+    ///
+    /// A deleted `store.meta` with no matching pending marker still fails closed.
     fn recover_and_verify_checkpoint_chain(&self) -> Result<(), StoreError> {
+        if self.checkpoints.is_empty() && self.pending_meta_path().exists() {
+            let _ = std::fs::remove_file(self.pending_meta_path());
+        }
         let recoverable_head = match (self.checkpoints.last(), self.read_meta()) {
             (Some(head), Some(meta))
                 if self.checkpoints.len() >= 2
@@ -3417,6 +3461,16 @@ impl StrataStore {
                             prev.log_seq == meta.head_log_seq
                                 && checkpoint_hash(prev) == meta.head_checkpoint_hash
                         }) =>
+            {
+                Some(*head)
+            }
+            (Some(head), None)
+                if self.checkpoints.len() == 1
+                    && head.prev_checkpoint == [0u8; 32]
+                    && self.read_pending_meta().is_some_and(|pending| {
+                        pending.head_log_seq == head.log_seq
+                            && pending.head_checkpoint_hash == checkpoint_hash(head)
+                    }) =>
             {
                 Some(*head)
             }

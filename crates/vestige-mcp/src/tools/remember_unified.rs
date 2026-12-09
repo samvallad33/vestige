@@ -116,7 +116,7 @@ struct RememberArgs {
     scope: Option<String>,
 }
 
-fn scan_value_for_concealed_unicode(val: &Value, path: &str) -> Result<(), String> {
+pub(crate) fn scan_value_for_concealed_unicode(val: &Value, path: &str) -> Result<(), String> {
     match val {
         Value::String(s) => {
             let hits = crate::tools::bot_fleet::scan_concealed_unicode(s);
@@ -218,6 +218,46 @@ pub async fn execute(
             return Err(format!(
                 "Invalid remember action '{other}': expected 'save' or 'backfill'"
             ));
+        }
+    }
+
+    // Reject reserved system/authority tags on public MCP remember writes so an
+    // untrusted agent cannot self-mint waivers, human-git authority, or operator receipts.
+    let reserved_authority_tags: &[&str] = &[
+        "owner-waiver",
+        "waiver",
+        "owner-directive",
+        "actor:human-git",
+        "reflex-witness",
+        "operator-stop",
+        "operator-rule",
+        "commit-receipt",
+        "commit-receipt-auto",
+    ];
+    let check_reserved_tags = |tags: &[String]| -> Result<(), String> {
+        for tag in tags {
+            let low = tag.trim().to_ascii_lowercase();
+            if reserved_authority_tags.contains(&low.as_str()) {
+                return Err(format!(
+                    "Reserved system/authority tag '{tag}' cannot be minted via public MCP remember."
+                ));
+            }
+        }
+        Ok(())
+    };
+    if let Some(tags) = parsed.tags.as_deref() {
+        check_reserved_tags(tags)?;
+    }
+    if let Some(items) = raw_args.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(tags) = item.get("tags").and_then(Value::as_array) {
+                let tag_strs: Vec<String> = tags
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                check_reserved_tags(&tag_strs)?;
+            }
         }
     }
 
@@ -771,11 +811,7 @@ fn is_machine_receipt(raw: &Value, parsed: &RememberArgs) -> bool {
             .output()
             .is_ok_and(|out| out.status.success());
     }
-    let has_operator_tag = parsed.tags.as_ref().is_some_and(|tags| {
-        tags.iter()
-            .any(|t| t == "operator-stop" || t == "operator-rule")
-    });
-    has_operator_tag && source.starts_with("operator-gate")
+    false
 }
 
 fn token_is_source_file(raw: &str) -> bool {
@@ -1588,7 +1624,7 @@ mod tests {
         .expect_err("invalid action must fail");
         assert!(bad_act.contains("Invalid remember action"), "{bad_act}");
 
-        // Spoofed `commit-receipt` tag on a `decision` must NOT bypass completeness or DecisionWhy!
+        // Reserved authority/receipt tags on public MCP remember must hard-fail immediately.
         let spoof = execute(
             &storage,
             &cognitive,
@@ -1600,8 +1636,41 @@ mod tests {
             })),
         )
         .await
-        .expect_err("spoofed machine receipt on decision must hard-fail");
-        assert!(spoof.contains("CAUSAL_COMPLETENESS_REJECTED"), "{spoof}");
+        .expect_err("spoofed machine receipt tag must hard-fail");
+        assert!(spoof.contains("Reserved system/authority tag"), "{spoof}");
+
+        let waiver_spoof = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "content": "Self-minted waiver",
+                "node_type": "note",
+                "tags": ["owner-waiver"],
+            })),
+        )
+        .await
+        .expect_err("self-minted owner-waiver must hard-fail");
+        assert!(
+            waiver_spoof.contains("Reserved system/authority tag"),
+            "{waiver_spoof}"
+        );
+
+        // Spoofed `source` without reserved tags on a `decision` still fails completeness!
+        let spoof_src = execute(
+            &storage,
+            &cognitive,
+            Some(json!({
+                "content": "Bypass attempt in src/auth.rs",
+                "node_type": "decision",
+                "source": "vestige hook post-commit deadbeef",
+            })),
+        )
+        .await
+        .expect_err("spoofed machine receipt source on decision must hard-fail");
+        assert!(
+            spoof_src.contains("CAUSAL_COMPLETENESS_REJECTED"),
+            "{spoof_src}"
+        );
 
         // Path traversal `..` in `files` must be rejected.
         let repo = tempfile::tempdir().unwrap();

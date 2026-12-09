@@ -1710,6 +1710,39 @@ impl McpServer {
                 .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
         }
 
+        // Centralized Invisible Unicode Concealment & Trojan Source Firewall:
+        // inspect every state-mutating MCP call (remember, curate, session,
+        // intention, memory, ghostlink, project, backfill, smart_ingest, ingest)
+        // before it can write bytes into Strata or project into rule files.
+        if matches!(
+            operation_name.as_str(),
+            "remember"
+                | "curate"
+                | "session"
+                | "intention"
+                | "memory"
+                | "ghostlink"
+                | "project"
+                | "backfill"
+                | "smart_ingest"
+                | "ingest"
+        ) && let Some(ref args_val) = operation_args
+            && let Err(msg) =
+                tools::remember_unified::scan_value_for_concealed_unicode(args_val, "")
+        {
+            let error_content = serde_json::json!({ "error": msg });
+            let call_result = CallToolResult {
+                content: vec![crate::protocol::messages::ToolResultContent {
+                    content_type: "text".to_string(),
+                    text: error_content.to_string(),
+                }],
+                structured_content: Some(error_content),
+                is_error: Some(true),
+            };
+            return serde_json::to_value(call_result)
+                .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
+        }
+
         // 4.0: erasure-class calls are withheld on a Strata log. Refuse before
         // tracing and before the Memory-PR review gate, so a withheld call
         // cannot open a pending purge or suppress review either.

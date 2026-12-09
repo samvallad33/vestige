@@ -45,16 +45,25 @@ fn canonical_rules_sha256(rules: &[CompiledRule]) -> String {
 /// corrupt, or built under an older rule-compiler `schema_version`.
 pub fn load_snapshot(data_dir: &Path) -> CompiledRuleSet {
     let path = rules_snapshot_path(data_dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return CompiledRuleSet::default();
-    };
-    let Ok(parsed) = serde_json::from_str::<CompiledRuleSet>(&raw) else {
-        return CompiledRuleSet::default();
-    };
-    if parsed.schema_version < RULES_SCHEMA_VERSION {
-        return CompiledRuleSet::default();
+    for attempt in 0..3 {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            if !path.exists() || attempt == 2 {
+                return CompiledRuleSet::default();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<CompiledRuleSet>(&raw) {
+            if parsed.schema_version < RULES_SCHEMA_VERSION {
+                return CompiledRuleSet::default();
+            }
+            return parsed;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
-    parsed
+    CompiledRuleSet::default()
 }
 
 /// Discovers optional secondary store paths from `~/.vestige/stores.json` when available.
@@ -138,12 +147,22 @@ pub fn save_snapshot_atomic(data_dir: &Path, set: &mut CompiledRuleSet) -> Resul
     let tmp_path = path.with_file_name(format!("compiled_rules.json.tmp.{pid}.{nanos}"));
     fs::write(&tmp_path, &json).map_err(|e| format!("write temp rules file failed: {e}"))?;
 
-    if let Err(rename_err) = fs::rename(&tmp_path, &path) {
-        if fs::write(&path, &json).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("atomic swap rules snapshot failed: {rename_err}"));
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match fs::rename(&tmp_path, &path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+            }
         }
+    }
+    if let Some(rename_err) = last_err {
         let _ = fs::remove_file(&tmp_path);
+        return Err(format!("atomic swap rules snapshot failed: {rename_err}"));
     }
     Ok(())
 }

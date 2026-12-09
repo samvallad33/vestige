@@ -24,7 +24,7 @@ function resolveBridge() {
   }
   const installed = join(homedir(), ".vestige", "memory", "hooks", "vestige-bridge.cjs");
   if (existsSync(installed)) return installed;
-  const repoLocal = fileURLToPath(new URL("../../../packages/vestige-init/hooks/vestige-bridge.cjs", import.meta.url));
+  const repoLocal = fileURLToPath(new URL("../../vestige-bridge.cjs", import.meta.url));
   if (existsSync(repoLocal)) return repoLocal;
   return installed;
 }
@@ -47,9 +47,11 @@ function callBridge(event, payload, directory) {
       windowsHide: true,
     }
   );
-  if (res.error || res.status !== 0) {
+  if (res.error || (res.status !== 0 && res.status !== 2)) {
     const errText = String(res.stderr || (res.error && res.error.message) || "").trim();
-    return { deny: true, reason: errText || `Vestige bridge blocked execution (exit ${res.status}). Fail-closed.` };
+    return (isPre || event === "Stop")
+      ? { deny: true, reason: errText || `Vestige bridge blocked execution (exit ${res.status}). Fail-closed.` }
+      : {};
   }
   const out = String(res.stdout || "").trim();
   if (!out) {
@@ -127,7 +129,8 @@ export const VestigePlugin = async ({ directory, worktree }) => {
       const cid = String(input?.callID || input?.callId || "");
       const cachedArgs = cid && callArgsById.has(cid) ? callArgsById.get(cid) : undefined;
       if (cid) callArgsById.delete(cid);
-      const hasErr = Boolean(output?.metadata?.error || (output?.output && /error|failed/i.test(String(output.title || ""))));
+      const exitCode = typeof output?.metadata?.exit === "number" ? output.metadata.exit : 0;
+      const hasErr = Boolean(output?.metadata?.error || exitCode !== 0);
       callBridge(
         hasErr ? "PostToolUseFailure" : "PostToolUse",
         {

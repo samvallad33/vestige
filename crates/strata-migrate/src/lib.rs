@@ -605,8 +605,15 @@ fn receipt_matching(dir: &Path, source_blake3: &str) -> Option<records::Migratio
             if cursor.is_empty() {
                 break;
             }
-            if cursor.len() == strata::TRAILER_WIRE_SIZE && strata::parse_frame(cursor).is_err() {
-                break;
+            if cursor.len() == strata::TRAILER_WIRE_SIZE {
+                let is_full_valid_frame = strata::parse_frame(cursor).is_ok_and(|(f, used)| {
+                    used == strata::TRAILER_WIRE_SIZE
+                        && f.payload_blake3 == strata::payload_blake3(f.kind, &f.payload)
+                        && f.prev_frame_hash == expected_prev_frame
+                });
+                if !is_full_valid_frame {
+                    break;
+                }
             }
             let Ok(frame) = strata::Frame::deserialize_reader(&mut cursor) else {
                 return None;

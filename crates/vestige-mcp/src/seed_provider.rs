@@ -426,7 +426,15 @@ impl LocalSeedGuardProvider {
             raw.op_rule.clone()
         };
 
-        let waiver_grounded = strata.is_some_and(|s| !s.waivers.is_empty())
+        let all_violations_waived = strata.is_some_and(|s| {
+            !s.waivers.is_empty()
+                && s.compiled_violations.iter().all(|hit| {
+                    s.waivers.iter().any(|(_, body)| {
+                        body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id)
+                    })
+                })
+        });
+        let waiver_grounded = all_violations_waived
             && raw.immune_op == "HONORED_WAIVER"
             && raw.verdict == "ALLOW"
             && raw.risk <= 2
@@ -640,25 +648,24 @@ impl SeedGuardProvider for LocalSeedGuardProvider {
             StrataHydrationContext::default()
         };
 
-        if let Some(first_hit) = strata.compiled_violations.first() {
-            let has_matching_waiver = strata.waivers.iter().any(|(_, body)| {
-                body.contains(&first_hit.rule_id) || body.contains(&first_hit.source_memory_id)
-            });
-            if !has_matching_waiver {
-                return GuardEvalVerdict::deny(
-                    self.provider_id(),
-                    first_hit.rule_id.clone(),
-                    None,
-                    format!(
-                        "Blocked by compiled Strata rule {} (source {}): {} — {}",
-                        first_hit.rule_id,
-                        first_hit.source_memory_id,
-                        first_hit.summary,
-                        first_hit.remediation
-                    ),
-                    elapsed_us(),
-                );
-            }
+        if let Some(unwaived_hit) = strata.compiled_violations.iter().find(|hit| {
+            !strata.waivers.iter().any(|(_, body)| {
+                body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id)
+            })
+        }) {
+            return GuardEvalVerdict::deny(
+                self.provider_id(),
+                unwaived_hit.rule_id.clone(),
+                None,
+                format!(
+                    "Blocked by compiled Strata rule {} (source {}): {} — {}",
+                    unwaived_hit.rule_id,
+                    unwaived_hit.source_memory_id,
+                    unwaived_hit.summary,
+                    unwaived_hit.remediation
+                ),
+                elapsed_us(),
+            );
         }
 
         let prompt = Self::build_prompt_with_strata(req, &strata, &ring0);
@@ -733,7 +740,29 @@ fn lexical_escapes_cwd(cwd_str: &str, file_str: &str) -> bool {
             .is_some_and(u8::is_ascii_alphabetic)
             && file_norm.as_bytes().get(1) == Some(&b':'));
     if is_abs {
-        return false;
+        let mut resolved: Vec<&str> = Vec::new();
+        for seg in file_norm.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let min_len = usize::from(
+                        resolved
+                            .first()
+                            .is_some_and(|s| s.len() == 2 && s.ends_with(':')),
+                    );
+                    if resolved.len() > min_len {
+                        resolved.pop();
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
+        let matches_prefix = resolved.len() >= cwd_parts.len()
+            && resolved
+                .iter()
+                .zip(cwd_parts.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        return !matches_prefix;
     }
     let mut stack: Vec<&str> = cwd_parts.clone();
     for seg in file_norm.split('/') {
@@ -785,7 +814,14 @@ fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -> bool {
             if existing_ancestor.is_none() {
                 existing_ancestor = Some(probe);
             }
-            if meta.file_type().is_symlink() {
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                (meta.file_attributes() & 0x0400) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = false;
+            if meta.file_type().is_symlink() || is_reparse {
                 saw_symlink = true;
             }
         }
@@ -1082,11 +1118,7 @@ fn push_node_record(
     }
     let clean_id = sanitize_channel_text(&node.id, 32);
     let clean_body = sanitize_channel_text(&node.content, MAX_RATIONALE_NODE_CHARS);
-    if node
-        .tags
-        .iter()
-        .any(|t| t == "waiver" || t == "owner-waiver")
-    {
+    if node.tags.iter().any(|t| t == "owner-waiver") {
         if !ctx.waivers.iter().any(|(id, _)| id == &clean_id) {
             ctx.waivers.push((clean_id, clean_body));
         }

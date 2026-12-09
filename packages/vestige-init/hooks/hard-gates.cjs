@@ -1092,7 +1092,7 @@ const FAIL_LOCK_SHELL_TOOL_RE = /^(?:bash|shell|local_shell|exec|exec_command|ex
 function countsAsFailLock(toolName, command, errorText) {
   const tool = String(toolName || '').trim();
   if (!tool) return false;
-  if (/^mcp__[^_]*vestige[^_]*__/i.test(tool) || /^(?:session|remember|recall|causal_walk|curate|precedent)$/i.test(tool)) return false;
+  if (/^mcp__[a-z0-9_-]*vestige[a-z0-9_-]*__/i.test(tool) || /^(?:vestige[:.])?(?:session|remember|recall|causal_walk|curate|precedent|memory|smart_ingest|ghostlink)$/i.test(tool)) return false;
   const text = String(errorText || '');
   if (FAIL_LOCK_REFUSED_RE.test(text)) return false;
   const missing = FAIL_LOCK_MISSING_RE.test(text);
@@ -1558,6 +1558,7 @@ function extractShellSensitiveEditPath(cmd) {
 
 module.exports = {
   countsAsFailLock,
+  FAIL_LOCK_SHELL_TOOL_RE,
   extractSourceEditPaths,
   extractConflictHoldIds,
   doesCurateActionResolveContradictions,

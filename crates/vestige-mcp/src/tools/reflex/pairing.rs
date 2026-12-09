@@ -95,7 +95,13 @@ fn segment(command: &str) -> Vec<String> {
 }
 
 fn program(word: &str) -> String {
-    word.rsplit(['/', '\\']).next().unwrap_or(word).to_string()
+    let cleaned = word.trim_matches(|c: char| matches!(c, '"' | '\''));
+    let leaf = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".exe") {
+        leaf[..leaf.len() - 4].to_string()
+    } else {
+        leaf.to_string()
+    }
 }
 
 /// The first words that name what was run: the program and its first
@@ -529,7 +535,15 @@ pub(super) async fn on_event(
     }
     match inp.event.as_str() {
         "PostToolUseFailure" => {
-            let Some(f) = classify(&inp.tool, &inp.command, &inp.error, inp.interrupt) else {
+            if super::enforce::is_vestige_tool_name(&inp.tool) {
+                return out;
+            }
+            let combined_err = if inp.stderr.trim().is_empty() {
+                inp.error.clone()
+            } else {
+                format!("{}\n{}", inp.error, inp.stderr)
+            };
+            let Some(f) = classify(&inp.tool, &inp.command, &combined_err, inp.interrupt) else {
                 return out;
             };
             let (known, last_write) = {

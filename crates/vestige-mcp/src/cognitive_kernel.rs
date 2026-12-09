@@ -2063,16 +2063,26 @@ pub fn build_focusing_inventory(
         live_nodes.push((node, edges, is_closed, is_failure, is_reopened_failure));
     }
 
+    // Pre-pass: record every fix targeted by a `reopened` edge before supersession checks.
+    for (node, edges, _, _, _) in &live_nodes {
+        for e in edges {
+            if e.source_id == node.id && e.link_type == "reopened" && e.target_id != node.id {
+                reopened_fix_ids.insert(e.target_id.clone());
+            }
+        }
+    }
+
     // Mark older pre-fix repeats of an already-closed `fail-*` signature as effectively closed,
     // and count only still-open occurrences per `fail-*` signature.
-    for (node, edges, is_closed, _, _) in &mut live_nodes {
+    for (node, _, is_closed, _, is_reopened_failure) in &mut live_nodes {
         if !*is_closed {
-            let superseded_by_newer_close = node.tags.iter().any(|t| {
-                t.starts_with("fail-")
-                    && latest_closed_fail_sig
-                        .get(t)
-                        .is_some_and(|closed_at| node.created_at <= *closed_at)
-            });
+            let superseded_by_newer_close = !*is_reopened_failure
+                && node.tags.iter().any(|t| {
+                    t.starts_with("fail-")
+                        && latest_closed_fail_sig
+                            .get(t)
+                            .is_some_and(|closed_at| node.created_at < *closed_at)
+                });
             if superseded_by_newer_close {
                 *is_closed = true;
                 closed_ids.insert(node.id.clone());
@@ -2081,11 +2091,6 @@ pub fn build_focusing_inventory(
             for tag in &node.tags {
                 if tag.starts_with("fail-") {
                     *fail_sig_counts.entry(tag.clone()).or_insert(0) += 1;
-                }
-            }
-            for e in edges.iter() {
-                if e.source_id == node.id && e.link_type == "reopened" && e.target_id != node.id {
-                    reopened_fix_ids.insert(e.target_id.clone());
                 }
             }
         }
@@ -2193,7 +2198,7 @@ pub fn build_focusing_inventory(
         priority(a)
             .cmp(&priority(b))
             .then_with(|| b.0.created_at.cmp(&a.0.created_at))
-            .then_with(|| a.0.id.cmp(&b.0.id))
+            .then_with(|| b.0.id.cmp(&a.0.id))
     });
 
     for (node, edges, is_closed, is_failure, is_reopened_failure) in &live_nodes {
@@ -2942,13 +2947,31 @@ pub fn execute_focusing_movement(
                     "Focusing carry_forward blocked: referent '{referent_for_scope}' is outside scope '{scope}'"
                 ));
             }
-            let receipt_verified = !receipt.is_empty()
-                && (storage
-                    .receipt_attestation_status(&receipt)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                    || storage.get_node(&receipt).ok().flatten().is_some());
+            let receipt_verified =
+                !receipt.is_empty()
+                    && receipt != referent_for_scope
+                    && (storage
+                        .receipt_attestation_status(&receipt)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        || (storage.node_is_in_scope(&receipt, scope).unwrap_or(false)
+                            && storage
+                                .get_node(&receipt)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|rnode| {
+                                    !rnode.tags.iter().any(|t| {
+                                        t.starts_with("fail-") || t == "unverified-receipt"
+                                    }) && rnode.tags.iter().any(|t| {
+                                        t == "witness"
+                                            || t == "vestige-witness"
+                                            || t == "reflex-witness"
+                                            || t == "commit-receipt"
+                                            || t == "commit-receipt-auto"
+                                            || t.starts_with("tree-")
+                                    })
+                                })));
             let (outcome, summary, has_rejected) = {
                 let proc = k
                     .focusing_processes
@@ -2981,8 +3004,10 @@ pub fn execute_focusing_movement(
                 } else {
                     "unverified-receipt".to_string()
                 },
-                format!("execution-receipt:{}", outcome.execution_receipt),
             ];
+            if receipt_verified {
+                explication_tags.push(format!("execution-receipt:{}", outcome.execution_receipt));
+            }
             if has_rejected {
                 explication_tags.push("rejected-handle".to_string());
             }
@@ -3010,7 +3035,7 @@ pub fn execute_focusing_movement(
                 let mut targets = vec![outcome.referent_handle.clone()];
                 // If closing a `fail-*` referent, also close same-scope sibling occurrences
                 // sharing that exact `fail-*` signature so one carry_forward clears the crux.
-                if let Some(ref rnode) = referent_node {
+                if receipt_verified && let Some(ref rnode) = referent_node {
                     let fail_sigs: Vec<&String> = rnode
                         .tags
                         .iter()
@@ -3724,8 +3749,8 @@ mod focusing_audit_tests {
         .expect_err("cross-scope carry_forward must error");
         assert!(cross_err.contains("outside scope"), "{cross_err}");
 
-        // Same-scope carry_forward with unverified dummy receipt must NOT stamp "verified",
-        // and must close ALL 6 sibling nodes of `fail-deadbeef`.
+        // Same-scope carry_forward with unverified dummy receipt must NOT stamp "verified"
+        // or "execution-receipt:*" and must NOT fan-out close sibling fail-deadbeef nodes.
         let out = execute_focusing_movement(
             store.as_ref(),
             None,
@@ -3747,25 +3772,32 @@ mod focusing_audit_tests {
             created_node.tags
         );
         assert!(
+            !created_node
+                .tags
+                .iter()
+                .any(|t| t.starts_with("execution-receipt:")),
+            "dummy receipt must NEVER attach execution-receipt tag: {:?}",
+            created_node.tags
+        );
+        assert!(
             created_node.tags.iter().any(|t| t == "unverified-receipt"),
             "{:?}",
             created_node.tags
         );
         assert_eq!(
             out["closedTargets"].as_array().map(Vec::len),
-            Some(6),
-            "carry_forward must close all 6 sibling fail-deadbeef nodes"
+            Some(1),
+            "unverified carry_forward must close only the referent, not fan-out siblings"
         );
 
         let after = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("after");
         assert_eq!(
             after["clearingSpace"]["total_unresolved"], 0,
-            "all 6 sibling failures must now be cleared: {after}"
+            "older pre-close siblings are superseded once the newest occurrence is closed: {after}"
         );
         assert_eq!(after["clearingSpace"]["clear_space_ratio_bps"], 10_000);
 
         // Now verify positive proof path + pre-fix orphan vs post-fix reopened regression:
-        // 1) Ingest an unclosed failure AFTER the previous close -> must re-appear as 1 open concern.
         let witness = store
             .ingest_in_scope_with_secret_policy(
                 vestige_core::IngestInput {

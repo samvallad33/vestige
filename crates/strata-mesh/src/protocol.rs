@@ -211,11 +211,7 @@ fn pack_dir(dir: &Path) -> Result<Vec<u8>, MeshError> {
         if name == KEY_FILE {
             return Err(MeshError::SigningSeed);
         }
-        if Path::new(&name).extension().is_some_and(|ext| ext == "seg")
-            || name == "chain.manifest"
-            || name == "writer.pub"
-            || name == "head.state"
-        {
+        if is_allowed_export_filename(&name) {
             files.push((name, fs::read(&path)?));
         }
     }

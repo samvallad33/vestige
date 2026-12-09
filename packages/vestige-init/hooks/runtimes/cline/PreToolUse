@@ -9,7 +9,7 @@ const event = path.basename(__filename);
 const bridge = [
   process.env.VESTIGE_BRIDGE_PATH,
   path.join(os.homedir(), '.vestige', 'memory', 'hooks', 'vestige-bridge.cjs'),
-  path.resolve(__dirname, '../../../packages/vestige-init/hooks/vestige-bridge.cjs'),
+  path.resolve(__dirname, '../../vestige-bridge.cjs'),
 ].find(p => p && fs.existsSync(p));
 
 if (!bridge) {

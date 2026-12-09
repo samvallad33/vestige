@@ -674,13 +674,13 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                     }
                     expanded.push(sub);
                 }
-            } else if toks.len() >= 3
+            } else if toks.len() >= 2
                 && matches!(
                     bin.as_str(),
                     "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
                 )
             {
-                for idx in 1..toks.len().saturating_sub(1) {
+                for idx in 1..toks.len() {
                     let Some(tok_i) = toks.get(idx) else {
                         break;
                     };
@@ -699,10 +699,12 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                         }
                         break;
                     }
-                    if matches!(
-                        flag.as_str(),
-                        "-c" | "/c" | "-command" | "-lc" | "-ic" | "-xc"
-                    ) {
+                    if idx + 1 < toks.len()
+                        && matches!(
+                            flag.as_str(),
+                            "-c" | "/c" | "-command" | "-lc" | "-ic" | "-xc"
+                        )
+                    {
                         let inner = toks.get(idx + 1..).unwrap_or(&[]).join(" ");
                         for sub in split_shell_segments_depth(&inner, depth + 1) {
                             if expanded.len() >= MAX_EXPANDED_SEGMENTS {
@@ -2516,8 +2518,111 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
     }
 }
 
+fn strip_ntfs_ads_and_trailing_dots(norm: &str) -> String {
+    let parts: Vec<&str> = norm.split('/').collect();
+    let last_idx = parts.len().saturating_sub(1);
+    let cleaned: Vec<&str> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            if seg == "." || seg == ".." || (idx == 0 && seg.len() == 2 && seg.ends_with(':')) {
+                return seg;
+            }
+            let no_ads = if idx == last_idx && !seg.starts_with("$env:") {
+                seg.split(':').next().unwrap_or(seg)
+            } else {
+                seg
+            };
+            no_ads.trim_end_matches(['.', ' '])
+        })
+        .collect();
+    cleaned.join("/")
+}
+
+fn expand_ps_encoded_commands(cmd: &str) -> Result<Option<String>, &'static str> {
+    let mut decoded_parts = Vec::new();
+    for seg in cmd.split([';', '\n', '\r', '|', '&']) {
+        let raw_toks = tokenize_shell_segment(seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        let Some(first) = toks.first() else {
+            continue;
+        };
+        let exe = base_exe_name(first);
+        if !matches!(exe.as_str(), "pwsh" | "powershell") {
+            continue;
+        }
+        for idx in 1..toks.len() {
+            let Some(tok) = toks.get(idx) else {
+                break;
+            };
+            let flag = tok.to_ascii_lowercase();
+            if !is_ps_encoded_flag(&flag) {
+                continue;
+            }
+            let Some(payload) = toks.get(idx + 1) else {
+                return Err("Missing PowerShell -EncodedCommand payload is blocked (fail-closed).");
+            };
+            match decode_ps_encoded_command(payload) {
+                Some(decoded) => decoded_parts.push(decoded),
+                None => {
+                    return Err(
+                        "Unparseable PowerShell -EncodedCommand payload is blocked (fail-closed).",
+                    );
+                }
+            }
+            break;
+        }
+    }
+    if decoded_parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!("{cmd}\n{}", decoded_parts.join("\n"))))
+    }
+}
+
+fn has_file_redirect_target(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'>' {
+            if i > 0 && matches!(bytes.get(i - 1), Some(b'=' | b'-')) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            if bytes.get(j) == Some(&b'>') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'&') && matches!(bytes.get(j + 1), Some(b'1' | b'2')) {
+                i = j + 2;
+                continue;
+            }
+            while bytes.get(j).is_some_and(|ch| matches!(ch, b' ' | b'\t')) {
+                j += 1;
+            }
+            let rest = lower.get(j..).unwrap_or("");
+            let is_null_target = ["/dev/null", "$null"].iter().any(|null_dev| {
+                rest.strip_prefix(null_dev).is_some_and(|after| {
+                    after.is_empty()
+                        || after.as_bytes().first().is_some_and(|b| {
+                            b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b')' | b'}')
+                        })
+                })
+            });
+            if is_null_target {
+                i = j + 1;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_sensitive_secret_path(path: &str) -> bool {
-    let p = lexical_normalize_path(path, None).to_ascii_lowercase();
+    let p =
+        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
     let leaf = p.rsplit('/').next().unwrap_or(p.as_str());
     if matches!(
         leaf,
@@ -2599,7 +2704,8 @@ fn is_write_tool(tool: &str) -> bool {
 }
 
 fn is_protected_kernel_path(path: &str) -> bool {
-    let p = lexical_normalize_path(path, None).to_ascii_lowercase();
+    let p =
+        strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
     let rel = p.trim_start_matches("./");
     p.contains("/.operator/")
         || p.ends_with("/.operator")
@@ -2688,6 +2794,10 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
         || trimmed.contains("<(")
         || trimmed.contains(">(")
         || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('\\')
+        || trimmed.contains('\'')
+        || trimmed.contains('"')
     {
         return false;
     }
@@ -2697,22 +2807,52 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     if first == "tail" && toks.iter().any(|t| *t == "-f" || *t == "--follow") {
         return false;
     }
+    if lower.starts_with("git ")
+        && toks
+            .iter()
+            .skip(1)
+            .any(|t| *t == "-o" || t.starts_with("--output"))
+    {
+        return false;
+    }
     if lower.starts_with("git branch") {
-        let mutating = toks.iter().any(|t| {
+        return toks.iter().skip(2).all(|t| {
             matches!(
                 *t,
-                "-d" | "--delete" | "-f" | "--force" | "-m" | "--move" | "-c" | "--copy"
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--color"
+                    | "--no-color"
             )
         });
-        return !mutating;
     }
     for raw_tok in trimmed.split_whitespace().skip(1) {
         let cleaned = raw_tok.trim_matches(|c: char| matches!(c, '"' | '\''));
-        if cleaned.is_empty() || cleaned.starts_with('-') {
+        if cleaned.is_empty() {
             continue;
         }
-        let resolved = lexical_normalize_path(cleaned, cwd);
-        if is_sensitive_secret_path(&resolved) {
+        let candidate = if let Some((_, rhs)) = cleaned.split_once('=') {
+            rhs
+        } else if let Some(rest) = cleaned.strip_prefix("-f").filter(|r| !r.is_empty()) {
+            rest
+        } else if cleaned.starts_with('-') {
+            continue;
+        } else {
+            cleaned
+        };
+        if candidate.is_empty() {
+            continue;
+        }
+        let resolved = lexical_normalize_path(candidate, cwd);
+        if is_sensitive_secret_path(&resolved) || is_protected_kernel_path(&resolved) {
             return false;
         }
     }
@@ -2997,9 +3137,21 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         return deny(rule, asi, reason);
     }
 
+    let expanded_ps_cmd = if is_shell_tool(&req.tool_name)
+        && let Some(raw_cmd) = req.command.as_deref()
+    {
+        match expand_ps_encoded_commands(raw_cmd) {
+            Ok(expanded) => expanded,
+            Err(reason) => return deny("OP-002", "ASI02", reason.into()),
+        }
+    } else {
+        None
+    };
+
     if is_shell_tool(&req.tool_name)
-        && let Some(cmd) = req.command.as_deref()
-        && !is_strictly_readonly_shell_in_cwd(cmd, req.cwd.as_deref())
+        && let Some(cmd) = expanded_ps_cmd.as_deref().or(req.command.as_deref())
+        && (expanded_ps_cmd.is_some()
+            || !is_strictly_readonly_shell_in_cwd(cmd, req.cwd.as_deref()))
     {
         let stripped = strip_shell_comment(cmd);
         let lower = stripped.to_ascii_lowercase();
@@ -3144,8 +3296,18 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 if cleaned.is_empty() {
                     return None;
                 }
-                let resolved = lexical_normalize_path(cleaned, req.cwd.as_deref());
-                is_sensitive_secret_path(&resolved).then_some(cleaned.to_string())
+                let candidate = if let Some((_, rhs)) = cleaned.split_once('=') {
+                    rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | '>' | '<' | ';' | ','))
+                } else if let Some(rest) = cleaned.strip_prefix("-f").filter(|r| !r.is_empty()) {
+                    rest
+                } else {
+                    cleaned
+                };
+                if candidate.is_empty() {
+                    return None;
+                }
+                let resolved = lexical_normalize_path(candidate, req.cwd.as_deref());
+                is_sensitive_secret_path(&resolved).then_some(candidate.to_string())
             }) {
                 return deny(
                     "OP-011",
@@ -3174,25 +3336,7 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
         if let Some(reason) = check_trifecta_exfil_shell(cmd) {
             return deny("OP-TRIFECTA-EGRESS", "ASI03", reason);
         }
-        let strip_benign_redirects = |s: &str| -> String {
-            let mut out = s.to_string();
-            for pat in [
-                "2>&1",
-                "1>&2",
-                ">&2",
-                ">&1",
-                "2>$null",
-                "&>$null",
-                ">$null",
-                "2>/dev/null",
-                "&>/dev/null",
-                ">/dev/null",
-            ] {
-                out = out.replace(pat, " ");
-            }
-            out
-        };
-        let has_file_redirect = strip_benign_redirects(&lower).contains('>');
+        let has_file_redirect = has_file_redirect_target(&lower);
         let seg_mentions_protected = |seg: &str| -> bool {
             tokenize_shell_segment(seg).into_iter().any(|tok| {
                 tok.split(|c: char| {
@@ -3219,6 +3363,14 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 let raw_toks = tokenize_shell_segment(seg);
                 let toks = strip_shell_wrappers(&raw_toks);
                 let exe = toks.first().map_or_default(|t| base_exe_name(t));
+                if exe == "git"
+                    && toks
+                        .iter()
+                        .skip(1)
+                        .any(|t| t == "-o" || t.to_ascii_lowercase().starts_with("--output"))
+                {
+                    return true;
+                }
                 matches!(
                     exe.as_str(),
                     "rm" | "del"

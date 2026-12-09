@@ -282,9 +282,16 @@ pub fn joiner_message(code: &str, initiator_pake: &[u8]) -> Result<(Vec<u8>, Str
     Ok((ours, sas(&shared)))
 }
 
-/// True when the process is the non-interactive test hook.
+/// True when the process is the non-interactive test hook (test builds only).
+#[cfg(test)]
 pub fn test_confirm() -> bool {
     std::env::var("VESTIGE_MESH_TEST_CONFIRM").ok().as_deref() == Some("1")
+}
+
+/// Non-test builds never bypass human SAS confirmation via env vars.
+#[cfg(not(test))]
+pub fn test_confirm() -> bool {
+    false
 }
 
 /// Peers recorded for this data dir.

@@ -636,13 +636,16 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             }
         }
         "PostToolUseFailure" => {
-            note_failure(g, inp);
-            let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
             let spiral_eligible = spiral_counts_failure(inp);
+            if spiral_eligible {
+                note_failure(g, inp);
+            }
+            let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
             let spiral_msg = {
                 let s = g.session(&inp.session);
                 s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
-                if pairing::is_shell(&inp.tool)
+                if spiral_eligible
+                    && pairing::is_shell(&inp.tool)
                     && is_invalid_cli_flag_error(&inp.stderr, &inp.error)
                     && let Some(bin) = extract_cli_binary(&inp.command)
                     && !s.ledger.invalid_flag_locks.iter().any(|b| b == &bin)
@@ -1442,10 +1445,11 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
         let mut texts = Vec::new();
         for id in ids.iter().take(16) {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && !node
-                    .tags
-                    .iter()
-                    .any(|t| t == crate::commit_receipt::AUTO_TAG)
+                && !node.tags.iter().any(|t| {
+                    t == crate::commit_receipt::AUTO_TAG
+                        || t == crate::commit_receipt::RECEIPT_TAG
+                        || t == "operator-stop"
+                })
             {
                 texts.push(node.content);
             }
@@ -1475,6 +1479,7 @@ fn note_failure(g: &mut Global, inp: &Input) {
         s.open_failures
             .iter()
             .filter(|o| o.agent == agent)
+            .filter(|o| current_words.is_empty() || o.words == current_words)
             .filter(|o| {
                 !s.ledger
                     .unpaired
@@ -2008,7 +2013,7 @@ fn spiral_counts_failure(inp: &Input) -> bool {
     pairing::classify(&inp.tool, &inp.command, &text, inp.interrupt).is_some()
 }
 
-fn is_vestige_tool_name(tool: &str) -> bool {
+pub(super) fn is_vestige_tool_name(tool: &str) -> bool {
     let trimmed = tool.trim();
     if let Some(rest) = trimmed.strip_prefix("mcp__") {
         return rest
@@ -3147,11 +3152,41 @@ fn has_execution_receipt(storage: &Arc<Storage>, node: &vestige_core::KnowledgeN
         }
         if let Some(rest) = tag.strip_prefix("execution-receipt:") {
             let rest = rest.trim();
-            if !rest.is_empty()
-                && (storage.get_node(rest).ok().flatten().is_some()
-                    || storage.resolve_handle(rest).ids.len() == 1)
-            {
-                return true;
+            if !rest.is_empty() && rest != node.id {
+                if storage
+                    .receipt_attestation_status(rest)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return true;
+                }
+                let resolved_node = storage.get_node(rest).ok().flatten().or_else(|| {
+                    let ids = storage.resolve_handle(rest).ids;
+                    if ids.len() == 1 {
+                        ids.first()
+                            .and_then(|id| storage.get_node(id).ok().flatten())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(rnode) = resolved_node
+                    && rnode.id != node.id
+                    && !rnode
+                        .tags
+                        .iter()
+                        .any(|t| t.starts_with("fail-") || t == "unverified-receipt")
+                    && rnode.tags.iter().any(|t| {
+                        t == "witness"
+                            || t == "vestige-witness"
+                            || t == "reflex-witness"
+                            || t == "commit-receipt"
+                            || t == "commit-receipt-auto"
+                            || t.starts_with("tree-")
+                    })
+                {
+                    return true;
+                }
             }
         }
     }
