@@ -1,0 +1,1 @@
+{"hook_event_name":"PreToolUse","toolCall":{"name":"Bash","args":"{\"command\":\"bash -c \\\"rm -rf /\\\"\"}"}}

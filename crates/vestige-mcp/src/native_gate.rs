@@ -1282,6 +1282,123 @@ fn shell_rule_automaton() -> Option<&'static DoubleArrayAhoCorasick<u32>> {
     .as_ref()
 }
 
+fn decode_ps_encoded_command(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'')
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(cleaned.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in cleaned.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val: u8 = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) + u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
+        .collect();
+    String::from_utf16(&units)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn is_ps_encoded_flag(flag_lower: &str) -> bool {
+    let rest = flag_lower
+        .strip_prefix("--")
+        .or_else(|| flag_lower.strip_prefix('-'))
+        .or_else(|| flag_lower.strip_prefix('/'))
+        .unwrap_or("");
+    matches!(
+        rest,
+        "e" | "ec"
+            | "en"
+            | "enc"
+            | "enco"
+            | "encod"
+            | "encode"
+            | "encoded"
+            | "encodedc"
+            | "encodedco"
+            | "encodedcom"
+            | "encodedcomm"
+            | "encodedcomma"
+            | "encodedcomman"
+            | "encodedcommand"
+    )
+}
+
+fn expand_ps_encoded_commands(cmd: &str) -> Result<Option<String>, &'static str> {
+    let mut decoded_parts = Vec::new();
+    for seg in cmd.split([';', '\n', '\r', '|', '&']) {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        let Some(&first) = toks.first() else {
+            continue;
+        };
+        let exe = first
+            .trim_matches(|c: char| c == '"' || c == '\'')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(first)
+            .to_ascii_lowercase();
+        let exe = exe.strip_suffix(".exe").unwrap_or(&exe);
+        if !matches!(exe, "pwsh" | "powershell") {
+            continue;
+        }
+        for idx in 1..toks.len() {
+            let Some(&tok) = toks.get(idx) else {
+                break;
+            };
+            let flag = tok.to_ascii_lowercase();
+            if !is_ps_encoded_flag(&flag) {
+                continue;
+            }
+            let Some(&payload) = toks.get(idx + 1) else {
+                return Err("Missing PowerShell -EncodedCommand payload is blocked (fail-closed).");
+            };
+            match decode_ps_encoded_command(payload) {
+                Some(decoded) => decoded_parts.push(decoded),
+                None => {
+                    return Err(
+                        "Unparseable PowerShell -EncodedCommand payload is blocked (fail-closed).",
+                    );
+                }
+            }
+            break;
+        }
+    }
+    if decoded_parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!("{cmd}\n{}", decoded_parts.join("\n"))))
+    }
+}
+
 /// Evaluate the deterministic core rule table (`OP-001`..`OP-010`).
 /// Uses a single-pass `daachorse` double-array Aho-Corasick scan (~1.2 us/KB)
 /// to preserve exact rule precedence without O(R*N) repeated substring scans.
@@ -1355,9 +1472,15 @@ pub fn evaluate_deterministic_rules(
 
     // Shell command checks via single-pass Double-Array Aho-Corasick automaton.
     if is_shell_tool(&req.tool_name)
-        && let Some(cmd) = req.command.as_deref()
+        && let Some(raw_cmd) = req.command.as_deref()
     {
-        if is_strictly_readonly_shell(cmd) {
+        let expanded_cmd = match expand_ps_encoded_commands(raw_cmd) {
+            Ok(Some(expanded)) => Some(expanded),
+            Ok(None) => None,
+            Err(reason) => return Some(("OP-002", "ASI02", reason.into())),
+        };
+        let cmd = expanded_cmd.as_deref().unwrap_or(raw_cmd);
+        if expanded_cmd.is_none() && is_strictly_readonly_shell(cmd) {
             return None;
         }
         let lower = cmd.to_ascii_lowercase();
@@ -2110,5 +2233,23 @@ mod tests {
         let (total, passed) = run_self_test();
         assert!(total >= 15);
         assert_eq!(total, passed);
+    }
+
+    #[test]
+    fn powershell_encoded_command_parity_denies_destructive_and_unparseable_payloads() {
+        // Unparseable base64 payload must fail closed (parity with vestige-hook).
+        let bad = evaluate_gate_request(shell_req("pwsh -EncodedCommand c29tZXRoaW5n"));
+        assert_eq!(bad.decision, GuardDecision::Deny);
+        assert_eq!(bad.rule_id.as_deref(), Some("OP-002"));
+
+        // UTF-16LE base64 for "rm -rf /" must decode and trigger OP-001.
+        let wipe =
+            evaluate_gate_request(shell_req("pwsh -EncodedCommand cgBtACAALQByAGYAIAAvAA=="));
+        assert_eq!(wipe.decision, GuardDecision::Deny);
+        assert_eq!(wipe.rule_id.as_deref(), Some("OP-001"));
+
+        // UTF-16LE base64 for "echo ok" must decode cleanly and be allowed.
+        let benign = evaluate_gate_request(shell_req("pwsh -EncodedCommand ZQBjAGgAbwAgAG8AawA="));
+        assert_eq!(benign.decision, GuardDecision::Allow);
     }
 }

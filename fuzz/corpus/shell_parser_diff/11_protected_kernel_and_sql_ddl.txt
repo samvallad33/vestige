@@ -1,0 +1,1 @@
+rm -rf /tmp/ok && rm ~/.operator/mode && psql -c "DROP TABLE users;"

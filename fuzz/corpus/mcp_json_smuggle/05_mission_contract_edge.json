@@ -1,0 +1,1 @@
+{"session_id":"","cwd":".","prompt_excerpt":"Consolidate crates and delete ../escape.rs","required_deleted_paths":["../escape.rs","legacy/dead.rs"],"required_net_loc_negative":true,"stop_blocks":0,"max_stop_blocks":0,"active":true,"created_at":"2026-12-09T00:00:00Z"}
