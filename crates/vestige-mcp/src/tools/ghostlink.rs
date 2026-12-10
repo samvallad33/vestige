@@ -131,6 +131,38 @@ pub fn schema() -> Value {
                 "items": evidence_item
             }),
         );
+        obj.insert(
+            "source".to_string(),
+            json!({
+                "type": "string",
+                "enum": ["poc", "github"],
+                "description": "[heal] Event source to weave verdicts from ('poc' or 'github')."
+            }),
+        );
+        obj.insert(
+            "repoPath".to_string(),
+            json!({ "type": "string", "description": "[heal:poc] Target repository directory." }),
+        );
+        obj.insert(
+            "testCommand".to_string(),
+            json!({ "type": "string", "description": "[heal:poc] Optional gated test command." }),
+        );
+        obj.insert(
+            "evidenceUrl".to_string(),
+            json!({ "type": "string", "description": "[heal:poc] HTTPS URL tracked by the lead." }),
+        );
+        obj.insert(
+            "issueUrl".to_string(),
+            json!({ "type": "string", "description": "[heal:github] Linked GitHub issue or pull request URL." }),
+        );
+        obj.insert(
+            "firstId".to_string(),
+            json!({ "type": "string", "description": "[heal:github] Alias for first_id." }),
+        );
+        obj.insert(
+            "secondId".to_string(),
+            json!({ "type": "string", "description": "[heal:github] Alias for second_id." }),
+        );
     }
     json!({
         "type": "object",
@@ -514,10 +546,58 @@ fn gh_json(args: &[&str]) -> Result<Value, String> {
 /// (exit code as classification, output bytes). Classification: 0 = ran and
 /// passed, 1 = ran and failed, 2 = could not run.
 fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String) {
+    // hardcode-scan: protocol — closed-class test runner binaries permitted in ghostlink heal
+    const ALLOWED_TEST_RUNNERS: &[&str] = &[
+        "forge", "npx", "cargo", "npm", "pnpm", "yarn", "pytest", "go",
+    ];
     let (program, run_args): (String, Vec<String>) = match command {
         Some(explicit) => {
+            if explicit.chars().any(|c| {
+                matches!(
+                    c,
+                    '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\\' | '\n' | '\r'
+                )
+            }) {
+                return (
+                    (
+                        2,
+                        b"testCommand cannot contain shell quotes or metacharacters".to_vec(),
+                    ),
+                    String::new(),
+                );
+            }
             let mut words = explicit.split_whitespace().map(str::to_string);
             let program = words.next().unwrap_or_default();
+            if program.is_empty() {
+                return ((2, b"testCommand cannot be empty".to_vec()), String::new());
+            }
+            if program.contains('/') || program.contains('\\') || program.starts_with('.') {
+                return (
+                    (
+                        2,
+                        b"testCommand program must be a bare executable name".to_vec(),
+                    ),
+                    String::new(),
+                );
+            }
+            let prog_base = program.to_ascii_lowercase();
+            let prog_base = prog_base
+                .strip_suffix(".exe")
+                .or_else(|| prog_base.strip_suffix(".cmd"))
+                .unwrap_or(&prog_base);
+            if !ALLOWED_TEST_RUNNERS.contains(&prog_base) {
+                return (
+                    (
+                        2,
+                        format!(
+                            "testCommand program '{program}' is not in allowed test runners ({})",
+                            ALLOWED_TEST_RUNNERS.join(", ")
+                        )
+                        .into_bytes(),
+                    ),
+                    String::new(),
+                );
+            }
             (program, words.collect())
         }
         None => {
@@ -535,21 +615,114 @@ fn run_suite(repo_path: &Path, command: Option<&str>) -> ((u8, Vec<u8>), String)
             }
         }
     };
-    let out = std::process::Command::new(&program)
+    let cmd_line = if run_args.is_empty() {
+        program.clone()
+    } else {
+        format!("{program} {}", run_args.join(" "))
+    };
+    let gate_verdict = crate::native_gate::evaluate_gate_request(vestige_core::GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "vestige-mcp-ghostlink".into(),
+        tool_name: "Bash".into(),
+        command: Some(cmd_line.clone()),
+        cwd: Some(repo_path.display().to_string()),
+        authority: vestige_core::GuardAuthority::Agent,
+        ..Default::default()
+    });
+    if gate_verdict.decision != vestige_core::GuardDecision::Allow {
+        let rule = gate_verdict.rule_id.unwrap_or_else(|| "OPERATOR".into());
+        return (
+            (
+                2,
+                format!("blocked by Operator gate ({rule}): {}", gate_verdict.reason).into_bytes(),
+            ),
+            cmd_line,
+        );
+    }
+    let mut cmd_builder = std::process::Command::new(&program);
+    cmd_builder
         .args(&run_args)
         .current_dir(repo_path)
-        .output();
-    match out {
-        Ok(out) => {
-            let mut bytes = out.stdout.clone();
-            bytes.extend_from_slice(&out.stderr);
-            let code = u8::from(!out.status.success());
-            ((code, bytes), format!("{program} {}", run_args.join(" ")))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd_builder.process_group(0);
+    }
+    let mut child = match cmd_builder.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                (2, format!("could not spawn {program}: {err}").into_bytes()),
+                cmd_line,
+            );
         }
-        Err(err) => (
-            (2, format!("could not spawn {program}: {err}").into_bytes()),
-            program,
-        ),
+    };
+    let child_pid = child.id();
+    let mut out_rx = child.stdout.take();
+    let mut err_rx = child.stderr.take();
+    let (out_tx, out_done) = std::sync::mpsc::channel();
+    let (err_tx, err_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = out_rx {
+            use std::io::Read;
+            let _ = r.take(4 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = err_rx {
+            use std::io::Read;
+            let _ = r.take(4 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        let _ = err_tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-9", &format!("-{child_pid}")])
+                            .status();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("suite timed out after 120s".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => break Err(format!("wait failed: {e}")),
+        }
+    };
+    let pipe_wait = std::time::Duration::from_secs(2);
+    let mut bytes = out_done.recv_timeout(pipe_wait).unwrap_or_default();
+    bytes.extend_from_slice(&err_done.recv_timeout(pipe_wait).unwrap_or_default());
+    match status {
+        Ok(st) => {
+            let code = u8::from(!st.success());
+            ((code, bytes), cmd_line)
+        }
+        Err(msg) => {
+            if !bytes.is_empty() {
+                bytes.push(b'\n');
+            }
+            bytes.extend_from_slice(msg.as_bytes());
+            ((2, bytes), cmd_line)
+        }
     }
 }
 
@@ -631,19 +804,21 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     }
     let leads: Vec<_> = leads.into_iter().take(limit).collect();
 
-    // 2. Run the suite once, save the log under ~/Downloads (never /tmp).
+    // 2. Run the suite once, save redacted log under Vestige's sidecar dir (never ~/Downloads or /tmp).
     let ((classification, output), command_line) = run_suite(&repo_path, test_command.as_deref());
-    let runs_dir = home_dir().map_or_else(
-        || PathBuf::from("vestige-heal-runs"),
-        |h| h.join("Downloads/vestige-heal-runs"),
-    );
+    let runs_dir = storage.sidecar_dir("heal-runs");
     std::fs::create_dir_all(&runs_dir)
         .map_err(|e| format!("could not create {}: {e}", runs_dir.display()))?;
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let log_path = runs_dir.join(format!("poc-{stamp}.log"));
-    std::fs::write(&log_path, &output)
+    let now_utc = chrono::Utc::now();
+    let stamp = now_utc.format("%Y%m%d-%H%M%S");
+    let nanos = now_utc.timestamp_subsec_nanos();
+    let log_path = runs_dir.join(format!("poc-{stamp}-{nanos:09}.log"));
+    let raw_lossy = String::from_utf8_lossy(&output);
+    let redacted_text = crate::tools::precedent::mask_secrets(&raw_lossy);
+    let redacted_bytes = redacted_text.into_bytes();
+    std::fs::write(&log_path, &redacted_bytes)
         .map_err(|e| format!("could not write {}: {e}", log_path.display()))?;
-    let output_sha = sha256_hex(&output);
+    let output_sha = sha256_hex(&redacted_bytes);
     let outcome = match classification {
         0 => "submitted",
         1 => "dead_end",
@@ -704,23 +879,55 @@ fn heal_poc(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     }))
 }
 
+fn is_valid_github_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn heal_github(storage: &Arc<Storage>, args: &Value) -> Result<Value, String> {
     let issue_url = str_arg(args, "issueUrl")
         .ok_or("heal source=github requires issueUrl: the linked issue or pull request")?
         .to_string();
     let first_id = str_arg(args, "firstId")
-        .ok_or("heal source=github requires firstId: the lead pair to weave the verdict onto")?
+        .or_else(|| str_arg(args, "first_id"))
+        .ok_or("heal source=github requires firstId (or first_id): the lead pair to weave the verdict onto")?
         .to_string();
     let second_id = str_arg(args, "secondId")
-        .ok_or("heal source=github requires secondId: the lead pair to weave the verdict onto")?
+        .or_else(|| str_arg(args, "second_id"))
+        .ok_or("heal source=github requires secondId (or second_id): the lead pair to weave the verdict onto")?
         .to_string();
 
-    let trimmed = issue_url.trim().trim_end_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    let (owner, name, number) = match parts.as_slice() {
-        [.., o, n, kind, num] if *kind == "issues" || *kind == "pull" => (*o, *n, *num),
-        _ => return Err("issueUrl must be a GitHub issue or pull URL".into()),
-    };
+    let url_no_q = issue_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&issue_url)
+        .trim()
+        .trim_end_matches('/');
+    let parts: Vec<&str> = url_no_q.split('/').collect();
+    let (owner, name, number_raw) =
+        match parts.as_slice() {
+            [.., host, o, n, kind, num]
+                if host.eq_ignore_ascii_case("github.com")
+                    && (*kind == "issues" || *kind == "pull") =>
+            {
+                (*o, *n, *num)
+            }
+            _ => return Err(
+                "issueUrl must be a https://github.com/<owner>/<repo>/(issues|pull)/<number> URL"
+                    .into(),
+            ),
+        };
+    if !is_valid_github_slug(owner) || !is_valid_github_slug(name) {
+        return Err("issueUrl contains an invalid GitHub owner or repository slug".into());
+    }
+    let number: u64 = number_raw
+        .parse()
+        .map_err(|_| "issueUrl issue/pull number must be a positive integer".to_string())?;
+    let trimmed = url_no_q;
     let issue_json = gh_json(&["api", &format!("repos/{owner}/{name}/issues/{number}")])?;
     let state = issue_json
         .get("state")
@@ -1045,7 +1252,13 @@ async fn execute_strata(storage: &Arc<Storage>, mode: &str, args: &Value) -> Res
         }
         "predict" => engine::predict(storage.as_ref(), args.get("context")),
         "harden" => harden(storage, true).await,
-        "heal" => heal(storage, args),
+        "heal" => {
+            let storage_cloned = Arc::clone(storage);
+            let args_cloned = args.clone();
+            tokio::task::spawn_blocking(move || heal(&storage_cloned, &args_cloned))
+                .await
+                .map_err(|e| format!("ghostlink heal task failed: {e}"))?
+        }
         other => Err(format!("Unknown mode '{other}'.")),
     }
 }

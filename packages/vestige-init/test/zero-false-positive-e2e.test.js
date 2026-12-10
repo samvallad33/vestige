@@ -1032,3 +1032,78 @@ test('1g. Immediate clean PreToolUse + Stop unlock right after causal_walk (fenc
     `Stop stayed blocked immediately after causal_walk + curate + remember(DecisionWhy): ${JSON.stringify(stopAfterRemember)}`
   );
 });
+
+test('1h. Windows probes, hook denials, and Vestige MCP arg errors never set activeFailLock or block read_file', (t) => {
+  const h = createHarness(t);
+  const sid = 'zfp-cat-1h-probes';
+  h.bootSession(sid, 'Inspect project files without false failure locks.');
+
+  const readmePath = path.join(h.repoDir, 'README.md');
+  fs.writeFileSync(readmePath, '# probe test\n', 'utf8');
+
+  const nonLockingFailures = [
+    {
+      name: 'run_command',
+      args: { CommandLine: 'where.exe nonexistent-tool' },
+      toolResult: 'Command exited with code 1.\n\nCommand output:\nINFO: Could not find files for the given pattern(s).',
+    },
+    {
+      name: 'run_command',
+      args: { CommandLine: 'rg -n needle src/' },
+      toolResult: "Command exited with code 1.\n\nCommand output:\nrg : The term 'rg' is not recognized as the name of a cmdlet.",
+    },
+    {
+      name: 'run_command',
+      args: { CommandLine: 'git diff --quiet' },
+      toolResult: 'Command exited with code 1.',
+    },
+    {
+      name: 'call_mcp_tool',
+      args: { ServerName: 'vestige_vestige', ToolName: 'session', Arguments: { action: 'intention' } },
+      error: "calling \"tools/call\": session action=intention requires object 'params'",
+    },
+    {
+      name: 'read_file',
+      args: { Path: readmePath },
+      error: 'Encountered error in tool execution: tool call denied by pre-tool hook: Vestige Hard Gate [CAUSAL-FIRST]',
+    },
+    {
+      name: 'read_file',
+      args: { Path: path.join(h.repoDir, 'nonexistent_probe.rs') },
+      error: 'Encountered error in tool execution: file does not exist',
+    },
+    {
+      name: 'run_command',
+      args: { CommandLine: 'Get-ChildItem crates\\strata\\tests' },
+      toolResult: "Command exited with code 1.\n\nCommand output:\nGet-ChildItem : Cannot find path 'C:\\repo\\crates\\strata\\tests' because it does not exist.",
+    },
+  ];
+
+  for (let i = 0; i < nonLockingFailures.length; i += 1) {
+    const f = nonLockingFailures[i];
+    h.callAgy('PostToolUse', {
+      conversationId: sid,
+      stepIdx: 20 + i * 2,
+      toolCall: { id: `${sid}-fail-${i}`, name: f.name, args: f.args },
+      ...(f.toolResult ? { toolResult: f.toolResult } : {}),
+      ...(f.error ? { error: f.error } : {}),
+    });
+
+    // A fresh first read_file in a new turn must NOT be blocked by an active failure lock.
+    h.callAgy('PreInvocation', {
+      conversationId: sid,
+      invocationNum: 2 + i,
+      lastUserInput: `Read README after non-locking probe #${i}`,
+    });
+    const readRes = h.callAgy('PreToolUse', {
+      conversationId: sid,
+      stepIdx: 21 + i * 2,
+      toolCall: { id: `${sid}-read-${i}`, name: 'read_file', args: { Path: readmePath } },
+    });
+    assert.notEqual(
+      readRes.decision,
+      'deny',
+      `Non-locking probe #${i} (${f.name}) wrongly opened activeFailLock and blocked read_file: ${JSON.stringify(readRes)}`
+    );
+  }
+});

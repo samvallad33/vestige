@@ -329,7 +329,6 @@ fn is_fence_close(trimmed: &str, fc: char, min_len: usize) -> bool {
 fn strip_inline_code_and_links_line(line: &str, out: &mut String) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    let mut in_code = false;
 
     while i < bytes.len() {
         let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) else {
@@ -338,14 +337,39 @@ fn strip_inline_code_and_links_line(line: &str, out: &mut String) {
         let clen = ch.len_utf8();
 
         if ch == '`' {
-            in_code = !in_code;
-            out.push(' ');
-            i += clen;
-            continue;
-        }
-        if in_code {
-            out.push(if ch == '\n' { '\n' } else { ' ' });
-            i += clen;
+            let run_len = line
+                .get(i..)
+                .map_or(1, |s| s.bytes().take_while(|&b| b == b'`').count());
+            let mut search_at = i + run_len;
+            let mut closing_at = None;
+            while search_at < bytes.len() {
+                if bytes.get(search_at) == Some(&b'`') {
+                    let close_run = line
+                        .get(search_at..)
+                        .map_or(1, |s| s.bytes().take_while(|&b| b == b'`').count());
+                    if close_run == run_len {
+                        closing_at = Some(search_at);
+                        break;
+                    }
+                    search_at += close_run;
+                } else {
+                    search_at += 1;
+                }
+            }
+            if let Some(close_idx) = closing_at {
+                let span_end = close_idx + run_len;
+                if let Some(span) = line.get(i..span_end) {
+                    for sc in span.chars() {
+                        out.push(if sc == '\n' { '\n' } else { ' ' });
+                    }
+                }
+                i = span_end;
+                continue;
+            }
+            for _ in 0..run_len {
+                out.push('`');
+            }
+            i += run_len;
             continue;
         }
 
@@ -610,9 +634,13 @@ fn parse_currency_literal(s: &str) -> Option<(f64, usize, PeriodUnit)> {
 }
 
 fn normalize_period_value(val: f64, literal_period: PeriodUnit, rule_unit: &str) -> f64 {
-    let target_yr = rule_unit.contains("yr") || rule_unit.contains("year");
+    let u = rule_unit.to_ascii_lowercase();
+    let target_yr = u.contains("yr") || u.contains("year") || u.contains("annual");
+    let target_mo = u.contains("mo") || u.contains("month");
     if target_yr && literal_period == PeriodUnit::Monthly {
         val * 12.0
+    } else if target_mo && literal_period == PeriodUnit::Annual {
+        val / 12.0
     } else {
         val
     }
@@ -639,6 +667,39 @@ mod tests {
         assert_eq!(
             parse_currency_literal("$100k/yr"),
             Some((100_000.0, 8, PeriodUnit::Annual))
+        );
+    }
+
+    #[test]
+    fn normalize_period_value_converts_annual_and_monthly_units() {
+        assert!(
+            (normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/yr") - 12_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/year") - 12_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/annual") - 12_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd/mo") - (25_000.0 / 12.0))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd/month") - (25_000.0 / 12.0))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd") - 25_000.0).abs() < 1e-6
+        );
+        assert!(
+            (normalize_period_value(12_000.0, PeriodUnit::Annual, "usd/yr") - 12_000.0).abs()
+                < 1e-6
         );
     }
 }

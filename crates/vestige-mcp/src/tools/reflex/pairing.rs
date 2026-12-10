@@ -14,6 +14,8 @@ pub(super) const MAX_FIXES: usize = 1000;
 const OPEN_KEEP: usize = 32;
 /// Files remembered per open failure as edited before the fix.
 const EDITED_KEEP: usize = 20;
+/// Earlier repeated failure nodes kept per open failure so one fix closes all repeats.
+const EXTRA_KEEP: usize = 64;
 /// A linked lesson below this retention has faded enough to mention.
 const FADED_PCT: f64 = 50.0;
 
@@ -36,6 +38,8 @@ pub(super) struct Fix {
 pub(super) struct OpenFailure {
     pub sig: String,
     pub node: String,
+    /// Earlier unclosed failure node ids with the same `sig` so one fix closes all repeats.
+    pub extra_nodes: Vec<String>,
     pub tool: String,
     pub words: String,
     pub agent: String,
@@ -91,7 +95,13 @@ fn segment(command: &str) -> Vec<String> {
 }
 
 fn program(word: &str) -> String {
-    word.rsplit(['/', '\\']).next().unwrap_or(word).to_string()
+    let cleaned = word.trim_matches(|c: char| matches!(c, '"' | '\''));
+    let leaf = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".exe") {
+        leaf[..leaf.len() - 4].to_string()
+    } else {
+        leaf.to_string()
+    }
 }
 
 /// The first words that name what was run: the program and its first
@@ -132,6 +142,14 @@ pub(super) fn mask(line: &str) -> String {
         .join(" ")
 }
 
+/// Parse an exit code header line from Claude (`Exit code N`) or Antigravity (`Command exited with code N.`).
+pub(super) fn parse_exit_code_line(line: &str) -> Option<i64> {
+    let rest = line
+        .strip_prefix("Exit code ")
+        .or_else(|| line.strip_prefix("Command exited with code "))?;
+    rest.trim().trim_end_matches('.').parse::<i64>().ok()
+}
+
 /// Classify a failed call by a fixed table. `None` means it is not a failure
 /// worth remembering: an interrupt, a refusal, a gate stop, or a probe that
 /// answers by failing.
@@ -146,7 +164,13 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
         "request interrupted",
         "permission denied by user",
     ];
-    let stopped = ["hook error", "operator: stopped", "blocked by hook"];
+    let stopped = [
+        "hook error",
+        "operator: stopped",
+        "blocked by hook",
+        "tool call denied by pre-tool hook",
+        "denied by pre-tool hook",
+    ];
     if refused
         .iter()
         .chain(stopped.iter())
@@ -157,8 +181,8 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
     let mut exit = None;
     let mut line = String::new();
     for l in error.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some(n) = l.strip_prefix("Exit code ") {
-            exit = n.trim().parse::<i64>().ok();
+        if let Some(n) = parse_exit_code_line(l) {
+            exit = Some(n);
             continue;
         }
         if l.contains("characters truncated]") {
@@ -170,13 +194,28 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
     let words = words_of(tool, command);
     if is_shell(tool) {
         let seg = segment(command);
-        let prog = seg.first().map_or_default(|w| program(w));
-        let missing = lower.contains("no such file") || lower.contains("not found");
+        let prog = seg
+            .first()
+            .map_or_default(|w| program(w))
+            .to_ascii_lowercase();
+        let missing = lower.contains("no such file")
+            || lower.contains("does not exist")
+            || lower.contains("cannot find path")
+            || lower.contains("cannot find the path")
+            || lower.contains("itemnotfoundexception")
+            || lower.contains("pathnotfound")
+            || lower.contains("enoent")
+            || lower.contains("not found")
+            || lower.contains("could not find")
+            || lower.contains("not recognized")
+            || lower.contains("commandnotfoundexception");
         let probe = match prog.as_str() {
-            "ls" | "test" | "[" | "stat" | "which" | "type" | "command" | "file" | "readlink"
-            | "realpath" => missing || exit == Some(1),
-            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "pgrep" | "pidof" | "diff"
-            | "cmp" => exit == Some(1),
+            "ls" | "dir" | "get-childitem" | "gci" | "test" | "[" | "test-path" | "stat"
+            | "which" | "where" | "where.exe" | "get-command" | "gcm" | "type" | "command"
+            | "file" | "readlink" | "realpath" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
+            | "ack" | "select-string" | "findstr" | "pgrep" | "pidof" | "diff" | "cmp" => {
+                missing || exit == Some(1)
+            }
             "git" => {
                 let sub = seg.get(1).map_or("", String::as_str);
                 exit == Some(1)
@@ -189,7 +228,16 @@ pub(super) fn classify(tool: &str, command: &str, error: &str, interrupt: bool) 
         if probe {
             return None;
         }
-    } else if tool == "Read" && lower.contains("does not exist") {
+    } else if matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "read" | "read_file" | "read_files" | "view" | "view_file" | "list_dir" | "list_files"
+    ) && (lower.contains("does not exist")
+        || lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("cannot find path")
+        || lower.contains("cannot find the path")
+        || lower.contains("not found"))
+    {
         return None;
     }
     if line.is_empty() {
@@ -401,11 +449,17 @@ fn fix_item(inp: &Input, open: &OpenFailure) -> Value {
     } else {
         open.edited.join(", ")
     };
+    let mut links = vec![json!({"kind": "closes", "to": open.node})];
+    for extra in &open.extra_nodes {
+        if extra != &open.node {
+            links.push(json!({"kind": "closes", "to": extra}));
+        }
+    }
     json!({
         "node_type": "event",
         "tags": pairing_tags(inp, "fix", &open.sig),
         "source": format!("reflex {VERSION}, PostToolUse {}", inp.call),
-        "links": [{"kind": "closes", "to": open.node}],
+        "links": links,
         "content": format!(
             "FIX, recorded by Reflex. When: {} UTC. The failure {} (signature fail-{}) was followed by \
              the same {} call succeeding in session {}. Command that worked: {}. Files edited in between: {}.",
@@ -481,7 +535,15 @@ pub(super) async fn on_event(
     }
     match inp.event.as_str() {
         "PostToolUseFailure" => {
-            let Some(f) = classify(&inp.tool, &inp.command, &inp.error, inp.interrupt) else {
+            if super::enforce::is_vestige_tool_name(&inp.tool) {
+                return out;
+            }
+            let combined_err = if inp.stderr.trim().is_empty() {
+                inp.error.clone()
+            } else {
+                format!("{}\n{}", inp.error, inp.stderr)
+            };
+            let Some(f) = classify(&inp.tool, &inp.command, &combined_err, inp.interrupt) else {
                 return out;
             };
             let (known, last_write) = {
@@ -521,14 +583,43 @@ pub(super) async fn on_event(
                     );
                     if let Ok(mut g) = global.lock() {
                         let s = g.session(&inp.session);
-                        s.open_failures.retain(|o| o.sig != f.sig);
+                        let mut extra_nodes = Vec::new();
+                        let mut prior_edited = Vec::new();
+                        s.open_failures.retain(|o| {
+                            if o.sig == f.sig {
+                                if !o.node.is_empty() && !extra_nodes.contains(&o.node) {
+                                    extra_nodes.push(o.node.clone());
+                                }
+                                for ex in &o.extra_nodes {
+                                    if !extra_nodes.contains(ex) {
+                                        extra_nodes.push(ex.clone());
+                                    }
+                                }
+                                for ed in &o.edited {
+                                    if !prior_edited.contains(ed)
+                                        && prior_edited.len() < EDITED_KEEP
+                                    {
+                                        prior_edited.push(ed.clone());
+                                    }
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        // Keep bounded extra_nodes (newest repeats) so a single fix closes all of them.
+                        if extra_nodes.len() > EXTRA_KEEP {
+                            let drop_n = extra_nodes.len() - EXTRA_KEEP;
+                            extra_nodes.drain(..drop_n);
+                        }
                         s.open_failures.push(OpenFailure {
                             sig: f.sig.clone(),
                             node: node.clone(),
+                            extra_nodes,
                             tool: f.tool.clone(),
                             words: f.words.clone(),
                             agent: inp.agent.clone(),
-                            edited: Vec::new(),
+                            edited: prior_edited,
                         });
                         while s.open_failures.len() > OPEN_KEEP {
                             s.open_failures.remove(0);
@@ -709,6 +800,24 @@ mod tests {
             ("Bash", "rg needle .", "Exit code 1", false),
             ("Bash", "git diff --quiet", "Exit code 1", false),
             ("Bash", "test -f x", "Exit code 1", false),
+            (
+                "Bash",
+                "where.exe llama-server",
+                "Command exited with code 1.\n\nCommand output:\nINFO: Could not find files for the given pattern(s).",
+                false,
+            ),
+            (
+                "Bash",
+                "rg -n \"fn |SEED_\" crates/vestige-mcp/src/seed_provider.rs",
+                "Command exited with code 1.\n\nCommand output:\nrg : The term 'rg' is not recognized as the name of a cmdlet.",
+                false,
+            ),
+            (
+                "Bash",
+                "Get-Command missing-bin",
+                "Command exited with code 1.\nCommandNotFoundException",
+                false,
+            ),
             ("Bash", "cargo test", "Exit code 101\nfailed", true),
             (
                 "Bash",
@@ -736,15 +845,14 @@ mod tests {
             )
             .is_some()
         );
-        assert!(
-            classify(
-                "Bash",
-                "cargo test -p x",
-                "Exit code 101\nerror[E0499]: cannot borrow",
-                false
-            )
-            .is_some()
-        );
+        let agy_fail = classify(
+            "Bash",
+            "cargo test -p x",
+            "Command exited with code 101.\n\nCommand output:\nerror[E0499]: cannot borrow",
+            false,
+        )
+        .expect("Antigravity cargo test failure should be classified");
+        assert_eq!(agy_fail.exit, Some(101));
     }
 
     #[test]
@@ -832,5 +940,53 @@ mod tests {
                 .any(|tag| tag.as_str().unwrap().starts_with("fail-"))
         );
         assert!(tags.iter().any(|tag| tag == "agent:worker"));
+    }
+
+    #[test]
+    fn antigravity_hook_denial_is_never_classified_as_failure_and_fix_closes_all_repeats() {
+        assert_eq!(
+            classify(
+                "read_file",
+                "",
+                "Encountered error in tool execution: tool call denied by pre-tool hook: Vestige Hard Gate [CAUSAL-FIRST]",
+                false,
+            ),
+            None
+        );
+        let inp = Input {
+            session: "sess-multi".into(),
+            cwd: "/repo".into(),
+            call: "c-fix".into(),
+            command: "cargo test -p vestige-mcp".into(),
+            ..Input::default()
+        };
+        let open = OpenFailure {
+            sig: "deadbeef12345678".into(),
+            node: "mem-0000000000000003".into(),
+            extra_nodes: vec!["mem-0000000000000001".into(), "mem-0000000000000002".into()],
+            tool: "Bash".into(),
+            words: "cargo test".into(),
+            agent: String::new(),
+            edited: vec!["src/lib.rs".into()],
+        };
+        let item = fix_item(&inp, &open);
+        let links = item["links"].as_array().unwrap();
+        assert_eq!(
+            links.len(),
+            3,
+            "fix must close newest + all repeated open nodes"
+        );
+        for expected in [
+            "mem-0000000000000001",
+            "mem-0000000000000002",
+            "mem-0000000000000003",
+        ] {
+            assert!(
+                links
+                    .iter()
+                    .any(|l| l["kind"] == "closes" && l["to"] == expected),
+                "missing closes link for {expected}: {links:?}"
+            );
+        }
     }
 }

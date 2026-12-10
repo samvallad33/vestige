@@ -158,7 +158,10 @@ pub fn select_compute_priced_context(
         ratio_b.cmp(&ratio_a)
     });
     for opt in optional {
-        if used + opt.token_cost <= token_budget {
+        if used
+            .checked_add(opt.token_cost)
+            .is_some_and(|next| next <= token_budget)
+        {
             used += opt.token_cost;
             selected.push(opt.id.clone());
         }
@@ -191,12 +194,14 @@ pub fn verify_bft_auditor_quorum(
     votes: &BTreeMap<String, bool>,
     max_faulty_f: usize,
 ) -> Option<bool> {
-    let threshold = 2 * max_faulty_f + 1;
+    let min_bft = 2usize.saturating_mul(max_faulty_f).saturating_add(1);
+    let supermajority = (2usize.saturating_mul(votes.len())) / 3 + 1;
+    let threshold = min_bft.max(supermajority);
     let trues = votes.values().filter(|&&v| v).count();
     let falses = votes.values().filter(|&&v| !v).count();
-    if trues >= threshold {
+    if trues >= threshold && trues > falses {
         Some(true)
-    } else if falses >= threshold {
+    } else if falses >= threshold && falses > trues {
         Some(false)
     } else {
         None

@@ -172,8 +172,11 @@ pub fn bundle_text(env: &Envelope) -> String {
 /// Parse a bundle file strictly: one JSON object, optionally followed by a
 /// single newline, and nothing else.
 pub fn parse_bundle(bytes: &[u8]) -> Result<Envelope, ProofError> {
-    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    if body.is_empty() || body.contains(&b'\n') {
+    let body = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    if body.is_empty() || body.contains(&b'\n') || body.contains(&b'\r') {
         return err("a bundle is exactly one JSON line");
     }
     let env: Envelope = serde_json::from_slice(body)

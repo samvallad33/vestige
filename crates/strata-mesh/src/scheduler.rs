@@ -94,9 +94,12 @@ fn range_contains(range: &MissingRange, handle: &str) -> bool {
     handle.contains(&range.writer)
 }
 
-/// `true` when `handle` occurs in the segment payload bytes.
+/// `true` when non-empty `handle` occurs in the segment payload bytes.
 pub fn segment_contains(segment: &[u8], handle: &str) -> bool {
     let needle = handle.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
     segment.windows(needle.len()).any(|window| window == needle)
 }
 

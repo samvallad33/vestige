@@ -22,7 +22,7 @@ const VALID_TOOL_KEYS = {
     'detail_level', 'end', 'filters', 'format', 'head_commit', 'id', 'include_intentions',
     'include_predictions', 'include_status', 'intention', 'limit', 'max_items', 'memory_hook',
     'memory_id', 'mode', 'node_type', 'params', 'path', 'queries', 'repo_tag',
-    'schema_introspection', 'scope', 'since', 'source', 'start', 'status', 'tags', 'tool',
+    'root', 'schema_introspection', 'scope', 'since', 'source', 'start', 'status', 'tags', 'tool',
     'view', 'write',
   ]),
   remember: new Set([
@@ -117,7 +117,9 @@ function saveLearnedCoachRule(configFile, rule) {
     if (dup) return dup;
     const assigned = { id: `CC-L${String(existing.length + 1).padStart(3, '0')}`, ...rule };
     existing.push(assigned);
-    fs.writeFileSync(p, JSON.stringify({ rules: existing }, null, 2) + '\n');
+    const tmp = `${p}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    fs.writeFileSync(tmp, JSON.stringify({ rules: existing }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, p);
     return assigned;
   } catch {
     return null;
@@ -612,13 +614,35 @@ async function main() {
   const client = value('--client') || 'claude';
   const eventFlag = value('--event') || '';
   const configFile = value('--config');
+  let configDeadlineMs = NaN;
+  let configEnforce = true;
+  if (configFile && fs.existsSync(configFile)) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      if (Number.isFinite(Number(cfg.deadlineMs)) && Number(cfg.deadlineMs) > 0) {
+        configDeadlineMs = Number(cfg.deadlineMs);
+      }
+      if (cfg.enforce === false) configEnforce = false;
+    } catch (cfgErr) {
+      if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`reflex config parse: ${cfgErr.message}\n`);
+    }
+  }
   const envDeadline = Number(process.env.VESTIGE_HOOK_DEADLINE_MS);
-  const cliCeiling = Number.isFinite(envDeadline) && envDeadline > 0 ? Math.max(1500, envDeadline + 100) : 1500;
+  const effectiveDeadlineMs = Number.isFinite(envDeadline) && envDeadline > 0
+    ? envDeadline
+    : (Number.isFinite(configDeadlineMs) && configDeadlineMs > 0 ? configDeadlineMs : 10000);
+  const cliCeiling = Math.max(1500, effectiveDeadlineMs + 250);
+  const MAX_STDIN_BYTES = 8 * 1024 * 1024;
   let raw = '';
+  let truncated = false;
   let detectedEvent = eventFlag;
+  const isFailClosedEvent = (ev) => {
+    if (!configEnforce) return false;
+    const c = canonical(client, ev);
+    return !c || c === 'PreToolUse';
+  };
   const hookTimeoutTimer = setTimeout(() => {
-    const isPre = canonical(client, detectedEvent) === 'PreToolUse';
-    const out = isPre
+    const out = isFailClosedEvent(detectedEvent)
       ? hostOutput(client, detectedEvent || 'PreToolUse', '', {
           permissionDecision: 'deny',
           permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: reflex hook timed out after ${cliCeiling}ms.`,
@@ -626,7 +650,30 @@ async function main() {
       : {};
     process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
   }, cliCeiling);
-  for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 262144) break; }
+  for await (const chunk of process.stdin) {
+    raw += chunk;
+    if (raw.length > MAX_STDIN_BYTES) {
+      truncated = true;
+      break;
+    }
+  }
+  if (truncated && configEnforce) {
+    const canonEv = canonical(client, detectedEvent);
+    if (!canonEv || canonEv === 'PreToolUse' || canonEv === 'Stop') {
+      clearTimeout(hookTimeoutTimer);
+      const out = canonEv === 'Stop'
+        ? hostOutput(client, detectedEvent || 'Stop', '', {
+            decision: 'block',
+            reason: `Vestige Hard Gate [FAIL-CLOSED]: reflex stdin exceeded ${MAX_STDIN_BYTES} bytes on Stop.`,
+          })
+        : hostOutput(client, detectedEvent || 'PreToolUse', '', {
+            permissionDecision: 'deny',
+            permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: reflex stdin exceeded ${MAX_STDIN_BYTES} bytes on PreToolUse.`,
+          });
+      process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
+      return;
+    }
+  }
   let input = {};
   let parseInvalid = false;
   try {
@@ -639,7 +686,7 @@ async function main() {
   } catch {
     parseInvalid = true;
   }
-  if (parseInvalid && canonical(client, detectedEvent) === 'PreToolUse') {
+  if (parseInvalid && isFailClosedEvent(detectedEvent)) {
     clearTimeout(hookTimeoutTimer);
     const out = hostOutput(client, detectedEvent || 'PreToolUse', '', {
       permissionDecision: 'deny',
@@ -650,7 +697,7 @@ async function main() {
   }
   if (typeof input.hook_event_name === 'string' && input.hook_event_name) detectedEvent = input.hook_event_name;
   else if (typeof input.hookEventName === 'string' && input.hookEventName) detectedEvent = input.hookEventName;
-  const out = await run({ client, configFile, eventFlag: detectedEvent, input, deadlineMs: Number.isFinite(envDeadline) && envDeadline > 0 ? envDeadline : undefined });
+  const out = await run({ client, configFile, eventFlag: detectedEvent, input, deadlineMs: effectiveDeadlineMs });
   clearTimeout(hookTimeoutTimer); process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));
 }
 
@@ -660,7 +707,8 @@ if (require.main === module) {
     const argv = process.argv.slice(2); const value = f => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
     const client = value('--client') || 'claude';
     const eventFlag = value('--event') || '';
-    const out = canonical(client, eventFlag) === 'PreToolUse'
+    const canonEv = canonical(client, eventFlag);
+    const out = (!canonEv || canonEv === 'PreToolUse')
       ? hostOutput(client, eventFlag || 'PreToolUse', '', {
           permissionDecision: 'deny',
           permissionDecisionReason: `Vestige Hard Gate [FAIL-CLOSED]: ${(err && err.message) || 'reflex hook crashed'}.`,

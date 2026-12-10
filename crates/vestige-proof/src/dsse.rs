@@ -74,7 +74,7 @@ pub fn seal(
     }
 }
 
-fn canonical_base64(field: &str, text: &str) -> Result<Vec<u8>, ProofError> {
+pub(crate) fn canonical_base64(field: &str, text: &str) -> Result<Vec<u8>, ProofError> {
     let bytes = STANDARD
         .decode(text)
         .map_err(|e| ProofError(format!("{field} is not standard base64: {e}")))?;

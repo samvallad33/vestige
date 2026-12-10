@@ -1287,7 +1287,7 @@ impl StrataStore {
             tag_index: HashMap::new(),
         };
         store.replay_frames(frames)?;
-        store.verify_checkpoint_chain()?;
+        store.recover_and_verify_checkpoint_chain()?;
         Ok(store)
     }
 
@@ -3360,15 +3360,46 @@ impl StrataStore {
         let prev = self.checkpoints.last().map_or([0u8; 32], checkpoint_hash);
         let cp = Checkpoint::seal(ALGO_V2, log_seq, prev, &self.fsrs);
         let payload = borsh_vec(&cp)?;
+        // Stage a durable pending anchor before appending to the log so a crash
+        // during the very first checkpoint (before `store.meta` exists) can recover
+        // safely without relaxing fail-closed detection of a deleted `store.meta`.
+        self.stage_pending_anchor(&cp)?;
         self.log
             .append_batch(vec![(KIND_STORE_CHECKPOINT, payload)])?;
-        self.write_anchor(&cp)?;
+        // Push immediately once durable in the append-only log so a transient anchor
+        // write error cannot leave `self.checkpoints` stale and cause a duplicate `prev` on retry.
         self.checkpoints.push(cp);
+        self.write_anchor(&cp)?;
         Ok(cp)
     }
 
     fn meta_path(&self) -> PathBuf {
         self.dir.join(META_NAME)
+    }
+
+    fn pending_meta_path(&self) -> PathBuf {
+        self.dir.join(format!("{META_NAME}.pending"))
+    }
+
+    fn stage_pending_anchor(&self, cp: &Checkpoint) -> Result<(), StoreError> {
+        let meta = StoreMeta {
+            magic: *b"STRSTME1",
+            head_checkpoint_hash: checkpoint_hash(cp),
+            head_log_seq: cp.log_seq,
+        };
+        let bytes = borsh_vec(&meta)?;
+        let tmp = self
+            .dir
+            .join(format!("{META_NAME}.pending.{}.tmp", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, self.pending_meta_path())?;
+        sync_dir(&self.dir)?;
+        Ok(())
     }
 
     fn write_anchor(&self, cp: &Checkpoint) -> Result<(), StoreError> {
@@ -3388,14 +3419,74 @@ impl StrataStore {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, self.meta_path())?;
+        let _ = std::fs::remove_file(self.pending_meta_path());
         sync_dir(&self.dir)?;
         Ok(())
     }
 
-    fn read_meta(&self) -> Option<StoreMeta> {
-        let bytes = std::fs::read(self.meta_path()).ok()?;
+    fn read_meta_from(path: &Path) -> Option<StoreMeta> {
+        let bytes = std::fs::read(path).ok()?;
         let meta = StoreMeta::try_from_slice(&bytes).ok()?;
         (meta.magic == *b"STRSTME1").then_some(meta)
+    }
+
+    fn read_meta(&self) -> Option<StoreMeta> {
+        Self::read_meta_from(&self.meta_path())
+    }
+
+    fn read_pending_meta(&self) -> Option<StoreMeta> {
+        Self::read_meta_from(&self.pending_meta_path())
+    }
+
+    /// Crash-safe open recovery for the narrow window where `seal_checkpoint` durably
+    /// appended one checkpoint frame to the log and crashed before renaming `store.meta`.
+    /// Recovers when:
+    /// 1) `store.meta` exists and matches `checkpoints[len - 2]` (1-behind), OR
+    /// 2) This was the very first checkpoint (`checkpoints.len() == 1`, genesis prev hash)
+    ///    and a matching `store.meta.pending` marker survived from `seal_checkpoint`.
+    ///
+    /// A deleted `store.meta` with no matching pending marker still fails closed.
+    fn recover_and_verify_checkpoint_chain(&self) -> Result<(), StoreError> {
+        if self.checkpoints.is_empty() && self.pending_meta_path().exists() {
+            let _ = std::fs::remove_file(self.pending_meta_path());
+        }
+        let recoverable_head = match (self.checkpoints.last(), self.read_meta()) {
+            (Some(head), Some(meta))
+                if self.checkpoints.len() >= 2
+                    && meta.head_log_seq != head.log_seq
+                    && self
+                        .checkpoints
+                        .get(self.checkpoints.len() - 2)
+                        .is_some_and(|prev| {
+                            prev.log_seq == meta.head_log_seq
+                                && checkpoint_hash(prev) == meta.head_checkpoint_hash
+                        }) =>
+            {
+                Some(*head)
+            }
+            (Some(head), None)
+                if self.checkpoints.len() == 1
+                    && head.prev_checkpoint == [0u8; 32]
+                    && self.read_pending_meta().is_some_and(|pending| {
+                        pending.head_log_seq == head.log_seq
+                            && pending.head_checkpoint_hash == checkpoint_hash(head)
+                    }) =>
+            {
+                Some(*head)
+            }
+            _ => None,
+        };
+        if let Some(head) = recoverable_head {
+            let events = self
+                .review_events
+                .iter()
+                .filter(|(seq, _, _)| *seq <= head.log_seq)
+                .copied();
+            verify_with_head(&self.checkpoints, Some(checkpoint_hash(&head)), events)
+                .map_err(StoreError::from)?;
+            self.write_anchor(&head)?;
+        }
+        self.verify_checkpoint_chain()
     }
 
     /// Verify the checkpoint chain (and the folded roots it commits) with the
@@ -4330,6 +4421,66 @@ mod o1_index_tests {
         );
         assert_eq!(reopened.live_node_ids_with_tag("beta"), vec![b_next]);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_checkpoint_recovers_crash_between_append_and_anchor_rename() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata-cp-crash-{}-{}",
+            std::process::id(),
+            admission_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = StrataStore::open(&dir).expect("open");
+        let n1 = store
+            .ingest(IngestInput {
+                content: "reviewable invariant".into(),
+                created_at_ms: Some(1_000),
+                ..IngestInput::default()
+            })
+            .expect("ingest");
+        store.review_at(&n1, 3, Some(1_000)).expect("review 1");
+        let cp1 = store.seal_checkpoint().expect("seal cp1");
+        let meta_path = dir.join(META_NAME);
+        assert!(meta_path.is_file());
+
+        // Crash window: seal cp2, then overwrite store.meta back to cp1 (1 behind log head).
+        let meta_cp1_bytes = std::fs::read(&meta_path).expect("read cp1 meta");
+        store.review_at(&n1, 4, Some(2_000)).expect("review 2");
+        let cp2 = store.seal_checkpoint().expect("seal cp2");
+        assert!(cp2.log_seq > cp1.log_seq);
+        drop(store);
+
+        std::fs::write(&meta_path, &meta_cp1_bytes).expect("rewind store.meta to cp1");
+        let mut reopened2 =
+            StrataStore::open(&dir).expect("1-behind store.meta must recover cleanly");
+        assert_eq!(
+            reopened2.read_meta().expect("meta").head_log_seq,
+            cp2.log_seq
+        );
+
+        // 2-behind check: sealing cp3 and rewinding store.meta to cp1 MUST fail closed!
+        reopened2.review_at(&n1, 3, Some(3_000)).expect("review 3");
+        let cp3 = reopened2.seal_checkpoint().expect("seal cp3");
+        assert!(cp3.log_seq > cp2.log_seq);
+        drop(reopened2);
+        std::fs::write(&meta_path, &meta_cp1_bytes).expect("rewind store.meta 2 behind");
+        assert!(
+            StrataStore::open(&dir).is_err(),
+            "2-behind store.meta must fail closed"
+        );
+
+        // Restore valid cp3 by opening? No, test tampered store.meta directly:
+        let mut bad_meta = meta_cp1_bytes;
+        if let Some(byte) = bad_meta.get_mut(10) {
+            *byte ^= 0xff;
+        }
+        std::fs::write(&meta_path, &bad_meta).expect("write tampered meta");
+        assert!(
+            StrataStore::open(&dir).is_err(),
+            "tampered store.meta must still fail closed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

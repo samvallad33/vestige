@@ -187,15 +187,18 @@ fn torn_tail_short_read_truncates() {
     let dir = test_dir("tornB");
     {
         let log = StrataLog::open(&dir).unwrap();
-        append_many(&log, 3);
+        append_many(&log, 2);
+        let sig_at_2 = fs::read(dir.join("head.sig")).unwrap();
+        log.append(1, b"payload-2").unwrap();
         drop(log);
         // Frame 3's write "tore": chop bytes off the file, and the durable
-        // watermark only covers frames 1..=2.
+        // watermark + head.sig only cover frames 1..=2.
         let seg = only_segment(&dir);
         let len = fs::metadata(&seg).unwrap().len();
         let f = fs::OpenOptions::new().write(true).open(&seg).unwrap();
         f.set_len(len - 10).unwrap();
         drop(f);
+        fs::write(dir.join("head.sig"), &sig_at_2).unwrap();
         crate::log::write_head_state(&dir, 2).unwrap();
     }
     let log = StrataLog::open(&dir).unwrap();
@@ -624,11 +627,13 @@ fn a_seal_torn_by_a_crash_reopens_with_every_frame() {
     let _serial = serialize();
     reset_failpoints();
     let dir = test_dir("torn-seal");
-    {
+    let pre_seal_sig = {
         let log = StrataLog::open(&dir).unwrap();
         append_many(&log, 3);
+        let sig = fs::read(dir.join("head.sig")).unwrap();
         log.seal().unwrap();
-    }
+        sig
+    };
     let segs = segments(&dir);
     assert_eq!(segs.len(), 2);
     fs::remove_file(&segs[1]).unwrap();
@@ -638,6 +643,8 @@ fn a_seal_torn_by_a_crash_reopens_with_every_frame() {
         *byte = 0;
     }
     fs::write(&segs[0], &bytes).unwrap();
+    // Power failed mid-trailer before seg 1 or its head.sig was ever published.
+    fs::write(dir.join("head.sig"), &pre_seal_sig).unwrap();
 
     let log = StrataLog::open(&dir).unwrap();
     assert_eq!(log.read_frames(1).unwrap().len(), 3);

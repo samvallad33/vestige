@@ -304,16 +304,35 @@ fn proof_carrying_write_path_over_real_stdio() {
     );
 
     // --- 3. canonically identical but byte-different bytes (B5.3) ---
-    // Zero-width characters and extra whitespace: the pipeline folds them
-    // onto A. Case is identity, so the variant keeps A's case. (A itself is ASCII-only — the pinned B5.1
-    // fixture — so the NFC half of the property is exercised against its own
-    // original below.)
-    let variant = "\u{200b}alpha   content with \u{200b}src/store.py and commit a1b2c3d   ";
+    // Extra whitespace and tabs fold onto A, while invisible zero-width
+    // stealth codepoints are rejected at the MCP Unicode Concealment Firewall.
+    let variant = "  alpha   content\twith   src/store.py and commit a1b2c3d   ";
     assert_ne!(variant.as_bytes(), alpha.as_bytes());
     let folded = server.tool("smart_ingest", json!({ "content": variant }));
     assert_eq!(folded["decision"], "reinforce", "{folded}");
     assert_eq!(folded["duplicateOf"], json!(a_node));
     assert_eq!(folded["canonicalHash"], json!(a_hash));
+
+    let concealed = server.rpc(
+        "tools/call",
+        json!({
+            "name": "smart_ingest",
+            "arguments": {
+                "content": "\u{200b}alpha content with src/store.py and commit a1b2c3d"
+            }
+        }),
+    );
+    assert_eq!(
+        concealed.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "zero-width stealth must be blocked by the MCP Unicode Concealment Firewall: {concealed}"
+    );
+    assert!(
+        concealed
+            .to_string()
+            .contains("UNICODE_CONCEALMENT_REJECTED"),
+        "expected UNICODE_CONCEALMENT_REJECTED error: {concealed}"
+    );
 
     // NFC: e + combining acute vs precomposed, extra whitespace —
     // canonically identical, reinforces the precomposed original.

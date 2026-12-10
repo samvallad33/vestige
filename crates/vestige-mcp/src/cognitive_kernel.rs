@@ -2003,7 +2003,11 @@ pub fn build_focusing_inventory(
 
     // Group unclosed repeated failures by exact `fail-*` tag signature and identify
     // reopened regressions (`new_failure -reopened-> old_fix`) plus live tension poles.
+    // Track the latest closed timestamp per `fail-*` signature so older pre-fix repeats
+    // (orphaned before multi-node close linking) are treated as resolved once a newer
+    // failure with the same signature was closed, while any failure *after* that fix stays open.
     let mut fail_sig_counts: BTreeMap<String, u32> = BTreeMap::new();
+    let mut latest_closed_fail_sig: BTreeMap<String, chrono::DateTime<Utc>> = BTreeMap::new();
     let mut closed_ids: HashSet<String> = HashSet::new();
     let mut non_tangle_ids: HashSet<String> = HashSet::new();
     let mut reopened_fix_ids: HashSet<String> = HashSet::new();
@@ -2043,19 +2047,53 @@ pub fn build_focusing_inventory(
         }
         if is_closed {
             closed_ids.insert(node.id.clone());
-        } else {
+            for tag in &node.tags {
+                if tag.starts_with("fail-") {
+                    latest_closed_fail_sig
+                        .entry(tag.clone())
+                        .and_modify(|ts| {
+                            if node.created_at > *ts {
+                                *ts = node.created_at;
+                            }
+                        })
+                        .or_insert(node.created_at);
+                }
+            }
+        }
+        live_nodes.push((node, edges, is_closed, is_failure, is_reopened_failure));
+    }
+
+    // Pre-pass: record every fix targeted by a `reopened` edge before supersession checks.
+    for (node, edges, _, _, _) in &live_nodes {
+        for e in edges {
+            if e.source_id == node.id && e.link_type == "reopened" && e.target_id != node.id {
+                reopened_fix_ids.insert(e.target_id.clone());
+            }
+        }
+    }
+
+    // Mark older pre-fix repeats of an already-closed `fail-*` signature as effectively closed,
+    // and count only still-open occurrences per `fail-*` signature.
+    for (node, _, is_closed, _, is_reopened_failure) in &mut live_nodes {
+        if !*is_closed {
+            let superseded_by_newer_close = !*is_reopened_failure
+                && node.tags.iter().any(|t| {
+                    t.starts_with("fail-")
+                        && latest_closed_fail_sig
+                            .get(t)
+                            .is_some_and(|closed_at| node.created_at < *closed_at)
+                });
+            if superseded_by_newer_close {
+                *is_closed = true;
+                closed_ids.insert(node.id.clone());
+                continue;
+            }
             for tag in &node.tags {
                 if tag.starts_with("fail-") {
                     *fail_sig_counts.entry(tag.clone()).or_insert(0) += 1;
                 }
             }
-            for e in &edges {
-                if e.source_id == node.id && e.link_type == "reopened" && e.target_id != node.id {
-                    reopened_fix_ids.insert(e.target_id.clone());
-                }
-            }
         }
-        live_nodes.push((node, edges, is_closed, is_failure, is_reopened_failure));
     }
 
     let has_overdue_stop_debt = live_nodes.iter().any(|(n, _, closed, _, _)| {
@@ -2066,6 +2104,7 @@ pub fn build_focusing_inventory(
     });
 
     let mut space_candidates: Vec<SpaceCandidate> = Vec::new();
+    let mut seen_stopped_fail_sigs: BTreeMap<String, usize> = BTreeMap::new();
     let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut premature_closure_count: usize = 0;
     let mut structure_bound_loop_count: usize = 0;
@@ -2159,7 +2198,7 @@ pub fn build_focusing_inventory(
         priority(a)
             .cmp(&priority(b))
             .then_with(|| b.0.created_at.cmp(&a.0.created_at))
-            .then_with(|| a.0.id.cmp(&b.0.id))
+            .then_with(|| b.0.id.cmp(&a.0.id))
     });
 
     for (node, edges, is_closed, is_failure, is_reopened_failure) in &live_nodes {
@@ -2242,14 +2281,38 @@ pub fn build_focusing_inventory(
 
         let anchors_len = anchors.len();
         if *is_failure && !*is_closed {
-            space_candidates.push(SpaceCandidate {
-                handle: node.id.clone(),
-                kind: ConcernKind::StoppedProcess,
-                label: node.content.clone(),
-                repeat_count,
-                anchors,
-                counterpart_handle: None,
-            });
+            // Collapse repeated occurrences sharing a `fail-*` signature into ONE
+            // StoppedProcess concern (newest node wins handle; anchors merge; repeat_count
+            // carries the full signature occurrence count).
+            let primary_fail_sig = node.tags.iter().find(|t| t.starts_with("fail-")).cloned();
+            if let Some(sig) = primary_fail_sig {
+                if let Some(&existing_idx) = seen_stopped_fail_sigs.get(&sig) {
+                    if let Some(existing) = space_candidates.get_mut(existing_idx) {
+                        existing.repeat_count = existing.repeat_count.max(repeat_count);
+                        existing.anchors.extend(anchors);
+                    }
+                } else {
+                    let idx = space_candidates.len();
+                    seen_stopped_fail_sigs.insert(sig, idx);
+                    space_candidates.push(SpaceCandidate {
+                        handle: node.id.clone(),
+                        kind: ConcernKind::StoppedProcess,
+                        label: node.content.clone(),
+                        repeat_count,
+                        anchors,
+                        counterpart_handle: None,
+                    });
+                }
+            } else {
+                space_candidates.push(SpaceCandidate {
+                    handle: node.id.clone(),
+                    kind: ConcernKind::StoppedProcess,
+                    label: node.content.clone(),
+                    repeat_count,
+                    anchors,
+                    counterpart_handle: None,
+                });
+            }
         } else if is_tangle && !*is_closed {
             space_candidates.push(SpaceCandidate {
                 handle: node.id.clone(),
@@ -2866,6 +2929,49 @@ pub fn execute_focusing_movement(
                         .map(str::to_string)
                         .collect()
                 });
+            // Pre-flight scope check BEFORE popping the focusing process or clearing conflict holds:
+            // if the referent exists in Strata under another scope, refuse cleanly instead of
+            // silently dropping the closing link and losing the active process.
+            let referent_for_scope = k
+                .focusing_processes
+                .get(&process_key)
+                .map(|p| p.referent.referent_handle.clone())
+                .ok_or_else(|| format!("No active FocusingProcess for key '{process_key}'"))?;
+            let referent_node = storage.get_node(&referent_for_scope).ok().flatten();
+            if referent_node.is_some()
+                && !storage
+                    .node_is_in_scope(&referent_for_scope, scope)
+                    .unwrap_or(false)
+            {
+                return Err(format!(
+                    "Focusing carry_forward blocked: referent '{referent_for_scope}' is outside scope '{scope}'"
+                ));
+            }
+            let receipt_verified =
+                !receipt.is_empty()
+                    && receipt != referent_for_scope
+                    && (storage
+                        .receipt_attestation_status(&receipt)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        || (storage.node_is_in_scope(&receipt, scope).unwrap_or(false)
+                            && storage
+                                .get_node(&receipt)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|rnode| {
+                                    !rnode.tags.iter().any(|t| {
+                                        t.starts_with("fail-") || t == "unverified-receipt"
+                                    }) && rnode.tags.iter().any(|t| {
+                                        t == "witness"
+                                            || t == "vestige-witness"
+                                            || t == "reflex-witness"
+                                            || t == "commit-receipt"
+                                            || t == "commit-receipt-auto"
+                                            || t.starts_with("tree-")
+                                    })
+                                })));
             let (outcome, summary, has_rejected) = {
                 let proc = k
                     .focusing_processes
@@ -2893,9 +2999,15 @@ pub fn execute_focusing_movement(
 
             let mut explication_tags = vec![
                 "focusing-explication".to_string(),
-                "verified".to_string(),
-                format!("execution-receipt:{}", outcome.execution_receipt),
+                if receipt_verified {
+                    "verified".to_string()
+                } else {
+                    "unverified-receipt".to_string()
+                },
             ];
+            if receipt_verified {
+                explication_tags.push(format!("execution-receipt:{}", outcome.execution_receipt));
+            }
             if has_rejected {
                 explication_tags.push("rejected-handle".to_string());
             }
@@ -2914,26 +3026,62 @@ pub fn execute_focusing_movement(
                 )
                 .map_err(|e| format!("Failed to persist carried-forward decision: {e}"))?;
 
+            let mut closed_targets = Vec::new();
             if storage
                 .node_is_in_scope(&outcome.referent_handle, scope)
                 .unwrap_or(false)
             {
                 let close_kind = crate::strata_memory::DeclaredLink::Closes;
-                if crate::strata_memory::check_links(
-                    storage,
-                    scope,
-                    &[
-                        (close_kind, created.id.clone()),
-                        (close_kind, outcome.referent_handle.clone()),
-                    ],
-                )
-                .is_ok()
+                let mut targets = vec![outcome.referent_handle.clone()];
+                // If closing a `fail-*` referent, also close same-scope sibling occurrences
+                // sharing that exact `fail-*` signature so one carry_forward clears the crux.
+                if receipt_verified && let Some(ref rnode) = referent_node {
+                    let fail_sigs: Vec<&String> = rnode
+                        .tags
+                        .iter()
+                        .filter(|t| t.starts_with("fail-"))
+                        .collect();
+                    if !fail_sigs.is_empty()
+                        && let Ok(scope_nodes) = storage.get_all_nodes_in_scope(scope, i32::MAX, 0)
+                    {
+                        for sib in scope_nodes {
+                            if sib.id != outcome.referent_handle
+                                && sib.id != created.id
+                                && sib.tags.iter().any(|t| fail_sigs.contains(&t))
+                                && !targets.contains(&sib.id)
+                            {
+                                let already_closed = storage
+                                    .get_connections_for_memory(&sib.id)
+                                    .is_ok_and(|edges| {
+                                        edges.iter().any(|e| {
+                                            (e.source_id == sib.id && e.link_type == "closed_by")
+                                                || (e.target_id == sib.id
+                                                    && (e.link_type == "closes"
+                                                        || e.link_type == "supersedes"))
+                                        })
+                                    });
+                                if already_closed {
+                                    continue;
+                                }
+                                targets.push(sib.id);
+                                if targets.len() >= 64 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut check_vec = Vec::with_capacity(targets.len() + 1);
+                check_vec.push((close_kind, created.id.clone()));
+                let mut save_vec = Vec::with_capacity(targets.len());
+                for t in &targets {
+                    check_vec.push((close_kind, t.clone()));
+                    save_vec.push((close_kind, t.clone()));
+                }
+                if crate::strata_memory::check_links(storage, scope, &check_vec).is_ok()
+                    && crate::strata_memory::save_links(storage, &created.id, &save_vec).is_ok()
                 {
-                    let _ = crate::strata_memory::save_links(
-                        storage,
-                        &created.id,
-                        &[(close_kind, outcome.referent_handle.clone())],
-                    );
+                    closed_targets = targets;
                 }
             }
 
@@ -2998,6 +3146,8 @@ pub fn execute_focusing_movement(
                 "mode": "carry_forward",
                 "process_key": process_key,
                 "nodeId": created.id,
+                "receiptVerified": receipt_verified,
+                "closedTargets": closed_targets,
                 "outcome": outcome,
                 "stateTransition": transition_desc,
                 "reconsolidated": reconsolidated,
@@ -3503,5 +3653,240 @@ pub mod autopilot {
             node.retrieval_strength,
             connection_ids,
         ))
+    }
+}
+
+#[cfg(test)]
+mod focusing_audit_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_fail_signature_collapses_to_one_stopped_concern_and_carry_forward_checks_scope_and_receipt()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::strata_memory::open(dir.path()).expect("open strata");
+
+        // Ingest 6 repeated failures with identical `fail-deadbeef` signature.
+        let mut last_id = String::new();
+        for i in 0..6 {
+            let n = store
+                .ingest_in_scope_with_secret_policy(
+                    vestige_core::IngestInput {
+                        content: format!("TOOL FAILURE repeat #{i}"),
+                        node_type: "event".into(),
+                        tags: vec![
+                            "reflex-failure".into(),
+                            "fail-deadbeef".into(),
+                            format!("file:src/mod_{i}.rs"),
+                        ],
+                        ..Default::default()
+                    },
+                    "user",
+                    SecretPolicy::default(),
+                )
+                .expect("ingest fail");
+            last_id = n.id;
+        }
+
+        let inv = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("inv");
+        assert_eq!(
+            inv["clearingSpace"]["total_unresolved"], 1,
+            "6 repeats of one fail-sig must collapse into 1 concern, not 6: {inv}"
+        );
+        assert_eq!(inv["clearingSpace"]["lead_crux"]["repeat_count"], 6);
+
+        // Open focusing process on `last_id`.
+        execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "open",
+                "referent_handle": last_id,
+                "anchor_instance": "repeated tool failure",
+                "crux_tension": "fails under concurrency"
+            }),
+        )
+        .expect("open");
+        execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "propose_handle",
+                "referent_handle": last_id,
+                "candidate_id": "h1",
+                "phrasing": "missing exclusive OS file lock"
+            }),
+        )
+        .expect("propose");
+        execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "attach_facet",
+                "referent_handle": last_id,
+                "facet_id": "f1",
+                "observation": "verified lock exclusion test",
+                "supports": true
+            }),
+        )
+        .expect("attach");
+
+        // Cross-scope carry_forward must fail WITHOUT deleting the focusing process.
+        let cross_err = execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "other-scope",
+            &json!({
+                "mode": "carry_forward",
+                "referent_handle": last_id,
+                "execution_receipt": "fake-receipt",
+                "statement": "should be blocked cross-scope"
+            }),
+        )
+        .expect_err("cross-scope carry_forward must error");
+        assert!(cross_err.contains("outside scope"), "{cross_err}");
+
+        // Same-scope carry_forward with unverified dummy receipt must NOT stamp "verified"
+        // or "execution-receipt:*" and must NOT fan-out close sibling fail-deadbeef nodes.
+        let out = execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "carry_forward",
+                "referent_handle": last_id,
+                "execution_receipt": "dummy-unrecorded-string",
+                "statement": "Use OS File::try_lock on .chain.lock"
+            }),
+        )
+        .expect("carry_forward");
+        assert_eq!(out["receiptVerified"], false);
+        let created_id = out["nodeId"].as_str().expect("nodeId");
+        let created_node = store.get_node(created_id).expect("get").expect("node");
+        assert!(
+            !created_node.tags.iter().any(|t| t == "verified"),
+            "dummy receipt must NEVER earn verified tag: {:?}",
+            created_node.tags
+        );
+        assert!(
+            !created_node
+                .tags
+                .iter()
+                .any(|t| t.starts_with("execution-receipt:")),
+            "dummy receipt must NEVER attach execution-receipt tag: {:?}",
+            created_node.tags
+        );
+        assert!(
+            created_node.tags.iter().any(|t| t == "unverified-receipt"),
+            "{:?}",
+            created_node.tags
+        );
+        assert_eq!(
+            out["closedTargets"].as_array().map(Vec::len),
+            Some(1),
+            "unverified carry_forward must close only the referent, not fan-out siblings"
+        );
+
+        let after = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("after");
+        assert_eq!(
+            after["clearingSpace"]["total_unresolved"], 0,
+            "older pre-close siblings are superseded once the newest occurrence is closed: {after}"
+        );
+        assert_eq!(after["clearingSpace"]["clear_space_ratio_bps"], 10_000);
+
+        // Now verify positive proof path + pre-fix orphan vs post-fix reopened regression:
+        let witness = store
+            .ingest_in_scope_with_secret_policy(
+                vestige_core::IngestInput {
+                    content: "Green verification witness recorded in Strata".into(),
+                    node_type: "event".into(),
+                    tags: vec!["witness".into()],
+                    ..Default::default()
+                },
+                "user",
+                SecretPolicy::default(),
+            )
+            .expect("ingest witness");
+        let reopened = store
+            .ingest_in_scope_with_secret_policy(
+                vestige_core::IngestInput {
+                    content: "TOOL FAILURE post-fix regression".into(),
+                    node_type: "event".into(),
+                    tags: vec!["reflex-failure".into(), "fail-deadbeef".into()],
+                    ..Default::default()
+                },
+                "user",
+                SecretPolicy::default(),
+            )
+            .expect("ingest reopened");
+        let re_inv = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("re_inv");
+        assert_eq!(
+            re_inv["clearingSpace"]["total_unresolved"], 1,
+            "post-fix failure MUST surface as a live concern: {re_inv}"
+        );
+
+        // 2) Carrying forward with a real recorded Strata witness ID earns `verified` + `receiptVerified: true`.
+        execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "open",
+                "referent_handle": reopened.id,
+                "anchor_instance": "post-fix regression",
+                "crux_tension": "new edge case surfaced"
+            }),
+        )
+        .expect("open reopened");
+        execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "propose_handle",
+                "referent_handle": reopened.id,
+                "candidate_id": "h2",
+                "phrasing": "new boundary condition"
+            }),
+        )
+        .expect("propose reopened");
+        execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "attach_facet",
+                "referent_handle": reopened.id,
+                "facet_id": "f2",
+                "observation": "verified against live witness node",
+                "supports": true
+            }),
+        )
+        .expect("attach reopened");
+        let verified_out = execute_focusing_movement(
+            store.as_ref(),
+            None,
+            "user",
+            &json!({
+                "mode": "carry_forward",
+                "referent_handle": reopened.id,
+                "execution_receipt": witness.id,
+                "statement": "Fixed boundary condition with verified Strata witness"
+            }),
+        )
+        .expect("carry_forward verified");
+        assert_eq!(verified_out["receiptVerified"], true);
+        let vnode = store
+            .get_node(verified_out["nodeId"].as_str().expect("id"))
+            .expect("get")
+            .expect("node");
+        assert!(
+            vnode.tags.iter().any(|t| t == "verified"),
+            "real Strata witness receipt must earn verified tag: {:?}",
+            vnode.tags
+        );
     }
 }

@@ -487,9 +487,16 @@ impl CausalPackBundle {
             return false;
         }
         let msg = format!("{}|{}|{}", self.pack_name, self.version, self.bundle_blake3);
-        blake3::keyed_hash(signing_key, msg.as_bytes())
-            .to_hex()
-            .as_str()
-            == self.signature_hex
+        let expected = blake3::keyed_hash(signing_key, msg.as_bytes()).to_hex();
+        let a = expected.as_bytes();
+        let b = self.signature_hex.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
     }
 }

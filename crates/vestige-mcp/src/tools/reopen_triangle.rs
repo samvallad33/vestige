@@ -31,9 +31,35 @@ fn handle_of(tags: &[String]) -> Option<String> {
         .cloned()
 }
 
+fn normalize_repo_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    let mut norm = stripped.replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        if norm.len() == 3 && norm.as_bytes().get(1) == Some(&b':') {
+            break;
+        }
+        norm.pop();
+    }
+    if norm.as_bytes().get(1) == Some(&b':')
+        && let Some(first) = norm.get_mut(..1)
+        && first.is_ascii()
+    {
+        first.make_ascii_lowercase();
+    }
+    norm
+}
+
 fn cwd_of(content: &str) -> Option<&str> {
     let rest = content.split("Working directory: ").nth(1)?;
-    let value = rest.split('.').next().unwrap_or(rest).trim();
+    let first_line = rest.lines().next().unwrap_or(rest);
+    let sentence = first_line
+        .split_once(". ")
+        .map_or(first_line, |(head, _)| head);
+    let value = sentence.trim().trim_end_matches('.');
     if value.is_empty() || value == "unknown" {
         None
     } else {
@@ -42,9 +68,20 @@ fn cwd_of(content: &str) -> Option<&str> {
 }
 
 fn path_matches(value: &str, repository: &str) -> bool {
-    value == repository
-        || value.starts_with(&(repository.to_string() + "/"))
-        || repository.starts_with(&(value.to_string() + "/"))
+    let v_norm = normalize_repo_path(value);
+    let r_norm = normalize_repo_path(repository);
+    if r_norm.is_empty() || v_norm.is_empty() {
+        return false;
+    }
+    if v_norm == r_norm {
+        return true;
+    }
+    let prefix = if r_norm.ends_with('/') {
+        r_norm
+    } else {
+        format!("{r_norm}/")
+    };
+    v_norm.starts_with(&prefix)
 }
 
 fn in_repository(tags: &[String], content: &str, repository: &str) -> bool {

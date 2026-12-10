@@ -71,14 +71,14 @@ const REFLEX_EVENTS = {
 const CURSOR_FAIL_CLOSED = new Set(['preToolUse', 'stop']);
 function reflexHooks(dialect, shimCommand, { enforce = true, vestigeCommand = 'vestige' } = {}) {
   const shimForEvent = (event) => `${shimCommand} --event ${event}`;
-  const shim = (event, matcher) => dialect === 'cursor' ? { command: shimForEvent(event), timeout: 2, failClosed: enforce && CURSOR_FAIL_CLOSED.has(event) }
-    : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: shimForEvent(event), timeout: dialect === 'gemini' ? 15000 : 2 }] };
+  const shim = (event, matcher) => dialect === 'cursor' ? { command: shimForEvent(event), timeout: 12, failClosed: enforce && CURSOR_FAIL_CLOSED.has(event) }
+    : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: shimForEvent(event), timeout: dialect === 'gemini' ? 15000 : 12 }] };
   const params = enforce ? REFLEX_INPUT : { ...REFLEX_INPUT, enforce: 'off' };
   const mcp = (matcher, extra = {}) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'mcp_tool', server: 'vestige', tool: 'session', input: { action: 'reflex', params }, ...extra }] });
   const rows = (REFLEX_EVENTS[dialect] || []).map(([event, matcher]) => [event, dialect === 'claude' ? mcp(matcher) : shim(event, matcher)]);
   if (dialect === 'claude' && enforce) rows.push(['PermissionRequest', mcp('*', { onFailure: 'block' })]);
   if (dialect === 'claude') {
-    rows.push(['SessionStart', { matcher: 'startup|resume|clear|compact|fork', hooks: [{ type: 'command', command: shimCommand, timeout: 2 }] }]);
+    rows.push(['SessionStart', { matcher: 'startup|resume|clear|compact|fork', hooks: [{ type: 'command', command: shimCommand, timeout: 12 }] }]);
     rows.push(['SessionStart', { matcher: 'startup|resume|clear|compact|fork', hooks: [{ type: 'command', command: `${vestigeCommand} capsule --harness claude-code --event session-start`, timeout: 8 }] }]);
   }
   return rows;
@@ -142,6 +142,10 @@ function quote(text, platform) {
     return `"${text}"`;
   }
   return `'${text.replace(/'/g, `'"'"'`)}'`;
+}
+function quotePowerShell(text) {
+  if (/[\r\n]/.test(text)) throw new Error('Windows PowerShell hook paths must not contain newlines');
+  return `'${String(text).replace(/'/g, "''")}'`;
 }
 function catalog(home, platform, env = process.env) {
   const roaming = env.APPDATA || path.join(home, 'AppData', 'Roaming');
@@ -353,6 +357,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
         const bridgeScript = path.join(base, 'hooks', 'vestige-bridge.cjs');
         const bridgeCfg = path.join(base, 'bridge.json');
         const mkCmd = ev => [node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg].map(p => quote(p, platform)).join(' ');
+        const mkPsCmd = ev => `& ${[node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg].map(quotePowerShell).join(' ')}`;
         if (bridgeSpec.schema === 'copilot' || bridgeSpec.schema === 'cursor') {
           add(client.hookFile, ['version'], 1, `configure ${client.name} Vestige hooks`);
         } else if (bridgeSpec.schema === 'crush') {
@@ -365,8 +370,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
         for (const ev of bridgeSpec.events) {
           const command = mkCmd(ev);
           if (bridgeSpec.schema === 'copilot') {
-            const psCmd = command.startsWith('"') ? `& ${command}` : command;
-            add(client.hookFile, ['hooks', ev], { type: 'command', ...(platform === 'win32' ? { powershell: psCmd } : { bash: command }), timeoutSec: 15 }, `merge ${client.name} Vestige hooks`, true);
+            add(client.hookFile, ['hooks', ev], { type: 'command', ...(platform === 'win32' ? { powershell: mkPsCmd(ev) } : { bash: command }), timeoutSec: 15 }, `merge ${client.name} Vestige hooks`, true);
           } else if (bridgeSpec.schema === 'cursor') {
             const fc = enforce && ['preToolUse', 'stop'].includes(ev);
             add(client.hookFile, ['hooks', ev], { command, timeout: 12, failClosed: fc, ...(['preToolUse', 'postToolUse'].includes(ev) ? { matcher: '.*' } : {}) }, `merge ${client.name} Vestige hooks`, true);
@@ -383,7 +387,10 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
           }
         }
       } else if (client.id === 'opencode') {
-        const pluginSrcDir = path.resolve(__dirname, '..', '..', '..', 'hooks', 'runtimes', 'opencode');
+        const bundledOpenCode = path.resolve(__dirname, '..', 'hooks', 'runtimes', 'opencode');
+        const pluginSrcDir = fs.existsSync(bundledOpenCode)
+          ? bundledOpenCode
+          : path.resolve(__dirname, '..', '..', '..', 'hooks', 'runtimes', 'opencode');
         const pluginDstDir = path.dirname(client.hookFile);
         for (const fName of ['index.js', 'package.json']) {
           const srcPath = path.join(pluginSrcDir, fName);
@@ -394,7 +401,10 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
           }
         }
       } else if (client.id === 'cline') {
-        const clineSrcDir = path.resolve(__dirname, '..', '..', '..', 'hooks', 'runtimes', 'cline');
+        const bundledCline = path.resolve(__dirname, '..', 'hooks', 'runtimes', 'cline');
+        const clineSrcDir = fs.existsSync(bundledCline)
+          ? bundledCline
+          : path.resolve(__dirname, '..', '..', '..', 'hooks', 'runtimes', 'cline');
         const clineDstDir = path.dirname(client.hookFile);
         for (const ev of ['TaskStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PreCompact', 'TaskComplete']) {
           const srcPath = path.join(clineSrcDir, ev);
@@ -557,7 +567,43 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
 }
 function atomic(file, contents, mode = 0o600) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, contents, { mode });
+  const tmp = `${file}.vestige-tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'w', mode);
+    fs.writeFileSync(fd, contents);
+    try { fs.fsyncSync(fd); } catch (syncErr) {
+      if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`atomic fsync ${tmp}: ${syncErr.message}\n`);
+    }
+    fs.closeSync(fd);
+    fd = undefined;
+    try { fs.chmodSync(tmp, mode); } catch (chmodErr) {
+      if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`atomic chmod ${tmp}: ${chmodErr.message}\n`);
+    }
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        fs.renameSync(tmp, file);
+        return;
+      } catch (err) {
+        if (attempt < 5 && err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+          const deadline = Date.now() + 25 * (attempt + 1);
+          while (Date.now() < deadline) { /* bounded spin for Windows AV/file-index release */ }
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (closeErr) {
+        if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`atomic close ${tmp}: ${closeErr.message}\n`);
+      }
+    }
+    try { fs.unlinkSync(tmp); } catch (unlinkErr) {
+      if (process.env.VESTIGE_DEBUG_HOOK === '1') process.stderr.write(`atomic unlink ${tmp}: ${unlinkErr.message}\n`);
+    }
+    throw err;
+  }
 }
 function apply(plan_) {
   if (!plan_.changes.length) return { written: 0, backups: [] };
@@ -622,10 +668,12 @@ function uninstall(home = os.homedir(), dryRun = false) {
   }
   const base=path.dirname(file);
   const guardBase=path.join(home,'.operator','state','vestige-memory');
+  const agyBase=path.join(home,'.gemini','config','plugins','vestige');
+  const hasRuntimeRef=str => str.includes(base) || str.includes(guardBase) || str.includes(agyBase) || str.includes('bridge/agy-bridge.cjs') || str.includes('bridge\\agy-bridge.cjs');
   const referencesRuntime=text => {
     if (!text) return false;
-    const visit=value => typeof value==='string' ? value.includes(base) || value.includes(guardBase) : value && typeof value==='object' ? Object.values(value).some(visit) : false;
-    try { return visit(JSON.parse(text)); } catch { return text.includes(base) || text.includes(guardBase); }
+    const visit=value => typeof value==='string' ? hasRuntimeRef(value) : value && typeof value==='object' ? Object.values(value).some(visit) : false;
+    try { return visit(JSON.parse(text)); } catch { return hasRuntimeRef(text); }
   };
   const referenced=operations.some(op => (op.record.patches?.length || op.record.block) && referencesRuntime(op.after)) || kept.some(name => referencesRuntime(read(name)));
   // A customized hook is now the user's entry. Keep everything it needs;

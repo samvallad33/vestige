@@ -99,15 +99,15 @@ where
 /// #766: Burrows-Wheeler Transform (BWT) + FM-Index LF-mapping for exact `O(m)` substring search!
 #[derive(Debug, Clone)]
 pub struct FmIndex {
-    bwt: Vec<u8>,
-    c_table: BTreeMap<u8, usize>,
+    bwt: Vec<u16>,
+    c_table: BTreeMap<u16, usize>,
     sa: Vec<usize>,
 }
 
 impl FmIndex {
     pub fn build(text: &[u8]) -> Self {
-        let mut buf = text.to_vec();
-        buf.push(0u8); // sentinel `$` < all ASCII bytes
+        let mut buf: Vec<u16> = text.iter().map(|&b| u16::from(b) + 1).collect();
+        buf.push(0u16); // unique sentinel `0` strictly less than every data symbol `1..=256`
         let n = buf.len();
         let mut sa: Vec<usize> = (0..n).collect();
         sa.sort_by(|&a, &b| {
@@ -121,11 +121,11 @@ impl FmIndex {
             std::cmp::Ordering::Equal
         });
 
-        let bwt: Vec<u8> = sa
+        let bwt: Vec<u16> = sa
             .iter()
             .filter_map(|&idx| buf.get((idx + n - 1) % n).copied())
             .collect();
-        let mut counts: BTreeMap<u8, usize> = BTreeMap::new();
+        let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
         for &ch in &buf {
             *counts.entry(ch).or_insert(0) += 1;
         }
@@ -138,12 +138,12 @@ impl FmIndex {
         Self { bwt, c_table, sa }
     }
 
-    fn rank(&self, ch: u8, end_exclusive: usize) -> usize {
+    fn rank(&self, sym: u16, end_exclusive: usize) -> usize {
         self.bwt
             .get(..end_exclusive)
             .unwrap_or(&self.bwt)
             .iter()
-            .fold(0usize, |acc, &b| acc + usize::from(b == ch))
+            .fold(0usize, |acc, &b| acc + usize::from(b == sym))
     }
 
     /// Exact backward search in `O(|pattern|)` LF steps, returning all byte offsets.
@@ -154,11 +154,12 @@ impl FmIndex {
         let mut top = 0usize;
         let mut bot = self.bwt.len();
         for &ch in pattern.iter().rev() {
-            let Some(&c_base) = self.c_table.get(&ch) else {
+            let sym = u16::from(ch) + 1;
+            let Some(&c_base) = self.c_table.get(&sym) else {
                 return Vec::new();
             };
-            top = c_base + self.rank(ch, top);
-            bot = c_base + self.rank(ch, bot);
+            top = c_base + self.rank(sym, top);
+            bot = c_base + self.rank(sym, bot);
             if top >= bot {
                 return Vec::new();
             }

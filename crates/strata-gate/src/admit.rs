@@ -70,9 +70,10 @@ pub(crate) fn admission_check(
     // 1. Covering proposal (O(1) point lookup).
     let propose = covering_proposal(log, effect)?;
 
-    // 2. Latest gate + matching lesson alarms inside the window (zero full-log clone).
+    // 2. Latest gate + matching lesson alarms + canary alerts inside the window (zero full-log clone).
     let mut candidate: Option<(u64, GateRecord)> = None;
-    let mut matching_alarm = false;
+    let mut window_alarms: std::collections::BTreeMap<u64, i64> = std::collections::BTreeMap::new();
+    let mut window_canary_hits: u32 = 0;
     let check_alarms = pinned.is_some();
     log.visit_events_before(effect_seq, &mut |ev| {
         if ev.seq <= effect.propose_seq {
@@ -89,15 +90,20 @@ pub(crate) fn admission_check(
             RecordKind::LessonAlarm if check_alarms => {
                 if let Some(a) = ev.lesson_alarm()
                     && a.propose_seq == effect.propose_seq
-                    && a.retention_milli < crate::inputs::FORGET_FLOOR_MILLI
                 {
-                    matching_alarm = true;
+                    window_alarms.insert(a.lesson_id, a.retention_milli);
                 }
+            }
+            RecordKind::Alert if check_alarms => {
+                window_canary_hits = window_canary_hits.saturating_add(1);
             }
             _ => {}
         }
         true
     });
+    let matching_alarm = window_alarms
+        .values()
+        .any(|&ret| ret < crate::inputs::FORGET_FLOOR_MILLI);
 
     let (gate_seq, gate) = candidate.ok_or(Rejected::NoGate)?;
     // The effect must cite the operative (latest in-window) gate.
@@ -129,7 +135,8 @@ pub(crate) fn admission_check(
     // non-Allow re-derivation is GateDenied.
     if let Some(p) = pinned {
         let (v, veto) = evaluate_detailed(p, &propose, &recomputed);
-        let v = if v == Verdict::Allow && recomputed.canary_hits > 0 {
+        let total_canary_hits = recomputed.canary_hits.saturating_add(window_canary_hits);
+        let v = if v == Verdict::Allow && total_canary_hits > 0 {
             Verdict::Hold
         } else {
             v

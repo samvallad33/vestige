@@ -96,17 +96,22 @@ pub fn serve(
     pack_export(store)
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Bytes of this store's chain export. `strata.key` is not included.
 pub fn pack_export(store: &StrataStore) -> Result<Vec<u8>, MeshError> {
-    let dir = tempfile_dir("pack")?;
-    store.export_chain(&dir)?;
-    if dir.join(KEY_FILE).exists() {
-        let _ = fs::remove_dir_all(&dir);
+    let guard = TempDirGuard(tempfile_dir("pack")?);
+    store.export_chain(&guard.0)?;
+    if guard.0.join(KEY_FILE).exists() {
         return Err(MeshError::SigningSeed);
     }
-    let packed = pack_dir(&dir)?;
-    let _ = fs::remove_dir_all(&dir);
-    Ok(packed)
+    pack_dir(&guard.0)
 }
 
 /// Replicate `bytes` one durable frame at a time, then admit the range.
@@ -119,36 +124,34 @@ pub fn apply_export(
     ack_log: Option<&Path>,
     grant: bool,
 ) -> Result<ImportSide, MeshError> {
-    let dir = tempfile_dir("apply")?;
-    unpack_dir(bytes, &dir)?;
+    let guard = TempDirGuard(tempfile_dir("apply")?);
+    let dir = &guard.0;
+    unpack_dir(bytes, dir)?;
     if dir.join(KEY_FILE).exists() {
-        let _ = fs::remove_dir_all(&dir);
         return Err(MeshError::SigningSeed);
     }
-    let manifest = read_manifest(&dir)?;
+    let manifest = read_manifest(dir)?;
     let ctx = if grant {
         mesh_grant_context()
     } else {
         AdmissionContext::default()
     };
     if manifest.policy_hash != store.policy().policy_hash() {
-        let report = store.import_chain(&dir, &ctx)?;
-        let _ = fs::remove_dir_all(&dir);
+        let report = store.import_chain(dir, &ctx)?;
         return Ok(ImportSide {
             report,
             acks: Vec::new(),
         });
     }
     let mut acks = Vec::new();
-    while let Some((seq, frame_hash)) = store.replicate_frame(manifest.verifying_key, &dir)? {
+    while let Some((seq, frame_hash)) = store.replicate_frame(manifest.verifying_key, dir)? {
         acks.push((seq, frame_hash));
         if let Some(path) = ack_log {
             append_ack(path, seq, &frame_hash)?;
         }
         pace();
     }
-    let report = store.import_chain(&dir, &ctx)?;
-    let _ = fs::remove_dir_all(&dir);
+    let report = store.import_chain(dir, &ctx)?;
     Ok(ImportSide { report, acks })
 }
 
@@ -208,11 +211,7 @@ fn pack_dir(dir: &Path) -> Result<Vec<u8>, MeshError> {
         if name == KEY_FILE {
             return Err(MeshError::SigningSeed);
         }
-        if Path::new(&name).extension().is_some_and(|ext| ext == "seg")
-            || name == "chain.manifest"
-            || name == "writer.pub"
-            || name == "head.state"
-        {
+        if is_allowed_export_filename(&name) {
             files.push((name, fs::read(&path)?));
         }
     }
@@ -220,17 +219,77 @@ fn pack_dir(dir: &Path) -> Result<Vec<u8>, MeshError> {
     borsh::to_vec(&files).map_err(|err| MeshError::Export(err.to_string()))
 }
 
+fn is_allowed_export_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name == KEY_FILE
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return false;
+    }
+    Path::new(name).extension().is_some_and(|ext| ext == "seg")
+        || matches!(
+            name,
+            "chain.manifest" | "writer.pub" | "head.state" | "head.sig"
+        )
+}
+
+fn read_u32_le(bytes: &[u8], off: usize, label: &str) -> Result<usize, MeshError> {
+    let slice = bytes
+        .get(off..off.saturating_add(4))
+        .ok_or_else(|| MeshError::Export(format!("truncated {label}")))?;
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| MeshError::Export(format!("truncated {label}")))?;
+    Ok(usize::try_from(u32::from_le_bytes(arr)).unwrap_or(usize::MAX))
+}
+
 fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
+    const MAX_EXPORT_ENTRIES: usize = 65_536;
     fs::create_dir_all(dir)?;
-    let files: Vec<(String, Vec<u8>)> =
-        borsh::from_slice(bytes).map_err(|err| MeshError::Export(err.to_string()))?;
-    for (name, bytes) in files {
+    let count = read_u32_le(bytes, 0, "export archive header")?;
+    // Each Borsh `(String, Vec<u8>)` tuple takes at least 8 bytes (two u32 lengths).
+    if count > MAX_EXPORT_ENTRIES || count.saturating_mul(8) > bytes.len().saturating_sub(4) {
+        return Err(MeshError::Export(format!(
+            "export archive entry count {count} exceeds wire bounds"
+        )));
+    }
+    let mut off = 4usize;
+    for _ in 0..count {
+        let nlen = read_u32_le(bytes, off, "entry filename length")?;
+        off += 4;
+        if nlen > 255 || nlen > bytes.len().saturating_sub(off) {
+            return Err(MeshError::Export("invalid entry filename length".into()));
+        }
+        let name = std::str::from_utf8(bytes.get(off..off + nlen).unwrap_or(&[]))
+            .map_err(|_| MeshError::Export("non-utf8 entry filename".into()))?;
+        off += nlen;
         if name == KEY_FILE || name.contains("..") || name.contains('/') || name.contains('\\') {
             return Err(MeshError::SigningSeed);
         }
-        let mut file = fs::File::create(dir.join(&name))?;
-        file.write_all(&bytes)?;
+        if !is_allowed_export_filename(name) {
+            return Err(MeshError::Export(format!(
+                "disallowed export archive entry {name}"
+            )));
+        }
+        let clen = read_u32_le(bytes, off, "entry payload length")?;
+        off += 4;
+        if clen > bytes.len().saturating_sub(off) {
+            return Err(MeshError::Export(
+                "entry payload length exceeds archive".into(),
+            ));
+        }
+        let content = bytes.get(off..off + clen).unwrap_or(&[]);
+        off += clen;
+        let mut file = fs::File::create(dir.join(name))?;
+        file.write_all(content)?;
         file.sync_all()?;
+    }
+    if off != bytes.len() {
+        return Err(MeshError::Export("trailing bytes in export archive".into()));
     }
     Ok(())
 }

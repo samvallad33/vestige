@@ -60,6 +60,7 @@ pub fn schema() -> Value {
             },
             "params": {"type":"object", "description":"For reflex, intention, or codebase: the complete operation payload, including its own action. Full per-action schemas are available through session status view=tools tool=session."},
             "cwd": { "type": "string", "description": "Current working directory for session start or projection." },
+            "root": { "type": "string", "description": "For 'project': repository root directory." },
             "repo_tag": { "type": "boolean", "default": false, "description": "For 'start': also resolve repository name tag." },
             "view": { "type": "string", "enum": ["system", "health", "tools", "provenance", "changelog"], "description": "For 'status': detail view to return (default: system)." },
             "tool": { "type": "string", "description": "For status view tools: exact advertised tool whose full schema to inspect." },
@@ -80,7 +81,18 @@ pub fn schema() -> Value {
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         if let Some(ctx_props) = context_schema.get("properties").and_then(Value::as_object) {
             for (name, value) in ctx_props {
-                props.insert(name.clone(), value.clone());
+                if name == "format" {
+                    props.insert(
+                        "format".to_string(),
+                        json!({
+                            "type": "string",
+                            "enum": ["claude-md", "memory-md", "full", "capsule"],
+                            "description": "For 'project': rule fence format ('claude-md' default, or 'memory-md'). For 'start': context packet format ('full' or 'capsule')."
+                        }),
+                    );
+                } else {
+                    props.insert(name.clone(), value.clone());
+                }
             }
         }
         if let Some(st_props) = status_schema.get("properties").and_then(Value::as_object) {
@@ -140,7 +152,7 @@ pub fn schema() -> Value {
 /// The cwd/rule start remains compatible; explicit boot fields select the
 /// context packet, which is also the memory hook's native implementation.
 pub(crate) fn uses_context_packet(args: &Value) -> bool {
-    [
+    let explicit_boot_field = [
         "memory_hook",
         "context",
         "include_status",
@@ -153,7 +165,18 @@ pub(crate) fn uses_context_packet(args: &Value) -> bool {
         "changedFiles",
     ]
     .iter()
-    .any(|field| args.get(*field).is_some())
+    .any(|field| args.get(*field).is_some());
+    if explicit_boot_field {
+        return true;
+    }
+    let is_start = args
+        .get("action")
+        .is_none_or(|v| v.is_null() || v.as_str() == Some("start"));
+    is_start
+        && args
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|f| matches!(f, "capsule" | "full"))
 }
 
 /// Same queue contract as the local dashboard. Strata explicitly reports

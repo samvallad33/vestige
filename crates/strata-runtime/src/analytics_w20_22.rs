@@ -151,12 +151,23 @@ pub fn detect_outbreak_alarm(
     let mut alarms = Vec::new();
     for (sig, mut obs) in by_sig {
         obs.sort_by_key(|(_, ts)| *ts);
-        if let (Some((_, first)), Some((_, last))) = (obs.first(), obs.last())
-            && last.saturating_sub(*first) <= window_ms
-        {
-            let agents: BTreeSet<&str> = obs.iter().map(|(a, _)| *a).collect();
+        let mut left = 0usize;
+        for right in 0..obs.len() {
+            let right_ts = obs.get(right).map_or(0, |(_, ts)| *ts);
+            while left < right
+                && right_ts.saturating_sub(obs.get(left).map_or(0, |(_, ts)| *ts)) > window_ms
+            {
+                left += 1;
+            }
+            let agents: BTreeSet<&str> = obs
+                .get(left..=right)
+                .unwrap_or(&[])
+                .iter()
+                .map(|(a, _)| *a)
+                .collect();
             if agents.len() >= min_distinct_agents {
                 alarms.push(sig.to_string());
+                break;
             }
         }
     }

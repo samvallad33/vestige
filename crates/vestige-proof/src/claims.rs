@@ -59,6 +59,37 @@ pub fn status_of(r: &WitnessRecord) -> Status {
     }
 }
 
+fn rfc3339_sort_key(ts: &str) -> (&str, u32, &str) {
+    let bytes = ts.as_bytes();
+    if bytes.len() >= 20
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        && bytes.get(13) == Some(&b':')
+        && bytes.get(16) == Some(&b':')
+        && matches!(bytes.last(), Some(b'Z' | b'z'))
+        && let Some(prefix) = ts.get(..19)
+        && let Some(mid) = ts.get(19..ts.len() - 1)
+    {
+        if mid.is_empty() {
+            return (prefix, 0, "");
+        }
+        if let Some(frac) = mid.strip_prefix('.')
+            && !frac.is_empty()
+            && frac.bytes().all(|b| b.is_ascii_digit())
+        {
+            let mut nanos: u32 = 0;
+            let mut mult: u32 = 100_000_000;
+            for b in frac.bytes().take(9) {
+                nanos += u32::from(b - b'0') * mult;
+                mult /= 10;
+            }
+            return (prefix, nanos, "");
+        }
+    }
+    (ts, 0, ts)
+}
+
 /// The claims `witnesses` (memory id, record) support at `tree`, sorted by
 /// command. Witnesses not bound to `tree` are ignored.
 pub fn derive(
@@ -72,7 +103,9 @@ pub fn derive(
             .entry(r.command.as_str())
             .and_modify(|(m, best, runs)| {
                 *runs += 1;
-                if (r.ended_at.as_str(), memory.as_str()) > (best.ended_at.as_str(), m.as_str()) {
+                if (rfc3339_sort_key(&r.ended_at), memory.as_str())
+                    > (rfc3339_sort_key(&best.ended_at), m.as_str())
+                {
                     *m = memory;
                     *best = r;
                 }

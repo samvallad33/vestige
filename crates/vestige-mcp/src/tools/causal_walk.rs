@@ -1681,7 +1681,9 @@ fn build_ingest_hints(walk: &WalkOut, scope: &str) -> Option<Vec<Value>> {
         .rows
         .iter()
         .filter(|row| {
-            matches!(row.kind, "stack_frame" | "failing_test") && row.status != "resolved"
+            matches!(row.kind, "stack_frame" | "failing_test")
+                && row.status != "resolved"
+                && row.status != "walked"
         })
         .filter_map(|row| row.locator.as_ref().map(|loc| loc.path.as_str()))
         .collect();

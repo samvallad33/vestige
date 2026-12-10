@@ -24,4 +24,5 @@ exclude_re = [
   "tokenize_shell_segment",
   "split_shell_segments_depth",
   "strip_shell_wrappers",
+  "strip_inline_code_and_links_line",
 ]

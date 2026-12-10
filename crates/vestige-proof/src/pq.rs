@@ -84,9 +84,7 @@ pub fn open_hybrid(
             hybrid.pq.algorithm
         ));
     }
-    let pk_vec = STANDARD
-        .decode(&hybrid.pq.public_key_b64)
-        .map_err(|e| ProofError(format!("invalid ML-DSA-65 public key base64: {e}")))?;
+    let pk_vec = dsse::canonical_base64("ML-DSA-65 public key", &hybrid.pq.public_key_b64)?;
     let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_vec
         .try_into()
         .map_err(|_| ProofError("ML-DSA-65 public key length mismatch".into()))?;
@@ -99,9 +97,7 @@ pub fn open_hybrid(
             "ML-DSA-65 key {fp} is not in trusted PQ fingerprints"
         ));
     }
-    let sig_vec = STANDARD
-        .decode(&hybrid.pq.signature_b64)
-        .map_err(|e| ProofError(format!("invalid ML-DSA-65 signature base64: {e}")))?;
+    let sig_vec = dsse::canonical_base64("ML-DSA-65 signature", &hybrid.pq.signature_b64)?;
     let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_vec
         .try_into()
         .map_err(|_| ProofError("ML-DSA-65 signature length mismatch".into()))?;

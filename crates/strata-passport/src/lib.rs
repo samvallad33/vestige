@@ -164,10 +164,50 @@ impl SubagentPassport {
                     let Some(path) = &ctx.target_path else {
                         return Err("PathDeniedByCaveat");
                     };
-                    let norm = path.replace('\\', "/");
-                    if norm.split('/').any(|seg| seg == "..")
-                        || !prefixes.iter().any(|p| norm.starts_with(p))
+                    let norm_raw = path.replace('\\', "/");
+                    if norm_raw.split('/').any(|seg| seg == "..") {
+                        return Err("PathDeniedByCaveat");
+                    }
+                    let clean_parts: Vec<&str> = norm_raw
+                        .split('/')
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .collect();
+                    let norm = if norm_raw.starts_with('/') {
+                        format!("/{}", clean_parts.join("/"))
+                    } else {
+                        clean_parts.join("/")
+                    };
+                    let mut norm_cmp = norm;
+                    if norm_cmp.as_bytes().get(1) == Some(&b':')
+                        && let Some(first) = norm_cmp.get_mut(..1)
                     {
+                        first.make_ascii_lowercase();
+                    }
+                    let allowed = prefixes.iter().any(|p| {
+                        let p_raw = p.replace('\\', "/");
+                        let p_parts: Vec<&str> = p_raw
+                            .split('/')
+                            .filter(|s| !s.is_empty() && *s != ".")
+                            .collect();
+                        let mut p_norm = if p_raw.starts_with('/') {
+                            format!("/{}", p_parts.join("/"))
+                        } else {
+                            p_parts.join("/")
+                        };
+                        if p_norm.as_bytes().get(1) == Some(&b':')
+                            && let Some(first) = p_norm.get_mut(..1)
+                        {
+                            first.make_ascii_lowercase();
+                        }
+                        if p_norm == "/" {
+                            norm_cmp.starts_with('/')
+                        } else {
+                            !p_norm.is_empty()
+                                && (norm_cmp == p_norm
+                                    || norm_cmp.starts_with(&format!("{p_norm}/")))
+                        }
+                    });
+                    if !allowed {
                         return Err("PathDeniedByCaveat");
                     }
                 }
@@ -210,12 +250,13 @@ pub fn fold_child_trail(
     let mut edges = Vec::new();
     for src in &passport.injected_handles {
         for dst in produced_handles {
+            let mut buf = Vec::new();
+            push_len_prefixed(&mut buf, &passport.passport_id);
+            push_len_prefixed(&mut buf, src);
+            push_len_prefixed(&mut buf, dst);
             let mut h = blake3::Hasher::new();
-            h.update(passport.passport_id.as_bytes());
-            h.update(b"->");
-            h.update(src.as_bytes());
-            h.update(b"->");
-            h.update(dst.as_bytes());
+            h.update(b"vestige.child_trail_edge.v1\0");
+            h.update(&buf);
             edges.push(ChildTrailEdge {
                 passport_id: passport.passport_id.clone(),
                 from_injected_handle: src.clone(),
@@ -407,6 +448,8 @@ pub fn compute_brain_print(cards: &[CardSnapshot], store_watermark_ms: u64) -> [
     h.update(&store_watermark_ms.to_le_bytes());
     for c in sorted {
         let elapsed_ms = store_watermark_ms.saturating_sub(c.last_review_ms);
+        let id_len = u32::try_from(c.memory_id.len()).unwrap_or(u32::MAX);
+        h.update(&id_len.to_le_bytes());
         h.update(c.memory_id.as_bytes());
         h.update(&c.stability_milli.to_le_bytes());
         h.update(&c.difficulty_milli.to_le_bytes());
@@ -502,14 +545,14 @@ pub fn check_claim_against_memories(
     let low = claim.to_ascii_lowercase();
     let mut contradicted_by = Vec::new();
     for (mem_id, forbidden) in forbid_phrases {
-        if low.contains(&forbidden.to_ascii_lowercase()) {
+        if !forbidden.is_empty() && low.contains(&forbidden.to_ascii_lowercase()) {
             contradicted_by.push(mem_id.clone());
         }
     }
     let (verdict, cited) = if contradicted_by.is_empty() {
         let mut supporting = Vec::new();
         for (mem_id, fact) in active_facts {
-            if low.contains(&fact.to_ascii_lowercase()) {
+            if !fact.is_empty() && low.contains(&fact.to_ascii_lowercase()) {
                 supporting.push(mem_id.clone());
             }
         }
@@ -521,12 +564,17 @@ pub fn check_claim_against_memories(
     } else {
         (GuardVerdictKind::Contradicted, contradicted_by)
     };
-    let mut h = blake3::Hasher::new();
-    h.update(claim.as_bytes());
-    h.update(format!("{verdict:?}").as_bytes());
+    let mut transcript = Vec::new();
+    push_len_prefixed(&mut transcript, claim);
+    push_len_prefixed(&mut transcript, &format!("{verdict:?}"));
+    let count = u32::try_from(cited.len()).unwrap_or(u32::MAX);
+    transcript.extend_from_slice(&count.to_le_bytes());
     for c in &cited {
-        h.update(c.as_bytes());
+        push_len_prefixed(&mut transcript, c);
     }
+    let mut h = blake3::Hasher::new();
+    h.update(b"vestige.guard_verdict.v1\0");
+    h.update(&transcript);
     GuardVerdict {
         verdict,
         cited_memories: cited,
@@ -771,5 +819,36 @@ mod tests {
         router.create_task("t-1", Some("sess-1".to_string()));
         let done = router.complete_task("t-1", r#"{"ok":true}"#).unwrap();
         assert_eq!(done.state, McpTaskState::Completed);
+
+        // Segment-boundary AllowPathPrefixes and Windows backslash normalization
+        let secret = [0x42u8; 32];
+        let scoped = SubagentPassport::issue(&secret, "p-1", "sess-1", "child-1", vec![])
+            .attenuate(Caveat::AllowPathPrefixes(BTreeSet::from([
+                "C:\\app".to_string()
+            ])));
+        let mk_ctx = |p: &str| CapabilityContext {
+            tool_name: "read".to_string(),
+            target_path: Some(p.to_string()),
+            p2p_namespace: None,
+            now_ms: 1_000,
+            is_mutation: false,
+        };
+        assert_eq!(scoped.verify(&secret, &mk_ctx("c:/app/src/lib.rs")), Ok(()));
+        assert_eq!(
+            scoped.verify(&secret, &mk_ctx("C:\\app_secrets\\key.pem")),
+            Err("PathDeniedByCaveat")
+        );
+        assert_eq!(
+            scoped.verify(&secret, &mk_ctx("C:\\app\\..\\app_secrets\\key.pem")),
+            Err("PathDeniedByCaveat")
+        );
+
+        // Empty fact or empty forbid phrase must never match everything
+        let empty_v = check_claim_against_memories(
+            "ordinary claim",
+            &[("m-empty".to_string(), String::new())],
+            &[("m-forbid-empty".to_string(), String::new())],
+        );
+        assert_eq!(empty_v.verdict, GuardVerdictKind::Unproven);
     }
 }

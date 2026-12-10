@@ -636,59 +636,70 @@ pub(super) fn observe(g: &mut Global, inp: &Input, storage: &Arc<Storage>) -> Ve
             }
         }
         "PostToolUseFailure" => {
-            note_failure(g, inp);
+            let spiral_eligible = spiral_counts_failure(inp);
+            if spiral_eligible {
+                note_failure(g, inp);
+            }
             let fail_key = super::lease::failure_key(&inp.tool, &inp.file, &inp.command);
             let spiral_msg = {
                 let s = g.session(&inp.session);
                 s.ledger.tool_calls_this_turn = s.ledger.tool_calls_this_turn.saturating_add(1);
-                if s.ledger.last_fail_key == fail_key {
-                    s.ledger.consecutive_same_fail =
-                        s.ledger.consecutive_same_fail.saturating_add(1);
-                } else {
-                    s.ledger.last_fail_key.clone_from(&fail_key);
-                    s.ledger.consecutive_same_fail = 1;
-                }
-                if s.ledger.spiral_fail_key == fail_key {
-                    s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
-                } else {
-                    s.ledger.spiral_fail_key.clone_from(&fail_key);
-                    s.ledger.spiral_fail_count = 1;
-                    // A brand-new failure key re-arms Anti-Spiral even if an earlier failure escalated.
-                    if s.ledger.spiral_escalated {
-                        s.ledger.spiral_escalated = false;
-                        s.ledger.spiral_investigated = false;
-                        s.ledger.spiral_stage = 0;
-                        s.ledger.spiral_requires_web = false;
-                    }
-                }
-                if pairing::is_shell(&inp.tool)
+                if spiral_eligible
+                    && pairing::is_shell(&inp.tool)
                     && is_invalid_cli_flag_error(&inp.stderr, &inp.error)
                     && let Some(bin) = extract_cli_binary(&inp.command)
                     && !s.ledger.invalid_flag_locks.iter().any(|b| b == &bin)
                 {
                     s.ledger.invalid_flag_locks.push(bin);
                 }
-                let already_failed_once = s.ledger.spiral_fail_count >= 2;
-                let failed_after_investigation =
-                    s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
-                if failed_after_investigation {
-                    let (route_hint, needs_web) =
-                        classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
-                    s.ledger.spiral_stage = 2;
-                    s.ledger.spiral_sig.clone_from(&fail_key);
-                    s.ledger.spiral_requires_web = needs_web;
-                    Some(format!(
-                        "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — {route_hint}"
-                    ))
-                } else if already_failed_once {
-                    if s.ledger.spiral_stage < 1 {
-                        s.ledger.spiral_stage = 1;
-                        s.ledger.spiral_sig.clone_from(&fail_key);
+                if spiral_eligible {
+                    if s.ledger.last_fail_key == fail_key {
+                        s.ledger.consecutive_same_fail =
+                            s.ledger.consecutive_same_fail.saturating_add(1);
+                    } else {
+                        s.ledger.last_fail_key.clone_from(&fail_key);
+                        s.ledger.consecutive_same_fail = 1;
                     }
-                    Some(format!(
-                        "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times. Do not retry blindly — call `causal_walk` or `recall` first.",
-                        s.ledger.spiral_fail_count
-                    ))
+                    if s.ledger.spiral_fail_key == fail_key {
+                        s.ledger.spiral_fail_count = s.ledger.spiral_fail_count.saturating_add(1);
+                    } else {
+                        s.ledger.spiral_fail_key.clone_from(&fail_key);
+                        s.ledger.spiral_fail_count = 1;
+                        // A brand-new failure key starts a fresh spiral. An investigation or an
+                        // escalation of an earlier, different failure does not carry over: carrying
+                        // `spiral_investigated` forward made the first failure of an unrelated
+                        // command jump straight to Stage 2 and lock every shell, read, and edit
+                        // behind search_web.
+                        s.ledger.spiral_escalated = false;
+                        s.ledger.spiral_investigated = false;
+                        s.ledger.spiral_stage = 0;
+                        s.ledger.spiral_sig.clear();
+                        s.ledger.spiral_requires_web = false;
+                    }
+                    let already_failed_once = s.ledger.spiral_fail_count >= 2;
+                    let failed_after_investigation =
+                        s.ledger.spiral_investigated && !s.ledger.spiral_escalated;
+                    if failed_after_investigation {
+                        let (route_hint, needs_web) =
+                            classify_spiral_escalation(&fail_key, &inp.command, &inp.stderr);
+                        s.ledger.spiral_stage = 2;
+                        s.ledger.spiral_sig.clone_from(&fail_key);
+                        s.ledger.spiral_requires_web = needs_web;
+                        Some(format!(
+                            "Vestige Anti-Spiral [Stage 2]: `{fail_key}` failed again even after `causal_walk`/`recall`. Stop editing or retrying locally — {route_hint}"
+                        ))
+                    } else if already_failed_once {
+                        if s.ledger.spiral_stage < 1 {
+                            s.ledger.spiral_stage = 1;
+                            s.ledger.spiral_sig.clone_from(&fail_key);
+                        }
+                        Some(format!(
+                            "Vestige Anti-Spiral [Stage 1]: `{fail_key}` failed {} consecutive times. Do not retry blindly — call `causal_walk` or `recall` first.",
+                            s.ledger.spiral_fail_count
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1434,10 +1445,11 @@ fn settle_from_store(g: &mut Global, session: &str, storage: &Arc<Storage>) {
         let mut texts = Vec::new();
         for id in ids.iter().take(16) {
             if let Some(node) = storage.get_node(id).ok().flatten()
-                && !node
-                    .tags
-                    .iter()
-                    .any(|t| t == crate::commit_receipt::AUTO_TAG)
+                && !node.tags.iter().any(|t| {
+                    t == crate::commit_receipt::AUTO_TAG
+                        || t == crate::commit_receipt::RECEIPT_TAG
+                        || t == "operator-stop"
+                })
             {
                 texts.push(node.content);
             }
@@ -1467,6 +1479,7 @@ fn note_failure(g: &mut Global, inp: &Input) {
         s.open_failures
             .iter()
             .filter(|o| o.agent == agent)
+            .filter(|o| current_words.is_empty() || o.words == current_words)
             .filter(|o| {
                 !s.ledger
                     .unpaired
@@ -1979,7 +1992,28 @@ fn pre_tool_decision(g: &mut Global, inp: &Input, storage: &Arc<Storage>, d: &mu
     }
 }
 
-fn is_vestige_tool_name(tool: &str) -> bool {
+/// Whether a failed call is a real build, test, or runtime failure that Anti-Spiral
+/// should count. The same fixed table that Failure Pairing uses decides it, so a
+/// probe that answers by failing (`where.exe`, `rg` with no match or no binary,
+/// `git diff --quiet`, `Test-Path`), an interrupt, a refusal, or a gate stop is not
+/// a spiral. An argument error on Vestige's own MCP tools is not one either: it is
+/// not a build or test failure, and counting it made `causal_walk` itself lock the
+/// shell behind `causal_walk`. Antigravity reports a failed command only as the
+/// header `Command exited with code N.` in `error`, with the output in `stderr`,
+/// so both are classified together.
+fn spiral_counts_failure(inp: &Input) -> bool {
+    if is_vestige_tool_name(&inp.tool) {
+        return false;
+    }
+    let text = if inp.stderr.trim().is_empty() {
+        inp.error.clone()
+    } else {
+        format!("{}\n{}", inp.error, inp.stderr)
+    };
+    pairing::classify(&inp.tool, &inp.command, &text, inp.interrupt).is_some()
+}
+
+pub(super) fn is_vestige_tool_name(tool: &str) -> bool {
     let trimmed = tool.trim();
     if let Some(rest) = trimmed.strip_prefix("mcp__") {
         return rest
@@ -3118,11 +3152,41 @@ fn has_execution_receipt(storage: &Arc<Storage>, node: &vestige_core::KnowledgeN
         }
         if let Some(rest) = tag.strip_prefix("execution-receipt:") {
             let rest = rest.trim();
-            if !rest.is_empty()
-                && (storage.get_node(rest).ok().flatten().is_some()
-                    || storage.resolve_handle(rest).ids.len() == 1)
-            {
-                return true;
+            if !rest.is_empty() && rest != node.id {
+                if storage
+                    .receipt_attestation_status(rest)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return true;
+                }
+                let resolved_node = storage.get_node(rest).ok().flatten().or_else(|| {
+                    let ids = storage.resolve_handle(rest).ids;
+                    if ids.len() == 1 {
+                        ids.first()
+                            .and_then(|id| storage.get_node(id).ok().flatten())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(rnode) = resolved_node
+                    && rnode.id != node.id
+                    && !rnode
+                        .tags
+                        .iter()
+                        .any(|t| t.starts_with("fail-") || t == "unverified-receipt")
+                    && rnode.tags.iter().any(|t| {
+                        t == "witness"
+                            || t == "vestige-witness"
+                            || t == "reflex-witness"
+                            || t == "commit-receipt"
+                            || t == "commit-receipt-auto"
+                            || t.starts_with("tree-")
+                    })
+                {
+                    return true;
+                }
             }
         }
     }
@@ -4019,13 +4083,9 @@ fn normalize_command(command: &str) -> String {
 }
 
 fn parse_exit(error: &str) -> Option<i64> {
-    for line in error.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("Exit code ") {
-            return rest.trim().parse().ok();
-        }
-    }
-    None
+    error
+        .lines()
+        .find_map(|line| pairing::parse_exit_code_line(line.trim()))
 }
 
 fn contains_phrase(hay: &str, needle: &str) -> bool {
@@ -5201,6 +5261,122 @@ mod tests {
         assert_eq!(s.ledger.spiral_stage, 0);
         assert!(!s.ledger.spiral_investigated);
         assert!(!s.ledger.spiral_escalated);
+    }
+
+    #[test]
+    fn probes_and_vestige_tool_arg_errors_never_open_anti_spiral() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::strata_memory::open(dir.path()).unwrap();
+        let mut g = Global::load(dir.path().to_path_buf());
+        let sess = "sess-probe";
+        observe(
+            &mut g,
+            &Input {
+                event: "UserPromptSubmit".into(),
+                session: sess.into(),
+                prompt: "audit".into(),
+                ..Input::default()
+            },
+            &store,
+        );
+        // Live v7.2.0 sequence on Antigravity/Windows: each of these opened the lock.
+        let failures = [
+            (
+                "Bash",
+                "rg -n needle crates",
+                "Command exited with code 1",
+                "Command exited with code 1.\n\nCommand output:\nrg : The term 'rg' is not recognized as the name of a cmdlet.",
+            ),
+            (
+                "Bash",
+                "where.exe llama-server",
+                "Command exited with code 1",
+                "Command exited with code 1.\n\nCommand output:\nINFO: Could not find files for the given pattern(s).",
+            ),
+            ("Bash", "git diff --quiet", "Command exited with code 1", ""),
+            (
+                "mcp__vestige__session",
+                "",
+                "session action=intention requires object 'params'",
+                "",
+            ),
+            (
+                "mcp__vestige__causal_walk",
+                "",
+                "unknown field `label`, expected `name` or `node_id`",
+                "",
+            ),
+        ];
+        for (tool, command, error, stderr) in failures {
+            observe(
+                &mut g,
+                &Input {
+                    event: "PostToolUseFailure".into(),
+                    session: sess.into(),
+                    tool: tool.into(),
+                    command: command.into(),
+                    error: error.into(),
+                    stderr: stderr.into(),
+                    ..Input::default()
+                },
+                &store,
+            );
+            let next = Input {
+                event: "PreToolUse".into(),
+                session: sess.into(),
+                tool: "Bash".into(),
+                command: "git grep -n spiral_counts_failure".into(),
+                ..Input::default()
+            };
+            let d = decide(&mut g, &next, &store, "");
+            assert_ne!(
+                d.permission_decision.as_deref(),
+                Some("deny"),
+                "{tool} `{command}` must not lock the shell: {:?}",
+                d.permission_reason
+            );
+        }
+        let s = g.session(sess);
+        assert_eq!(s.ledger.spiral_fail_count, 0);
+        assert_eq!(s.ledger.spiral_stage, 0);
+    }
+
+    #[test]
+    fn new_unrelated_failure_after_investigation_restarts_at_stage_zero_not_stage_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::strata_memory::open(dir.path()).unwrap();
+        let mut g = Global::load(dir.path().to_path_buf());
+        let sess = "sess-new-key";
+        let fail = |cmd: &str, code: &str| Input {
+            event: "PostToolUseFailure".into(),
+            session: sess.into(),
+            tool: "Bash".into(),
+            command: cmd.into(),
+            error: format!("Exit code {code}\nerror"),
+            ..Input::default()
+        };
+        observe(&mut g, &fail("cargo test -p vestige-mcp", "101"), &store);
+        observe(
+            &mut g,
+            &Input {
+                event: "PostToolUse".into(),
+                session: sess.into(),
+                tool: "mcp__vestige__causal_walk".into(),
+                ..Input::default()
+            },
+            &store,
+        );
+        assert!(g.session(sess).ledger.spiral_investigated);
+        // A different command fails for the first time: a new spiral, not Stage 2.
+        let lines = observe(&mut g, &fail("cargo build -p vestige-hook", "101"), &store);
+        assert!(
+            !lines.iter().any(|l| l.contains("Anti-Spiral [Stage 2]")),
+            "{lines:?}"
+        );
+        let s = g.session(sess);
+        assert_eq!(s.ledger.spiral_stage, 0);
+        assert_eq!(s.ledger.spiral_fail_count, 1);
+        assert!(!s.ledger.spiral_investigated);
     }
 
     #[test]

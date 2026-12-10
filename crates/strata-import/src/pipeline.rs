@@ -660,7 +660,13 @@ impl SourceConnector for JsonlSnapshotConnector {
             .transpose()?
             .unwrap_or(0);
 
-        let end = (start + self.page_size).min(lines.len());
+        if self.page_size == 0 {
+            return Err(ConnectorReadError {
+                code: "InvalidPageSize".to_string(),
+                detail: "page_size must be at least 1".to_string(),
+            });
+        }
+        let end = start.saturating_add(self.page_size).min(lines.len());
         let page_lines = lines.get(start..end).unwrap_or(&[]);
         let mut records = Vec::with_capacity(page_lines.len());
         for line in page_lines {

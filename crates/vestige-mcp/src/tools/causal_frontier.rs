@@ -207,8 +207,41 @@ struct FenceTarget {
     end_line: Option<u32>,
 }
 
+fn strip_windows_verbatim(raw: &str) -> &str {
+    raw.strip_prefix("//?/")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(raw)
+}
+
+fn relativize_to_repo_root(raw: &str, repo: &Path) -> String {
+    let raw_clean = strip_windows_verbatim(raw.trim()).replace('\\', "/");
+    let repo_str = repo.to_string_lossy();
+    let repo_clean = strip_windows_verbatim(repo_str.trim()).replace('\\', "/");
+    let repo_prefix = repo_clean.trim_end_matches('/');
+    if !repo_prefix.is_empty()
+        && raw_clean.len() > repo_prefix.len()
+        && raw_clean.as_bytes().get(repo_prefix.len()) == Some(&b'/')
+        && raw_clean
+            .get(..repo_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(repo_prefix))
+    {
+        return raw_clean
+            .get(repo_prefix.len() + 1..)
+            .unwrap_or("")
+            .trim_start_matches("./")
+            .to_string();
+    }
+    raw_clean.trim_start_matches("./").to_string()
+}
+
+fn parse_fence_target_in_repo(repo: &Path, raw: &str) -> Option<FenceTarget> {
+    let mut t = parse_fence_target(raw)?;
+    t.path = relativize_to_repo_root(&t.path, repo);
+    (!t.path.is_empty()).then_some(t)
+}
+
 fn parse_fence_target(raw: &str) -> Option<FenceTarget> {
-    let trimmed = raw.trim().replace('\\', "/");
+    let trimmed = strip_windows_verbatim(raw.trim()).replace('\\', "/");
     let clean = trimmed.strip_prefix("./").unwrap_or(&trimmed);
     if clean.is_empty() {
         return None;
@@ -514,7 +547,7 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
         .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .filter_map(parse_fence_target)
+                .filter_map(|s| parse_fence_target_in_repo(&repo, s))
                 .collect()
         });
     if target_list.is_empty() {
@@ -535,6 +568,7 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
         .unwrap_or(true);
 
     let storage = Arc::clone(storage);
+
     tokio::task::spawn_blocking(move || {
         let all_edges = storage
             .get_all_connections()
@@ -683,11 +717,15 @@ pub async fn execute_fence(storage: &Arc<Storage>, args: Option<Value>) -> Resul
 // 2. Algebraic "Why-Not" Provenance Semiring Minimal-Cut Debugger
 // ---------------------------------------------------------------------------
 
-fn resolve_single_handle(storage: &Storage, handle: &str) -> Option<String> {
+fn resolve_single_handle_in_scope(storage: &Storage, handle: &str, scope: &str) -> Option<String> {
     if storage.get_node(handle).ok().flatten().is_some() {
         return Some(handle.to_string());
     }
-    storage.resolve_handle(handle).ids.into_iter().next()
+    let ids = storage.resolve_handle(handle).ids;
+    ids.iter()
+        .find(|id| storage.node_is_in_scope(id, scope).unwrap_or(false))
+        .cloned()
+        .or_else(|| ids.into_iter().next())
 }
 
 /// Run constrained backward walk BFS matching `causal_walk.rs` exact law
@@ -699,31 +737,6 @@ fn constrained_backward_path(
     expected: &str,
     edges: &[ConnectionRecord],
 ) -> Option<Vec<Value>> {
-    let mut adj: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-    for e in edges {
-        match e.link_type.as_str() {
-            "derived_from" | "corrects" => {
-                adj.entry(e.source_id.as_str())
-                    .or_default()
-                    .push((e.target_id.as_str(), e.link_type.as_str()));
-            }
-            "evidence_of" | "closed_by" | "closes" => {
-                adj.entry(e.target_id.as_str())
-                    .or_default()
-                    .push((e.source_id.as_str(), e.link_type.as_str()));
-            }
-            "touched" => {
-                adj.entry(e.source_id.as_str())
-                    .or_default()
-                    .push((e.target_id.as_str(), "touched"));
-                adj.entry(e.target_id.as_str())
-                    .or_default()
-                    .push((e.source_id.as_str(), "touched"));
-            }
-            _ => {}
-        }
-    }
-
     // State: (node_id, touched_used, depth, path)
     let mut visited: HashSet<(String, bool)> = HashSet::new();
     let mut queue: VecDeque<(String, bool, u32, Vec<Value>)> = VecDeque::new();
@@ -737,23 +750,25 @@ fn constrained_backward_path(
         if depth >= WALK_MAX_DEPTH {
             continue;
         }
-        if let Some(neighbors) = adj.get(curr.as_str()) {
-            for &(next, kind) in neighbors {
-                let is_touched = kind == "touched";
-                if is_touched && touched_used {
-                    continue;
-                }
-                if storage.get_node(next).ok().flatten().is_some()
-                    && !storage.node_is_in_scope(next, scope).unwrap_or(false)
-                {
-                    continue;
-                }
-                let next_touched = touched_used || is_touched;
-                if visited.insert((next.to_string(), next_touched)) {
-                    let mut next_path = path.clone();
-                    next_path.push(json!({"from": curr, "to": next, "edge": kind}));
-                    queue.push_back((next.to_string(), next_touched, depth + 1, next_path));
-                }
+        for e in edges {
+            let Some(next) = crate::tools::causal_walk::upstream_end(e, curr.as_str()) else {
+                continue;
+            };
+            let kind = e.link_type.as_str();
+            let is_touched = kind == "touched";
+            if is_touched && touched_used {
+                continue;
+            }
+            if storage.get_node(next).ok().flatten().is_some()
+                && !storage.node_is_in_scope(next, scope).unwrap_or(false)
+            {
+                continue;
+            }
+            let next_touched = touched_used || is_touched;
+            if visited.insert((next.to_string(), next_touched)) {
+                let mut next_path = path.clone();
+                next_path.push(json!({"from": curr, "to": next, "edge": kind}));
+                queue.push_back((next.to_string(), next_touched, depth + 1, next_path));
             }
         }
     }
@@ -871,7 +886,7 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "causal_walk action='why_not' requires `expected_id`".to_string())?;
 
-    let Some(start_id) = resolve_single_handle(storage.as_ref(), from_raw) else {
+    let Some(start_id) = resolve_single_handle_in_scope(storage.as_ref(), from_raw, scope) else {
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
@@ -881,7 +896,8 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
             "detail": format!("Start handle `{from_raw}` does not resolve to any recorded Strata node."),
         }));
     };
-    let Some(expected_id) = resolve_single_handle(storage.as_ref(), expected_raw) else {
+    let Some(expected_id) = resolve_single_handle_in_scope(storage.as_ref(), expected_raw, scope)
+    else {
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
@@ -902,10 +918,13 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("expected node `{expected_id}` disappeared"))?;
 
+    let start_in_scope = storage
+        .node_is_in_scope(&start_id, scope)
+        .map_err(|e| e.to_string())?;
     let in_walk_scope = storage
         .node_is_in_scope(&expected_id, scope)
         .map_err(|e| e.to_string())?;
-    if !in_walk_scope {
+    if !start_in_scope || !in_walk_scope {
         return Ok(json!({
             "tool": "causal_walk",
             "action": "why_not",
@@ -913,8 +932,8 @@ pub async fn execute_why_not(storage: &Arc<Storage>, args: Option<Value>) -> Res
             "from_id": start_id,
             "expected_id": expected_id,
             "walk_scope": scope,
-            "detail": format!("Expected node `{expected_id}` is outside walk scope `{scope}` (cross-scope traversal is strictly disabled)."),
-            "remedy": "Re-run causal_walk with the matching scope where expected_id was recorded.",
+            "detail": format!("Start node `{start_id}` or expected node `{expected_id}` is outside walk scope `{scope}` (cross-scope traversal is strictly disabled)."),
+            "remedy": "Re-run causal_walk with the matching scope where both nodes were recorded.",
         }));
     }
 
@@ -1185,6 +1204,22 @@ impl Drop for WorktreeGuard {
 }
 
 fn run_oracle(worktree: &Path, oracle_cmd: &str) -> Result<bool, String> {
+    let gate_verdict = crate::native_gate::evaluate_gate_request(vestige_core::GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "vestige-mcp-ablate".into(),
+        tool_name: "Bash".into(),
+        command: Some(oracle_cmd.to_string()),
+        cwd: Some(worktree.display().to_string()),
+        authority: vestige_core::GuardAuthority::Agent,
+        ..Default::default()
+    });
+    if gate_verdict.decision != vestige_core::GuardDecision::Allow {
+        let rule = gate_verdict.rule_id.unwrap_or_else(|| "OPERATOR".into());
+        return Err(format!(
+            "oracle_cmd blocked by Operator gate ({rule}): {}",
+            gate_verdict.reason
+        ));
+    }
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -1207,10 +1242,32 @@ fn run_oracle(worktree: &Path, oracle_cmd: &str) -> Result<bool, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to execute oracle_cmd '{oracle_cmd}': {e}"))?;
-    Ok(status.success())
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    {
+                        let _ = Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &child.id().to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("oracle_cmd '{oracle_cmd}' timed out after 120s"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("failed waiting on oracle_cmd '{oracle_cmd}': {e}")),
+        }
+    }
 }
 
 fn apply_reverse_patch(worktree: &Path, patch: &str) -> bool {
@@ -1261,6 +1318,23 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
                 .unwrap_or(usize::MAX)
                 .clamp(1, MAX_ABLATE_HUNKS_CAP)
         });
+
+    let gate_verdict = crate::native_gate::evaluate_gate_request(vestige_core::GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "vestige-mcp-ablate".into(),
+        tool_name: "Bash".into(),
+        command: Some(oracle_cmd.clone()),
+        cwd: Some(repo.display().to_string()),
+        authority: vestige_core::GuardAuthority::Agent,
+        ..Default::default()
+    });
+    if gate_verdict.decision != vestige_core::GuardDecision::Allow {
+        let rule = gate_verdict.rule_id.unwrap_or_else(|| "OPERATOR".into());
+        return Err(format!(
+            "oracle_cmd blocked by Operator gate ({rule}): {}",
+            gate_verdict.reason
+        ));
+    }
 
     tokio::task::spawn_blocking(move || {
         let target_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &commit_ref])?
@@ -1838,27 +1912,8 @@ pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>)
         return None;
     }
     let repo_root_str = git_stdout(base, &["rev-parse", "--show-toplevel"]).ok()?;
-    let repo_root = PathBuf::from(repo_root_str.trim());
-    let file_path = Path::new(file);
-    let rel = if file_path.is_absolute() {
-        let fp_norm = file.replace('\\', "/");
-        let rr_norm = repo_root_str.trim().replace('\\', "/");
-        let rr_prefix = rr_norm.trim_end_matches('/');
-        if fp_norm.len() > rr_prefix.len()
-            && fp_norm.as_bytes().get(rr_prefix.len()) == Some(&b'/')
-            && fp_norm[..rr_prefix.len()].eq_ignore_ascii_case(rr_prefix)
-        {
-            fp_norm[rr_prefix.len() + 1..].to_string()
-        } else {
-            file_path
-                .strip_prefix(&repo_root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or(fp_norm)
-        }
-    } else {
-        file.trim_start_matches("./").replace('\\', "/")
-    };
+    let repo_root = PathBuf::from(strip_windows_verbatim(repo_root_str.trim()));
+    let rel = relativize_to_repo_root(file, &repo_root);
 
     let target = parse_fence_target(&rel)?;
     let blamed = blame_target(&repo_root, &target).unwrap_or_default();
@@ -1882,7 +1937,21 @@ pub fn pre_edit_fence_summary(storage: &Storage, file: &str, cwd: Option<&Path>)
     if seed_ids.is_empty() {
         return None;
     }
-    let guarded = forward_fence_walk_local(storage, "user", &seed_ids);
+    let mut guarded = forward_fence_walk_local(storage, "user", &seed_ids);
+    if let Some(codebase_scope) = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "user")
+    {
+        for entry in forward_fence_walk_local(storage, codebase_scope, &seed_ids) {
+            if !guarded
+                .iter()
+                .any(|(existing, _, _)| existing.id == entry.0.id)
+            {
+                guarded.push(entry);
+            }
+        }
+    }
     let mut critical_ids = Vec::new();
     let mut why_clauses = Vec::new();
     let mut critical_seen: HashSet<String> = HashSet::new();

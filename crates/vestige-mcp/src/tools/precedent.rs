@@ -92,7 +92,7 @@ fn parse_since(s: &str) -> Result<i64, String> {
     let t = s.trim();
     let mut chars = t.chars();
     let unit = chars.next_back().ok_or_else(|| bad_since(s))?;
-    let mult = match unit {
+    let mult: u64 = match unit {
         's' => 1,
         'm' => 60,
         'h' => 3600,
@@ -100,12 +100,16 @@ fn parse_since(s: &str) -> Result<i64, String> {
         'w' => 604_800,
         _ => return Err(bad_since(s)),
     };
-    chars
-        .as_str()
-        .trim()
-        .parse::<i64>()
-        .map(|n| n * mult)
-        .map_err(|_| bad_since(s))
+    let num_str = chars.as_str().trim();
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad_since(s));
+    }
+    let n = num_str.parse::<u64>().map_err(|_| bad_since(s))?;
+    if n == 0 {
+        return Err(bad_since(s));
+    }
+    let secs = n.checked_mul(mult).ok_or_else(|| bad_since(s))?;
+    i64::try_from(secs).map_err(|_| bad_since(s))
 }
 
 fn bad_since(s: &str) -> String {
@@ -155,7 +159,7 @@ fn parse_query_capped(args: Option<Value>, max_limit: usize) -> Result<Query, St
     let clamped = a.limit.unwrap_or(10).clamp(1, max_lim);
     let limit = usize::try_from(clamped).unwrap_or_else(|_| max_limit.max(1));
     Ok(Query {
-        cutoff: Utc::now().timestamp() - parse_since(&label)?,
+        cutoff: Utc::now().timestamp().saturating_sub(parse_since(&label)?),
         cwd: nonempty(a.cwd),
         source: nonempty(a.source),
         session: nonempty(a.session),
@@ -500,6 +504,45 @@ fn find_permit<'a>(permits: &'a [Value], rec: &Value) -> Option<&'a Value> {
     .map(|(_, p)| p)
 }
 
+fn normalize_cwd_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    let mut norm = stripped.replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        if norm.len() == 3 && norm.as_bytes().get(1) == Some(&b':') {
+            break;
+        }
+        norm.pop();
+    }
+    if norm.as_bytes().get(1) == Some(&b':')
+        && let Some(first) = norm.get_mut(..1)
+        && first.is_ascii()
+    {
+        first.make_ascii_lowercase();
+    }
+    norm
+}
+
+fn cwd_matches_prefix(candidate: &str, want: &str) -> bool {
+    let c_norm = normalize_cwd_for_match(candidate);
+    let w_norm = normalize_cwd_for_match(want);
+    if w_norm.is_empty() {
+        return true;
+    }
+    if c_norm == w_norm {
+        return true;
+    }
+    let prefix = if w_norm.ends_with('/') {
+        w_norm
+    } else {
+        format!("{w_norm}/")
+    };
+    c_norm.starts_with(&prefix)
+}
+
 fn keep(rec: &Value, q: &Query) -> bool {
     let d = rec.get("decision").and_then(Value::as_str).unwrap_or("");
     if !match &q.decisions {
@@ -519,7 +562,7 @@ fn keep(rec: &Value, q: &Query) -> bool {
         && !rec
             .get("cwd")
             .and_then(Value::as_str)
-            .is_some_and(|c| c.starts_with(want.as_str()))
+            .is_some_and(|c| cwd_matches_prefix(c, want))
     {
         return false;
     }
@@ -592,7 +635,7 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
     item
 }
 
-fn mask_secrets(s: &str) -> String {
+pub(crate) fn mask_secrets(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < s.len() {
@@ -825,15 +868,47 @@ pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Valu
             let storage_guard = storage.clone();
             let findings = tokio::task::spawn_blocking(move || {
                 let mut results = Vec::new();
-                if let Ok(nodes) = storage_guard.get_all_nodes_in_scope("user", 500, 0) {
+                let mut seen = std::collections::HashSet::new();
+                if let Some(audit_rows) =
+                    crate::strata_memory::secret_audit_records(storage_guard.as_ref())
+                {
+                    for row in audit_rows {
+                        let record_kind = match row.kind {
+                            crate::strata_memory::AuditKind::Memory => "memory",
+                            crate::strata_memory::AuditKind::Intention => "intention",
+                        };
+                        for text in &row.texts {
+                            for finding in vestige_core::scan_secrets(text) {
+                                let key = format!("{}:{}", row.id, finding.fingerprint);
+                                if seen.insert(key) {
+                                    results.push(json!({
+                                        "node_id": row.id,
+                                        "record_kind": record_kind,
+                                        "retired": row.retired,
+                                        "kind": format!("{:?}", finding.kind),
+                                        "confidence": format!("{:?}", finding.confidence),
+                                        "fingerprint": finding.fingerprint,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(nodes) = storage_guard.get_all_nodes(i32::MAX, 0) {
                     for node in nodes {
-                        for finding in vestige_core::scan_secrets(&node.content) {
-                            results.push(json!({
-                                "node_id": node.id,
-                                "kind": format!("{:?}", finding.kind),
-                                "confidence": format!("{:?}", finding.confidence),
-                                "fingerprint": finding.fingerprint,
-                            }));
+                        for text in std::iter::once(&node.content).chain(node.tags.iter()) {
+                            for finding in vestige_core::scan_secrets(text) {
+                                let key = format!("{}:{}", node.id, finding.fingerprint);
+                                if seen.insert(key) {
+                                    results.push(json!({
+                                        "node_id": node.id,
+                                        "record_kind": "memory",
+                                        "retired": false,
+                                        "kind": format!("{:?}", finding.kind),
+                                        "confidence": format!("{:?}", finding.confidence),
+                                        "fingerprint": finding.fingerprint,
+                                    }));
+                                }
+                            }
                         }
                     }
                 }
@@ -1576,5 +1651,22 @@ mod tests {
         let out = everything(&dir);
         assert_eq!(out["chain"]["breaks"], json!(["2026-10-24.jsonl:2"]));
         assert_eq!(out["skipped_lines"], 1);
+    }
+
+    #[test]
+    fn parse_since_rejects_negative_zero_overflow_and_cwd_normalizes_windows_paths() {
+        assert!(parse_since("-24h").is_err());
+        assert!(parse_since("0s").is_err());
+        assert!(parse_since("999999999999999999w").is_err());
+        assert_eq!(parse_since("24h").unwrap(), 86_400);
+
+        assert!(cwd_matches_prefix(
+            r"\\?\C:\Users\Sam\repo\sub",
+            "c:/Users/Sam/repo"
+        ));
+        assert!(!cwd_matches_prefix(
+            r"C:\Users\Sam\repo_other",
+            r"C:\Users\Sam\repo"
+        ));
     }
 }

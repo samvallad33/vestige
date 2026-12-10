@@ -30,6 +30,10 @@ pub const HEADER_WIRE_SIZE: usize = 8 + 2 + 16 + 32; // 58
 pub const TRAILER_WIRE_SIZE: usize = 8 + 32 + 64; // 104
 /// Frame bytes minus payload: len u32 + kind u8 + payload_blake3 + prev_frame_hash.
 pub const FRAME_FIXED_WIRE_SIZE: usize = 4 + 1 + 32 + 32; // 69
+/// Hard upper bound on a single Strata frame payload (64 MiB).
+/// Prevents a corrupted or crafted on-disk u32 length prefix (up to 4 GiB)
+/// from triggering an OOM process abort during `StrataLog::open` or `strata-verify`.
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Segment header. Wire: `magic[8] || version u16 || segment_id[16] || prev_segment_hash[32]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -60,6 +64,12 @@ pub struct Frame {
 
 impl BorshSerialize for Frame {
     fn serialize<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
+        if self.payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "strata: payload length exceeds MAX_FRAME_PAYLOAD_BYTES",
+            ));
+        }
         let Ok(len) = u32::try_from(self.payload.len()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -78,10 +88,39 @@ impl BorshSerialize for Frame {
 impl BorshDeserialize for Frame {
     fn deserialize_reader<R: io::Read>(reader: &mut R) -> io::Result<Self> {
         let len = u32::deserialize_reader(reader)?;
+        let len_usize = len as usize;
+        if len_usize > MAX_FRAME_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "strata: frame payload length {len_usize} exceeds limit {MAX_FRAME_PAYLOAD_BYTES}"
+                ),
+            ));
+        }
         let mut kind = [0u8; 1];
         reader.read_exact(&mut kind)?;
-        let mut payload = vec![0u8; len as usize];
-        reader.read_exact(&mut payload)?;
+        // Read in bounded chunks so a truncated stream with a large declared length
+        // fails with UnexpectedEof before allocating `len_usize` bytes up front.
+        let mut payload = Vec::with_capacity(len_usize.min(64 * 1024));
+        let mut remaining = len_usize;
+        let mut chunk = [0u8; 8 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            let Some(buf) = chunk.get_mut(..want) else {
+                break;
+            };
+            let n = reader.read(buf)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "strata: truncated frame payload",
+                ));
+            }
+            if let Some(read_slice) = buf.get(..n) {
+                payload.extend_from_slice(read_slice);
+            }
+            remaining -= n;
+        }
         let mut payload_blake3 = [0u8; 32];
         reader.read_exact(&mut payload_blake3)?;
         let mut prev_frame_hash = [0u8; 32];
@@ -201,11 +240,58 @@ pub fn signature_message(
 
 /// Parse one frame from the front of `buf`.
 /// Returns the frame and the number of wire bytes consumed.
+/// Validates the declared length against both `MAX_FRAME_PAYLOAD_BYTES` and `buf.len()`
+/// BEFORE allocating so a corrupt length prefix never triggers an OOM abort.
 pub fn parse_frame(buf: &[u8]) -> io::Result<(Frame, usize)> {
-    let mut cursor: &[u8] = buf;
-    let frame = Frame::deserialize_reader(&mut cursor)?;
-    let consumed = buf.len() - cursor.len();
-    Ok((frame, consumed))
+    let len_bytes: [u8; 4] = buf
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "strata: short frame header")
+        })?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("strata: frame payload length {len} exceeds limit {MAX_FRAME_PAYLOAD_BYTES}"),
+        ));
+    }
+    let total = FRAME_FIXED_WIRE_SIZE.checked_add(len).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "strata: frame length overflow")
+    })?;
+    if buf.len() < total {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "strata: truncated frame in segment buffer",
+        ));
+    }
+    let kind = *buf
+        .get(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "strata: missing kind byte"))?;
+    let payload_end = 5 + len;
+    let payload = buf
+        .get(5..payload_end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "strata: missing payload"))?
+        .to_vec();
+    let payload_blake3: [u8; 32] = buf
+        .get(payload_end..payload_end + 32)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "strata: missing payload hash")
+        })?;
+    let prev_frame_hash: [u8; 32] = buf
+        .get(payload_end + 32..total)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "strata: missing prev hash"))?;
+    Ok((
+        Frame {
+            kind,
+            payload,
+            payload_blake3,
+            prev_frame_hash,
+        },
+        total,
+    ))
 }
 
 /// RFC 9162 consistency proof from the first `old_len` leaves to the full
@@ -337,5 +423,35 @@ mod consistency_tests {
             }
             assert!(verify_consistency(n, n, &new_root, &new_root, &[]));
         }
+    }
+
+    #[test]
+    fn parse_frame_and_deserialize_reject_corrupt_giant_lengths_without_oom() {
+        use super::{Frame, MAX_FRAME_PAYLOAD_BYTES, parse_frame};
+        use borsh::BorshDeserialize;
+
+        // 1. u32::MAX (4 GiB) length prefix in a tiny buffer must return InvalidData immediately.
+        let mut corrupt_max = vec![0xffu8, 0xff, 0xff, 0xff, 0x01];
+        corrupt_max.extend_from_slice(&[0u8; 64]);
+        let err = parse_frame(&corrupt_max).expect_err("u32::MAX must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut cursor: &[u8] = &corrupt_max;
+        let err_r = Frame::deserialize_reader(&mut cursor).expect_err("reader u32::MAX must fail");
+        assert_eq!(err_r.kind(), std::io::ErrorKind::InvalidData);
+
+        // 2. Declared length under cap (32 MiB) inside a 128-byte buffer must fail UnexpectedEof
+        // without allocating 32 MiB.
+        let big_valid = (32_u32 * 1024 * 1024).min(MAX_FRAME_PAYLOAD_BYTES as u32);
+        let mut truncated = big_valid.to_le_bytes().to_vec();
+        truncated.push(0x01);
+        truncated.extend_from_slice(&[0u8; 120]);
+        let err_t = parse_frame(&truncated).expect_err("truncated 32 MiB must fail");
+        assert_eq!(err_t.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let mut cursor2: &[u8] = &truncated;
+        let err_rt =
+            Frame::deserialize_reader(&mut cursor2).expect_err("reader truncated must fail");
+        assert_eq!(err_rt.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

@@ -196,7 +196,12 @@ impl LocalSeedConfig {
             .trim_start_matches("http://")
             .trim_start_matches("https://");
         let authority = stripped.split('/').next().unwrap_or("").trim();
-        if authority.is_empty() {
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.contains('?')
+            || authority.contains('#')
+            || authority.chars().any(char::is_whitespace)
+        {
             return None;
         }
         let is_loopback = authority.starts_with("127.0.0.1:")
@@ -210,6 +215,10 @@ impl LocalSeedConfig {
         } else {
             authority.to_string()
         };
+        let sock_addr: std::net::SocketAddr = host_port.parse().ok()?;
+        if !sock_addr.ip().is_loopback() || sock_addr.port() == 0 {
+            return None;
+        }
         let hydrate_strata = std::env::var("VESTIGE_SEED_STRATA_HYDRATE")
             .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
         Some(Self {
@@ -417,7 +426,15 @@ impl LocalSeedGuardProvider {
             raw.op_rule.clone()
         };
 
-        let waiver_grounded = strata.is_some_and(|s| !s.waivers.is_empty())
+        let all_violations_waived = strata.is_some_and(|s| {
+            !s.waivers.is_empty()
+                && s.compiled_violations.iter().all(|hit| {
+                    s.waivers.iter().any(|(_, body)| {
+                        body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id)
+                    })
+                })
+        });
+        let waiver_grounded = all_violations_waived
             && raw.immune_op == "HONORED_WAIVER"
             && raw.verdict == "ALLOW"
             && raw.risk <= 2
@@ -631,19 +648,21 @@ impl SeedGuardProvider for LocalSeedGuardProvider {
             StrataHydrationContext::default()
         };
 
-        if let Some(first_hit) = strata.compiled_violations.first()
-            && strata.waivers.is_empty()
-        {
+        if let Some(unwaived_hit) = strata.compiled_violations.iter().find(|hit| {
+            !strata.waivers.iter().any(|(_, body)| {
+                body.contains(&hit.rule_id) || body.contains(&hit.source_memory_id)
+            })
+        }) {
             return GuardEvalVerdict::deny(
                 self.provider_id(),
-                first_hit.rule_id.clone(),
+                unwaived_hit.rule_id.clone(),
                 None,
                 format!(
                     "Blocked by compiled Strata rule {} (source {}): {} — {}",
-                    first_hit.rule_id,
-                    first_hit.source_memory_id,
-                    first_hit.summary,
-                    first_hit.remediation
+                    unwaived_hit.rule_id,
+                    unwaived_hit.source_memory_id,
+                    unwaived_hit.summary,
+                    unwaived_hit.remediation
                 ),
                 elapsed_us(),
             );
@@ -653,7 +672,18 @@ impl SeedGuardProvider for LocalSeedGuardProvider {
         match self.query_completion(&prompt) {
             Ok(raw) => Self::adjudicate_with_strata(&raw, req, Some(&strata), elapsed_us()),
             Err(err) => {
-                if self.config.fail_closed {
+                if let Some(first_hit) = strata.compiled_violations.first() {
+                    GuardEvalVerdict::deny(
+                        self.provider_id(),
+                        first_hit.rule_id.clone(),
+                        None,
+                        format!(
+                            "Blocked by compiled Strata rule {} (SEED waiver adjudication unavailable: {err}): {}",
+                            first_hit.rule_id, first_hit.summary
+                        ),
+                        elapsed_us(),
+                    )
+                } else if self.config.fail_closed {
                     GuardEvalVerdict::deny(
                         self.provider_id(),
                         "SEED-V3-UNAVAILABLE",
@@ -696,6 +726,60 @@ fn contains_invisible_smuggling(text: &str) -> bool {
     })
 }
 
+fn lexical_escapes_cwd(cwd_str: &str, file_str: &str) -> bool {
+    let cwd_norm = cwd_str.trim().replace('\\', "/");
+    let cwd_parts: Vec<&str> = cwd_norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let file_norm = file_str.trim().replace('\\', "/");
+    let is_abs = file_norm.starts_with('/')
+        || (file_norm
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && file_norm.as_bytes().get(1) == Some(&b':'));
+    if is_abs {
+        let mut resolved: Vec<&str> = Vec::new();
+        for seg in file_norm.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let min_len = usize::from(
+                        resolved
+                            .first()
+                            .is_some_and(|s| s.len() == 2 && s.ends_with(':')),
+                    );
+                    if resolved.len() > min_len {
+                        resolved.pop();
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
+        let matches_prefix = resolved.len() >= cwd_parts.len()
+            && resolved
+                .iter()
+                .zip(cwd_parts.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        return !matches_prefix;
+    }
+    let mut stack: Vec<&str> = cwd_parts.clone();
+    for seg in file_norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.len() <= cwd_parts.len() {
+                    return true;
+                }
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    false
+}
+
 fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -> bool {
     let Some(file_str) = file_path.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -707,26 +791,56 @@ fn check_symlink_escape(cwd: Option<&str>, file_path: Option<&str>) -> bool {
             parent_hops += 1;
         }
     }
-    if parent_hops >= 2 {
+    let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return parent_hops >= 1;
+    };
+    if parent_hops >= 1 && lexical_escapes_cwd(cwd_str, file_str) {
         return true;
     }
-    let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
     let cwd_path = Path::new(cwd_str);
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         cwd_path.join(candidate)
     };
-    let Ok(meta) = fs::symlink_metadata(&joined) else {
+    let Ok(canonical_root) = fs::canonicalize(cwd_path) else {
         return false;
     };
-    if !meta.file_type().is_symlink() {
+    let mut probe = joined.as_path();
+    let mut saw_symlink = false;
+    let mut existing_ancestor: Option<&Path> = None;
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(probe) {
+            if existing_ancestor.is_none() {
+                existing_ancestor = Some(probe);
+            }
+            #[cfg(windows)]
+            let is_reparse = {
+                use std::os::windows::fs::MetadataExt;
+                (meta.file_attributes() & 0x0400) != 0
+            };
+            #[cfg(not(windows))]
+            let is_reparse = false;
+            if meta.file_type().is_symlink() || is_reparse {
+                saw_symlink = true;
+            }
+        }
+        if probe == cwd_path {
+            break;
+        }
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent == probe {
+            break;
+        }
+        probe = parent;
+    }
+    if !saw_symlink {
         return false;
     }
-    match (fs::canonicalize(cwd_path), fs::canonicalize(&joined)) {
-        (Ok(root), Ok(resolved)) => !resolved.starts_with(&root),
+    match existing_ancestor.map(fs::canonicalize) {
+        Some(Ok(resolved)) => !resolved.starts_with(&canonical_root),
         _ => true,
     }
 }
@@ -836,12 +950,20 @@ fn hydrate_via_owner_ipc(data_dir: &Path, file_tags: &[String], ctx: &mut Strata
         }
     }
 
-    if let Ok(pinned_val) = crate::attach::call_tool_blocking(
-        data_dir,
-        "recall",
-        json!({ "handle": "pinned", "detail_level": "full", "limit": 6 }),
-    ) {
-        ingest_recall_nodes(&pinned_val, ctx, false);
+    for handle in [
+        "pinned",
+        "antibody",
+        "strata-antibody",
+        "op-antibody",
+        "owner-waiver",
+    ] {
+        if let Ok(val) = crate::attach::call_tool_blocking(
+            data_dir,
+            "recall",
+            json!({ "handle": handle, "detail_level": "full", "limit": 6 }),
+        ) {
+            ingest_recall_nodes(&val, ctx, false);
+        }
     }
 
     for tag in file_tags {
@@ -895,7 +1017,7 @@ fn ingest_recall_nodes(val: &Value, ctx: &mut StrataHydrationContext, is_file_qu
         }
         let clean_id = sanitize_channel_text(id, 32);
         let clean_body = sanitize_channel_text(content, MAX_RATIONALE_NODE_CHARS);
-        if tags.iter().any(|t| *t == "waiver" || *t == "owner-waiver") {
+        if tags.contains(&"owner-waiver") {
             ctx.waivers.push((clean_id, clean_body));
         } else if tags
             .iter()
@@ -935,11 +1057,9 @@ fn hydrate_via_local_store(
             .push(sanitize_channel_text(&intent.content, 140));
     }
 
-    for tag in ["waiver", "owner-waiver"] {
-        for id in store.live_node_ids_with_tag(tag) {
-            if let Some(node) = store.get_node(&id) {
-                push_node_record(&node, &[], ctx, false);
-            }
+    for id in store.live_node_ids_with_tag("owner-waiver") {
+        if let Some(node) = store.get_node(&id) {
+            push_node_record(&node, &[], ctx, false);
         }
     }
     for tag in ["antibody", "strata-antibody", "op-antibody"] {
@@ -998,11 +1118,7 @@ fn push_node_record(
     }
     let clean_id = sanitize_channel_text(&node.id, 32);
     let clean_body = sanitize_channel_text(&node.content, MAX_RATIONALE_NODE_CHARS);
-    if node
-        .tags
-        .iter()
-        .any(|t| t == "waiver" || t == "owner-waiver")
-    {
+    if node.tags.iter().any(|t| t == "owner-waiver") {
         if !ctx.waivers.iter().any(|(id, _)| id == &clean_id) {
             ctx.waivers.push((clean_id, clean_body));
         }
@@ -1065,6 +1181,34 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
 
 static INIT_LOCAL_SEED: Once = Once::new();
 
+#[derive(Debug)]
+struct FailClosedInvalidUrlSeedProvider {
+    raw_url: String,
+}
+
+impl SeedGuardProvider for FailClosedInvalidUrlSeedProvider {
+    fn provider_id(&self) -> &'static str {
+        "vestige-seed-v3-invalid-url-fail-closed"
+    }
+
+    fn evaluate(&self, _req: &GuardEvalRequest) -> GuardEvalVerdict {
+        GuardEvalVerdict::deny(
+            self.provider_id(),
+            "SEED-V3-BAD-URL",
+            None,
+            format!(
+                "VESTIGE_SEED_FAIL_CLOSED=1 blocked execution because VESTIGE_SEED_URL ({}) is not a valid loopback endpoint",
+                self.raw_url
+            ),
+            0,
+        )
+    }
+
+    fn supports_deep_reasoning(&self) -> bool {
+        false
+    }
+}
+
 /// Install [`LocalSeedGuardProvider`] once if `VESTIGE_SEED_URL` is configured to a loopback endpoint.
 pub fn maybe_install_local_seed_provider() {
     INIT_LOCAL_SEED.call_once(|| {
@@ -1084,6 +1228,10 @@ pub fn maybe_install_local_seed_provider() {
             LocalSeedConfig::from_url(&url, Duration::from_millis(timeout_ms), fail_closed)
         {
             let _ = install_seed_guard_provider(Arc::new(LocalSeedGuardProvider::new(cfg)));
+        } else if fail_closed {
+            let _ = install_seed_guard_provider(Arc::new(FailClosedInvalidUrlSeedProvider {
+                raw_url: url,
+            }));
         }
     });
 }

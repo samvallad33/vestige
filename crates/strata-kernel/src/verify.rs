@@ -296,14 +296,22 @@ pub fn verify_with_head<E: VersionedFold>(
         prev_log_seq = Some(cp.log_seq);
     }
 
-    if let Some(hash) = head_hash
-        && let Some(cp) = checkpoints.last()
-        && checkpoint_hash(cp) != hash
-    {
-        return Err(VerifyError::CheckpointHashMismatch {
-            index: checkpoints.len() - 1,
-            log_seq: cp.log_seq,
-        });
+    if let Some(hash) = head_hash {
+        match checkpoints.last() {
+            Some(cp) if checkpoint_hash(cp) == hash => {}
+            Some(cp) => {
+                return Err(VerifyError::CheckpointHashMismatch {
+                    index: checkpoints.len() - 1,
+                    log_seq: cp.log_seq,
+                });
+            }
+            None => {
+                return Err(VerifyError::CheckpointHashMismatch {
+                    index: 0,
+                    log_seq: 0,
+                });
+            }
+        }
     }
 
     if let Some((seq, _, _)) = pending {

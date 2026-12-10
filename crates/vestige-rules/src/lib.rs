@@ -290,8 +290,7 @@ impl RuleEngine {
                     if !entry.word_boundary || is_word_boundary(&prose_lower, m.start, m.end) {
                         hit_rules.push(entry.rule_idx);
                         let matched_lower = prose_lower.get(m.start..m.end).unwrap_or_default();
-                        let matched_exact = prose_exact
-                            .get(m.start..m.end)
+                        let matched_exact = exact_slice_for_lower_span(&prose_exact, &prose_lower, m.start, m.end)
                             .unwrap_or(matched_lower);
                         violations.push(RuleViolation {
                             rule_id: rule.rule_id.clone(),
@@ -921,6 +920,32 @@ fn tool_matches_spec(actual_tool: &str, spec: &str) -> bool {
     !fam_actual.is_empty() && fam_actual == fam_spec
 }
 
+fn exact_slice_for_lower_span<'a>(
+    exact: &'a str,
+    lower: &str,
+    lower_start: usize,
+    lower_end: usize,
+) -> Option<&'a str> {
+    if exact.len() == lower.len() {
+        return exact.get(lower_start..lower_end);
+    }
+    let mut low_pos = 0usize;
+    let mut start_exact = None;
+    let mut end_exact = None;
+    for (ex_idx, ch) in exact.char_indices() {
+        if low_pos == lower_start && start_exact.is_none() {
+            start_exact = Some(ex_idx);
+        }
+        let low_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        low_pos += low_len;
+        if low_pos >= lower_end {
+            end_exact = Some(ex_idx + ch.len_utf8());
+            break;
+        }
+    }
+    exact.get(start_exact?..end_exact?)
+}
+
 fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
     let trimmed = raw.trim().replace('\\', "/");
     let combined = if trimmed.starts_with('/')
@@ -938,14 +963,20 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
         trimmed
     };
     let leading_slash = combined.starts_with('/');
+    let has_drive_root = combined
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && combined.as_bytes().get(1) == Some(&b':');
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                let min_parts = usize::from(has_drive_root);
+                if parts.len() > min_parts && parts.last().copied() != Some("..") {
                     parts.pop();
-                } else if !leading_slash {
+                } else if !leading_slash && !has_drive_root {
                     parts.push("..");
                 }
             }
@@ -2159,5 +2190,142 @@ mod tests {
                 .is_empty(),
             "command substitution without semicolon must NOT bypass ForbidToolUse"
         );
+    }
+
+    #[test]
+    fn v721_audit_edge_cases_backticks_annual_flags_unicode_and_windows_paths() {
+        // 1. Unmatched single backtick & double-backtick span must not blank prose.
+        let mut set = CompiledRuleSet::default();
+        set.rules.push(CompiledRule {
+            rule_id: "r-forbid-magic".into(),
+            source_memory_id: "m-magic".into(),
+            surface: RuleSurface::PublicCopy,
+            summary: "No forbidden hype phrase".into(),
+            predicate: CompiledPredicate::ForbidLiteral {
+                needle: "magic bullet".into(),
+                case_sensitive: false,
+                word_boundary: true,
+                code_exempt: true,
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 1,
+        });
+        set.rules.push(CompiledRule {
+            rule_id: "r-floor-2k".into(),
+            source_memory_id: "m-floor".into(),
+            surface: RuleSurface::PublicCopy,
+            summary: "Min $2,000/mo pricing".into(),
+            predicate: CompiledPredicate::NumericFloor {
+                subject_terms: vec!["pricing".into()],
+                min_value: 2000.0,
+                unit: "usd/mo".into(),
+            },
+            scope: "user".into(),
+            explicit_owner: true,
+            created_at_ms: 2,
+        });
+        let eng = RuleEngine::new(&set);
+        assert!(
+            !eng.evaluate_text(
+                "Here is a lone `backtick and then magic bullet right after",
+                RuleSurface::PublicCopy
+            )
+            .is_empty(),
+            "unmatched backtick must not suppress ForbidLiteral on the rest of the line"
+        );
+        assert!(
+            !eng.evaluate_text(
+                "Use ``inline `code` span`` and then magic bullet outside",
+                RuleSurface::PublicCopy
+            )
+            .is_empty(),
+            "CommonMark double-backtick span must close properly and catch text after it"
+        );
+        let unicode_and_annual = eng.evaluate_text(
+            "İstanbul pricing starts at $2,400/yr with magic bullet",
+            RuleSurface::PublicCopy,
+        );
+        assert!(
+            unicode_and_annual.iter().any(|v| v.rule_id == "r-floor-2k"),
+            "annual $2,400/yr ($200/mo) must trip NumericFloor $2,000/mo: {unicode_and_annual:?}"
+        );
+        assert!(
+            unicode_and_annual
+                .iter()
+                .any(|v| v.rule_id == "r-forbid-magic"),
+            "multi-byte lowercase 'İ' must not shift offsets or miss literal: {unicode_and_annual:?}"
+        );
+        assert_eq!(
+            eng.evaluate_text(
+                "İstanbul pricing starts at $25,000/yr",
+                RuleSurface::PublicCopy
+            )
+            .len(),
+            0,
+            "annual $25,000/yr (~$2,083/mo) must satisfy $2,000/mo floor"
+        );
+        let turkish = "İ alpha beta";
+        let turkish_low = turkish.to_lowercase();
+        let beta_start = turkish_low.find("beta").expect("beta in lower");
+        assert_eq!(
+            exact_slice_for_lower_span(turkish, &turkish_low, beta_start, beta_start + 4),
+            Some("beta")
+        );
+        assert_eq!(
+            exact_slice_for_lower_span("abcdef", "abcdef", 1, 4),
+            Some("bcd")
+        );
+        assert_eq!(
+            exact_slice_for_lower_span(turkish, &turkish_low, 99, 105),
+            None
+        );
+        assert_eq!(
+            exact_slice_for_lower_span("İ", &"İ".to_lowercase(), 0, 1),
+            Some("İ")
+        );
+        assert!(
+            eng.evaluate_text(
+                "Use ``inline `magic bullet` span`` safely",
+                RuleSurface::PublicCopy
+            )
+            .is_empty()
+        );
+
+        // 2. Shell git -am and -F (case-sensitive) copy extraction
+        let am_payloads = extract_shell_copy_payloads(r#"git commit -am "magic bullet""#, None);
+        assert!(
+            am_payloads.iter().any(|p| p.1.contains("magic bullet")),
+            "combined git commit -am must extract commit message: {am_payloads:?}"
+        );
+        let long_flag =
+            extract_shell_copy_payloads(r#"git commit --from "ignored" -1m "ignored""#, None);
+        assert!(long_flag.is_empty());
+        assert!(extract_shell_copy_payloads(r#"gh pr create -xm "ignored""#, None).is_empty());
+        assert!(extract_shell_copy_payloads(r#"git commit -- item "ignored""#, None).is_empty());
+
+        let td = tempdir().expect("tempdir");
+        std::fs::write(td.path().join("body.txt"), "magic bullet from file")
+            .expect("write body file");
+        let file_payloads = extract_shell_copy_payloads(
+            r#"gh pr create -F body.txt --title "Followup""#,
+            Some(td.path()),
+        );
+        assert!(
+            file_payloads
+                .iter()
+                .any(|p| p.1.contains("magic bullet from file")),
+            "expected -F body.txt payload: {file_payloads:?}"
+        );
+        assert!(file_payloads.iter().any(|p| p.1 == "Followup"));
+
+        // 3. Windows drive root and non-drive prefix normalization
+        assert_eq!(lexical_normalize_path(r"C:\foo\..\..\bar", None), "C:/bar");
+        assert_eq!(
+            lexical_normalize_path("1:foo", Some(Path::new("/repo"))),
+            "/repo/1:foo"
+        );
+        assert_eq!(lexical_normalize_path("/ab/../../x", None), "/x");
+        assert_eq!(lexical_normalize_path("a/../b", None), "b");
     }
 }
