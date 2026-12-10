@@ -636,7 +636,7 @@ fn parse_currency_literal(s: &str) -> Option<(f64, usize, PeriodUnit)> {
 fn normalize_period_value(val: f64, literal_period: PeriodUnit, rule_unit: &str) -> f64 {
     let u = rule_unit.to_ascii_lowercase();
     let target_yr = u.contains("yr") || u.contains("year") || u.contains("annual");
-    let target_mo = u.contains("mo") || u.contains("month");
+    let target_mo = u.contains("mo");
     if target_yr && literal_period == PeriodUnit::Monthly {
         val * 12.0
     } else if target_mo && literal_period == PeriodUnit::Annual {

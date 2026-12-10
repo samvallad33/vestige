@@ -933,7 +933,7 @@ fn exact_slice_for_lower_span<'a>(
     let mut start_exact = None;
     let mut end_exact = None;
     for (ex_idx, ch) in exact.char_indices() {
-        if low_pos == lower_start && start_exact.is_none() {
+        if low_pos == lower_start {
             start_exact = Some(ex_idx);
         }
         let low_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
@@ -2281,6 +2281,10 @@ mod tests {
             None
         );
         assert_eq!(
+            exact_slice_for_lower_span(turkish, &turkish_low, 1, 3),
+            None
+        );
+        assert_eq!(
             exact_slice_for_lower_span("İ", &"İ".to_lowercase(), 0, 1),
             Some("İ")
         );
@@ -2303,6 +2307,7 @@ mod tests {
         assert!(long_flag.is_empty());
         assert!(extract_shell_copy_payloads(r#"gh pr create -xm "ignored""#, None).is_empty());
         assert!(extract_shell_copy_payloads(r#"git commit -- item "ignored""#, None).is_empty());
+        assert!(extract_shell_copy_payloads(r#"git commit -a "ignored""#, None).is_empty());
 
         let td = tempdir().expect("tempdir");
         std::fs::write(td.path().join("body.txt"), "magic bullet from file")
@@ -2318,6 +2323,19 @@ mod tests {
             "expected -F body.txt payload: {file_payloads:?}"
         );
         assert!(file_payloads.iter().any(|p| p.1 == "Followup"));
+        assert!(
+            extract_shell_copy_payloads(r#"gh pr create -f body.txt"#, Some(td.path())).is_empty()
+        );
+        assert!(
+            extract_shell_copy_payloads(r#"gh pr create --body-file body.txt"#, Some(td.path()))
+                .iter()
+                .any(|p| p.1.contains("magic bullet from file"))
+        );
+        assert!(
+            extract_shell_copy_payloads(r#"gh pr create --file=body.txt"#, Some(td.path()))
+                .iter()
+                .any(|p| p.1.contains("magic bullet from file"))
+        );
 
         // 3. Windows drive root and non-drive prefix normalization
         assert_eq!(lexical_normalize_path(r"C:\foo\..\..\bar", None), "C:/bar");
@@ -2327,5 +2345,6 @@ mod tests {
         );
         assert_eq!(lexical_normalize_path("/ab/../../x", None), "/x");
         assert_eq!(lexical_normalize_path("a/../b", None), "b");
+        assert_eq!(lexical_normalize_path("../b", None), "../b");
     }
 }
