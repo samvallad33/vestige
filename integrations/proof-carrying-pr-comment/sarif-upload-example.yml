@@ -21,7 +21,7 @@ jobs:
         uses: samvallad33/proof-carrying-pr-action@v1
 
       - name: Run Vestige Shield SARIF Scan
-        uses: samvallad33/vestige@v7.2.0
+        uses: samvallad33/vestige@v7.2.1
         with:
           mode: shield
           sarif-file: vestige-shield.sarif

@@ -1,7 +1,7 @@
 # Vestige: Deterministic Zero-Vector Causal Memory and Sub-10ms Local Safety Guardrails for AI Coding Agents
 
 - **Author:** Sam Valladares (`samvallad33`)
-- **Version:** Vestige v7.2.0
+- **Version:** Vestige v7.2.1
 - **Date:** December 3, 2026
 - **Code & Reproducibility Harness:** https://github.com/samvallad33/vestige
 - **Public Benchmark Hub:** https://samvallad33.github.io/vestige/benchmarks/

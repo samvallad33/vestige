@@ -374,7 +374,7 @@ class McpStdioClient {
       {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'vestige-clean-room-e2e', version: '7.2.0' },
+        clientInfo: { name: 'vestige-clean-room-e2e', version: '7.2.1' },
       },
       30000
     );

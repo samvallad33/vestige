@@ -156,7 +156,7 @@ function startIsolatedMcpServer(binPath, dataDir, env, cwd) {
       const init = await rpcCall('initialize', {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'six-tool-hook-roundtrip-contract', version: '7.2.0' },
+        clientInfo: { name: 'six-tool-hook-roundtrip-contract', version: '7.2.1' },
       });
       assert.equal(init.error, undefined, `initialize failed: ${JSON.stringify(init)}`);
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
@@ -266,7 +266,7 @@ function createSandbox() {
     memCfgPath,
     JSON.stringify(
       {
-        version: '7.2.0',
+        version: '7.2.1',
         binary: VESTIGE_MCP,
         binaryArgs: ['--no-http', '--data-dir', dataDir],
         triggers: triggersJson,

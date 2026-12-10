@@ -1,6 +1,6 @@
 [package]
 name = "strata-kernel"
-version = "7.2.0"
+version = "7.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license = "AGPL-3.0-only"

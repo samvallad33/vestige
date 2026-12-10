@@ -1,5 +1,5 @@
 const BENCHMARKS = {
-	version: '7.2.0',
+	version: '7.2.1',
 	runtimeCostUsd: 0.0,
 	vectorDatabaseRequired: false,
 	suites: [
@@ -68,7 +68,7 @@ const TOOLS = [
 	},
 	{
 		name: 'query_benchmarks',
-		description: 'Return verified Vestige v7.2.0 local CPU retrieval and security benchmark scores.',
+		description: 'Return verified Vestige v7.2.1 local CPU retrieval and security benchmark scores.',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -139,7 +139,7 @@ export default {
 			return new Response(
 				JSON.stringify({
 					name: 'vestige-public-mcp',
-					version: '7.2.0',
+					version: '7.2.1',
 					transport: 'streamable-http',
 					endpoint: '/mcp',
 					tools: TOOLS.map((t) => t.name),
@@ -161,7 +161,7 @@ export default {
 			return jsonRpcResponse(id, {
 				protocolVersion: '2025-03-26',
 				capabilities: { tools: {} },
-				serverInfo: { name: 'vestige-public-mcp', version: '7.2.0' }
+				serverInfo: { name: 'vestige-public-mcp', version: '7.2.1' }
 			});
 		}
 

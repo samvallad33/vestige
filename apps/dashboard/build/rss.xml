@@ -4,8 +4,15 @@
     <title>Vestige Releases, Benchmarks, and Security Notes</title>
     <link>https://samvallad33.github.io/vestige/</link>
     <atom:link href="https://samvallad33.github.io/vestige/rss.xml" rel="self" type="application/rss+xml" />
-    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks from 2026-12-08 at https://github.com/samvallad33/vestige.</description>
+    <description>Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks from 2026-12-09 at https://github.com/samvallad33/vestige.</description>
     <language>en-us</language>
+    <item>
+      <title>Vestige v7.2.1: Forensic Security Hardening, Crash Recovery &amp; 4-Gate Parity</title>
+      <link>https://samvallad33.github.io/vestige/playground/</link>
+      <guid isPermaLink="true">https://samvallad33.github.io/vestige/playground/</guid>
+      <pubDate>Wed, 09 Dec 2026 21:00:00 PST</pubDate>
+      <description>Vestige v7.2.1 hardens Strata crash recovery and head.sig verification, unifies 4-gate quote, Unicode smuggling, and PowerShell -EncodedCommand parity across all native and JS runtimes, isolates machine commit receipts, and achieves 0 missed PR-diff mutants across all gates.</description>
+    </item>
     <item>
       <title>Vestige v7.2.0: Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing &amp; Local Vestige-SEED Guard</title>
       <link>https://samvallad33.github.io/vestige/playground/</link>

@@ -2,7 +2,7 @@
   "schemaVersion": "1.0",
   "name": "io.github.samvallad33/vestige",
   "title": "Vestige",
-  "version": "7.2.0",
+  "version": "7.2.1",
   "description": "Local Rust safety kernel, 102 pre-execution command guardrails, tamper-evident BLAKE3 audit log, and deterministic cross-session memory for AI coding agents.",
   "homepage": "https://samvallad33.github.io/vestige/",
   "repository": "https://github.com/samvallad33/vestige",

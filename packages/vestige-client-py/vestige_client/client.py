@@ -73,7 +73,7 @@ class VestigeClient:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "vestige-client-py", "version": "7.2.0"},
+                    "clientInfo": {"name": "vestige-client-py", "version": "7.2.1"},
                 },
             )
             self._initialized = True
