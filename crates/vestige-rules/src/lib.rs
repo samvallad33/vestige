@@ -2257,8 +2257,11 @@ mod tests {
             "multi-byte lowercase 'İ' must not shift offsets or miss literal: {unicode_and_annual:?}"
         );
         assert_eq!(
-            eng.evaluate_text("İstanbul pricing starts at $25,000/yr", RuleSurface::PublicCopy)
-                .len(),
+            eng.evaluate_text(
+                "İstanbul pricing starts at $25,000/yr",
+                RuleSurface::PublicCopy
+            )
+            .len(),
             0,
             "annual $25,000/yr (~$2,083/mo) must satisfy $2,000/mo floor"
         );
@@ -2269,8 +2272,14 @@ mod tests {
             exact_slice_for_lower_span(turkish, &turkish_low, beta_start, beta_start + 4),
             Some("beta")
         );
-        assert_eq!(exact_slice_for_lower_span("abcdef", "abcdef", 1, 4), Some("bcd"));
-        assert_eq!(exact_slice_for_lower_span(turkish, &turkish_low, 99, 105), None);
+        assert_eq!(
+            exact_slice_for_lower_span("abcdef", "abcdef", 1, 4),
+            Some("bcd")
+        );
+        assert_eq!(
+            exact_slice_for_lower_span(turkish, &turkish_low, 99, 105),
+            None
+        );
 
         // 2. Shell git -am and -F (case-sensitive) copy extraction
         let am_payloads = extract_shell_copy_payloads(r#"git commit -am "magic bullet""#, None);
@@ -2278,7 +2287,8 @@ mod tests {
             am_payloads.iter().any(|p| p.1.contains("magic bullet")),
             "combined git commit -am must extract commit message: {am_payloads:?}"
         );
-        let long_flag = extract_shell_copy_payloads(r#"git commit --from "ignored" -1m "ignored""#, None);
+        let long_flag =
+            extract_shell_copy_payloads(r#"git commit --from "ignored" -1m "ignored""#, None);
         assert!(long_flag.is_empty());
 
         let td = tempdir().expect("tempdir");

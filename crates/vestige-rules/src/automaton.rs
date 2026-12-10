@@ -672,11 +672,30 @@ mod tests {
 
     #[test]
     fn normalize_period_value_converts_annual_and_monthly_units() {
-        assert!((normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/yr") - 12_000.0).abs() < 1e-6);
-        assert!((normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/year") - 12_000.0).abs() < 1e-6);
-        assert!((normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/annual") - 12_000.0).abs() < 1e-6);
-        assert!((normalize_period_value(25_000.0, PeriodUnit::Annual, "usd/mo") - (25_000.0 / 12.0)).abs() < 1e-6);
-        assert!((normalize_period_value(25_000.0, PeriodUnit::Annual, "usd/month") - (25_000.0 / 12.0)).abs() < 1e-6);
-        assert!((normalize_period_value(25_000.0, PeriodUnit::Annual, "usd") - 25_000.0).abs() < 1e-6);
+        assert!(
+            (normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/yr") - 12_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/year") - 12_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(1_000.0, PeriodUnit::Monthly, "usd/annual") - 12_000.0).abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd/mo") - (25_000.0 / 12.0))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd/month") - (25_000.0 / 12.0))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd") - 25_000.0).abs() < 1e-6
+        );
     }
 }

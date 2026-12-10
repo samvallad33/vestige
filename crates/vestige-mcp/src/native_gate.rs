@@ -3788,16 +3788,17 @@ mod tests {
         // Non-PowerShell `-e` flags must not be treated as PowerShell -EncodedCommand.
         for benign_non_ps in ["echo -e hello", "node -e \"process.exit(0)\""] {
             let allow = evaluate_gate_request(shell_req(benign_non_ps));
-            assert_eq!(allow.decision, GuardDecision::Allow, "expected allow on {benign_non_ps}");
+            assert_eq!(
+                allow.decision,
+                GuardDecision::Allow,
+                "expected allow on {benign_non_ps}"
+            );
         }
 
         // Encoded OP-003 exfil command relies on expand_ps_encoded_commands feeding `norm`.
         let encode_utf16le_b64 = |script: &str| {
             const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let bytes: Vec<u8> = script
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect();
+            let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let mut out = String::new();
             for chunk in bytes.chunks(3) {
                 let b0 = chunk[0] as usize;
