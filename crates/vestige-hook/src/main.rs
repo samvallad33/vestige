@@ -5066,5 +5066,71 @@ mod hook_mutation_killers {
             .as_deref(),
             Some("OP-005")
         );
+
+        // 8. Final exhaustive mutation-gate killers across strip_ntfs, readonly, OP-005, OP-008, OP-011, OP-NO-POLL-OR-BLOAT & pwsh
+        assert_eq!(strip_ntfs_ads_and_trailing_dots("a."), "a");
+        assert_eq!(strip_ntfs_ads_and_trailing_dots("dir/C:"), "dir/C");
+        assert_eq!(lexical_normalize_path("../b", None), "../b");
+        assert!(!has_file_redirect_target("echo ok > /dev/null "));
+        assert!(is_strictly_readonly_shell("git status"));
+        assert!(is_strictly_readonly_shell("git branch -a"));
+        assert!(!is_strictly_readonly_shell("git branch -f main"));
+        assert!(!is_strictly_readonly_shell(
+            "cat ~/.vestige/bin/vestige-hook"
+        ));
+        assert_eq!(
+            eval("node --require=.git/hooks/pre-commit")
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(
+            eval("node \"foo .git/hooks/pre-commit\"")
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(
+            eval(r#"$env:VESTIGE_MCP_BIN = "$env:USERPROFILE\.vestige\bin\vestige-mcp.exe"; node --eval="1""#)
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(
+            eval(r#"$env:VESTIGE_MCP_BIN = "$env:USERPROFILE\.vestige\bin\vestige-mcp.exe"; python -c="print(1)""#)
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(eval("rd /s /q build").rule_id.as_deref(), Some("OP-008"));
+        assert!(!eval("rd empty_dir").deny);
+        assert!(!eval("echo -e hello").deny);
+        assert!(!eval("pwsh -NoProfile -Command echo ok").deny);
+        assert!(!eval("pwsh -NoProfile -EncodedCommand ZQBjAGgAbwAgAG8AawA=").deny);
+        assert_eq!(
+            eval("grep --exclude-from=.env needle").rule_id.as_deref(),
+            Some("OP-011")
+        );
+        assert!(!eval("grep --exclude-from= Cargo.toml").deny);
+        assert_eq!(
+            evaluate_gate(&EvalReq {
+                event: "PreToolUse".into(),
+                tool_name: "Read".into(),
+                file_path: Some("Cargo.lock".into()),
+                ..EvalReq::default()
+            })
+            .rule_id
+            .as_deref(),
+            Some("OP-NO-POLL-OR-BLOAT")
+        );
+        assert!(
+            !evaluate_gate(&EvalReq {
+                event: "PreToolUse".into(),
+                tool_name: "Grep".into(),
+                file_path: Some("Cargo.lock".into()),
+                ..EvalReq::default()
+            })
+            .deny
+        );
     }
 }

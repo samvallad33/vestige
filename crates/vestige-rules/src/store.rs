@@ -277,7 +277,6 @@ pub fn extract_shell_copy_payloads(cmd: &str, cwd: Option<&Path>) -> Vec<(RuleSu
         let low = tok.to_ascii_lowercase();
         let is_git_combined_m = is_git_commit
             && low.starts_with('-')
-            && !low.starts_with("--")
             && low.chars().skip(1).all(|c| c.is_ascii_alphabetic())
             && low.ends_with('m');
         if matches!(
