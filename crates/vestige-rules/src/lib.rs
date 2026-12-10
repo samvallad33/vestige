@@ -2280,6 +2280,17 @@ mod tests {
             exact_slice_for_lower_span(turkish, &turkish_low, 99, 105),
             None
         );
+        assert_eq!(
+            exact_slice_for_lower_span("İ", &"İ".to_lowercase(), 0, 1),
+            Some("İ")
+        );
+        assert!(
+            eng.evaluate_text(
+                "Use ``inline `magic bullet` span`` safely",
+                RuleSurface::PublicCopy
+            )
+            .is_empty()
+        );
 
         // 2. Shell git -am and -F (case-sensitive) copy extraction
         let am_payloads = extract_shell_copy_payloads(r#"git commit -am "magic bullet""#, None);
@@ -2290,6 +2301,8 @@ mod tests {
         let long_flag =
             extract_shell_copy_payloads(r#"git commit --from "ignored" -1m "ignored""#, None);
         assert!(long_flag.is_empty());
+        assert!(extract_shell_copy_payloads(r#"gh pr create -xm "ignored""#, None).is_empty());
+        assert!(extract_shell_copy_payloads(r#"git commit -- item "ignored""#, None).is_empty());
 
         let td = tempdir().expect("tempdir");
         std::fs::write(td.path().join("body.txt"), "magic bullet from file")
@@ -2313,5 +2326,6 @@ mod tests {
             "/repo/1:foo"
         );
         assert_eq!(lexical_normalize_path("/ab/../../x", None), "/x");
+        assert_eq!(lexical_normalize_path("a/../b", None), "b");
     }
 }

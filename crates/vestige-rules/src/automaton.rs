@@ -697,5 +697,9 @@ mod tests {
         assert!(
             (normalize_period_value(25_000.0, PeriodUnit::Annual, "usd") - 25_000.0).abs() < 1e-6
         );
+        assert!(
+            (normalize_period_value(12_000.0, PeriodUnit::Annual, "usd/yr") - 12_000.0).abs()
+                < 1e-6
+        );
     }
 }

@@ -4974,5 +4974,81 @@ mod hook_mutation_killers {
                 .as_deref(),
             Some("OP-003")
         );
+
+        // 7. Unicode smuggling helpers, chained redirect boundaries, cwd resolution & OP-005 variants
+        for ch in [
+            '\0',
+            '\u{200B}',
+            '\u{202A}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{E0001}',
+        ] {
+            assert!(contains_invisible_smuggling_char(ch));
+        }
+        assert!(!contains_invisible_smuggling_char('a'));
+        assert_eq!(
+            strip_invisible_smuggling_for_shell(
+                "rm\u{00A0}-rf\u{2003}/\u{202F}a\u{205F}b\u{3000}\u{200B}c"
+            ),
+            "rm -rf / a b c"
+        );
+        assert!(!is_strictly_readonly_shell("ls\u{200B}"));
+        assert!(!is_strictly_readonly_shell("git diff -o out.txt"));
+        assert!(!is_strictly_readonly_shell("git diff --output=out.txt"));
+        assert!(has_file_redirect_target("echo ok 2>&1>out.txt"));
+        assert!(has_file_redirect_target("> out.txt"));
+        assert!(has_file_redirect_target("echo ok >x1"));
+        assert!(has_file_redirect_target("echo ok >&out"));
+        assert!(has_file_redirect_target("echo 2>&1; a > b"));
+        assert_eq!(lexical_normalize_path("a/../b", None), "b");
+        assert_eq!(strip_ntfs_ads_and_trailing_dots("foo:"), "foo");
+        assert!(!eval("git diff .git/hooks/pre-commit").deny);
+        assert_eq!(
+            eval("node --require=.vestige/hooks/guard.js app.js")
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(
+            eval(r#"$env:VESTIGE_MCP_BIN = "$env:USERPROFILE\.vestige\bin\vestige-mcp.exe"; node -e="require('fs').writeFileSync(process.env.VESTIGE_MCP_BIN,'x')""#)
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(
+            eval("$env:VESTIGE_MCP_BIN = \"$env:USERPROFILE\\.vestige\\bin\\vestige-mcp.exe\"; python <<EOF\nEOF")
+                .rule_id
+                .as_deref(),
+            Some("OP-005")
+        );
+        assert_eq!(
+            eval("echo \"unclosed; rm -rf /").rule_id.as_deref(),
+            Some("OP-001")
+        );
+        assert_eq!(
+            evaluate_gate(&EvalReq {
+                event: "PreToolUse".into(),
+                tool_name: "Bash".into(),
+                command: Some("cat config".into()),
+                cwd: Some("~/.ssh".into()),
+                ..EvalReq::default()
+            })
+            .rule_id
+            .as_deref(),
+            Some("OP-011")
+        );
+        assert_eq!(
+            evaluate_gate(&EvalReq {
+                event: "PreToolUse".into(),
+                tool_name: "Bash".into(),
+                command: Some("rm pre-commit".into()),
+                cwd: Some(".git/hooks".into()),
+                ..EvalReq::default()
+            })
+            .rule_id
+            .as_deref(),
+            Some("OP-005")
+        );
     }
 }
