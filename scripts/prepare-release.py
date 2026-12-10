@@ -73,7 +73,10 @@ def check_version(version, root=ROOT):
             if dependency.startswith("@vestige/mcp-") and pinned != version:
                 raise ValueError(f"{name}: {dependency} must pin {version}")
         for entry in package.get("packages", []):
-            if entry["version"] != version:
+            if entry.get("registryType") == "oci":
+                if not entry.get("identifier", "").endswith(f":{version}"):
+                    raise ValueError(f"{name}: OCI registry entry must tag :{version}")
+            elif entry.get("version") != version:
                 raise ValueError(f"{name}: registry entry must use {version}")
     for name in CARGO_MANIFESTS:
         text = (root / name).read_text()

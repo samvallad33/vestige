@@ -15,7 +15,7 @@
           version = "7.2.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "vestige-mcp" "--bin" "vestige" ];
+          cargoBuildFlags = [ "-p" "vestige-mcp" "-p" "vestige-hook" "-p" "vestige-upgrade" "-p" "vestige-proof" ];
           doCheck = false;
           meta = with pkgs.lib; {
             description = "Deterministic Rust causal proof engine, zero-cloud GitHub PR bots, and fail-closed agent Execution Leases";

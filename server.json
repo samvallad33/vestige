@@ -13,11 +13,18 @@
   "version": "7.2.1",
   "packages": [
     {
-      "registryType": "npm",
-      "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "vestige-mcp-server",
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "vestige-mcp",
       "version": "7.2.1",
-      "runtimeHint": "npx",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/samvallad33/vestige:7.2.1",
       "transport": {
         "type": "stdio"
       }
