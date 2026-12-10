@@ -2632,7 +2632,7 @@ fn has_file_redirect_target(lower: &str) -> bool {
             j += 1;
         }
         if bytes.get(j) == Some(&b'&') && matches!(bytes.get(j + 1), Some(b'1' | b'2')) {
-            skip_until = j + 2;
+            skip_until = j.saturating_add(2);
             continue;
         }
         let rest = lower.get(j..).unwrap_or("").trim_start_matches([' ', '\t']);
@@ -4996,11 +4996,27 @@ mod hook_mutation_killers {
         assert!(!is_strictly_readonly_shell("ls\u{200B}"));
         assert!(!is_strictly_readonly_shell("git diff -o out.txt"));
         assert!(!is_strictly_readonly_shell("git diff --output=out.txt"));
+        assert!(!has_file_redirect_target(">&1"));
         assert!(has_file_redirect_target("echo ok 2>&1>out.txt"));
         assert!(has_file_redirect_target("> out.txt"));
         assert!(has_file_redirect_target("echo ok >x1"));
         assert!(has_file_redirect_target("echo ok >&out"));
         assert!(has_file_redirect_target("echo 2>&1; a > b"));
+        assert_eq!(
+            receipt_chain_lock_path(Path::new("receipts/2026-12-08.jsonl")),
+            Path::new("receipts/.chain.lock")
+        );
+        assert_eq!(
+            receipt_chain_lock_path(Path::new("")),
+            Path::new("").with_extension("jsonl.lock")
+        );
+        let empty_dir =
+            std::env::temp_dir().join(format!("vestige-hook-empty-tail-{}", std::process::id()));
+        fs::create_dir_all(&empty_dir).expect("mkdir");
+        let empty_file = empty_dir.join("empty.jsonl");
+        fs::write(&empty_file, "").expect("write empty");
+        assert_eq!(read_tail_from(&empty_file, 20), Some((String::new(), true)));
+        let _ = fs::remove_dir_all(&empty_dir);
         assert_eq!(lexical_normalize_path("a/../b", None), "b");
         assert_eq!(strip_ntfs_ads_and_trailing_dots("foo:"), "foo");
         assert!(!eval("git diff .git/hooks/pre-commit").deny);
