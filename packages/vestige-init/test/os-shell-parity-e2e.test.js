@@ -171,7 +171,7 @@ function createParityHarness(t) {
     memCfgPath,
     JSON.stringify(
       {
-        version: '7.2.0',
+        version: '7.2.1',
         binary: VESTIGE_MCP,
         binaryArgs: ['--data-dir', dataDir],
         triggers: triggersJson,

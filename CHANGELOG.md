@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.2.1] - 2026-12-09
+
+### Forensic Security Hardening, Crash Recovery & 4-Gate Parity
+- **12 Tier-1 Security, Crash Recovery & 4-Gate Parity Fixes from PR #908 and PR #909:**
+  - Hardened Strata checkpoint recovery and crash consistency across `crates/strata-store`, `crates/strata`, `crates/strata-kernel`, and `crates/strata-verify` so durable frames above `head.sig` verify and refresh deterministically on reopen and torn tails truncate cleanly.
+  - Enforced strict 4-gate parity across `vestige-hook`, `vestige gate-hook`, `agy-bridge.cjs`, and `hard-gates.cjs` covering embedded quote/backslash breakouts, invisible Unicode smuggling defenses, PowerShell `-EncodedCommand` parity, and `OP-005` / `OP-011` shell inspection.
+  - Preserved machine-signed post-commit receipt tags while keeping human/agent reserved tags fail-closed in `remember_unified.rs`, and hardened `strata-mesh` SAS binding and `strata-passport` verification.
+  - Closed every remaining `PR-Diff Mutation Gate` survivor across `vestige-hook` and `vestige-rules` with 100% green `Test Suite` and cross-platform E2E gates across Linux, macOS, and Windows.
+
 ## [7.2.0] - 2026-12-08
 
 ### Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing & Local Vestige-SEED Guard

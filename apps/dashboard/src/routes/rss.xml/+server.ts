@@ -13,6 +13,13 @@ function escapeXml(value: string): string {
 
 const ITEMS = [
 	{
+		title: 'Vestige v7.2.1: Forensic Security Hardening, Crash Recovery & 4-Gate Parity',
+		link: `${SITE_URL}/playground/`,
+		pubDate: 'Wed, 09 Dec 2026 21:00:00 PST',
+		description:
+			'Vestige v7.2.1 hardens Strata crash recovery and head.sig verification, unifies 4-gate quote, Unicode smuggling, and PowerShell -EncodedCommand parity across all native and JS runtimes, isolates machine commit receipts, and achieves 0 missed PR-diff mutants across all gates.'
+	},
+	{
 		title: 'Vestige v7.2.0: Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing & Local Vestige-SEED Guard',
 		link: `${SITE_URL}/playground/`,
 		pubDate: 'Tue, 08 Dec 2026 17:30:00 GMT',

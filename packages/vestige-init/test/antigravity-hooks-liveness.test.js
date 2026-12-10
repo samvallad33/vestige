@@ -267,11 +267,11 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
   const fakeBin = path.join(tmpHome, process.platform === 'win32' ? 'vestige-mcp.cmd' : 'vestige-mcp');
   const fakeCli = path.join(tmpHome, process.platform === 'win32' ? 'vestige.cmd' : 'vestige');
   if (process.platform === 'win32') {
-    fs.writeFileSync(fakeBin, '@echo off\r\necho vestige-mcp 7.2.0\r\n');
-    fs.writeFileSync(fakeCli, '@echo off\r\necho vestige 7.2.0\r\n');
+    fs.writeFileSync(fakeBin, '@echo off\r\necho vestige-mcp 7.2.1\r\n');
+    fs.writeFileSync(fakeCli, '@echo off\r\necho vestige 7.2.1\r\n');
   } else {
-    fs.writeFileSync(fakeBin, '#!/bin/sh\necho "vestige-mcp 7.2.0"\n', { mode: 0o755 });
-    fs.writeFileSync(fakeCli, '#!/bin/sh\necho "vestige 7.2.0"\n', { mode: 0o755 });
+    fs.writeFileSync(fakeBin, '#!/bin/sh\necho "vestige-mcp 7.2.1"\n', { mode: 0o755 });
+    fs.writeFileSync(fakeCli, '#!/bin/sh\necho "vestige 7.2.1"\n', { mode: 0o755 });
   }
   try {
     const p = setup.plan({ home: tmpHome, bin: fakeBin, platform: process.platform, clients: ['antigravity'] });
@@ -291,7 +291,7 @@ test('3. Universal @vestige/init setup plans, applies, inspects & uninstalls Ant
     const bCfg = JSON.parse(fs.readFileSync(path.join(agyDir, 'bridge', 'bridge.json'), 'utf8'));
     assert.equal(bCfg.saveGate, undefined, 'saveGate must not be configured in bridge.json');
     const mCfg = JSON.parse(fs.readFileSync(path.join(agyDir, 'bridge', 'memory-config.json'), 'utf8'));
-    assert.equal(mCfg.version, '7.2.0');
+    assert.equal(mCfg.version, '7.2.1');
 
     const insp = await setup.inspect(tmpHome, 5000);
     assert.ok(insp.clients.some(c => c.id === 'antigravity'));

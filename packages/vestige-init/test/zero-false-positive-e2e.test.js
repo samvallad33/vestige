@@ -1,7 +1,7 @@
 'use strict';
 
 // Gate #1: Zero False-Positive Live-Binary E2E Suite.
-// Drives real compiled v7.2.0 binaries (`vestige-mcp`, `vestige`, `vestige-hook`)
+// Drives real compiled v7.2.1 binaries (`vestige-mcp`, `vestige`, `vestige-hook`)
 // and real `agy-bridge.cjs` against isolated temp git repos and Strata stores.
 // Must pass 100% with 0 skips under `--require-no-skips` on Linux, macOS, and Windows.
 
@@ -185,7 +185,7 @@ function createHarness(t) {
     memCfgPath,
     JSON.stringify(
       {
-        version: '7.2.0',
+        version: '7.2.1',
         binary: VESTIGE_MCP,
         binaryArgs: ['--data-dir', dataDir],
         triggers: triggersJson,

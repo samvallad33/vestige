@@ -2,7 +2,7 @@
 
 // Decision-Why Backfill, Full Wire Hydration into Vestige-SEED v3.0,
 // Counterfactual OP-REJECTED-ALT Supersession Unlock, and Dual-Backend Live Proof E2E Suite.
-// Drives real compiled v7.2.0 binaries (`vestige-mcp`, `vestige`, `vestige-hook`)
+// Drives real compiled v7.2.1 binaries (`vestige-mcp`, `vestige`, `vestige-hook`)
 // and real `agy-bridge.cjs` against isolated temp git repos and Strata stores.
 
 const test = require('node:test');
@@ -389,7 +389,7 @@ function createHarness(t) {
     memCfgPath,
     JSON.stringify(
       {
-        version: '7.2.0',
+        version: '7.2.1',
         binary: VESTIGE_MCP,
         binaryArgs: ['--data-dir', dataDir],
         triggers: triggersJson,
@@ -614,7 +614,7 @@ test('1. Legacy store upgrade, AST symbol backfill, and symbol-anchored causal_w
   const baseline = h.mcpCall('remember', {
     action: 'save',
     node_type: 'fact',
-    content: 'Settlement module architecture baseline recorded prior to v7.2.0 upgrade.',
+    content: 'Settlement module architecture baseline recorded prior to v7.2.1 upgrade.',
     tags: ['legacy-baseline'],
   });
   assert.ok(baseline.nodeId, JSON.stringify(baseline));

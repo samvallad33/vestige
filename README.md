@@ -4,7 +4,7 @@ Vestige stops AI coding agents from breaking your repository, leaking secrets, o
 
 [![Rust](https://img.shields.io/badge/Rust-000000)](https://github.com/samvallad33/vestige)
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.0)
+[![Release](https://img.shields.io/github/v/release/samvallad33/vestige)](https://github.com/samvallad33/vestige/releases/tag/v7.2.1)
 [![Glama Score](https://glama.ai/mcp/servers/samvallad33/vestige/badges/score.svg)](https://glama.ai/mcp/servers/samvallad33/vestige)
 [![Add to Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000)](cursor://anysphere.cursor-deeplink/mcp/install?name=vestige&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInZlc3RpZ2UtbWNwLXNlcnZlciJdfQ==)
 [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF)](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%7B%22name%22%3A%22vestige%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22vestige-mcp-server%22%5D%7D)
@@ -22,11 +22,11 @@ The installer detects Antigravity, Claude Code, Cursor, Codex, and Windsurf on y
 
 - Homebrew on macOS and Linux: `brew install samvallad33/tap/vestige`
 - Shell installer on macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh`
-- Windows and prebuilt binaries: [GitHub Releases](https://github.com/samvallad33/vestige/releases/tag/v7.2.0)
+- Windows and prebuilt binaries: [GitHub Releases](https://github.com/samvallad33/vestige/releases/tag/v7.2.1)
 - Nix: `nix run github:samvallad33/vestige`
 - Manual MCP config: `{"mcpServers":{"vestige":{"command":"npx","args":["-y","vestige-mcp-server"]}}}`
 - Proof-Carrying PR Action: `uses: samvallad33/proof-carrying-pr-action@v1`
-- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.2.0`
+- Causal Gate and Shield PR Action: `uses: samvallad33/vestige@v7.2.1`
 
 </details>
 

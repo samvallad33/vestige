@@ -162,5 +162,14 @@ export const TIME_TRAVEL_SNAPSHOTS: TimeTravelSnapshot[] = [
 		activeRules: ['Zero-Nudge Hard Gates Across 24 Runtimes', 'Gendlin Focusing Protocol', 'Swarm OS SubagentStop Quarantine', 'Local Vestige-SEED v3.0 Guard', '0-Missed PR-Diff Mutation Gate'],
 		superseded: ['Legacy JS shim hook', 'Passive behavioral prompt whispers', '9 external audit bypass vectors'],
 		receiptRoot: 'blake3-b28e523d9bdb'
+	},
+	{
+		id: 'v721',
+		label: 'v7.2.1 Hardening & Parity',
+		commit: '56bfa509',
+		date: '2026-12-09',
+		activeRules: ['Strata Crash Recovery & head.sig Refresh', '4-Gate PowerShell & Unicode Smuggling Parity', 'Machine Receipt Tag Isolation', '0-Missed PR-Diff Mutation Gate'],
+		superseded: ['Torn-tail replay drift', 'Inconsistent quote/backslash shell splitting'],
+		receiptRoot: 'blake3-56bfa509e09b'
 	}
 ];
