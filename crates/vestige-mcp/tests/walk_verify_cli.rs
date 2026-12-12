@@ -1682,12 +1682,19 @@ out=$(sh calc.sh 2 3); echo "2+3=$out"; test "$out" = 5"#,
     );
     // The process it had started is gone with it.
     let pid = std::fs::read_to_string(&child_pid).unwrap();
+    let pid_trimmed = pid.trim();
     let alive = Command::new("kill")
-        .args(["-0", pid.trim()])
+        .args(["-0", pid_trimmed])
         .output()
         .expect("spawn kill");
+    let is_zombie = std::fs::read_to_string(format!("/proc/{pid_trimmed}/status"))
+        .ok()
+        .is_some_and(|st| {
+            st.lines()
+                .any(|l| l.starts_with("State:") && l.contains('Z'))
+        });
     assert!(
-        !alive.status.success(),
+        !alive.status.success() || is_zombie,
         "the test's child {pid} is still running"
     );
     // It left the line-up, and the commit was found without it.

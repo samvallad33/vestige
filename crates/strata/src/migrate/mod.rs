@@ -119,11 +119,11 @@ use std::time::Instant;
 use strata::StrataLog;
 #[cfg(feature = "sqlite-reader")]
 use strata::kernel::checkpoint::{Checkpoint, checkpoint_hash};
-#[cfg(any(feature = "sqlite-reader", test))]
+#[cfg(feature = "sqlite-reader")]
 use strata::kernel::event::ReviewEvent;
-#[cfg(any(feature = "sqlite-reader", test))]
+#[cfg(feature = "sqlite-reader")]
 use strata::kernel::fsrs::ALGO_V1;
-#[cfg(any(feature = "sqlite-reader", test))]
+#[cfg(feature = "sqlite-reader")]
 use strata::kernel::kernel::Kernel;
 #[cfg(feature = "sqlite-reader")]
 use strata::kernel::verify::verify_with_head;
@@ -1421,7 +1421,7 @@ fn last_review_ms(row: &source::Row<'_>) -> Result<Option<i64>, MigrationError> 
 /// `reps - lapses` good (3) reviews, then `lapses` again (1) reviews. The
 /// fold yields `review_count == reps` and `lapse_count == lapses`; the final
 /// phase is Relearning iff the card ever lapsed, else Review.
-#[cfg(any(feature = "sqlite-reader", test))]
+#[cfg(feature = "sqlite-reader")]
 fn fsrs_ratings_for(reps: i64, lapses: i64) -> Vec<u8> {
     if reps <= 0 {
         return Vec::new();

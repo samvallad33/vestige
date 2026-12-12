@@ -56,7 +56,7 @@ fn build_router_inner(state: AppState, port: u16) -> (Router, AppState) {
     build_guarded_router(state, AccessGuard::new(port))
 }
 
-fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppState) {
+pub fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppState) {
     let port = guard.port;
     let origins: Vec<axum::http::HeaderValue> = guard
         .origins
@@ -274,7 +274,7 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
 ///   or carry `Authorization: Bearer <token>`, the token the HTTP MCP
 ///   transport takes (`VESTIGE_AUTH_TOKEN`, else the `auth_token` file).
 #[derive(Clone)]
-struct AccessGuard {
+pub struct AccessGuard {
     port: u16,
     /// Accepted `Host` values, lowercase.
     hosts: Arc<[String]>,
@@ -312,6 +312,12 @@ impl AccessGuard {
             origins: origins.into(),
             token: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn with_token(port: u16, token: Option<&str>) -> Self {
+        let guard = Self::new(port);
+        let _ = guard.token.set(token.map(str::to_string));
+        guard
     }
 
     fn token(&self) -> Option<&str> {

@@ -141,22 +141,26 @@ fn link(storage: &vestige_core::Storage, source: &str, target: &str, link_type: 
 /// separate target dir also keeps this nested cargo off the lock the outer
 /// `cargo test` holds.
 fn verify_bin() -> PathBuf {
-    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../strata-verify");
-    let target_dir = crate_dir.join("target");
+    let exe_name = format!("strata-verify{}", std::env::consts::EXE_SUFFIX);
+    if let Some(dir) = Path::new(env!("CARGO_BIN_EXE_vestige")).parent() {
+        let sibling = dir.join(&exe_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    let workspace_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let target_dir = std::env::temp_dir().join("vestige-strata-verify-test-target");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(crate_dir.join("Cargo.toml"))
-        .arg("--target-dir")
+        .args(["build", "--manifest-path"])
+        .arg(&workspace_manifest)
+        .args(["-p", "strata", "--bin", "strata-verify", "--target-dir"])
         .arg(&target_dir)
         .env_remove("CARGO_TARGET_DIR")
         .status()
         .expect("run cargo build for strata-verify");
     assert!(status.success(), "cargo build strata-verify failed");
-    target_dir
-        .join("debug")
-        .join(format!("strata-verify{}", std::env::consts::EXE_SUFFIX))
+    target_dir.join("debug").join(exe_name)
 }
 
 #[test]

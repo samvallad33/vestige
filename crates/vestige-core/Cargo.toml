@@ -87,3 +87,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [lints]
 workspace = true
+
+[[test]]
+name = "github_connector_e2e"
+path = "tests/github_connector_e2e.rs"
+required-features = ["connectors"]

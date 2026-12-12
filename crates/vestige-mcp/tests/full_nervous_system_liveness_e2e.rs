@@ -857,15 +857,22 @@ fn strict_zero_unit_tests_and_2027_ecosystem_hygiene() {
                     if trimmed.starts_with("//") {
                         continue;
                     }
-                    // Allow string-literal AST pattern checks in vestige-hook/src/main.rs
-                    if rel.ends_with("vestige-hook/src/main.rs") && trimmed.contains("\"#[test]\"")
+                    // Allow string-literal AST pattern checks in vestige-hook/src/main.rs and bot_fleet.rs
+                    if (rel.ends_with("vestige-hook/src/main.rs")
+                        || rel.ends_with("vestige-mcp/src/tools/bot_fleet.rs"))
+                        && (trimmed.contains("\"#[test]\"") || trimmed.contains("\"#[test\""))
                     {
                         continue;
                     }
-                    if trimmed.contains("#[cfg(test)]")
-                        || trimmed == "#[test]"
-                        || trimmed.starts_with("#[test] ")
-                    {
+                    let has_test_attr = trimmed == "#[test]"
+                        || trimmed.starts_with("#[test]")
+                        || trimmed.contains("::test]");
+                    let has_cfg_test = trimmed.starts_with("#[cfg(")
+                        && (trimmed.contains("(test)")
+                            || trimmed.contains("(test,")
+                            || trimmed.contains(" test)")
+                            || trimmed.contains(" test,"));
+                    if has_test_attr || has_cfg_test {
                         hits.push(format!("{rel}:{}: {trimmed}", idx + 1));
                     }
                 }

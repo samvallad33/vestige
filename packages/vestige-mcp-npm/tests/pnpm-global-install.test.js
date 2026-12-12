@@ -44,19 +44,15 @@ test('a pnpm global install exposes commands when lifecycle scripts are ignored'
     const fixtureArchive = path.join(tempDir, 'vestige-mcp-server-fixture.tgz');
     run('tar', ['-czf', fixtureArchive, '-C', extractedDir, 'package']);
 
-    const env = { ...process.env, PATH: `${globalBinDir}${path.delimiter}${process.env.PATH}` };
+    const env = {
+      ...process.env,
+      PNPM_HOME: tempDir,
+      XDG_DATA_HOME: globalDir,
+      PATH: `${globalBinDir}${path.delimiter}${process.env.PATH}`,
+    };
     const install = spawnSync(
       'pnpm',
-      [
-        'add',
-        '--global',
-        '--ignore-scripts',
-        '--global-dir',
-        globalDir,
-        '--global-bin-dir',
-        globalBinDir,
-        fixtureArchive,
-      ],
+      ['add', '--global', '--ignore-scripts', fixtureArchive],
       { encoding: 'utf8', env }
     );
     assert.equal(install.status, 0, install.stderr || install.stdout);

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 fn fixture_db() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../strata-migrate/tests/fixtures/v3.1.1-sample.sqlite")
+        .join("../strata/tests/fixtures/v3.1.1-sample.sqlite")
 }
 
 fn sha256_file(path: &Path) -> String {

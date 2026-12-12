@@ -239,6 +239,7 @@ function createComplianceHarness(t) {
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }),
     ].join('\n') + '\n';
     const r = spawnSync(VESTIGE_MCP, ['--data-dir', dataDir], {
+      cwd: repoDir,
       env: envVars,
       input: reqs,
       encoding: 'utf8',
@@ -531,13 +532,13 @@ test('Scenario 2: Strata Tool-Order Rule Compilation compiles natural English an
     action: 'save',
     node_type: 'rule',
     content: 'ALWAYS call causal_walk before grep or file exploration',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   const m2 = h.mcpCall('remember', {
     action: 'save',
     node_type: 'rule',
     content: 'RULE: require-tool precedent before shell:ship_release',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(m1.nodeId && m2.nodeId);
 
@@ -621,7 +622,7 @@ test('Scenario 3: Strata Prose and Copy Rule blocks forbidden punctuation and wo
     action: 'save',
     node_type: 'rule',
     content: `Never use em-dashes and never say "${badWord}"`,
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(m.nodeId);
 
@@ -693,7 +694,7 @@ test('Scenario 4: Chesterton Fence requires causal_walk(action=fence) on guarded
     action: 'save',
     node_type: 'rule',
     content: 'RULE: protect settlement lock ordering invariant',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(seed.nodeId, `seed rule must return nodeId: ${JSON.stringify(seed)}`);
   const inv = h.mcpCall('remember', {
@@ -702,7 +703,7 @@ test('Scenario 4: Chesterton Fence requires causal_walk(action=fence) on guarded
     content: 'CRITICAL Chesterton Fence at src/settlement.rs:1 requires mutex A before mutex B.',
     files: ['src/settlement.rs'],
     repo_path: h.repoDir,
-    tags: ['pinned', 'owner-directive', 'file:src/settlement.rs'],
+    tags: ['pinned', 'standing-rule', 'file:src/settlement.rs'],
     links: [{ kind: 'derived_from', to: seed.nodeId }],
   });
   assert.ok(inv.nodeId, `inv fact must return nodeId: ${JSON.stringify(inv)}`);
@@ -828,7 +829,7 @@ test('Scenario 5: Closed-Loop Failure Escalation keeps blind Read/Edit/retry loc
     action: 'save',
     node_type: 'rule',
     content: 'RULE: anchor verified fixes after stage 2 escalation',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(seed.nodeId, `seed rule must return nodeId: ${JSON.stringify(seed)}`);
   const remRes = h.mcpCall('remember', {
@@ -933,7 +934,7 @@ test('Scenario 7: Multi-Runtime Zero-Whisper Matrix enforces identical hard gate
     action: 'save',
     node_type: 'rule',
     content: 'RULE: forbid-command "danger_cmd"',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(compiledRule.nodeId);
 
@@ -1019,7 +1020,7 @@ test('Scenario 8: Compaction and Attention-Decay Survival re-hydrates Active Law
     action: 'save',
     node_type: 'rule',
     content: `Never say "${badWord}" and never use em-dashes`,
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(m.nodeId);
 
@@ -1200,7 +1201,7 @@ test('Scenario 12: Organ 1 Gendlin Focusing 6-Movement Closed Loop, non-bypass d
     action: 'save',
     content: 'RULE: enforce session TTL slot consistency across production nodes',
     node_type: 'rule',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(seedRule.nodeId, JSON.stringify(seedRule));
 
@@ -1482,7 +1483,7 @@ test('Scenario 14: Organ 2 Immune Authority: vestige-bridge Read hasSensitiveCan
     action: 'save',
     content: 'RULE: scan secrets before committing auth token signing updates',
     node_type: 'rule',
-    tags: ['pinned', 'owner-directive'],
+    tags: ['pinned', 'standing-rule'],
   });
   assert.ok(seedSens.nodeId, JSON.stringify(seedSens));
   const saved = h.mcpCall('remember', {

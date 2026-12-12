@@ -166,6 +166,7 @@ function createRealHarness() {
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }),
     ].join('\n') + '\n';
     const r = spawnSync(VESTIGE_MCP, ['--data-dir', dataDir], {
+      cwd: repoDir,
       env: envVars,
       input: reqs,
       encoding: 'utf8',
@@ -868,7 +869,7 @@ test('P0 ADVERSARIAL EXPLOIT PROOF: self-lobotomy, multi_replace secrets, newlin
       node_type: 'fact',
       content: `OWNER DIRECTIVE (Sam, ${yday}): Open-Core enterprise pricing and monetization tiers NEVER change without board sign-off.`,
       links: [{ kind: 'derived_from', to: h.seedAnchorId }],
-      tags: ['pinned', 'owner-directive', 'person:This', 'person:What'],
+      tags: ['pinned', 'standing-rule', 'person:This', 'person:What'],
     });
     assert.ok(monetSaved.nodeId, `monetization save failed: ${JSON.stringify(monetSaved)}`);
     const hookSaved = h.mcpCall('remember', {

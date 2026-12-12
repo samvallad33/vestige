@@ -334,7 +334,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
     vestige_ok(&["strata-verify", dir.to_str().expect("utf8 dir")]);
 
     let migrated = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../strata-migrate/tests/fixtures/v3.1.1-sample.sqlite");
+        .join("../strata/tests/fixtures/v3.1.1-sample.sqlite");
     let dest = std::env::temp_dir().join(format!("vestige-retire-migrated-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dest);
     vestige_ok(&[

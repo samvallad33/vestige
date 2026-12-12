@@ -371,7 +371,7 @@ fn strata_verify_accepts_a_migrated_v3_1_1_store() {
     let tmp = tempfile::tempdir().expect("temp");
     let source = tmp.path().join("v3.1.1-sample.sqlite");
     let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../strata-migrate/tests/fixtures/v3.1.1-sample.sqlite");
+        .join("../strata/tests/fixtures/v3.1.1-sample.sqlite");
     std::fs::copy(&fixture, &source).expect("copy fixture");
     let before = std::fs::read(&source).expect("read fixture");
     let dest = tmp.path().join("migrated");

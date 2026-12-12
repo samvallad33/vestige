@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 //! The dashboard's HTTP surface, driven through the real router over a
 //! Strata log (the store every 4.0 install runs on).
 //!
@@ -21,7 +22,7 @@ const OWN_ORIGIN: &str = "http://127.0.0.1:47512";
 
 fn strata() -> (tempfile::TempDir, Arc<Storage>) {
     let dir = tempfile::tempdir().unwrap();
-    let storage = crate::strata_memory::open(dir.path()).unwrap();
+    let storage = vestige_mcp::strata_memory::open(dir.path()).unwrap();
     (dir, storage)
 }
 
@@ -53,14 +54,14 @@ fn link(storage: &Arc<Storage>, source: &str, target: &str) {
 }
 
 fn router(storage: &Arc<Storage>) -> Router {
-    super::build_router(Arc::clone(storage), None, PORT).0
+    vestige_mcp::dashboard::build_router(Arc::clone(storage), None, PORT).0
 }
 
 fn router_with_engine(storage: &Arc<Storage>) -> Router {
     let cognitive = Arc::new(tokio::sync::Mutex::new(
-        crate::cognitive::CognitiveEngine::new(),
+        vestige_mcp::cognitive::CognitiveEngine::new(),
     ));
-    super::build_router(Arc::clone(storage), Some(cognitive), PORT).0
+    vestige_mcp::dashboard::build_router(Arc::clone(storage), Some(cognitive), PORT).0
 }
 
 struct Reply {
@@ -731,7 +732,7 @@ async fn traces_list_each_memorys_recorded_history_as_a_run() {
 async fn consolidate_on_a_strata_log_is_refused_not_reported_as_a_zero_pass() {
     let (_dir, storage) = strata();
     remember(&storage, "a memory consolidation would not touch", &[]);
-    let (app, state) = super::build_router(Arc::clone(&storage), None, PORT);
+    let (app, state) = vestige_mcp::dashboard::build_router(Arc::clone(&storage), None, PORT);
     let mut events = state.subscribe();
 
     let reply = own(&app, "POST", "/api/consolidate", None).await;
@@ -746,8 +747,8 @@ async fn consolidate_on_a_strata_log_is_refused_not_reported_as_a_zero_pass() {
         assert!(
             !matches!(
                 event,
-                super::events::VestigeEvent::ConsolidationStarted { .. }
-                    | super::events::VestigeEvent::ConsolidationCompleted { .. }
+                vestige_mcp::dashboard::events::VestigeEvent::ConsolidationStarted { .. }
+                    | vestige_mcp::dashboard::events::VestigeEvent::ConsolidationCompleted { .. }
             ),
             "a refused consolidation was announced"
         );
@@ -760,8 +761,11 @@ async fn a_script_with_the_bearer_token_can_write() {
     let target = remember(&storage, "promote me with the token", &[]);
     let before = storage.get_node(&target).unwrap().unwrap().reps;
     let token = "test-token-0123456789abcdef0123456789abcdef";
-    let state = super::state::AppState::new(Arc::clone(&storage), None);
-    let (app, _) = super::build_guarded_router(state, super::AccessGuard::with_token(PORT, token));
+    let state = vestige_mcp::dashboard::state::AppState::new(Arc::clone(&storage), None);
+    let (app, _) = vestige_mcp::dashboard::build_guarded_router(
+        state,
+        vestige_mcp::dashboard::AccessGuard::with_token(PORT, (!token.is_empty()).then_some(token)),
+    );
     let uri = format!("/api/memories/{target}/promote");
 
     let wrong = send(
@@ -881,12 +885,12 @@ async fn answers(port: u16) -> bool {
         .is_ok()
 }
 
-fn on_demand(storage: &Arc<Storage>) -> super::DashboardOnDemand {
+fn on_demand(storage: &Arc<Storage>) -> vestige_mcp::dashboard::DashboardOnDemand {
     let cognitive = Arc::new(tokio::sync::Mutex::new(
-        crate::cognitive::CognitiveEngine::new(),
+        vestige_mcp::cognitive::CognitiveEngine::new(),
     ));
     let (event_tx, _) = tokio::sync::broadcast::channel(16);
-    super::DashboardOnDemand::new(Arc::clone(storage), cognitive, event_tx)
+    vestige_mcp::dashboard::DashboardOnDemand::new(Arc::clone(storage), cognitive, event_tx)
 }
 
 #[tokio::test]

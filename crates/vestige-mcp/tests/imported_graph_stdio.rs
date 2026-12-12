@@ -19,8 +19,7 @@ const SCOPED: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const SUPPRESSED: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 
 fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../strata-migrate/tests/fixtures/v3.1.1-sample.sqlite")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../strata/tests/fixtures/v3.1.1-sample.sqlite")
 }
 
 fn sha256_file(path: &Path) -> String {

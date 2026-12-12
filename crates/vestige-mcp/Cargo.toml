@@ -189,6 +189,10 @@ name = "retire_policy_stdio"
 required-features = ["migrate-to-strata"]
 
 [[test]]
+name = "reviewed_at_stdio"
+required-features = ["migrate-to-strata"]
+
+[[test]]
 name = "mesh_sync"
 required-features = ["mesh"]
 

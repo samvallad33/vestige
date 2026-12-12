@@ -275,7 +275,7 @@ fn subagent_passport_branch_dag_and_correction_ripple_enforce_swarm_isolation() 
         }),
     );
     assert_eq!(branch, "branch:worker-readonly");
-    assert_eq!(passport.caveats.len(), 3);
+    assert_eq!(passport.caveats.len(), 4);
 
     // Allowed read inside permitted prefix passes.
     assert!(

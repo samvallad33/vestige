@@ -3067,15 +3067,6 @@ impl StrataStore {
     // Review events in fold order (imported cards left out). The kernel
     // test replays these independently.
 
-    /// Every card-fold event (reviews and imported cards) in fold order.
-    #[cfg(all(test, feature = "sqlite-reader"))]
-    pub(crate) fn card_events(&self) -> Vec<CardEvent> {
-        self.review_events
-            .iter()
-            .map(|(_, _, event)| *event)
-            .collect()
-    }
-
     /// Every node, intention and code-anchor effect proved from the log, in
     /// effect-seq order.
     ///

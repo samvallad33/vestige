@@ -681,7 +681,7 @@ test('GAUNTLET 4: Active O(1) Memory-Compiled Rule Enforcement, Mid-Session Live
       action: 'save',
       content: 'OWNER DIRECTIVE: NEVER price enterprise contracts or pilots below $100K/yr ACV. Never recommend ExampleForum or OtherBoard. Use first-person singular in public copy.',
       node_type: 'rule',
-      tags: ['pinned', 'owner-directive'],
+      tags: ['pinned', 'standing-rule'],
     });
     assert.ok(savedPricing.nodeId, 'pricing rule saved');
     assert.ok(savedPricing.compiled_rules_count >= 3, `expected >=3 compiled rules, got ${JSON.stringify(savedPricing)}`);
@@ -964,7 +964,7 @@ test('GAUNTLET 6: Multi-runtime active PreToolUse & Stop enforcement across clau
       action: 'save',
       content: 'RULE: forbid "buzzwordxyz" surface all_output',
       node_type: 'rule',
-      tags: ['owner-directive'],
+      tags: ['pinned', 'standing-rule'],
     });
     assert.ok(saved.nodeId);
 

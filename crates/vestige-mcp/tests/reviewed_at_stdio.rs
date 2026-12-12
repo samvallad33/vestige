@@ -195,7 +195,7 @@ fn stdio_review_stamps_reviewed_at_ms_and_verifies() {
 #[test]
 fn strata_verify_accepts_migrated_v3_1_1_store() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../strata-migrate/tests/fixtures/v3.1.1-sample.sqlite");
+        .join("../strata/tests/fixtures/v3.1.1-sample.sqlite");
     let dir = tempfile::tempdir().expect("tempdir");
     let dest = dir.path().join("strata");
     let migrate = Command::new(vestige_bin())
