@@ -54,7 +54,7 @@ curl --fail --location --silent --show-error "${base}.sha256" --output "$workdir
 stage="$workdir/stage"
 mkdir -p "$stage" "$INSTALL_DIR"
 tar -xzf "$workdir/$archive" -C "$stage"
-for binary in vestige-mcp vestige vestige-restore vestige-upgrade; do
+for binary in vestige-mcp vestige vestige-hook vestige-restore vestige-upgrade; do
   [ -f "$stage/$binary" ] || fail "release archive is missing $binary"
   install -m 755 "$stage/$binary" "$INSTALL_DIR/$binary"
 done

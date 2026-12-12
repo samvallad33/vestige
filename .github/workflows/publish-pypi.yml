@@ -1,0 +1,81 @@
+name: Publish PyPI Binary Wheels
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Vestige release version without leading v (e.g. 7.2.1)"
+        required: true
+        default: "7.2.1"
+        type: string
+      dry_run:
+        description: "Build and verify wheels without uploading to PyPI"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-wheels:
+    name: Build verified binary wheels
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.ref || 'main' }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and test PEP 425 wheels
+        env:
+          RAW_VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${RAW_VERSION#v}"
+          python3 scripts/build_pypi_wheels.py --version "${VER}" --out-dir dist/wheels
+          rm -rf dist/wheels/_assets
+          for whl in dist/wheels/*.whl; do
+            python3 -m zipfile -t "${whl}"
+          done
+          ls -lh dist/wheels
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vestige-pypi-wheels
+          path: dist/wheels/*.whl
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish to PyPI via OIDC Trusted Publishing
+    needs: build-wheels
+    if: ${{ github.event.inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/vestige-mcp
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: vestige-pypi-wheels
+          path: dist/wheels
+
+      - name: Publish wheels to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/wheels/

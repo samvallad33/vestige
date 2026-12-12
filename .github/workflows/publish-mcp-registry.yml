@@ -55,6 +55,7 @@ env:
   MCP_REGISTRY_URL: https://registry.modelcontextprotocol.io
   MCP_SERVER_NAME: io.github.samvallad33/vestige
   NPM_PACKAGE: vestige-mcp-server
+  PYPI_PACKAGE: vestige-mcp
   # Pin the publisher CLI. Official docs use releases/latest; we pin + SHA-256
   # so a compromised latest asset cannot mint an OIDC token as this repo.
   MCP_PUBLISHER_VERSION: "1.8.1"
@@ -75,7 +76,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'release' && github.ref || 'main' }}
 
       - name: Resolve version and require server.json match
         id: version
@@ -116,18 +117,30 @@ jobs:
           if not packages:
               raise SystemExit("server.json has no packages[] entry")
           for index, package in enumerate(packages):
+              identifier = package.get("identifier") or ""
+              registry_type = package.get("registryType")
+              if registry_type == "oci":
+                  if not identifier.endswith(f":{expected}"):
+                      raise SystemExit(
+                          f"server.json packages[{index}].identifier {identifier!r} "
+                          f"must end with :{expected}"
+                      )
+                  continue
               pkg_version = package.get("version")
               if pkg_version != expected:
                   raise SystemExit(
                       f"server.json packages[{index}].version {pkg_version} "
                       f"does not match tag {tag} (expected {expected})"
                   )
-              identifier = package.get("identifier")
-              registry_type = package.get("registryType")
               if registry_type == "npm" and identifier != os.environ["NPM_PACKAGE"]:
                   raise SystemExit(
                       f"server.json packages[{index}].identifier {identifier!r} "
                       f"does not match npm package {os.environ['NPM_PACKAGE']!r}"
+                  )
+              if registry_type == "pypi" and identifier != os.environ["PYPI_PACKAGE"]:
+                  raise SystemExit(
+                      f"server.json packages[{index}].identifier {identifier!r} "
+                      f"does not match PyPI package {os.environ['PYPI_PACKAGE']!r}"
                   )
 
           Path(os.environ["GITHUB_OUTPUT"]).open("a").write(
@@ -181,50 +194,78 @@ jobs:
           python3 <<'PY'
           import json
           import os
+          from pathlib import Path
           import sys
           import time
           import urllib.error
           import urllib.request
 
           version = os.environ["RELEASE_VERSION"]
-          package = os.environ["NPM_PACKAGE"]
           expected_name = os.environ["MCP_SERVER_NAME"]
-          url = f"https://registry.npmjs.org/{package}/{version}"
-          last_error = "npm lookup did not run"
+          server = json.loads(Path("server.json").read_text())
 
-          for attempt in range(1, 7):
-              try:
+          for pkg in server.get("packages") or []:
+              reg = pkg.get("registryType")
+              ident = pkg.get("identifier") or ""
+              if reg == "pypi":
+                  url = f"https://pypi.org/pypi/{ident}/{version}/json"
+                  last_error = "pypi lookup did not run"
+                  for attempt in range(1, 7):
+                      try:
+                          with urllib.request.urlopen(url, timeout=30) as response:
+                              payload = json.load(response)
+                      except urllib.error.HTTPError as error:
+                          last_error = f"HTTP {error.code}"
+                          if error.code != 404:
+                              raise SystemExit(f"PyPI returned HTTP {error.code} for {url}")
+                      except urllib.error.URLError as error:
+                          last_error = str(error.reason)
+                      else:
+                          desc = (payload.get("info") or {}).get("description") or ""
+                          token = f"mcp-name: {expected_name}"
+                          if token not in desc:
+                              raise SystemExit(
+                                  f"PyPI {ident}@{version} description missing {token!r}"
+                              )
+                          print(f"PyPI {ident}@{version} verified with {token}")
+                          break
+                      print(f"PyPI {ident}@{version} not ready ({last_error}); attempt {attempt}/6", file=sys.stderr)
+                      if attempt == 6:
+                          raise SystemExit(f"PyPI package {ident}@{version} not found on pypi.org")
+                      time.sleep(20)
+              elif reg == "oci":
+                  if not ident.endswith(f":{version}"):
+                      raise SystemExit(f"OCI identifier {ident!r} must end with :{version}")
+                  if ident.startswith("ghcr.io/"):
+                      repo_path = ident.removeprefix("ghcr.io/").rsplit(":", 1)[0]
+                      tok_url = f"https://ghcr.io/token?scope=repository:{repo_path}:pull"
+                      with urllib.request.urlopen(tok_url, timeout=30) as response:
+                          token = json.load(response).get("token") or ""
+                      manifest_url = f"https://ghcr.io/v2/{repo_path}/manifests/{version}"
+                      req = urllib.request.Request(
+                          manifest_url,
+                          headers={
+                              "Authorization": f"Bearer {token}",
+                              "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json",
+                          },
+                      )
+                      try:
+                          with urllib.request.urlopen(req, timeout=30) as response:
+                              if response.status != 200:
+                                  raise SystemExit(f"GHCR manifest returned HTTP {response.status}")
+                      except urllib.error.HTTPError as error:
+                          raise SystemExit(
+                              f"GHCR public manifest check failed (HTTP {error.code}) for {ident}. "
+                              "Ensure Publish GHCR Container ran and package visibility is Public."
+                          )
+                      print(f"GHCR public OCI image {ident} verified")
+              elif reg == "npm":
+                  url = f"https://registry.npmjs.org/{ident}/{version}"
                   with urllib.request.urlopen(url, timeout=30) as response:
                       payload = json.load(response)
-              except urllib.error.HTTPError as error:
-                  last_error = f"HTTP {error.code}"
-                  if error.code != 404:
-                      raise SystemExit(f"npm registry returned HTTP {error.code} for {url}")
-              except urllib.error.URLError as error:
-                  last_error = str(error.reason)
-              else:
-                  mcp_name = payload.get("mcpName")
-                  if mcp_name != expected_name:
-                      raise SystemExit(
-                          f"npm {package}@{version} mcpName {mcp_name!r} does not match "
-                          f"{expected_name!r}. The official registry will reject publish."
-                      )
-                  print(f"npm {package}@{version} is published with mcpName={mcp_name}")
-                  break
-              print(
-                  f"npm {package}@{version} not available yet ({last_error}); "
-                  f"attempt {attempt}/6",
-                  file=sys.stderr,
-              )
-              if attempt == 6:
-                  raise SystemExit(
-                      f"npm package {package}@{version} is not on registry.npmjs.org.\n"
-                      "The official MCP Registry validates npm mcpName + version, so this "
-                      "job must run only after that version exists on npm.\n"
-                      f"Publish {package}@{version}, then re-run this workflow "
-                      "(Actions → Publish MCP Registry → Run workflow)."
-                  )
-              time.sleep(20)
+                  if payload.get("mcpName") != expected_name:
+                      raise SystemExit(f"npm {ident}@{version} mcpName mismatch")
+                  print(f"npm {ident}@{version} verified")
           PY
 
           ./mcp-publisher publish ./server.json

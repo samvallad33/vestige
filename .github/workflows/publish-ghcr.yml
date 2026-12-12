@@ -1,0 +1,78 @@
+name: Publish GHCR Container
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Vestige release version without leading v (e.g. 7.2.1)"
+        required: true
+        default: "7.2.1"
+        type: string
+      push_latest:
+        description: "Also update :latest and :X.Y tags"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-ghcr-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build and push multi-arch OCI image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.ref || 'main' }}
+
+      - name: Resolve version tags
+        id: meta
+        env:
+          RAW_VERSION: ${{ github.event.inputs.version || github.ref_name }}
+          PUSH_LATEST: ${{ github.event.inputs.push_latest != false && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          VER="${RAW_VERSION#v}"
+          MINOR="$(echo "${VER}" | awk -F. '{print $1"."$2}')"
+          {
+            echo "version=${VER}"
+            echo "tags<<EOF"
+            echo "ghcr.io/samvallad33/vestige:${VER}"
+            if [ "${PUSH_LATEST}" = "true" ]; then
+              echo "ghcr.io/samvallad33/vestige:${MINOR}"
+              echo "ghcr.io/samvallad33/vestige:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VESTIGE_VERSION=${{ steps.meta.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}

@@ -1,28 +1,45 @@
-# Dockerfile for running the Vestige MCP server in an isolated sandbox.
+# Multi-arch Dockerfile for running the Vestige MCP server in an isolated container.
 #
-# Used by registries such as Glama to start the server and run the standard
-# MCP stdio introspection exchange (tools/list, resources/list, prompts/list).
-# The server speaks MCP over stdio, which is exactly what these tools expect.
-#
-# Base must be glibc (Debian), not musl/Alpine: the npm postinstall downloads
-# the prebuilt x86_64-unknown-linux-gnu Rust binary from the GitHub release, and
-# a -gnu binary will not run on an Alpine/musl image.
+# Installs prebuilt native Linux Rust binaries directly from verified GitHub Release
+# archives (with SHA-256 verification) onto Debian Bookworm (glibc 2.36 >= 2.34).
+# Stamps the Official MCP Registry OCI ownership annotation.
 
-FROM node:20-slim
+FROM debian:bookworm-slim
 
-# ca-certificates lets the postinstall fetch the release asset over HTTPS.
+ARG VESTIGE_VERSION=7.2.1
+ARG TARGETARCH
+
+LABEL io.modelcontextprotocol.server.name="io.github.samvallad33/vestige" \
+      org.opencontainers.image.title="Vestige" \
+      org.opencontainers.image.description="Local Rust safety kernel, signed audit log, and deterministic memory for AI coding agents." \
+      org.opencontainers.image.source="https://github.com/samvallad33/vestige" \
+      org.opencontainers.image.version="${VESTIGE_VERSION}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install the published package globally. Its postinstall downloads the matching
-# prebuilt vestige-mcp binary for linux/x64 from the GitHub release.
-RUN npm install -g vestige-mcp-server@latest
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64|"") TARGET="x86_64-unknown-linux-gnu" ;; \
+      arm64) TARGET="aarch64-unknown-linux-gnu" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    ARCHIVE="vestige-mcp-${TARGET}.tar.gz"; \
+    BASE="https://github.com/samvallad33/vestige/releases/download/v${VESTIGE_VERSION}/${ARCHIVE}"; \
+    TMPDIR="$(mktemp -d)"; \
+    curl -fsSL "${BASE}" -o "${TMPDIR}/${ARCHIVE}"; \
+    curl -fsSL "${BASE}.sha256" -o "${TMPDIR}/${ARCHIVE}.sha256"; \
+    (cd "${TMPDIR}" && sha256sum -c "${ARCHIVE}.sha256"); \
+    tar -xzf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"; \
+    for bin in vestige-mcp vestige vestige-hook vestige-restore vestige-upgrade; do \
+      install -m 755 "${TMPDIR}/${bin}" "/usr/local/bin/${bin}"; \
+    done; \
+    rm -rf "${TMPDIR}"; \
+    vestige-mcp --version
 
-# Keep all memory data inside the container under a writable path.
 ENV VESTIGE_DATA_DIR=/data
 RUN mkdir -p /data
 
-# Start the MCP server on stdio. The `vestige-mcp` bin execs the native binary
-# and inherits stdio, so the MCP client talks to it directly.
 ENTRYPOINT ["vestige-mcp"]
