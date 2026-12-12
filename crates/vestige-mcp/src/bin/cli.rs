@@ -247,6 +247,15 @@ enum HookCommands {
         #[arg(long, default_value = "1h")]
         stop_window: String,
     },
+    /// git commit-msg hook: refuse unexplained, empty, or trivial commit messages.
+    CommitMsg {
+        /// Path to the commit message file passed by git (`$1`)
+        #[arg(long)]
+        file: PathBuf,
+        /// Repository (default: the current directory)
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
     /// Native Rust universal hook dispatcher for all 24 runtimes (zero Python)
     Dispatch {
         /// Runtime dialect (e.g., claude, antigravity, cursor, codex, copilot, windsurf, cline)
@@ -1766,6 +1775,10 @@ fn main() -> anyhow::Result<()> {
                 run_hook_post_commit(repo, gate_output)
             }
             HookCommands::PreCommit { repo, stop_window } => run_hook_pre_commit(repo, stop_window),
+            HookCommands::CommitMsg { file, repo: _ } => {
+                run_hook_commit_msg(&file);
+                Ok(())
+            }
             HookCommands::Dispatch {
                 runtime,
                 event,
@@ -5884,6 +5897,19 @@ fn run_hook_pre_commit(repo: Option<PathBuf>, stop_window: String) -> anyhow::Re
         return Ok(());
     }
     eprintln!("vestige pre-commit: commit refused");
+    for p in &problems {
+        eprintln!("  - {p}");
+    }
+    eprintln!("  (git commit --no-verify skips this check)");
+    std::process::exit(1);
+}
+
+fn run_hook_commit_msg(file: &Path) {
+    let problems = vestige_mcp::commit_receipt::commit_msg_problems(file);
+    if problems.is_empty() {
+        return;
+    }
+    eprintln!("vestige commit-msg: commit refused");
     for p in &problems {
         eprintln!("  - {p}");
     }

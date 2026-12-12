@@ -466,6 +466,128 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         "incomplete decision must be rejected by causal completeness gate: {incomplete_decision}"
     );
 
+    // Batch `remember` (`items: [...]`) with a `decision` missing `decision_why` must also be rejected.
+    let incomplete_batch = mcp.call_tool(
+        "remember",
+        &json!({
+            "repo_path": repo.to_str().unwrap(),
+            "files": ["src/lib.rs"],
+            "tags": ["architecture"],
+            "items": [{
+                "content": "Switched parser in src/lib.rs:1 without explaining why",
+                "node_type": "decision"
+            }]
+        }),
+    );
+    assert_eq!(
+        incomplete_batch["result"]["isError"],
+        Value::Bool(true),
+        "batch remember decision without decision_why must be rejected: {incomplete_batch}"
+    );
+
+    // `session(action='codebase')` `remember_decision` and `remember_pattern` must reject missing `decision_why`.
+    let bad_codebase_decision = mcp.call_tool(
+        "session",
+        &json!({
+            "action": "codebase",
+            "params": {
+                "action": "remember_decision",
+                "decision": "Use zero-copy slice",
+                "rationale": "Avoids allocation"
+            }
+        }),
+    );
+    assert_eq!(
+        bad_codebase_decision["result"]["isError"],
+        Value::Bool(true),
+        "codebase remember_decision without decision_why must be rejected: {bad_codebase_decision}"
+    );
+
+    let bad_codebase_pattern = mcp.call_tool(
+        "session",
+        &json!({
+            "action": "codebase",
+            "params": {
+                "action": "remember_pattern",
+                "name": "Zero-copy slice",
+                "description": "Always borrow input slices"
+            }
+        }),
+    );
+    assert_eq!(
+        bad_codebase_pattern["result"]["isError"],
+        Value::Bool(true),
+        "codebase remember_pattern without decision_why must be rejected: {bad_codebase_pattern}"
+    );
+
+    // Rewriting with full `decision_why` succeeds and arms `[DECISION-WHY]` + `has:decision-why`.
+    let good_codebase_decision = mcp.call_tool(
+        "session",
+        &json!({
+            "action": "codebase",
+            "params": {
+                "action": "remember_decision",
+                "decision": "Use zero-copy slice",
+                "rationale": "Avoids allocation",
+                "decision_why": {
+                    "root_cause": "Owned String copies doubled heap allocations on hot path.",
+                    "invariant": "Parser borrows &str from caller input.",
+                    "rejected_alternatives": [{ "alternative": "Return `String::from(s)`", "why_rejected": "Allocates on every call." }],
+                    "verification": "full_nervous_system_liveness_e2e"
+                }
+            }
+        }),
+    );
+    assert!(
+        good_codebase_decision["result"]["isError"] != Value::Bool(true),
+        "rewritten codebase remember_decision with full decision_why must succeed: {good_codebase_decision}"
+    );
+
+    // `vestige hook commit-msg` must reject unexplained commit messages and accept real ones.
+    let bad_msg_file = tmp.path().join("COMMIT_MSG_BAD");
+    std::fs::write(&bad_msg_file, "wip\n").expect("write bad commit msg");
+    let (cm_bad_code, _, cm_bad_err) = run_cmd(
+        &PathBuf::from(env!("CARGO_BIN_EXE_vestige")),
+        &[
+            "hook",
+            "commit-msg",
+            "--file",
+            bad_msg_file.to_str().unwrap(),
+        ],
+        None,
+        &[("HOME", home.to_str().unwrap())],
+    );
+    assert_ne!(
+        cm_bad_code, 0,
+        "vestige hook commit-msg must reject bare 'wip' commit message"
+    );
+    assert!(
+        cm_bad_err.contains("commit refused"),
+        "expected commit refused message, got: {cm_bad_err}"
+    );
+
+    let good_msg_file = tmp.path().join("COMMIT_MSG_GOOD");
+    std::fs::write(
+        &good_msg_file,
+        "fix(gate): enforce decision_why across batch remember and codebase ingests\n",
+    )
+    .expect("write good commit msg");
+    let (cm_good_code, _, cm_good_err) = run_cmd(
+        &PathBuf::from(env!("CARGO_BIN_EXE_vestige")),
+        &[
+            "hook",
+            "commit-msg",
+            "--file",
+            good_msg_file.to_str().unwrap(),
+        ],
+        None,
+        &[("HOME", home.to_str().unwrap())],
+    );
+    assert_eq!(
+        cm_good_code, 0,
+        "vestige hook commit-msg must accept explained commit message: {cm_good_err}"
+    );
+
     // Valid fact memory writes cleanly through the Strata signed log + FSRS-7 gate.
     let rem_resp = mcp.call_tool(
         "remember",

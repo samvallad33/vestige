@@ -150,6 +150,15 @@ struct CodebaseArgs {
     /// an explicit `scope`.
     #[serde(alias = "all_scopes")]
     all_scopes: Option<bool>,
+    // Decision-Why fields (mandatory on remember_decision / remember_pattern)
+    #[serde(alias = "decision_why")]
+    decision_why: Option<Value>,
+    #[serde(alias = "root_cause")]
+    root_cause: Option<String>,
+    invariant: Option<String>,
+    #[serde(alias = "rejected_alternatives")]
+    rejected_alternatives: Option<Value>,
+    verification: Option<String>,
     // ingest_repo fields
     #[serde(alias = "dry_run")]
     dry_run: Option<bool>,
@@ -197,6 +206,37 @@ pub async fn execute(
 
 /// Remember a code pattern
 #[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
+fn require_codebase_decision_why(
+    args: &CodebaseArgs,
+    content: &str,
+) -> Result<vestige_core::codebase::DecisionWhy, String> {
+    let mut raw = serde_json::Map::new();
+    if let Some(ref dw) = args.decision_why {
+        raw.insert("decision_why".to_string(), dw.clone());
+    }
+    if let Some(ref rc) = args.root_cause {
+        raw.insert("root_cause".to_string(), Value::String(rc.clone()));
+    }
+    if let Some(ref inv) = args.invariant {
+        raw.insert("invariant".to_string(), Value::String(inv.clone()));
+    }
+    if let Some(ref alts) = args.rejected_alternatives {
+        raw.insert("rejected_alternatives".to_string(), alts.clone());
+    }
+    if let Some(ref ver) = args.verification {
+        raw.insert("verification".to_string(), Value::String(ver.clone()));
+    }
+    let raw_val = Value::Object(raw);
+    vestige_core::codebase::DecisionWhy::validate_required(&raw_val, content).map_err(|missing| {
+        format!(
+            "CAUSAL_COMPLETENESS_REJECTED ({} missing Decision-Why fields — nothing was written to Strata; pass `decision_why` with `root_cause`, `invariant`, `rejected_alternatives`, and `verification` or embed a `[DECISION-WHY]` block): {}",
+            missing.len(),
+            missing.join(", ")
+        )
+    })
+}
+
+#[allow(clippy::unused_async, reason = "async tool sub-handler signature")]
 async fn execute_remember_pattern(
     storage: &Arc<Storage>,
     cognitive: &Arc<Mutex<CognitiveEngine>>,
@@ -228,9 +268,18 @@ async fn execute_remember_pattern(
     }
 
     // Build tags
+
+    let dw = require_codebase_decision_why(args, &content)?;
+    let content = dw.embed_into_content(&content);
+
     let mut tags = vec!["pattern".to_string(), "codebase".to_string()];
     if let Some(ref codebase) = args.codebase {
         tags.push(format!("codebase:{codebase}"));
+    }
+    for extra in dw.index_tags() {
+        if !tags.contains(&extra) {
+            tags.push(extra);
+        }
     }
 
     let input = IngestInput {
@@ -323,6 +372,9 @@ async fn execute_remember_decision(
     }
 
     // Build tags
+    let dw = require_codebase_decision_why(args, &content)?;
+    let content = dw.embed_into_content(&content);
+
     let mut tags = vec![
         "decision".to_string(),
         "architecture".to_string(),
@@ -330,6 +382,11 @@ async fn execute_remember_decision(
     ];
     if let Some(ref codebase) = args.codebase {
         tags.push(format!("codebase:{codebase}"));
+    }
+    for extra in dw.index_tags() {
+        if !tags.contains(&extra) {
+            tags.push(extra);
+        }
     }
 
     let input = IngestInput {

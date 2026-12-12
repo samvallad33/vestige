@@ -637,12 +637,71 @@ pub fn pre_commit(
 
 const HOOK_MARK: &str = "# vestige-git-hook v1";
 
+/// Validate that every commit message explains what changed and why.
+pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(msg_file) else {
+        return vec![format!(
+            "cannot read commit message file `{}`",
+            msg_file.display()
+        )];
+    };
+    let meaningful_lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !(lower.starts_with("signed-off-by:")
+                || lower.starts_with("co-authored-by:")
+                || lower.starts_with("change-id:"))
+        })
+        .collect();
+    let Some(&subject) = meaningful_lines.first() else {
+        return vec!["empty commit message — explain what changed and why".to_string()];
+    };
+    if subject.starts_with("Merge ")
+        || subject.starts_with("Revert ")
+        || subject.starts_with("fixup! ")
+        || subject.starts_with("squash! ")
+    {
+        return Vec::new();
+    }
+    let body_text = meaningful_lines.join(" ");
+
+    let lower_subject = subject.to_ascii_lowercase();
+    let trivial = matches!(
+        lower_subject.trim_matches(|c: char| !c.is_alphanumeric()),
+        "wip"
+            | "fix"
+            | "update"
+            | "test"
+            | "changes"
+            | "misc"
+            | "tmp"
+            | "asdf"
+            | "commit"
+            | "cleanup"
+            | "done"
+            | "save"
+    );
+    if trivial || body_text.len() < 12 || body_text.split_whitespace().count() < 3 {
+        return vec![format!(
+            "commit message `{subject}` does not explain what changed and why (minimum 3 words and 12 characters)"
+        )];
+    }
+    Vec::new()
+}
+
 fn hook_script(kind: &str, exe: &Path) -> String {
     let exe = exe.display().to_string().replace('\'', "'\\''");
     let tail = match kind {
         // Fail closed: a commit cannot land without Vestige checking it.
         "pre-commit" => {
             "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused (git commit --no-verify skips it)\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
+        }
+        // Fail closed: every commit must carry an explanatory message.
+        "commit-msg" => {
+            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused (git commit --no-verify skips it)\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
         }
         // A post-commit hook cannot undo a commit; it records and never fails.
         _ => {
@@ -670,7 +729,7 @@ pub fn install_git_hooks(repo: &Path, exe: &Path, force: bool) -> Result<Vec<Str
     };
     std::fs::create_dir_all(&hooks).map_err(|e| e.to_string())?;
     let mut done = Vec::new();
-    for kind in ["pre-commit", "post-commit"] {
+    for kind in ["pre-commit", "commit-msg", "post-commit"] {
         let path = hooks.join(kind);
         let body = hook_script(kind, exe);
         if let Ok(existing) = std::fs::read_to_string(&path) {

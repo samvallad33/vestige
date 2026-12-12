@@ -224,6 +224,12 @@ fn capsule_routes_through_the_owner_and_is_byte_stable() {
             "rationale": "the caller owns the string",
             "files": ["src/lib.rs#parse"],
             "repoPath": repo,
+            "decision_why": {
+                "root_cause": "Allocating owned String copies on every parse call doubled heap traffic.",
+                "invariant": "parse() returns &str borrowed from caller input.",
+                "rejected_alternatives": [{ "alternative": "Return `String::from(raw.trim())`", "why_rejected": "Forces heap allocation on every call." }],
+                "verification": "lane_a5 borrow-preserving capsule check"
+            },
         }),
     );
     let id = saved["nodeId"].as_str().unwrap();

@@ -446,6 +446,38 @@ pub async fn execute(
                 Value::String(dw.embed_into_content(&cur_content)),
             );
         }
+        if !machine_receipt && let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut)
+        {
+            for item in items.iter_mut() {
+                let item_content = item
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let item_dw =
+                    vestige_core::codebase::DecisionWhy::validate_required(item, &item_content)
+                        .ok()
+                        .or_else(|| validated_decision_why.clone());
+                if let Some(ref dw) = item_dw
+                    && let Some(item_obj) = item.as_object_mut()
+                {
+                    item_obj.insert(
+                        "content".to_string(),
+                        Value::String(dw.embed_into_content(&item_content)),
+                    );
+                    let item_tags = item_obj
+                        .entry("tags".to_string())
+                        .or_insert_with(|| json!([]));
+                    if let Some(arr) = item_tags.as_array_mut() {
+                        for t in dw.index_tags() {
+                            if !arr.iter().any(|v| v.as_str() == Some(&t)) {
+                                arr.push(json!(t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Hard-Fail Causal Completeness Gate: reject incomplete engineering/codebase saves BEFORE
@@ -1161,28 +1193,58 @@ fn enforce_causal_completeness(ctx: &CausalCompletenessCtx<'_>) -> Result<(), St
     }
 
     // 6. Mandatory Decision-Why rationale for engineering `decision` and `pattern` records (Issue #874)
-    if matches!(effective_node_type(ctx.raw), "decision" | "pattern") {
+    let decision_why_detail = |code: &str| -> &'static str {
+        match code {
+            "MISSING_DECISION_WHY_ROOT_CAUSE" => {
+                "pass `decision_why.root_cause` (or `root_cause`) naming the concrete failure, bug, or constraint that forced this decision."
+            }
+            "MISSING_DECISION_WHY_INVARIANT" => {
+                "pass `decision_why.invariant` (or `invariant`) stating the non-negotiable condition future edits must preserve."
+            }
+            "MISSING_DECISION_WHY_REJECTED_ALTERNATIVES" => {
+                "pass `decision_why.rejected_alternatives` (`[{\"alternative\": \"`bad_fn`\", \"why_rejected\": \"concrete failure reason\"}]`) with at least one rejected option and its concrete failure reason."
+            }
+            "MISSING_DECISION_WHY_VERIFICATION" => {
+                "pass `decision_why.verification` (or `verification`) naming the exact test, command, or receipt proving the invariant holds."
+            }
+            _ => "complete all structured Decision-Why fields.",
+        }
+    };
+    let top_node_type = effective_node_type(ctx.raw);
+    if matches!(top_node_type, "decision" | "pattern") {
         let content_str = ctx.raw.get("content").and_then(Value::as_str).unwrap_or("");
         if let Err(missing_why) =
             vestige_core::codebase::DecisionWhy::validate_required(ctx.raw, content_str)
         {
             for code in missing_why {
-                let detail = match code {
-                    "MISSING_DECISION_WHY_ROOT_CAUSE" => {
-                        "pass `decision_why.root_cause` (or `root_cause`) naming the concrete failure, bug, or constraint that forced this decision."
+                violations.push(format!("{code}: {}", decision_why_detail(code)));
+            }
+        }
+    }
+    if let Some(items) = ctx.raw.get("items").and_then(Value::as_array) {
+        for (idx, item) in items.iter().enumerate() {
+            let item_nt = item
+                .get("node_type")
+                .or_else(|| item.get("nodeType"))
+                .and_then(Value::as_str)
+                .unwrap_or(top_node_type);
+            if matches!(item_nt, "decision" | "pattern") {
+                let item_content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                let has_item_dw =
+                    vestige_core::codebase::DecisionWhy::validate_required(item, item_content);
+                let top_fallback_ok =
+                    vestige_core::codebase::DecisionWhy::validate_required(ctx.raw, item_content)
+                        .is_ok();
+                if let Err(missing_why) = has_item_dw
+                    && !top_fallback_ok
+                {
+                    for code in missing_why {
+                        violations.push(format!(
+                            "[item #{idx}] {code}: {}",
+                            decision_why_detail(code)
+                        ));
                     }
-                    "MISSING_DECISION_WHY_INVARIANT" => {
-                        "pass `decision_why.invariant` (or `invariant`) stating the non-negotiable condition future edits must preserve."
-                    }
-                    "MISSING_DECISION_WHY_REJECTED_ALTERNATIVES" => {
-                        "pass `decision_why.rejected_alternatives` (`[{\"alternative\": \"`bad_fn`\", \"why_rejected\": \"concrete failure reason\"}]`) with at least one rejected option and its concrete failure reason."
-                    }
-                    "MISSING_DECISION_WHY_VERIFICATION" => {
-                        "pass `decision_why.verification` (or `verification`) naming the exact test, command, or receipt proving the invariant holds."
-                    }
-                    _ => "complete all structured Decision-Why fields.",
-                };
-                violations.push(format!("{code}: {detail}"));
+                }
             }
         }
     }
