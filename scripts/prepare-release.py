@@ -39,8 +39,7 @@ JSON_MANIFESTS = [
     # Legacy standalone operator-lite npm/openclaw packages & lhm.plugin.json removed in v7.1 consolidation.
 ] + [f"packages/mcp-{platform}/package.json" for platform in TARGETS.values() if platform]
 CARGO_MANIFESTS = ["Cargo.toml"] + [
-    f"crates/{name}/Cargo.toml" for name in ("vestige-core", "vestige-mcp", "vestige-upgrade", "strata", "strata-gate",
-                                   "strata-kernel", "strata-migrate", "strata-store", "strata-verify")
+    f"crates/{name}/Cargo.toml" for name in ("strata", "vestige-hook", "vestige-core", "vestige-mcp")
 ]
 
 

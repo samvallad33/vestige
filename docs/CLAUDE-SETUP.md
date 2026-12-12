@@ -159,4 +159,4 @@ Add to your project's `CLAUDE.md`:
 
 - Run `memory_status` with `view: "tools"` to list the tools. Add `tool: "<name>"` for one tool's full schema.
 - The `project` tool can write the durable subset of your records into a fenced region of `CLAUDE.md`. Preview first. See [PROJECTION.md](PROJECTION.md).
-- Rules in a `CLAUDE.md` are guidance. If you need a command stopped before it runs, that is a hook, such as [Operator Lite](../operator-lite/README.md).
+- Rules in a `CLAUDE.md` are guidance. If you need a command stopped before it runs, that is a hook, such as `vestige init --guard` (`vestige-hook`).

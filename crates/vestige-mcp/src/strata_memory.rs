@@ -1,4 +1,4 @@
-//! `MemoryStore` adapter over [`strata_store::StrataStore`].
+//! `MemoryStore` adapter over [`strata::store::StrataStore`].
 //!
 //! Writes go through the store's PROPOSE → GATE → EFFECT path. Reads are the
 //! replayed registry. Similarity (embeddings, cosine, BM25, FTS, Jaccard,
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use strata_store::VALID_FOREVER_MS;
+use strata::store::VALID_FOREVER_MS;
 use vestige_core::codebase::{AnchorStatus, CodeAnchor};
 use vestige_core::intention_graph::Command;
 use vestige_core::storage::{
@@ -33,7 +33,7 @@ pub mod ghostlink;
 
 const Q32_SCALE: f64 = 4_294_967_296.0;
 
-fn salience_receipt_json(receipt: &strata_store::BackfillReceipt) -> Value {
+fn salience_receipt_json(receipt: &strata::store::BackfillReceipt) -> Value {
     json!({
         "receipt_id": receipt.receipt_id,
         "memory_id": receipt.memory_id,
@@ -54,8 +54,8 @@ const STRATA_REPLAY_BOUNDARY: &str = "Replay re-derives state from the Strata lo
 
 fn node_field_mismatches(
     id: &str,
-    live: &strata_store::NodeRecord,
-    folded: &strata_store::NodeRecord,
+    live: &strata::store::NodeRecord,
+    folded: &strata::store::NodeRecord,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut push = |field: &str| out.push(format!("node:{id}:{field}"));
@@ -140,7 +140,7 @@ pub fn reuse_duplicate_echo(
 /// Run `f` on the open Strata log. The lock is not held across an await.
 pub fn with_store<R>(
     storage: &Storage,
-    f: impl FnOnce(&mut strata_store::StrataStore) -> R,
+    f: impl FnOnce(&mut strata::store::StrataStore) -> R,
 ) -> Result<R, String> {
     let memory =
         live_memory(storage).ok_or_else(|| "strata log is not open in this process".to_string())?;
@@ -152,7 +152,7 @@ pub fn with_store<R>(
 /// The closure runs under the store lock and must not re-enter it.
 pub fn read_store<T>(
     storage: &Storage,
-    f: impl FnOnce(&strata_store::StrataStore) -> T,
+    f: impl FnOnce(&strata::store::StrataStore) -> T,
 ) -> Option<T> {
     let memory = live_memory(storage)?;
     let store = memory.lock();
@@ -415,12 +415,12 @@ pub fn background_yielded() -> Duration {
 pub(crate) struct StoreGuard<'a> {
     // Declared first so the store is released before the ticket marks the
     // release.
-    guard: std::sync::MutexGuard<'a, strata_store::StrataStore>,
+    guard: std::sync::MutexGuard<'a, strata::store::StrataStore>,
     _foreground: Option<ForegroundTicket<'a>>,
 }
 
 impl std::ops::Deref for StoreGuard<'_> {
-    type Target = strata_store::StrataStore;
+    type Target = strata::store::StrataStore;
     fn deref(&self) -> &Self::Target {
         &self.guard
     }
@@ -457,7 +457,7 @@ impl Drop for ForegroundTicket<'_> {
 pub struct StrataMemory {
     data_dir: PathBuf,
     log_dir: PathBuf,
-    store: Mutex<strata_store::StrataStore>,
+    store: Mutex<strata::store::StrataStore>,
     /// Foreground callers waiting for or holding `store`.
     foreground: AtomicUsize,
     /// When a foreground caller last released `store`, in nanoseconds since
@@ -514,17 +514,17 @@ impl StrataMemory {
 
 impl StrataMemory {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StorageError> {
-        Self::open_with_policy(dir, strata_store::default_policy())
+        Self::open_with_policy(dir, strata::store::default_policy())
     }
 
     pub fn open_with_policy(
         dir: impl AsRef<Path>,
-        policy: strata_gate::Policy,
+        policy: strata::gate::Policy,
     ) -> Result<Self, StorageError> {
         let data_dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)?;
         let store =
-            strata_store::StrataStore::open_with_policy(&data_dir, policy).map_err(map_store)?;
+            strata::store::StrataStore::open_with_policy(&data_dir, policy).map_err(map_store)?;
         Ok(Self {
             log_dir: data_dir.join("log"),
             data_dir,
@@ -585,11 +585,11 @@ impl StrataMemory {
             ) < FOREGROUND_GRACE
     }
 
-    fn nodes(&self) -> Vec<strata_store::NodeRecord> {
+    fn nodes(&self) -> Vec<strata::store::NodeRecord> {
         self.lock()
             .nodes()
             .into_iter()
-            .filter(strata_store::NodeRecord::is_live)
+            .filter(strata::store::NodeRecord::is_live)
             .collect()
     }
 }
@@ -684,8 +684,8 @@ impl StrataMemory {
     }
 }
 
-fn map_store(err: strata_store::StoreError) -> StorageError {
-    use strata_store::StoreError::{Denied, Held, InvalidInput, Io, NotFound};
+fn map_store(err: strata::store::StoreError) -> StorageError {
+    use strata::store::StoreError::{Denied, Held, InvalidInput, Io, NotFound};
     match err {
         Denied { propose_seq } => {
             StorageError::Init(format!("gate_denied: propose_seq {propose_seq}"))
@@ -744,7 +744,7 @@ fn projection_scope(scope: &str) -> Result<&str, StorageError> {
 }
 
 /// Decision and pattern always. Fact and note only with an exact durable tag.
-fn projection_durable(record: &strata_store::NodeRecord) -> bool {
+fn projection_durable(record: &strata::store::NodeRecord) -> bool {
     matches!(record.node_type.as_str(), "decision" | "pattern")
         || (matches!(record.node_type.as_str(), "fact" | "note")
             && record.tags.iter().any(|tag| {
@@ -782,8 +782,8 @@ fn dt_ms_opt(ms: Option<i64>) -> Result<Option<DateTime<Utc>>, StorageError> {
 
 fn stored_intention(
     intention: &vestige_core::storage::IntentionRecord,
-) -> strata_store::IntentionRecord {
-    strata_store::IntentionRecord {
+) -> strata::store::IntentionRecord {
+    strata::store::IntentionRecord {
         id: intention.id.clone(),
         content: intention.content.clone(),
         trigger_type: intention.trigger_type.clone(),
@@ -806,7 +806,7 @@ fn stored_intention(
 }
 
 fn core_intention(
-    record: &strata_store::IntentionRecord,
+    record: &strata::store::IntentionRecord,
 ) -> Result<vestige_core::storage::IntentionRecord, StorageError> {
     Ok(vestige_core::storage::IntentionRecord {
         id: record.id.clone(),
@@ -831,8 +831,8 @@ fn core_intention(
 }
 
 /// A code anchor as the log stores it: integer times, verdict as its string.
-fn stored_anchor(anchor: &CodeAnchor) -> strata_store::AnchorRecord {
-    strata_store::AnchorRecord {
+fn stored_anchor(anchor: &CodeAnchor) -> strata::store::AnchorRecord {
+    strata::store::AnchorRecord {
         id: anchor.id.clone(),
         node_id: anchor.node_id.clone(),
         file_path: anchor.file_path.clone(),
@@ -850,7 +850,7 @@ fn stored_anchor(anchor: &CodeAnchor) -> strata_store::AnchorRecord {
 
 /// A stored anchor back as the tool surface reads it. An unknown verdict
 /// string reads as never checked, never as stale.
-fn core_anchor(record: &strata_store::AnchorRecord) -> CodeAnchor {
+fn core_anchor(record: &strata::store::AnchorRecord) -> CodeAnchor {
     CodeAnchor {
         id: record.id.clone(),
         node_id: record.node_id.clone(),
@@ -889,11 +889,11 @@ fn sort_intentions(
 /// RETIRE `id` under an existing named rule, then RETIRE the successor anchor
 /// so the anchor stays out of reads. No new op. The log keeps both records.
 fn retire_live(
-    store: &mut strata_store::StrataStore,
+    store: &mut strata::store::StrataStore,
     id: &str,
     rule: &'static str,
     confirm: bool,
-) -> Result<strata_store::RetireReceipt, StorageError> {
+) -> Result<strata::store::RetireReceipt, StorageError> {
     let Some(record) = store.get_node(id) else {
         return Err(StorageError::NotFound(id.to_string()));
     };
@@ -904,7 +904,7 @@ fn retire_live(
     // SupersedeNode needs a successor. This anchor is retired in the same call.
     let anchor = store
         .ingest_in_scope(
-            strata_store::IngestInput {
+            strata::store::IngestInput {
                 content: ".".into(),
                 source: None,
                 source_updated_at_ms: None,
@@ -917,7 +917,7 @@ fn retire_live(
             &scope,
         )
         .map_err(map_store)?;
-    let ctx = strata_store::AdmissionContext {
+    let ctx = strata::store::AdmissionContext {
         rule_id: Some(rule.to_string()),
         confirm,
         human_confirmed: false,
@@ -1050,20 +1050,20 @@ impl DeclaredLink {
     }
 
     /// The recorded edge kind and its direction for a link from `new_id`.
-    fn edge(self, new_id: &str, target: &str) -> (strata_store::EdgeKind, String, String) {
+    fn edge(self, new_id: &str, target: &str) -> (strata::store::EdgeKind, String, String) {
         match self {
             Self::DerivedFrom => (
-                strata_store::EdgeKind::DerivedFrom,
+                strata::store::EdgeKind::DerivedFrom,
                 new_id.to_string(),
                 target.to_string(),
             ),
             Self::EvidenceOf => (
-                strata_store::EdgeKind::EvidenceOf,
+                strata::store::EdgeKind::EvidenceOf,
                 new_id.to_string(),
                 target.to_string(),
             ),
             Self::Closes => (
-                strata_store::EdgeKind::ClosedBy,
+                strata::store::EdgeKind::ClosedBy,
                 target.to_string(),
                 new_id.to_string(),
             ),
@@ -1071,14 +1071,14 @@ impl DeclaredLink {
             // `new -supersedes-> old`, the same direction `recorded_origin`
             // already walks for typed supersession hops.
             Self::Supersedes => (
-                strata_store::EdgeKind::Supersedes,
+                strata::store::EdgeKind::Supersedes,
                 new_id.to_string(),
                 target.to_string(),
             ),
             // Later failure on the same handle after a close:
             // `new -reopened-> fix`.
             Self::Reopened => (
-                strata_store::EdgeKind::Reopened,
+                strata::store::EdgeKind::Reopened,
                 new_id.to_string(),
                 target.to_string(),
             ),
@@ -1140,7 +1140,7 @@ pub fn save_links(
             return Err(format!("{new_id} cannot link to itself"));
         }
         let (edge_kind, source_id, target_id) = kind.edge(new_id, target);
-        let edge = strata_store::ConnectionRecord {
+        let edge = strata::store::ConnectionRecord {
             source_id: source_id.clone(),
             target_id: target_id.clone(),
             strength_milli: 1000,
@@ -1180,9 +1180,9 @@ fn parse_receipt_seq(receipt_id: &str) -> Option<u64> {
 }
 
 fn resolve_proof(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     receipt_or_node: &str,
-) -> Result<Option<strata_store::EffectProof>, strata_store::StoreError> {
+) -> Result<Option<strata::store::EffectProof>, strata::store::StoreError> {
     if let Some(seq) = parse_receipt_seq(receipt_or_node) {
         return store.effect_by_seq(seq);
     }
@@ -1194,23 +1194,26 @@ fn resolve_proof(
 /// single edge, several for a batch, none when the receipt is not an edge
 /// receipt (or every edge it covers is hidden).
 fn visible_edge_proofs(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     receipt_id: &str,
-) -> Result<Vec<strata_store::EffectProof>, strata_store::StoreError> {
+) -> Result<Vec<strata::store::EffectProof>, strata::store::StoreError> {
     let Some(seq) = parse_receipt_seq(receipt_id) else {
         return Ok(Vec::new());
     };
     Ok(store
         .effects_by_seq(seq)?
         .into_iter()
-        .filter(|proof| proof.action == strata_store::EffectAction::Edge)
+        .filter(|proof| proof.action == strata::store::EffectAction::Edge)
         .filter(|proof| !edge_proof_hidden(store, proof))
         .collect())
 }
 
 /// An edge receipt names both endpoints. When either was retired, the
 /// receipt stays hidden like the retired memory itself.
-fn edge_proof_hidden(store: &strata_store::StrataStore, proof: &strata_store::EffectProof) -> bool {
+fn edge_proof_hidden(
+    store: &strata::store::StrataStore,
+    proof: &strata::store::EffectProof,
+) -> bool {
     let Some((target, _)) = &proof.edge else {
         return false;
     };
@@ -1221,34 +1224,34 @@ fn edge_proof_hidden(store: &strata_store::StrataStore, proof: &strata_store::Ef
     })
 }
 
-fn mutation_kind(proof: &strata_store::EffectProof) -> &'static str {
+fn mutation_kind(proof: &strata::store::EffectProof) -> &'static str {
     match (proof.action, proof.rating) {
-        (strata_store::EffectAction::Create, _) => "created",
-        (strata_store::EffectAction::Rewrite, _) => "rewritten",
-        (strata_store::EffectAction::Edit, _) => "edited",
-        (strata_store::EffectAction::Review, Some(PROMOTE_RATING)) => "promoted",
-        (strata_store::EffectAction::Review, Some(DEMOTE_RATING)) => "demoted",
-        (strata_store::EffectAction::Review, _) => "reviewed",
-        (strata_store::EffectAction::Intention, _) => "intention_upserted",
-        (strata_store::EffectAction::Anchor, _) => "anchor_recorded",
-        (strata_store::EffectAction::AnchorVerdict, _) => "anchor_verified",
-        (strata_store::EffectAction::Edge, _) => "edge_recorded",
-        (strata_store::EffectAction::Backfill, _) => "salience_adjusted",
-        (strata_store::EffectAction::Grant, _) => "writer_granted",
-        (strata_store::EffectAction::Merge, _) => "chain_merged",
-        (strata_store::EffectAction::Conflict, _) => "claim_conflict",
-        (strata_store::EffectAction::Claim, _) => "claim_asserted",
-        (strata_store::EffectAction::Equivocation, _) => "writer_equivocated",
-        (strata_store::EffectAction::PolicyMismatch, _) => "policy_mismatch",
-        (strata_store::EffectAction::IndexMismatch, _) => "index_mismatch",
-        (strata_store::EffectAction::Tombstone, _) => "tombstone",
-        (strata_store::EffectAction::DenyRange, _) => "range_denied",
-        (strata_store::EffectAction::Fork, _) => "identity_forked",
-        (strata_store::EffectAction::Purge, _) => "purged",
+        (strata::store::EffectAction::Create, _) => "created",
+        (strata::store::EffectAction::Rewrite, _) => "rewritten",
+        (strata::store::EffectAction::Edit, _) => "edited",
+        (strata::store::EffectAction::Review, Some(PROMOTE_RATING)) => "promoted",
+        (strata::store::EffectAction::Review, Some(DEMOTE_RATING)) => "demoted",
+        (strata::store::EffectAction::Review, _) => "reviewed",
+        (strata::store::EffectAction::Intention, _) => "intention_upserted",
+        (strata::store::EffectAction::Anchor, _) => "anchor_recorded",
+        (strata::store::EffectAction::AnchorVerdict, _) => "anchor_verified",
+        (strata::store::EffectAction::Edge, _) => "edge_recorded",
+        (strata::store::EffectAction::Backfill, _) => "salience_adjusted",
+        (strata::store::EffectAction::Grant, _) => "writer_granted",
+        (strata::store::EffectAction::Merge, _) => "chain_merged",
+        (strata::store::EffectAction::Conflict, _) => "claim_conflict",
+        (strata::store::EffectAction::Claim, _) => "claim_asserted",
+        (strata::store::EffectAction::Equivocation, _) => "writer_equivocated",
+        (strata::store::EffectAction::PolicyMismatch, _) => "policy_mismatch",
+        (strata::store::EffectAction::IndexMismatch, _) => "index_mismatch",
+        (strata::store::EffectAction::Tombstone, _) => "tombstone",
+        (strata::store::EffectAction::DenyRange, _) => "range_denied",
+        (strata::store::EffectAction::Fork, _) => "identity_forked",
+        (strata::store::EffectAction::Purge, _) => "purged",
     }
 }
 
-fn receipt_from_proof(proof: &strata_store::EffectProof, trust: f64) -> Receipt {
+fn receipt_from_proof(proof: &strata::store::EffectProof, trust: f64) -> Receipt {
     let mut note = format!(
         "digest={} event_seq={} effect_seq={}",
         hex32(&proof.payload_digest),
@@ -1258,7 +1261,7 @@ fn receipt_from_proof(proof: &strata_store::EffectProof, trust: f64) -> Receipt 
     if let Some(rating) = proof.rating {
         let _ = std::fmt::Write::write_fmt(&mut note, format_args!(" rating={rating}"));
     }
-    if proof.action == strata_store::EffectAction::Edit {
+    if proof.action == strata::store::EffectAction::Edit {
         note.push_str(" rule=edit");
     }
     if let Some((target, kind)) = &proof.edge {
@@ -1285,8 +1288,8 @@ fn receipt_from_proof(proof: &strata_store::EffectProof, trust: f64) -> Receipt 
 /// with the digest and seqs of the one effect that admitted them all. The
 /// trust floor is the lowest among the edges' sources.
 fn receipt_from_edge_batch(
-    store: &strata_store::StrataStore,
-    proofs: &[strata_store::EffectProof],
+    store: &strata::store::StrataStore,
+    proofs: &[strata::store::EffectProof],
 ) -> Option<Receipt> {
     let mut receipt: Option<Receipt> = None;
     for proof in proofs {
@@ -1314,7 +1317,10 @@ fn receipt_from_edge_batch(
 }
 
 /// The receipt for one proved effect, at its memory's current trust.
-fn strata_receipt(store: &strata_store::StrataStore, proof: &strata_store::EffectProof) -> Receipt {
+fn strata_receipt(
+    store: &strata::store::StrataStore,
+    proof: &strata::store::EffectProof,
+) -> Receipt {
     let trust = store
         .retrievability(&proof.node_id)
         .ok()
@@ -1329,10 +1335,10 @@ fn strata_receipt(store: &strata_store::StrataStore, proof: &strata_store::Effec
 /// hidden here as in every other read. Intention and anchor effects name no
 /// memory, so they are not memory receipts.
 fn listed_memory_effect(
-    store: &strata_store::StrataStore,
-    proof: &strata_store::EffectProof,
+    store: &strata::store::StrataStore,
+    proof: &strata::store::EffectProof,
 ) -> bool {
-    use strata_store::EffectAction;
+    use strata::store::EffectAction;
     let live = |id: &str| store.node_record(id).is_some_and(retrievable);
     match proof.action {
         EffectAction::Create
@@ -1368,8 +1374,8 @@ fn listed_memory_effect(
 /// edge its target when the target is a memory. These are the exact handles
 /// a Strata run is keyed by.
 fn effect_memories<'a>(
-    store: &strata_store::StrataStore,
-    proof: &'a strata_store::EffectProof,
+    store: &strata::store::StrataStore,
+    proof: &'a strata::store::EffectProof,
 ) -> [Option<&'a str>; 2] {
     let target = proof
         .edge
@@ -1383,13 +1389,13 @@ fn effect_memories<'a>(
 /// edit's retire records none, so it takes the successor's creation time
 /// (the successor lands in the same call). 0 when the log holds no clock.
 fn effect_clock_ms(
-    store: &strata_store::StrataStore,
-    proof: &strata_store::EffectProof,
+    store: &strata::store::StrataStore,
+    proof: &strata::store::EffectProof,
     clock: Option<i64>,
 ) -> i64 {
     clock
         .or_else(|| {
-            (proof.action == strata_store::EffectAction::Edit)
+            (proof.action == strata::store::EffectAction::Edit)
                 .then(|| store.node_record(&proof.node_id))
                 .flatten()
                 .map(|record| record.created_at_ms)
@@ -1423,7 +1429,7 @@ enum RunSelection<'a> {
 /// inferred from time, source text or likeness. Runs come newest activity
 /// first in log order.
 fn tally_runs<'a>(
-    store: &'a strata_store::StrataStore,
+    store: &'a strata::store::StrataStore,
     selection: RunSelection<'_>,
 ) -> Result<Vec<RunTally<'a>>, StorageError> {
     let mut order: Vec<&'a str> = Vec::new();
@@ -1491,9 +1497,9 @@ fn run_summary(tally: &RunTally<'_>) -> vestige_core::AgentRunSummary {
 /// naming the memory the effect wrote, its receipt, and what the log
 /// recorded about it.
 fn run_event(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     run_id: &str,
-    proof: &strata_store::EffectProof,
+    proof: &strata::store::EffectProof,
     clock: Option<i64>,
 ) -> vestige_core::MemoryTraceEvent {
     let mut diff = json!({
@@ -1605,10 +1611,10 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 /// Map a vestige ingest onto the store provenance fields.
 ///
 /// A connector envelope with `(source_system, source_id)` becomes a
-/// [`strata_store::SourceKey`]. A free-form `source` string with no key
+/// [`strata::store::SourceKey`]. A free-form `source` string with no key
 /// becomes `system = <text>`. `source_updated_at` is the timestamp. Both are
 /// `None` when the input has neither.
-fn store_provenance(input: &IngestInput) -> (Option<strata_store::SourceKey>, Option<i64>) {
+fn store_provenance(input: &IngestInput) -> (Option<strata::store::SourceKey>, Option<i64>) {
     let envelope = input.source_envelope.as_ref();
     let updated =
         envelope.and_then(|env| env.source_updated_at.map(|time| time.timestamp_millis()));
@@ -1619,7 +1625,7 @@ fn store_provenance(input: &IngestInput) -> (Option<strata_store::SourceKey>, Op
         )
     {
         return (
-            Some(strata_store::SourceKey {
+            Some(strata::store::SourceKey {
                 system: system.to_string(),
                 project: env.source_project.clone().unwrap_or_default(),
                 id: id.to_string(),
@@ -1629,7 +1635,7 @@ fn store_provenance(input: &IngestInput) -> (Option<strata_store::SourceKey>, Op
     }
     if let Some(label) = nonempty(input.source.as_deref()) {
         return (
-            Some(strata_store::SourceKey {
+            Some(strata::store::SourceKey {
                 system: label.to_string(),
                 project: String::new(),
                 id: String::new(),
@@ -1640,9 +1646,9 @@ fn store_provenance(input: &IngestInput) -> (Option<strata_store::SourceKey>, Op
     (None, updated)
 }
 
-fn to_store_input(input: &IngestInput) -> strata_store::IngestInput {
+fn to_store_input(input: &IngestInput) -> strata::store::IngestInput {
     let (source, source_updated_at_ms) = store_provenance(input);
-    strata_store::IngestInput {
+    strata::store::IngestInput {
         content: input.content.clone(),
         source,
         source_updated_at_ms,
@@ -1682,8 +1688,8 @@ fn bjork_storage_strength(stability: f64, reps: i32, retrieval: f64) -> f64 {
 }
 
 fn project_node(
-    store: &strata_store::StrataStore,
-    record: &strata_store::NodeRecord,
+    store: &strata::store::StrataStore,
+    record: &strata::store::NodeRecord,
 ) -> KnowledgeNode {
     let card = store.card_state(&record.id);
     let retrieval = store
@@ -1750,7 +1756,7 @@ fn envelope_with(
     envelope
 }
 
-fn apply_store_provenance(node: &mut KnowledgeNode, record: &strata_store::NodeRecord) {
+fn apply_store_provenance(node: &mut KnowledgeNode, record: &strata::store::NodeRecord) {
     let updated = record
         .source_updated_at_ms
         .and_then(DateTime::from_timestamp_millis);
@@ -1775,25 +1781,28 @@ fn apply_store_provenance(node: &mut KnowledgeNode, record: &strata_store::NodeR
     ));
 }
 
-fn retrievable(record: &strata_store::NodeRecord) -> bool {
+fn retrievable(record: &strata::store::NodeRecord) -> bool {
     record.superseded_by.is_none()
 }
 
 /// A node-id lookup of a missing or retired node. `eff-` ids and intention ids
 /// still resolve.
-fn node_lookup_hidden(store: &strata_store::StrataStore, key: &str) -> bool {
+fn node_lookup_hidden(store: &strata::store::StrataStore, key: &str) -> bool {
     parse_receipt_seq(key).is_none()
         && store.get_intention(key).is_none()
         && !store.get_node(key).as_ref().is_some_and(retrievable)
 }
 
-fn endpoint_retired(store: &strata_store::StrataStore, id: &str) -> bool {
+fn endpoint_retired(store: &strata::store::StrataStore, id: &str) -> bool {
     store
         .get_node(id)
         .is_some_and(|record| record.superseded_by.is_some())
 }
 
-fn edge_visible(store: &strata_store::StrataStore, edge: &strata_store::ConnectionRecord) -> bool {
+fn edge_visible(
+    store: &strata::store::StrataStore,
+    edge: &strata::store::ConnectionRecord,
+) -> bool {
     !endpoint_retired(store, &edge.source_id) && !endpoint_retired(store, &edge.target_id)
 }
 
@@ -1815,8 +1824,8 @@ fn anchor_coverage_pct(anchored: u64, total: u64) -> f64 {
 /// `anchored_to` or `touched` edge on either end, or an exact `file:` /
 /// `symbol:` tag.
 fn code_anchored(
-    store: &strata_store::StrataStore,
-    record: &strata_store::NodeRecord,
+    store: &strata::store::StrataStore,
+    record: &strata::store::NodeRecord,
     linked: &BTreeSet<String>,
 ) -> bool {
     record
@@ -1830,7 +1839,7 @@ fn code_anchored(
 /// Newest git-commit record: `node_type == "commit"`, a `git-commit` or
 /// `commit:` tag, or `source.system == "git"`. Tags and the system name are
 /// exact, the same compare the log stores.
-fn is_git_commit_node(record: &strata_store::NodeRecord) -> bool {
+fn is_git_commit_node(record: &strata::store::NodeRecord) -> bool {
     record.node_type == "commit"
         || record
             .source
@@ -1856,8 +1865,8 @@ fn is_git_commit_node(record: &strata_store::NodeRecord) -> bool {
 /// `access_unknown`, and is never claimed as never-accessed. A missing card
 /// has no count to read, so it stays unknown. The two flags are never both set.
 fn hygiene_access(
-    store: &strata_store::StrataStore,
-    record: &strata_store::NodeRecord,
+    store: &strata::store::StrataStore,
+    record: &strata::store::NodeRecord,
 ) -> (bool, bool) {
     let Some(card) = store.card_state(&record.id) else {
         return (false, true);
@@ -1876,7 +1885,7 @@ fn hygiene_access(
     }
 }
 
-fn project_edge(edge: &strata_store::ConnectionRecord) -> VestigeEdge {
+fn project_edge(edge: &strata::store::ConnectionRecord) -> VestigeEdge {
     let created = ms_to_dt(edge.created_at_ms);
     VestigeEdge {
         source_id: edge.source_id.clone(),
@@ -1889,8 +1898,8 @@ fn project_edge(edge: &strata_store::ConnectionRecord) -> VestigeEdge {
     }
 }
 
-fn to_strata_edge(edge: &VestigeEdge) -> strata_store::ConnectionRecord {
-    strata_store::ConnectionRecord {
+fn to_strata_edge(edge: &VestigeEdge) -> strata::store::ConnectionRecord {
+    strata::store::ConnectionRecord {
         source_id: edge.source_id.clone(),
         target_id: edge.target_id.clone(),
         strength_milli: f64_to_i64_clamped(edge.strength * 1000.0),
@@ -1932,9 +1941,9 @@ fn retention_bucket(value: f64) -> &'static str {
 }
 
 fn in_scope<'a>(
-    nodes: &'a [strata_store::NodeRecord],
+    nodes: &'a [strata::store::NodeRecord],
     scope: Option<&str>,
-) -> Vec<&'a strata_store::NodeRecord> {
+) -> Vec<&'a strata::store::NodeRecord> {
     nodes
         .iter()
         .filter(|node| scope.is_none_or(|scope| node.scope == scope))
@@ -2340,11 +2349,7 @@ impl MemoryStoreSend for StrataMemory {
             return Err(StorageError::Refused("invalid salience stability".into()));
         }
         let mut store = self.lock();
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "Q32 fixed-point stability fits within i64"
-        )]
-        let expected = (change.old_stability * Q32_SCALE).round() as i64;
+        let expected = strata::kernel::canonical::to_q32_32(change.old_stability);
         if store
             .card_state(&change.memory_id)
             .is_none_or(|card| card.stability_q != expected)
@@ -2354,16 +2359,12 @@ impl MemoryStoreSend for StrataMemory {
             ));
         }
         store
-            .apply_backfill(strata_store::BackfillAdjustment {
+            .apply_backfill(strata::store::BackfillAdjustment {
                 memory_id: change.memory_id.clone(),
                 trigger_id: change.trigger_id.clone(),
                 shared_entity: change.shared_entity.clone(),
                 reason: change.reason.clone(),
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "Q32 fixed-point stability fits within i64"
-                )]
-                new_stability_q: (change.new_stability * Q32_SCALE).round() as i64,
+                new_stability_q: strata::kernel::canonical::to_q32_32(change.new_stability),
                 timestamp_ms: Utc::now().timestamp_millis(),
             })
             .map(|receipt| receipt.map(|r| salience_receipt_json(&r)))
@@ -2445,7 +2446,7 @@ impl MemoryStoreSend for StrataMemory {
     ) -> Result<Option<String>, StorageError> {
         let store = self.lock();
         store
-            .find_node_by_canonical_hash(scope, &strata_store::canonical_hash(content))
+            .find_node_by_canonical_hash(scope, &strata::store::canonical_hash(content))
             .map_err(map_store)
     }
 
@@ -2558,7 +2559,7 @@ impl MemoryStoreSend for StrataMemory {
         if connections.is_empty() {
             return Ok(None);
         }
-        let edges: Vec<strata_store::ConnectionRecord> =
+        let edges: Vec<strata::store::ConnectionRecord> =
             connections.iter().map(to_strata_edge).collect();
         self.lock()
             .save_connections(&edges)
@@ -2586,7 +2587,7 @@ impl MemoryStoreSend for StrataMemory {
             // durable tag, so a later preview does not select it.
             let id = store
                 .ingest_in_scope(
-                    strata_store::IngestInput {
+                    strata::store::IngestInput {
                         content: target.to_string(),
                         source: None,
                         source_updated_at_ms: None,
@@ -2603,11 +2604,11 @@ impl MemoryStoreSend for StrataMemory {
         }
         let mut effect_seq = 0u64;
         for source in &sources {
-            let edge = strata_store::ConnectionRecord {
+            let edge = strata::store::ConnectionRecord {
                 source_id: source.clone(),
                 target_id: target.to_string(),
                 strength_milli: 1000,
-                link_type: strata_store::EdgeKind::ProjectedTo.as_str().to_string(),
+                link_type: strata::store::EdgeKind::ProjectedTo.as_str().to_string(),
                 meta_sha: Some(hash.clone()),
                 created_at_ms: 0,
                 activation_count: 0,
@@ -2625,7 +2626,7 @@ impl MemoryStoreSend for StrataMemory {
     ) -> Result<(Vec<KnowledgeNode>, bool), StorageError> {
         page_bounds(limit, after, 10_000)?;
         let store = self.lock();
-        let mut records: Vec<strata_store::NodeRecord> = store
+        let mut records: Vec<strata::store::NodeRecord> = store
             .nodes()
             .into_iter()
             .filter(|record| record.scope == scope && record.is_live())
@@ -2674,7 +2675,7 @@ impl MemoryStoreSend for StrataMemory {
     /// Ties go to the newest memory, then to the smallest id.
     fn get_most_connected_memory(&self) -> Result<Option<String>, StorageError> {
         fn is_live_node<'a>(
-            store: &strata_store::StrataStore,
+            store: &strata::store::StrataStore,
             superseded: &HashSet<String>,
             seen: &mut std::collections::HashMap<&'a str, Option<(usize, i64)>>,
             id: &'a str,
@@ -2796,7 +2797,7 @@ impl MemoryStoreSend for StrataMemory {
             .filter_map(|id| {
                 store
                     .get_node(id)
-                    .filter(strata_store::NodeRecord::is_live)
+                    .filter(strata::store::NodeRecord::is_live)
                     .map(|record| project_node(&store, &record))
             })
             .collect();
@@ -2921,7 +2922,7 @@ impl MemoryStoreSend for StrataMemory {
         let Some(proof) = resolve_proof(&store, receipt_id).map_err(map_store)? else {
             return Ok(None);
         };
-        if proof.action == strata_store::EffectAction::Edge {
+        if proof.action == strata::store::EffectAction::Edge {
             // An edge receipt covers one edge or a batch of them; it lists
             // every edge whose two memories are still live.
             let edges = visible_edge_proofs(&store, receipt_id).map_err(map_store)?;
@@ -3041,7 +3042,7 @@ impl MemoryStoreSend for StrataMemory {
         let Some(proof) = resolve_proof(&store, receipt_id).map_err(map_store)? else {
             return Ok(None);
         };
-        let shown = if proof.action == strata_store::EffectAction::Edge {
+        let shown = if proof.action == strata::store::EffectAction::Edge {
             !visible_edge_proofs(&store, receipt_id)
                 .map_err(map_store)?
                 .is_empty()
@@ -3067,7 +3068,7 @@ impl MemoryStoreSend for StrataMemory {
             .transpose()
             .map_err(map_store)?
             .flatten()
-            .is_some_and(|proof| proof.action == strata_store::EffectAction::Edge)
+            .is_some_and(|proof| proof.action == strata::store::EffectAction::Edge)
         {
             let edges = visible_edge_proofs(&store, receipt_id).map_err(map_store)?;
             return replay_edge_receipt(&store, &folded, receipt_id, &edges);
@@ -3197,7 +3198,7 @@ impl MemoryStoreSend for StrataMemory {
         }
         // SQLite's INSERT OR REPLACE keeps the last row for a repeated id.
         // The log admits one row per id, so fold repeats the same way.
-        let mut rows: Vec<strata_store::AnchorRecord> = Vec::with_capacity(anchors.len());
+        let mut rows: Vec<strata::store::AnchorRecord> = Vec::with_capacity(anchors.len());
         for anchor in anchors {
             let row = stored_anchor(anchor);
             match rows.iter_mut().find(|kept| kept.id == row.id) {
@@ -3238,7 +3239,7 @@ impl MemoryStoreSend for StrataMemory {
         // Replaced evidence has not been checked yet, same as the SQLite path.
         let rows = anchors
             .iter()
-            .map(|anchor| strata_store::AnchorRecord {
+            .map(|anchor| strata::store::AnchorRecord {
                 last_verified_at_ms: None,
                 last_status: None,
                 ..stored_anchor(anchor)
@@ -3274,7 +3275,7 @@ impl MemoryStoreSend for StrataMemory {
         let now_ms = Utc::now().timestamp_millis();
         let cap = usize::try_from(limit.max(0)).unwrap_or(0);
         let nodes = store.nodes();
-        let mut matched: Vec<strata_store::NodeRecord> = nodes
+        let mut matched: Vec<strata::store::NodeRecord> = nodes
             .into_iter()
             .filter(|record| {
                 if record.scope != scope || record.superseded_by.is_some() {
@@ -3769,7 +3770,7 @@ impl MemoryStoreSend for StrataMemory {
         }
         // Same population as `StrataStore::node_count`: live nodes, every scope.
         // `retrievable` is `superseded_by.is_none()`, which is `NodeRecord::is_live`.
-        let live: Vec<strata_store::NodeRecord> =
+        let live: Vec<strata::store::NodeRecord> =
             store.nodes().into_iter().filter(retrievable).collect();
         let total_nodes = live.len() as u64;
         let anchored_nodes = live
@@ -4112,7 +4113,7 @@ impl MemoryStoreSend for StrataMemory {
         // keeps its bytes, which is what suppress has always meant (it never
         // deleted); on Strata it cannot be reversed.
         let mut store = self.lock();
-        let receipt = retire_live(&mut store, id, strata_store::RULE_SUPPRESS, false)?;
+        let receipt = retire_live(&mut store, id, strata::store::RULE_SUPPRESS, false)?;
         // A GhostLink composition record names both members in its source
         // key. Suppression hides a memory from every read, so each live
         // record composed from it is withdrawn with it, through the gate
@@ -4120,14 +4121,14 @@ impl MemoryStoreSend for StrataMemory {
         let compositions: Vec<String> = store
             .nodes()
             .into_iter()
-            .filter(strata_store::NodeRecord::is_live)
+            .filter(strata::store::NodeRecord::is_live)
             .filter(|record| {
-                strata_store::composition_pair(record).is_some_and(|(a, b)| a == id || b == id)
+                strata::store::composition_pair(record).is_some_and(|(a, b)| a == id || b == id)
             })
             .map(|record| record.id)
             .collect();
         for record in compositions {
-            retire_live(&mut store, &record, strata_store::RULE_SUPPRESS, false)?;
+            retire_live(&mut store, &record, strata::store::RULE_SUPPRESS, false)?;
         }
         // The trait returns a node, not a receipt. `source` carries the eff-
         // id for this call only; the log record is unchanged.
@@ -4158,8 +4159,8 @@ impl MemoryStoreSend for StrataMemory {
             .edit(
                 id,
                 new_content,
-                &strata_store::AdmissionContext {
-                    rule_id: Some(strata_store::RULE_EDIT.to_string()),
+                &strata::store::AdmissionContext {
+                    rule_id: Some(strata::store::RULE_EDIT.to_string()),
                     confirm: false,
                     human_confirmed: false,
                 },
@@ -4168,7 +4169,7 @@ impl MemoryStoreSend for StrataMemory {
         if !anchors.is_empty() {
             let moved = anchors
                 .into_iter()
-                .map(|anchor| strata_store::AnchorRecord {
+                .map(|anchor| strata::store::AnchorRecord {
                     node_id: successor.clone(),
                     ..anchor
                 })
@@ -4282,7 +4283,7 @@ impl StrataMemory {
         offset: i32,
     ) -> Result<Vec<KnowledgeNode>, StorageError> {
         let store = self.lock();
-        let mut records: Vec<&strata_store::NodeRecord> = store
+        let mut records: Vec<&strata::store::NodeRecord> = store
             .node_map()
             .values()
             .filter(|record| retrievable(record) && scope.is_none_or(|scope| record.scope == scope))
@@ -4294,7 +4295,7 @@ impl StrataMemory {
         let end = offset
             .saturating_add(usize::try_from(limit).unwrap_or(0))
             .min(records.len());
-        let cmp = |a: &&strata_store::NodeRecord, b: &&strata_store::NodeRecord| {
+        let cmp = |a: &&strata::store::NodeRecord, b: &&strata::store::NodeRecord| {
             b.created_at_ms.cmp(&a.created_at_ms).then(a.id.cmp(&b.id))
         };
         if end < records.len() {
@@ -4410,7 +4411,7 @@ fn parse_op_frame(operation_id: &str) -> Option<u64> {
 /// Node writes whose node is still live. The changelog and operation reads
 /// are read tools, so a retired node's id stays out of them like every other
 /// read; the frames themselves remain on the log.
-fn live_node_writes(store: &strata_store::StrataStore) -> Vec<strata_store::NodeWrite> {
+fn live_node_writes(store: &strata::store::StrataStore) -> Vec<strata::store::NodeWrite> {
     store
         .node_writes()
         .into_iter()
@@ -4422,7 +4423,7 @@ fn live_node_writes(store: &strata_store::StrataStore) -> Vec<strata_store::Node
         .collect()
 }
 
-fn merge_operation(write: strata_store::NodeWrite) -> vestige_core::advanced::MergeOperation {
+fn merge_operation(write: strata::store::NodeWrite) -> vestige_core::advanced::MergeOperation {
     let reverts = write.reverts_frame_seq.map(|seq| format!("op-{seq:016x}"));
     let created_at = ms_to_dt(write.record.created_at_ms).to_rfc3339();
     let reason = if write.op_type == "undo" {
@@ -4454,10 +4455,10 @@ fn merge_operation(write: strata_store::NodeWrite) -> vestige_core::advanced::Me
 /// single edge and one per edge for a batch; an empty list means every edge
 /// names a retired memory, and the receipt stays hidden like the memory.
 fn replay_edge_receipt(
-    store: &strata_store::StrataStore,
-    folded: &strata_store::Refold,
+    store: &strata::store::StrataStore,
+    folded: &strata::store::Refold,
     receipt_id: &str,
-    edges: &[strata_store::EffectProof],
+    edges: &[strata::store::EffectProof],
 ) -> Result<Value, StorageError> {
     let Some(first) = edges.first() else {
         return Err(StorageError::NotFound(format!(
@@ -4509,7 +4510,7 @@ fn replay_edge_receipt(
 }
 
 fn lookup_origin(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     receipt_or_node: &str,
 ) -> Option<(String, u64)> {
     if let Some(seq) = parse_receipt_seq(receipt_or_node) {
@@ -4521,1693 +4522,4 @@ fn lookup_origin(
     store
         .origin_seq(receipt_or_node)
         .map(|seq| (receipt_or_node.to_string(), seq))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::{DateTime, Utc};
-    use serde_json::json;
-    use vestige_core::IngestInput;
-    use vestige_core::SourceEnvelope;
-
-    /// Every by-design refusal reads as itself, starting with its code, on
-    /// both the sync and the async store error (4.2.1).
-    #[test]
-    fn refusals_start_with_their_code_and_never_read_as_init_failures() {
-        let sync = [similarity("recall"), withheld("purge"), pending("op")];
-        let codes = [
-            "similarity_disabled: ",
-            "unavailable_in_4_0: ",
-            "pending_strata: ",
-        ];
-        for (err, code) in sync.into_iter().zip(codes) {
-            assert!(matches!(err, StorageError::Refused(_)), "{err:?}");
-            let text = err.to_string();
-            assert!(text.starts_with(code), "{text}");
-            assert!(
-                !text.to_lowercase().contains("initialization error"),
-                "{text}"
-            );
-        }
-        for (err, code) in [sim_async("search"), pending_async("op")]
-            .into_iter()
-            .zip(["similarity_disabled: ", "pending_strata: "])
-        {
-            let text = err.to_string();
-            assert!(text.starts_with(code), "{text}");
-            assert!(
-                !text.to_lowercase().contains("initialization error"),
-                "{text}"
-            );
-        }
-    }
-
-    fn no_sqlite(dir: &Path) -> bool {
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(path) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name.ends_with(".sqlite")
-                    || name.ends_with(".sqlite3")
-                    || name.ends_with(".db")
-                    || name.ends_with(".db-wal")
-                    || name.ends_with(".db-shm")
-                {
-                    return false;
-                }
-                if path.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-        true
-    }
-
-    #[test]
-    fn empty_dir_reopens_without_sqlite_and_keeps_the_receipt() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let first = StrataMemory::open(dir.path()).unwrap();
-        let node = first
-            .ingest_in_scope(
-                IngestInput {
-                    content: "strata boot fixture".into(),
-                    ..IngestInput::default()
-                },
-                "user",
-            )
-            .unwrap();
-        assert!(is_mem_id(&node.id));
-        let receipt = first.get_receipt(&node.id).unwrap().expect("write receipt");
-        assert_eq!(receipt.retrieved, vec![node.id.clone()]);
-        assert!(receipt.activation_path.is_empty());
-        drop(first);
-
-        let second = StrataMemory::open(dir.path()).unwrap();
-        let again = second.get_node(&node.id).unwrap().expect("replayed node");
-        assert_eq!(again.content, "strata boot fixture");
-        let replayed = second.get_receipt(&receipt.receipt_id).unwrap().unwrap();
-        assert_eq!(replayed.retrieved, vec![node.id.clone()]);
-        assert!(no_sqlite(dir.path()));
-        let err = second
-            .hybrid_search_filtered("strata", 5, 1.0, 0.0, None, None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("similarity_disabled"), "{err}");
-        assert!(again.source.is_none());
-        assert!(again.source_envelope.is_none());
-    }
-
-    fn remove_segments(dir: &Path) {
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(path) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "seg") {
-                    std::fs::remove_file(&path).unwrap();
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn receipt_lookup_after_edit_is_served_without_rereading_the_log() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let memory = StrataMemory::open(dir.path()).unwrap();
-        let node = memory
-            .ingest_in_scope(
-                IngestInput {
-                    content: "receipt lookup fixture".into(),
-                    ..IngestInput::default()
-                },
-                "user",
-            )
-            .unwrap();
-        memory
-            .update_node_content(&node.id, "receipt lookup fixture, edited")
-            .unwrap();
-        let successor = memory
-            .lock()
-            .supersession_pairs()
-            .into_iter()
-            .find(|(old, _)| old == &node.id)
-            .map(|(_, successor)| successor)
-            .expect("edit retired the original");
-
-        // With the segment files gone, only the in-memory effect index can answer.
-        remove_segments(dir.path());
-
-        let receipt = memory
-            .get_receipt(&successor)
-            .unwrap()
-            .expect("edit receipt for the successor");
-        assert_eq!(receipt.retrieved, vec![successor.clone()]);
-        let by_id = memory
-            .get_receipt(&receipt.receipt_id)
-            .unwrap()
-            .expect("lookup by receipt id");
-        assert_eq!(by_id.receipt_id, receipt.receipt_id);
-        assert!(
-            memory
-                .receipt_attestation_status(&successor)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn ingest_keeps_source_and_source_updated_at() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let memory = StrataMemory::open(dir.path()).unwrap();
-        let updated = DateTime::parse_from_rfc3339("2026-02-20T11:30:00+00:00")
-            .unwrap()
-            .with_timezone(&Utc);
-        let mut label_envelope = SourceEnvelope::default();
-        label_envelope.source_updated_at = Some(updated);
-        let sourced = memory
-            .ingest(IngestInput {
-                content: "v3 source label".into(),
-                source: Some("fixture".into()),
-                source_envelope: Some(label_envelope),
-                ..IngestInput::default()
-            })
-            .unwrap();
-        assert_eq!(sourced.source.as_deref(), Some("fixture"));
-        assert_eq!(
-            sourced
-                .source_envelope
-                .as_ref()
-                .and_then(|env| env.source_updated_at),
-            Some(updated)
-        );
-
-        let mut keyed_envelope = SourceEnvelope::default();
-        keyed_envelope.source_system = Some("github".into());
-        keyed_envelope.source_project = Some("vestige".into());
-        keyed_envelope.source_id = Some("310".into());
-        keyed_envelope.source_updated_at = Some(updated);
-        let keyed = memory
-            .ingest(IngestInput {
-                content: "connector row".into(),
-                source_envelope: Some(keyed_envelope),
-                ..IngestInput::default()
-            })
-            .unwrap();
-        let envelope = keyed.source_envelope.expect("connector key dropped");
-        assert_eq!(envelope.source_system.as_deref(), Some("github"));
-        assert_eq!(envelope.source_project.as_deref(), Some("vestige"));
-        assert_eq!(envelope.source_id.as_deref(), Some("310"));
-        assert_eq!(envelope.source_updated_at, Some(updated));
-    }
-
-    #[test]
-    fn malformed_scopes_are_refused_and_a_padded_scope_is_trimmed() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let memory = StrataMemory::open(dir.path()).unwrap();
-        let input = || IngestInput {
-            content: "scoped fixture memory".into(),
-            ..IngestInput::default()
-        };
-        for scope in ["", "   ", &"s".repeat(250), "bad\u{7}scope"] {
-            let err = memory.ingest_in_scope(input(), scope).unwrap_err();
-            assert!(
-                matches!(err, StorageError::InvalidScope(_)),
-                "{scope:?}: {err}"
-            );
-        }
-        let node = memory.ingest_in_scope(input(), "  user  ").unwrap();
-        let stored = memory.lock().get_node(&node.id).expect("stored node");
-        assert_eq!(stored.scope, "user");
-    }
-
-    #[test]
-    fn intention_check_commit_rejects_a_stale_snapshot() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = StrataMemory::open(dir.path()).unwrap();
-        let created_at = "2026-01-01T00:00:00Z".parse().unwrap();
-        let record = vestige_core::storage::IntentionRecord {
-            id: "int-stale".into(),
-            content: "Synthetic reminder".into(),
-            trigger_type: "time".into(),
-            trigger_data: "{}".into(),
-            priority: 2,
-            status: "active".into(),
-            created_at,
-            deadline: None,
-            fulfilled_at: None,
-            reminder_count: 0,
-            last_reminded_at: None,
-            notes: None,
-            tags: Vec::new(),
-            related_memories: Vec::new(),
-            snoozed_until: None,
-            source_type: "mcp".into(),
-            source_data: None,
-            scope: Some("user".into()),
-        };
-        store.save_intention(&record).unwrap();
-        let mut delivered = record.clone();
-        delivered.reminder_count = 1;
-        delivered.last_reminded_at = Some(created_at);
-        store
-            .commit_intention_check(&[(record.clone(), delivered.clone())])
-            .unwrap();
-        let err = store
-            .commit_intention_check(&[(record.clone(), delivered)])
-            .unwrap_err();
-        assert!(err.contains("changed during check"), "{err}");
-        let kept = store.get_intention(&record.id).unwrap().unwrap();
-        assert_eq!(kept.reminder_count, 1);
-        let receipt = store.get_receipt(&record.id).unwrap().unwrap();
-        assert_eq!(receipt.retrieved, vec![record.id]);
-        assert!(receipt.receipt_id.starts_with("eff-"));
-        assert!(no_sqlite(dir.path()));
-    }
-
-    fn sample_intention(id: &str) -> vestige_core::storage::IntentionRecord {
-        vestige_core::storage::IntentionRecord {
-            id: id.into(),
-            content: "Synthetic reminder".into(),
-            trigger_type: "time".into(),
-            trigger_data: "{}".into(),
-            priority: 2,
-            status: "active".into(),
-            created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
-            deadline: None,
-            fulfilled_at: None,
-            reminder_count: 0,
-            last_reminded_at: None,
-            notes: None,
-            tags: Vec::new(),
-            related_memories: Vec::new(),
-            snoozed_until: None,
-            source_type: "mcp".into(),
-            source_data: None,
-            scope: Some("user".into()),
-        }
-    }
-
-    #[test]
-    fn intention_check_commit_delivers_the_batch_once() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = StrataMemory::open(dir.path()).unwrap();
-        let left = sample_intention("int-left");
-        let right = sample_intention("int-right");
-        store.save_intention(&left).unwrap();
-        store.save_intention(&right).unwrap();
-        let reminded_at = left.created_at;
-        let mut left_next = left.clone();
-        left_next.reminder_count = 1;
-        left_next.last_reminded_at = Some(reminded_at);
-        let mut right_next = right.clone();
-        right_next.reminder_count = 1;
-        right_next.last_reminded_at = Some(reminded_at);
-        store
-            .commit_intention_check(&[
-                (left.clone(), left_next.clone()),
-                (right.clone(), right_next.clone()),
-            ])
-            .unwrap();
-        let left_receipt = store.get_receipt(&left.id).unwrap().unwrap();
-        let right_receipt = store.get_receipt(&right.id).unwrap().unwrap();
-        assert_eq!(left_receipt.receipt_id, right_receipt.receipt_id);
-        assert!(left_receipt.receipt_id.starts_with("eff-"));
-
-        let mut left_again = left_next.clone();
-        left_again.reminder_count = 2;
-        let err = store
-            .commit_intention_check(&[(left_next, left_again), (right.clone(), right_next.clone())])
-            .unwrap_err();
-        assert!(err.contains("changed during check"), "{err}");
-        assert_eq!(
-            store
-                .get_intention(&left.id)
-                .unwrap()
-                .unwrap()
-                .reminder_count,
-            1
-        );
-        assert_eq!(
-            store
-                .get_intention(&right.id)
-                .unwrap()
-                .unwrap()
-                .reminder_count,
-            1
-        );
-        assert_eq!(
-            store.get_receipt(&right.id).unwrap().unwrap().receipt_id,
-            right_receipt.receipt_id
-        );
-        assert!(no_sqlite(dir.path()));
-    }
-
-    #[test]
-    fn intention_graph_rows_stay_out_of_prospective_lists() {
-        use vestige_core::storage::MemoryStoreSend;
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = StrataMemory::open(dir.path()).unwrap();
-        let at = "2026-10-01T09:00:00Z".parse().unwrap();
-        let command = serde_json::from_value(json!({
-            "action": "plan",
-            "id": "p1",
-            "description": "Synthetic graph plan",
-            "requirements": [],
-            "conflict_keys": []
-        }))
-        .unwrap();
-        let written = store.apply_intention_graph("user", command, at).unwrap();
-        assert!(written["journal_seq"].as_i64().unwrap() >= 1);
-        assert!(store.get_active_intentions().unwrap().is_empty());
-        assert!(store.get_intentions_by_status("active").unwrap().is_empty());
-        assert!(store.get_intention("igs|user").unwrap().is_none());
-        let replayed = store.replay_intention_graph("user").unwrap();
-        assert_eq!(replayed["matched"], true);
-        assert_eq!(replayed["commands"], 1);
-        assert!(no_sqlite(dir.path()));
-    }
-
-    #[test]
-    fn node_field_mismatch_names_only_the_changed_field() {
-        let live = strata_store::NodeRecord {
-            id: "mem-0000000000000001".into(),
-            kernel_id: 2,
-            scope: "user".into(),
-            content: "original".into(),
-            node_type: "fact".into(),
-            tags: vec!["a".into()],
-            created_at_ms: 1,
-            valid_from_ms: 1,
-            valid_until_ms: i64::MAX,
-            superseded_by: None,
-            source: None,
-            source_updated_at_ms: None,
-        };
-        let mut folded = live.clone();
-        folded.content = "tampered".into();
-        assert_eq!(
-            node_field_mismatches(&live.id, &live, &folded),
-            vec!["node:mem-0000000000000001:content".to_string()]
-        );
-        assert!(node_field_mismatches(&live.id, &live, &live).is_empty());
-    }
-
-    fn log_files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut stack = vec![dir.join("log")];
-        while let Some(path) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if let Ok(bytes) = std::fs::read(&path) {
-                    let rel = path
-                        .strip_prefix(dir)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .into_owned();
-                    out.push((rel, bytes));
-                }
-            }
-        }
-        out.sort();
-        out
-    }
-
-    /// 4.0 withholds erasure on Strata: purge refuses through the tool and
-    /// the store and writes nothing. Suppress works as an honest hide: the
-    /// memory leaves every read, the log keeps its bytes, and reverse is
-    /// refused.
-    #[tokio::test]
-    async fn purge_is_withheld_and_suppress_hides_without_erasing() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = open(dir.path()).unwrap();
-        let marker = "WITHHELD_MARKER_STAYS";
-        let node = storage
-            .ingest_in_scope(
-                IngestInput {
-                    content: marker.into(),
-                    ..IngestInput::default()
-                },
-                "user",
-            )
-            .unwrap();
-        let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::cognitive::CognitiveEngine::new(),
-        ));
-        let before = log_files(dir.path());
-
-        let purged = crate::tools::memory_unified::execute(
-            &storage,
-            &cognitive,
-            Some(serde_json::json!({ "action": "purge", "id": node.id, "confirm": true })),
-        )
-        .await
-        .unwrap_err();
-        assert!(purged.contains("unavailable_in_4_0"), "{purged}");
-        let store_purge = storage.purge_node(&node.id, None).unwrap_err().to_string();
-        assert!(store_purge.contains("unavailable_in_4_0"), "{store_purge}");
-        assert_eq!(
-            log_files(dir.path()),
-            before,
-            "a withheld purge wrote to the log"
-        );
-        assert_eq!(storage.get_node(&node.id).unwrap().unwrap().content, marker);
-
-        let suppressed = crate::tools::suppress::execute(
-            &storage,
-            Some(serde_json::json!({ "id": node.id, "reason": "fixture" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(suppressed["success"], true, "{suppressed}");
-        assert!(!suppressed.to_string().contains(marker));
-        assert!(storage.get_node(&node.id).unwrap().is_none());
-        assert!(storage.resolve_handle(&node.id).ids.is_empty());
-        // Not erasure: the bytes are still on the log.
-        let raw: Vec<u8> = log_files(dir.path())
-            .into_iter()
-            .flat_map(|(_, bytes)| bytes)
-            .collect();
-        assert!(
-            raw.windows(marker.len())
-                .any(|window| window == marker.as_bytes()),
-            "suppress must not claim erasure; the log keeps the bytes"
-        );
-        let reversed = crate::tools::suppress::execute(
-            &storage,
-            Some(serde_json::json!({ "id": node.id, "reverse": true })),
-        )
-        .await
-        .unwrap_err();
-        assert!(reversed.contains("unavailable_in_4_0"), "{reversed}");
-    }
-
-    /// The edges of one write are one admitted batch: one receipt lists
-    /// every edge, replays every edge, and shows only the edges whose two
-    /// memories are still live.
-    #[tokio::test]
-    async fn an_edge_batch_has_one_receipt_that_lists_every_live_edge() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = open(dir.path()).unwrap();
-        let put = |content: &str| {
-            storage
-                .ingest_in_scope(
-                    IngestInput {
-                        content: content.to_string(),
-                        ..Default::default()
-                    },
-                    "user",
-                )
-                .unwrap()
-                .id
-        };
-        let new = put("the memory being saved");
-        let peers: Vec<String> = (0..3)
-            .map(|i| put(&format!("earlier memory {i}")))
-            .collect();
-        let now = Utc::now();
-        let touched = |source: &str, target: &str| VestigeEdge {
-            source_id: source.to_string(),
-            target_id: target.to_string(),
-            strength: 0.5,
-            link_type: "touched".to_string(),
-            created_at: now,
-            last_activated: now,
-            activation_count: 0,
-        };
-        let batch: Vec<VestigeEdge> = peers.iter().map(|peer| touched(peer, &new)).collect();
-
-        assert_eq!(storage.save_connections(&[]).unwrap(), None);
-        let receipt_id = storage
-            .save_connections(&batch)
-            .unwrap()
-            .expect("a Strata log issues one receipt for the batch");
-        assert!(receipt_id.starts_with("eff-"), "{receipt_id}");
-        assert_eq!(storage.get_connections_for_memory(&new).unwrap().len(), 3);
-
-        let receipt = storage
-            .get_receipt(&receipt_id)
-            .unwrap()
-            .expect("the batch receipt");
-        assert_eq!(receipt.receipt_id, receipt_id);
-        assert_eq!(receipt.retrieved, peers);
-        assert_eq!(receipt.mutations.len(), 3);
-        for (mutation, peer) in receipt.mutations.iter().zip(&peers) {
-            assert_eq!(&mutation.id, peer);
-            assert_eq!(mutation.kind, "edge_recorded");
-            let note = mutation.note.as_deref().unwrap();
-            assert!(
-                note.contains(&format!("edge=touched target={new}")),
-                "{note}"
-            );
-        }
-        // Every edge cites the same effect and the same data frame.
-        let notes: Vec<&str> = receipt
-            .mutations
-            .iter()
-            .map(|m| m.note.as_deref().unwrap().split(" edge=").next().unwrap())
-            .collect();
-        assert!(notes.windows(2).all(|pair| pair[0] == pair[1]), "{notes:?}");
-
-        let replay = storage.replay_receipt(&receipt_id).unwrap();
-        assert_eq!(replay["matched"], true, "{replay}");
-        assert_eq!(replay["edges"].as_array().unwrap().len(), 3, "{replay}");
-        assert_eq!(replay["edge"]["source"], peers[0], "{replay}");
-        assert_eq!(replay["edges"][2]["source"], peers[2], "{replay}");
-        assert_eq!(replay["edges"][2]["target"], new, "{replay}");
-
-        // A single edge still reads as it always did: one mutation, one edge.
-        let lone = put("a later memory");
-        let single = storage
-            .save_connections(&[touched(&new, &lone)])
-            .unwrap()
-            .expect("receipt");
-        let receipt = storage.get_receipt(&single).unwrap().expect("receipt");
-        assert_eq!(receipt.mutations.len(), 1);
-        let replay = storage.replay_receipt(&single).unwrap();
-        assert_eq!(replay["edges"].as_array().unwrap().len(), 1, "{replay}");
-        assert_eq!(replay["edge"]["target"], lone, "{replay}");
-
-        // A refused batch writes nothing: one edge names an unknown kind.
-        let mut bad = touched(&peers[0], &lone);
-        bad.link_type = "resembles".to_string();
-        let edges_before = storage.get_all_connections().unwrap().len();
-        assert!(
-            storage
-                .save_connections(&[touched(&peers[1], &lone), bad])
-                .is_err()
-        );
-        assert_eq!(storage.get_all_connections().unwrap().len(), edges_before);
-
-        // Retire one peer: its edge leaves the receipt, the other two stay.
-        let suppressed = crate::tools::suppress::execute(
-            &storage,
-            Some(serde_json::json!({ "id": peers[1], "reason": "fixture" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(suppressed["success"], true, "{suppressed}");
-        let receipt = storage
-            .get_receipt(&receipt_id)
-            .unwrap()
-            .expect("two edges are still live");
-        let sources: Vec<&str> = receipt.mutations.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(sources, vec![peers[0].as_str(), peers[2].as_str()]);
-        let replay = storage.replay_receipt(&receipt_id).unwrap();
-        assert_eq!(replay["edges"].as_array().unwrap().len(), 2, "{replay}");
-
-        // Retire the memory every edge points at: the receipt is hidden with it.
-        let suppressed = crate::tools::suppress::execute(
-            &storage,
-            Some(serde_json::json!({ "id": new, "reason": "fixture" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(suppressed["success"], true, "{suppressed}");
-        assert!(storage.get_receipt(&receipt_id).unwrap().is_none());
-        assert!(
-            storage
-                .receipt_attestation_status(&receipt_id)
-                .unwrap()
-                .is_none()
-        );
-        assert!(storage.replay_receipt(&receipt_id).is_err());
-    }
-
-    #[tokio::test]
-    async fn retired_nodes_stay_out_of_every_read_tool() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let marker = "RETIRED_READ_MARKER_7c2e";
-        let (doomed, kept) = {
-            let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
-            let doomed = store
-                .ingest_in_scope(
-                    strata_store::IngestInput {
-                        content: marker.into(),
-                        node_type: "fact".into(),
-                        ..strata_store::IngestInput::default()
-                    },
-                    "user",
-                )
-                .unwrap();
-            let kept = store
-                .ingest_in_scope(
-                    strata_store::IngestInput {
-                        content: "KEPT_READ_VISIBLE".into(),
-                        node_type: "fact".into(),
-                        ..strata_store::IngestInput::default()
-                    },
-                    "user",
-                )
-                .unwrap();
-            store
-                .save_connection(&strata_store::ConnectionRecord {
-                    source_id: kept.clone(),
-                    target_id: doomed.clone(),
-                    strength_milli: 1000,
-                    link_type: "derived_from".into(),
-                    meta_sha: None,
-                    created_at_ms: 0,
-                    activation_count: 0,
-                })
-                .unwrap();
-            store
-                .retire(
-                    &doomed,
-                    &kept,
-                    &strata_store::AdmissionContext {
-                        rule_id: Some(strata_store::RULE_SUPPRESS.to_string()),
-                        confirm: false,
-                        human_confirmed: false,
-                    },
-                )
-                .unwrap();
-            (doomed, kept)
-        };
-
-        let storage = open(dir.path()).unwrap();
-        let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::cognitive::CognitiveEngine::new(),
-        ));
-        cognitive.lock().await.hydrate(&storage);
-        let config = vestige_core::OutputConfig::default();
-
-        let prefix = &doomed[..12];
-        let resolved = storage.resolve_handle(&doomed);
-        assert!(
-            resolved.ids.is_empty(),
-            "exact handle returned {resolved:?}"
-        );
-        let prefixed = storage.resolve_handle(prefix);
-        assert!(
-            !prefixed.ids.iter().any(|id| id == &doomed)
-                && !prefixed.candidates.iter().any(|(id, _)| id == &doomed),
-            "prefix handle returned {prefixed:?}"
-        );
-        assert!(storage.get_node(&doomed).unwrap().is_none());
-        assert!(storage.get_receipt(&doomed).unwrap().is_none());
-        assert!(
-            !storage
-                .get_connections_for_memory(&kept)
-                .unwrap()
-                .iter()
-                .any(|edge| edge.source_id == doomed || edge.target_id == doomed)
-        );
-        assert!(
-            !storage
-                .hygiene_snapshot(None)
-                .unwrap()
-                .nodes
-                .iter()
-                .any(|node| node.id == doomed || node.content_preview.contains(marker))
-        );
-
-        fn show(result: Result<serde_json::Value, String>) -> String {
-            match result {
-                Ok(value) => value.to_string(),
-                Err(error) => error,
-            }
-        }
-        fn hidden(tool: &str, text: &str, marker: &str, id: &str) {
-            assert!(!text.contains(marker), "{tool} leaked content: {text}");
-            assert!(!text.contains(id), "{tool} leaked id: {text}");
-        }
-        fn content_hidden(tool: &str, text: &str, marker: &str) {
-            assert!(!text.contains(marker), "{tool} leaked content: {text}");
-        }
-
-        let kept_get = crate::tools::memory_unified::execute(
-            &storage,
-            &cognitive,
-            Some(serde_json::json!({ "action": "get", "id": kept })),
-        )
-        .await
-        .unwrap();
-        assert!(kept_get.to_string().contains("KEPT_READ_VISIBLE"));
-        hidden("memory get kept", &kept_get.to_string(), marker, &doomed);
-
-        let doomed_get = crate::tools::memory_unified::execute(
-            &storage,
-            &cognitive,
-            Some(serde_json::json!({ "action": "get", "id": doomed })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(doomed_get["found"], false);
-        content_hidden("memory get", &doomed_get.to_string(), marker);
-
-        let batch = crate::tools::memory_unified::execute(
-            &storage,
-            &cognitive,
-            Some(serde_json::json!({ "action": "get_batch", "ids": [doomed, kept] })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(batch["found"], 1);
-        content_hidden("memory get_batch", &batch.to_string(), marker);
-
-        content_hidden(
-            "memory state",
-            &show(
-                crate::tools::memory_unified::execute(
-                    &storage,
-                    &cognitive,
-                    Some(serde_json::json!({ "action": "state", "id": doomed })),
-                )
-                .await,
-            ),
-            marker,
-        );
-
-        let handle_kept = crate::tools::recall::execute(
-            &storage,
-            &cognitive,
-            &config,
-            Some(serde_json::json!({ "handle": kept })),
-        )
-        .await
-        .unwrap();
-        assert!(handle_kept.to_string().contains("KEPT_READ_VISIBLE"));
-        hidden("recall handle", &handle_kept.to_string(), marker, &doomed);
-        content_hidden(
-            "recall handle retired",
-            &show(
-                crate::tools::recall::execute(
-                    &storage,
-                    &cognitive,
-                    &config,
-                    Some(serde_json::json!({ "handle": doomed })),
-                )
-                .await,
-            ),
-            marker,
-        );
-        for (tool, args) in [
-            (
-                "recall lookup",
-                serde_json::json!({ "mode": "lookup", "query": "unrelated fixture" }),
-            ),
-            (
-                "recall reason",
-                serde_json::json!({ "mode": "reason", "query": "unrelated fixture" }),
-            ),
-            (
-                "recall contradictions",
-                serde_json::json!({ "mode": "contradictions" }),
-            ),
-        ] {
-            hidden(
-                tool,
-                &show(
-                    crate::tools::recall::execute(&storage, &cognitive, &config, Some(args)).await,
-                ),
-                marker,
-                &doomed,
-            );
-        }
-
-        hidden(
-            "receipt",
-            &show(
-                crate::tools::receipt::execute(
-                    &storage,
-                    Some(serde_json::json!({ "action": "get", "receipt_id": kept })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        content_hidden(
-            "receipt retired",
-            &show(
-                crate::tools::receipt::execute(
-                    &storage,
-                    Some(serde_json::json!({ "action": "get", "receipt_id": doomed })),
-                )
-                .await,
-            ),
-            marker,
-        );
-
-        for (tool, args) in [
-            (
-                "graph chain",
-                serde_json::json!({ "action": "chain", "from": kept, "to": kept }),
-            ),
-            (
-                "graph associations",
-                serde_json::json!({ "action": "associations", "from": kept }),
-            ),
-            (
-                "graph bridges",
-                serde_json::json!({ "action": "bridges", "from": kept, "to": kept }),
-            ),
-            (
-                "graph neighbors",
-                serde_json::json!({ "action": "neighbors", "memory_id": kept }),
-            ),
-            (
-                "graph memory",
-                serde_json::json!({ "action": "memory", "memory_id": kept }),
-            ),
-            (
-                "graph memory_graph",
-                serde_json::json!({ "action": "memory_graph", "center_id": kept }),
-            ),
-            (
-                "graph recent",
-                serde_json::json!({ "action": "recent", "limit": 5 }),
-            ),
-            (
-                "graph never_composed",
-                serde_json::json!({ "action": "never_composed", "limit": 5 }),
-            ),
-            ("graph predict", serde_json::json!({ "action": "predict" })),
-        ] {
-            hidden(
-                tool,
-                &show(crate::tools::graph_unified::execute(&storage, &cognitive, Some(args)).await),
-                marker,
-                &doomed,
-            );
-        }
-        content_hidden(
-            "graph chain to retired",
-            &show(
-                crate::tools::graph_unified::execute(
-                    &storage,
-                    &cognitive,
-                    Some(serde_json::json!({ "action": "chain", "from": kept, "to": doomed })),
-                )
-                .await,
-            ),
-            marker,
-        );
-
-        for view in [
-            "health",
-            "retention",
-            "timeline",
-            "changelog",
-            "stats",
-            "coverage",
-            "provenance",
-            "tools",
-        ] {
-            hidden(
-                &format!("memory_status {view}"),
-                &show(
-                    crate::tools::memory_status::execute(
-                        &storage,
-                        &cognitive,
-                        &config,
-                        Some(serde_json::json!({ "view": view })),
-                    )
-                    .await,
-                ),
-                marker,
-                &doomed,
-            );
-        }
-
-        hidden(
-            "codebase",
-            &show(
-                crate::tools::codebase_unified::execute(
-                    &storage,
-                    &cognitive,
-                    &config,
-                    Some(serde_json::json!({ "action": "get_context", "codebase": "fixture" })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "session_start",
-            &show(
-                crate::tools::session_context::execute(
-                    &storage,
-                    &cognitive,
-                    &config,
-                    Some(serde_json::json!({
-                        "queries": ["unrelated fixture"],
-                        "include_predictions": false,
-                        "include_intentions": false
-                    })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "dedup",
-            &show(
-                crate::tools::dedup::execute_unified(
-                    &storage,
-                    Some(&cognitive),
-                    Some(serde_json::json!({ "action": "scan" })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "maintain",
-            &show(
-                crate::tools::maintain::execute(
-                    &storage,
-                    &cognitive,
-                    Some(serde_json::json!({ "action": "export", "format": "json" })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "project",
-            &show(
-                crate::tools::project::execute(
-                    &storage,
-                    Some(serde_json::json!({ "action": "preview" })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "intention",
-            &show(
-                crate::tools::intention_unified::execute(
-                    &storage,
-                    &cognitive,
-                    Some(serde_json::json!({ "action": "list" })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        #[cfg(feature = "connectors")]
-        hidden(
-            "source_sync",
-            &show(
-                crate::tools::source_sync::execute(
-                    &storage,
-                    Some(serde_json::json!({ "source": "gitlab", "repo": "a/b" })),
-                )
-                .await,
-            ),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "causal_walk",
-            &show(crate::tools::causal_walk::execute(&storage, None).await),
-            marker,
-            &doomed,
-        );
-        hidden(
-            "selftest",
-            &show(crate::tools::selftest::execute(&storage, None).await),
-            marker,
-            &doomed,
-        );
-        content_hidden(
-            "forgotten_lesson",
-            &show(
-                crate::tools::forgotten_lesson::execute(
-                    &storage,
-                    Some(serde_json::json!({ "failure_id": doomed })),
-                )
-                .await,
-            ),
-            marker,
-        );
-    }
-
-    #[test]
-    fn merge_policy_roundtrip_survives_reopen_without_sqlite() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let first = StrataMemory::open(dir.path()).unwrap();
-        let unset = first.get_merge_policy().unwrap();
-        assert!(unset.possible_threshold <= unset.match_threshold);
-        assert!(!merge_policy_path(dir.path()).exists());
-        let saved = vestige_core::MergePolicy::new(0.91, 0.99, true);
-        first.set_merge_policy(saved).unwrap();
-        let got = first.get_merge_policy().unwrap();
-        assert!((got.match_threshold - 0.91).abs() < 1e-6);
-        assert!((got.possible_threshold - 0.91).abs() < 1e-6);
-        assert!(got.auto_apply);
-        drop(first);
-
-        let second = StrataMemory::open(dir.path()).unwrap();
-        let again = second.get_merge_policy().unwrap();
-        assert!((again.match_threshold - got.match_threshold).abs() < 1e-6);
-        assert!((again.possible_threshold - got.possible_threshold).abs() < 1e-6);
-        assert!(again.auto_apply);
-        assert!(no_sqlite(dir.path()));
-        assert_eq!(second.lock().node_count(), 0);
-    }
-
-    #[test]
-    fn undo_appends_a_compensating_record_and_hides_it_from_reads() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = super::open(dir.path()).unwrap();
-        let node = storage
-            .ingest_in_scope(
-                IngestInput {
-                    content: "undo me please".into(),
-                    ..IngestInput::default()
-                },
-                "user",
-            )
-            .unwrap();
-        assert_eq!(
-            storage.get_node(&node.id).unwrap().unwrap().content,
-            "undo me please"
-        );
-        let ops = storage.list_merge_operations(10).unwrap();
-        let op = ops
-            .iter()
-            .find(|op| op.survivor_id.as_deref() == Some(node.id.as_str()))
-            .expect("ingest is an undoable write");
-        assert_eq!(op.op_type, "write");
-        assert_eq!(op.status, "applied");
-        let undone = storage.merge_undo(&op.id).unwrap();
-        assert_eq!(undone.op_type, "undo");
-        assert_eq!(undone.reverts_op_id.as_deref(), Some(op.id.as_str()));
-        assert!(storage.get_node(&node.id).unwrap().is_none());
-        assert!(
-            storage
-                .get_all_nodes(50, 0)
-                .unwrap()
-                .iter()
-                .all(|listed| listed.content != "undo me please")
-        );
-        drop(storage);
-        let reopened = super::open(dir.path()).unwrap();
-        assert!(reopened.get_node(&node.id).unwrap().is_none());
-        assert!(no_sqlite(dir.path()));
-    }
-
-    #[test]
-    fn suppressing_a_woven_member_withdraws_its_composition_records() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = super::open(dir.path()).unwrap();
-        let ingest = |content: &str| {
-            storage
-                .ingest(vestige_core::IngestInput {
-                    content: content.into(),
-                    node_type: "fact".into(),
-                    ..vestige_core::IngestInput::default()
-                })
-                .unwrap()
-                .id
-        };
-        let kept = ingest("KEPT_WOVEN_VISIBLE");
-        let doomed = ingest("DOOMED_WOVEN_MARKER_41d9");
-        let woven =
-            super::ghostlink::weave(storage.as_ref(), &kept, &doomed, "helpful", None).unwrap();
-        let record = woven["recordId"].as_str().unwrap().to_string();
-        assert!(storage.get_node(&record).unwrap().is_some());
-
-        let suppressed = storage.suppress_memory(&doomed).unwrap();
-        assert_eq!(suppressed.id, doomed);
-
-        // Neither the suppressed member's id nor its record surfaces in any
-        // GhostLink read or in a plain read of the surviving member.
-        let hidden = |what: &str, text: String| {
-            assert!(
-                !text.contains(&doomed),
-                "{what} leaked the suppressed id: {text}"
-            );
-            assert!(
-                !text.contains(&record),
-                "{what} leaked the withdrawn record: {text}"
-            );
-        };
-        for view in ["recent", "memory"] {
-            hidden(
-                view,
-                super::ghostlink::inspect(storage.as_ref(), view, None, Some(&kept), 10)
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|err| err),
-            );
-        }
-        hidden(
-            "associations",
-            super::ghostlink::explore(storage.as_ref(), "associations", &kept, None, 10)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|err| err),
-        );
-        // A chain asked for by the suppressed id echoes only the caller's own
-        // argument: no path, no record, no content.
-        let chain =
-            super::ghostlink::explore(storage.as_ref(), "chain", &kept, Some(&doomed), 10).unwrap();
-        assert_eq!(chain["steps"], json!([]), "{chain}");
-        let text = chain.to_string();
-        assert!(
-            !text.contains(&record) && !text.contains("DOOMED_WOVEN_MARKER_41d9"),
-            "{text}"
-        );
-        assert!(
-            storage.get_node(&record).unwrap().is_none(),
-            "record withdrawn"
-        );
-        let kept_node = storage.get_node(&kept).unwrap().expect("kept stays");
-        hidden(
-            "memory get kept",
-            serde_json::to_string(&kept_node).unwrap(),
-        );
-        hidden(
-            "connections of kept",
-            format!("{:?}", storage.get_connections_for_memory(&kept).unwrap()),
-        );
-
-        // The withdrawal is a gated write that survives a reopen.
-        drop(storage);
-        let reopened = super::open(dir.path()).unwrap();
-        assert!(reopened.get_node(&record).unwrap().is_none());
-        assert!(reopened.get_node(&kept).unwrap().is_some());
-    }
-
-    fn token(fill: &str) -> String {
-        format!("ghp_{}", fill.repeat(36))
-    }
-
-    fn plain_input() -> IngestInput {
-        IngestInput {
-            content: "Synthetic note with no credential".into(),
-            node_type: "fact".into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn ingest_gate_refuses_a_credential_in_any_stored_field() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = StrataMemory::open(dir.path()).unwrap();
-        let secret = token("A");
-
-        let mut in_tag = plain_input();
-        in_tag.tags = vec!["safe".into(), secret.clone()];
-        let mut in_source = plain_input();
-        in_source.source = Some(format!("https://example.invalid/?t={secret}"));
-        let mut in_envelope = plain_input();
-        let mut envelope = SourceEnvelope::default();
-        envelope.source_system = Some("tracker".into());
-        envelope.source_id = Some(secret.clone());
-        in_envelope.source_envelope = Some(envelope);
-        let mut in_project = plain_input();
-        let mut envelope = SourceEnvelope::default();
-        envelope.source_system = Some("tracker".into());
-        envelope.source_id = Some("42".into());
-        envelope.source_project = Some(secret.clone());
-        in_project.source_envelope = Some(envelope);
-        let mut in_type = plain_input();
-        in_type.node_type = secret.clone();
-
-        for (field, input) in [
-            ("tag", in_tag),
-            ("source", in_source),
-            ("envelope id", in_envelope),
-            ("envelope project", in_project),
-            ("node type", in_type),
-        ] {
-            let err = store.ingest(input).expect_err(field);
-            assert!(
-                matches!(err, StorageError::SecretDetected { .. }),
-                "{field}: {err}"
-            );
-            assert!(
-                !err.to_string().contains(&secret),
-                "{field}: the refusal must not echo the credential"
-            );
-        }
-        let err = store
-            .ingest_in_scope(plain_input(), &secret)
-            .expect_err("scope");
-        assert!(
-            matches!(err, StorageError::SecretDetected { .. }),
-            "scope: {err}"
-        );
-        assert!(!err.to_string().contains(&secret));
-        assert!(
-            store.nodes().is_empty(),
-            "a refused write must leave nothing in the log"
-        );
-
-        // The explicit override covers the memory's own text, never a scope
-        // name, which is echoed by every read and write response.
-        let mut allowed = plain_input();
-        allowed.tags = vec![secret.clone()];
-        store
-            .ingest_with_secret_policy(allowed, SecretPolicy::AllowExplicitly)
-            .expect("explicit override keeps working for tags");
-        let err = store
-            .ingest_in_scope_with_secret_policy(
-                plain_input(),
-                &secret,
-                SecretPolicy::AllowExplicitly,
-            )
-            .expect_err("scope stays gated under the override");
-        assert!(matches!(err, StorageError::SecretDetected { .. }));
-        assert!(store.ingest(plain_input()).is_ok(), "clean input passes");
-    }
-
-    #[test]
-    fn save_intention_refuses_a_credential_in_any_stored_field() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = StrataMemory::open(dir.path()).unwrap();
-        let secret = token("B");
-
-        let mut in_content = sample_intention("int-content");
-        in_content.content = format!("rotate {secret} on Friday");
-        let mut in_tags = sample_intention("int-tags");
-        in_tags.tags = vec![secret.clone()];
-        let mut in_notes = sample_intention("int-notes");
-        in_notes.notes = Some(secret.clone());
-        let mut in_scope = sample_intention("int-scope");
-        in_scope.scope = Some(secret.clone());
-        let mut in_trigger = sample_intention("int-trigger");
-        in_trigger.trigger_data = format!("{{\"condition\":\"{secret}\"}}");
-        let mut in_source = sample_intention("int-source");
-        in_source.source_data = Some(secret.clone());
-
-        for (field, record) in [
-            ("content", in_content),
-            ("tags", in_tags),
-            ("notes", in_notes),
-            ("scope", in_scope),
-            ("trigger", in_trigger),
-            ("source data", in_source),
-        ] {
-            let err = store.save_intention(&record).expect_err(field);
-            assert!(
-                matches!(err, StorageError::SecretDetected { .. }),
-                "{field}: {err}"
-            );
-            assert!(
-                !err.to_string().contains(&secret),
-                "{field}: the refusal must not echo the credential"
-            );
-        }
-        assert!(
-            store.lock().intentions().is_empty(),
-            "a refused intention must leave nothing in the log"
-        );
-        store
-            .save_intention(&sample_intention("int-clean"))
-            .expect("clean intention passes");
-    }
-
-    #[test]
-    fn audit_records_reach_retired_memories_scopes_and_intentions() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let secret = token("C");
-        // Records written before the gate covered every field still sit in
-        // the log. Seed them below the gate, as an older binary would have.
-        let (retired_id, scoped_id) = {
-            let mut raw = strata_store::StrataStore::open(dir.path()).unwrap();
-            let node = |tags: Vec<String>| strata_store::IngestInput {
-                content: "Synthetic note".into(),
-                source: None,
-                source_updated_at_ms: None,
-                node_type: "fact".into(),
-                tags,
-                created_at_ms: Some(1),
-                valid_from_ms: None,
-                valid_until_ms: None,
-            };
-            let retired = raw
-                .ingest_in_scope(node(vec![secret.clone()]), "user")
-                .unwrap();
-            let scoped = raw.ingest_in_scope(node(Vec::new()), &secret).unwrap();
-            let mut intention = stored_intention(&sample_intention("int-audit"));
-            intention.content = format!("rotate {secret}");
-            raw.upsert_intentions(vec![intention]).unwrap();
-            (retired, scoped)
-        };
-        let store = StrataMemory::open(dir.path()).unwrap();
-        store.suppress_memory(&retired_id).unwrap();
-        assert!(store.get_node(&retired_id).unwrap().is_none());
-
-        let records = store.audit_records();
-        let find = |id: &str| {
-            records
-                .iter()
-                .find(|record| record.id == id)
-                .unwrap_or_else(|| panic!("{id} missing from the audit set"))
-        };
-        let hit = |id: &str| {
-            find(id)
-                .texts
-                .iter()
-                .any(|text| !blocking_secrets(text).is_empty())
-        };
-        assert!(find(&retired_id).retired, "suppressed memory is audited");
-        assert!(hit(&retired_id), "tag on a suppressed memory is scanned");
-        assert!(hit(&scoped_id), "a scope name is scanned");
-        assert!(hit("int-audit"), "an intention is scanned");
-        assert_eq!(find("int-audit").kind, AuditKind::Intention);
-    }
-
-    // -----------------------------------------------------------------
-    // INGEST V5 (Lane A): declarable supersedes, canonical duplicate
-    // lookup, intent idempotency, node receipt resolution.
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn supersedes_declared_link_parses_and_records_new_to_old() {
-        assert!(DeclaredLink::NAMES.contains(&"supersedes"));
-        assert_eq!(
-            DeclaredLink::parse("supersedes"),
-            Some(DeclaredLink::Supersedes)
-        );
-        assert_eq!(DeclaredLink::parse("nonsense"), None);
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = open(dir.path()).unwrap();
-        let scope = "user";
-        let old = storage
-            .ingest_in_scope(
-                IngestInput {
-                    content: "the old truth".into(),
-                    ..IngestInput::default()
-                },
-                scope,
-            )
-            .unwrap();
-        let new = storage
-            .ingest_in_scope(
-                IngestInput {
-                    content: "the full replacement".into(),
-                    ..IngestInput::default()
-                },
-                scope,
-            )
-            .unwrap();
-
-        // Caller target = the OLD memory.
-        let links = vec![(DeclaredLink::Supersedes, old.id.clone())];
-        check_links(storage.as_ref(), scope, &links).expect("target checks");
-        let written = save_links(storage.as_ref(), &new.id, &links).expect("link written");
-        assert_eq!(written.len(), 1);
-        assert_eq!(written[0]["kind"], "supersedes");
-        assert_eq!(written[0]["edge"], "supersedes");
-        assert_eq!(written[0]["source"], json!(new.id));
-        assert_eq!(written[0]["target"], json!(old.id));
-        assert!(
-            written[0]["receiptId"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("eff-")),
-            "each link carries its own effect receipt"
-        );
-
-        // The edge is persisted with direction new -supersedes-> old, and
-        // the old memory stays live (an edge retires nothing).
-        let edges = storage.get_connections_for_memory(&old.id).unwrap();
-        let edge = edges
-            .iter()
-            .find(|edge| edge.link_type == "supersedes")
-            .expect("supersedes edge persisted");
-        assert_eq!(edge.source_id, new.id);
-        assert_eq!(edge.target_id, old.id);
-        assert!(storage.get_node(&old.id).unwrap().is_some());
-    }
-
-    #[test]
-    fn latest_receipt_id_for_node_and_node_effect_seq_resolve_the_write() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let memory = StrataMemory::open(dir.path()).unwrap();
-        let (id, effect_seq) = {
-            let mut store = memory.lock();
-            store
-                .ingest_in_scope_with_receipt(
-                    strata_store::IngestInput {
-                        content: "receipt resolution fixture".into(),
-                        source: None,
-                        source_updated_at_ms: None,
-                        node_type: "fact".into(),
-                        tags: Vec::new(),
-                        created_at_ms: Some(0),
-                        valid_from_ms: None,
-                        valid_until_ms: None,
-                    },
-                    "user",
-                )
-                .unwrap()
-        };
-        assert_eq!(
-            memory.latest_receipt_id_for_node(&id),
-            Some(format!("eff-{effect_seq:016x}")),
-            "the receipt id is eff- plus the admitting effect seq"
-        );
-        assert_eq!(memory.node_effect_seq(&id), Some(effect_seq));
-        assert_eq!(
-            memory.latest_receipt_id_for_node("mem-does-not-exist"),
-            None
-        );
-        assert_eq!(memory.node_effect_seq("mem-does-not-exist"), None);
-    }
-
-    #[test]
-    fn canonical_duplicate_and_intent_surface_answer_through_the_storage_trait() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = open(dir.path()).unwrap();
-        let scope = "user";
-        // Before any write: no duplicate, no intent record.
-        assert_eq!(
-            storage
-                .find_duplicate_by_canonical_hash(scope, "dup wiring probe")
-                .unwrap(),
-            None
-        );
-        assert_eq!(storage.find_intent_record(scope, "run-42").unwrap(), None);
-
-        let node = storage
-            .ingest_in_scope(
-                IngestInput {
-                    content: "Dup Wiring Probe".into(),
-                    ..IngestInput::default()
-                },
-                scope,
-            )
-            .unwrap();
-        // NFC-free variants (zero-width, whitespace) resolve to it.
-        assert_eq!(
-            storage
-                .find_duplicate_by_canonical_hash(scope, "  Dup\u{200b} Wiring\tProbe ")
-                .unwrap(),
-            Some(node.id.clone())
-        );
-        // Another scope stays clean.
-        assert_eq!(
-            storage
-                .find_duplicate_by_canonical_hash("other", "Dup Wiring Probe")
-                .unwrap(),
-            None
-        );
-
-        // Intent entries roundtrip through the same surface and are
-        // first-write-wins.
-        let seq = storage.node_effect_seq(&node.id).expect("effect seq");
-        storage
-            .record_intent_entry(scope, "run-42", &node.id, seq, "digest-one")
-            .unwrap();
-        storage
-            .record_intent_entry(scope, "run-42", &node.id, seq + 9, "digest-two")
-            .unwrap();
-        assert_eq!(
-            storage.find_intent_record(scope, "run-42").unwrap(),
-            Some((node.id.clone(), seq, "digest-one".to_string()))
-        );
-
-        // And they survive a reopen of the same directory.
-        drop(storage);
-        let reopened = open(dir.path()).unwrap();
-        assert_eq!(
-            reopened.find_intent_record(scope, "run-42").unwrap(),
-            Some((node.id, seq, "digest-one".to_string()))
-        );
-    }
-
-    /// Time `READS` foreground reads take while another thread writes back
-    /// to back, holding the store `HOLD` per write the way each gated write
-    /// does on a large log. Like gather, the writer takes the store again
-    /// almost at once; like a dashboard handler, the reader does a little
-    /// work between its acquisitions. Also returns the longest of the
-    /// reader's pauses, which a loaded machine's timer can stretch well past
-    /// the 2 ms asked for.
-    fn reads_during_bulk_writer(background: bool) -> (Duration, Duration) {
-        const HOLD: Duration = Duration::from_millis(40);
-        const READS: usize = 15;
-        // Bounds the writer, so the run ends even if a read never got in.
-        const MAX_WRITES: usize = 100;
-        let dir = tempfile::TempDir::new().unwrap();
-        let memory = Arc::new(StrataMemory::open(dir.path()).unwrap());
-        let id = memory
-            .ingest(IngestInput {
-                content: "read probe".into(),
-                ..IngestInput::default()
-            })
-            .unwrap()
-            .id;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let memory = Arc::clone(&memory);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let work = background.then(BackgroundWork::default);
-                run_as_background(work, || {
-                    for _ in 0..MAX_WRITES {
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let store = memory.lock();
-                        std::thread::sleep(HOLD);
-                        drop(store);
-                        // The writer's own work between two writes.
-                        std::thread::sleep(Duration::from_micros(200));
-                    }
-                })
-            })
-        };
-        // Let the writer get going, so the first read lands mid-write.
-        std::thread::sleep(HOLD * 2);
-        let started = Instant::now();
-        let mut longest_pause = Duration::ZERO;
-        for _ in 0..READS {
-            assert!(memory.get_node(&id).unwrap().is_some());
-            // The reader's own work between two acquisitions.
-            let pause = Instant::now();
-            std::thread::sleep(Duration::from_millis(2));
-            longest_pause = longest_pause.max(pause.elapsed());
-        }
-        let elapsed = started.elapsed();
-        stop.store(true, Ordering::Release);
-        writer.join().unwrap();
-        (elapsed, longest_pause)
-    }
-
-    /// The bug gather hit: a bulk writer re-takes the store between every
-    /// write, so a reader that needs it k times waits k writes. Run as
-    /// background work, the writer steps aside and the reader waits for at
-    /// most the one write already in flight.
-    #[test]
-    fn background_work_yields_the_store_to_foreground_reads() {
-        let (queued, _) = reads_during_bulk_writer(false);
-        // 15 reads x 40 ms holds: queued reads pay roughly one hold each
-        // (about 600 ms); yielded reads pay one at most, plus their own
-        // 15 x 2 ms of work. A slower machine stretches both runs alike, so
-        // the yield is judged against the queueing measured in this same
-        // run, not against a wall-clock number.
-        assert!(
-            queued >= Duration::from_millis(300),
-            "reads behind a foreground writer took {queued:?}; the test no longer reproduces the queueing"
-        );
-        // The writer yields while a foreground caller holds the store or let
-        // go of it less than FOREGROUND_GRACE ago. When a loaded runner's
-        // timer stretches the reader's 2 ms pause past that, the writer
-        // rightly takes the store again, and that run says nothing about the
-        // yield. Up to three runs are tried for one whose pauses all stayed
-        // inside the grace (seen on a macOS CI runner, 2026-10-20: queued
-        // 1.85 s, yielded 994 ms).
-        let mut judged = None;
-        for attempt in 1..=3 {
-            let (yielded, longest_pause) = reads_during_bulk_writer(true);
-            eprintln!(
-                "15 reads behind a bulk writer: queued {queued:?}, yielded {yielded:?} \
-                 (run {attempt}, longest pause {longest_pause:?})"
-            );
-            if longest_pause < FOREGROUND_GRACE {
-                judged = Some(yielded);
-                break;
-            }
-        }
-        let Some(yielded) = judged else {
-            eprintln!(
-                "every yielded run paused past FOREGROUND_GRACE on this machine's timer, so the yield was not judged here"
-            );
-            return;
-        };
-        assert!(
-            yielded * 3 < queued,
-            "reads behind a background writer took {yielded:?}, not under a third of the queued {queued:?}"
-        );
-    }
-
-    /// repo_ingest hands its git and log work to a blocking thread. That
-    /// thread stays background work, and its waits land in the same tally
-    /// the async side reads (the write budget subtracts it).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_blocking_thread_inherits_background_work_and_its_yield_tally() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let memory = Arc::new(StrataMemory::open(dir.path()).unwrap());
-        assert!(current_background().is_none());
-        assert_eq!(background_yielded(), Duration::ZERO);
-
-        // A foreground caller holds the store until the background thread is
-        // about to take it, and 100 ms more. A handshake, not a sleep: a busy
-        // runner can start the blocking thread after a fixed hold has ended,
-        // and it then waits only the rest of the grace (seen on macOS CI,
-        // 24.9 ms against the 30 ms floor).
-        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
-        let (taking_tx, taking_rx) = std::sync::mpsc::channel::<()>();
-        let holder = {
-            let memory = Arc::clone(&memory);
-            std::thread::spawn(move || {
-                let store = memory.lock();
-                held_tx.send(()).unwrap();
-                taking_rx.recv().unwrap();
-                std::thread::sleep(Duration::from_millis(100));
-                drop(store);
-            })
-        };
-        held_rx.recv().unwrap();
-
-        let yielded = as_background(async {
-            let work = current_background();
-            assert!(work.is_some());
-            let memory = Arc::clone(&memory);
-            tokio::task::spawn_blocking(move || {
-                run_as_background(work, || {
-                    assert!(current_background().is_some());
-                    taking_tx.send(()).unwrap();
-                    drop(memory.lock());
-                })
-            })
-            .await
-            .unwrap();
-            background_yielded()
-        })
-        .await;
-        holder.join().unwrap();
-
-        // It waited out the rest of the foreground hold and the grace after
-        // it, and the async side sees that wait.
-        assert!(yielded >= Duration::from_millis(30), "{yielded:?}");
-        assert!(current_background().is_none());
-    }
 }

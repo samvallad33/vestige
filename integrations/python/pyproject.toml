@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "vestige-runtime"
 version = "3.0.0a1"
 description = "Explicit retained-context integration for caller-owned model runtimes"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
 where = ["."]

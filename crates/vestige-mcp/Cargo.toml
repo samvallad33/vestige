@@ -14,16 +14,16 @@ publish = false
 autobins = false
 
 [features]
-default = ["codebase-git"]
+default = ["codebase-git", "mesh"]
 legacy-sqlite = []
-migrate-to-strata = ["dep:strata-migrate", "strata-migrate/sqlite-reader", "dep:rusqlite"]
+migrate-to-strata = ["strata/sqlite-reader", "dep:rusqlite"]
 v3-engine = []
 codebase-git = ["vestige-core/codebase-git"]
 connectors = ["vestige-core/connectors"]
 cloud-sync = ["vestige-core/cloud-sync"]
 # Peer-to-peer chain sync. Off by default: an unpaired store must not link a
 # socket into the boot path, and a build without the feature has no endpoint.
-mesh = ["dep:strata-mesh"]
+mesh = ["strata/mesh"]
 
 # Fails on targets without prebuilts (notably x86_64-apple-darwin).
 # Published linux-gnu binaries are built in Ubuntu 22.04 (glibc 2.35) so they
@@ -51,6 +51,16 @@ path = "src/bin/cli.rs"
 name = "memory_arena"
 path = "src/bin/memory_arena.rs"
 
+[[bin]]
+name = "vestige-upgrade"
+path = "src/bin/vestige_upgrade.rs"
+required-features = ["migrate-to-strata"]
+
+[[test]]
+name = "upgrade"
+path = "tests/upgrade.rs"
+required-features = ["migrate-to-strata"]
+
 [dependencies]
 # ============================================================================
 # VESTIGE CORE - The cognitive science engine
@@ -63,33 +73,20 @@ path = "src/bin/memory_arena.rs"
 # crate (build/t5-legacy-isolation). `embeddings` and `vector-search` are
 # always-off stubs (w1b).
 vestige-core = { version = "7.2.1", path = "../vestige-core", default-features = false }
-vestige-rules = { path = "../vestige-rules" }
+vestige-hook = { path = "../vestige-hook" }
 # Witness records, DSSE envelopes and tree hashes for proof-carrying PRs. The
 # same crate builds the standalone offline verifier.
-vestige-proof = { path = "../vestige-proof" }
 
 # One-shot SQLite -> STRATA migration. Optional, and not in the default
 # feature set. `default-features = false` keeps `sqlite-reader` off until
 # `migrate-to-strata` asks for it. The shipped importer is `vestige-upgrade`.
-strata-migrate = { path = "../strata-migrate", optional = true, default-features = false }
 # Log and receipt verification. Does not enable `sqlite-reader`, so the
 # default `vestige strata-verify` command stays in the binary.
-strata-verify = { path = "../strata-verify" }
 
 # Strata log the shipped MCP server boots. Workspace-excluded; path dep only.
-strata-store = { path = "../strata-store" }
 # iroh transport. Only the `mesh` feature links it, so a default boot has no endpoint.
-strata-mesh = { path = "../strata-mesh", optional = true }
 strata = { path = "../strata" }
-strata-kernel = { path = "../strata-kernel" }
 # Gate policy type for projection admission. No SQLite.
-strata-causal-math = { path = "../strata-causal-math" }
-strata-episodic = { path = "../strata-episodic" }
-strata-gate = { path = "../strata-gate" }
-strata-import = { path = "../strata-import" }
-strata-passport = { path = "../strata-passport" }
-strata-runtime = { path = "../strata-runtime" }
-strata-simd = { path = "../strata-simd" }
 blake3.workspace = true
 
 # ============================================================================
@@ -167,8 +164,6 @@ ctor = "0.4"
 sha2 = "0.11"
 tempfile = "3"
 serde_json = "1"
-strata-store = { path = "../strata-store" }
-strata-gate = { path = "../strata-gate" }
 
 # Integration tests drive the Storage-backed server/tools; the e2e binary
 # test also reads the SQLite file directly (backup WAL). Skipped in a
@@ -197,43 +192,5 @@ required-features = ["migrate-to-strata"]
 name = "mesh_sync"
 required-features = ["mesh"]
 
-[lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-must_use_candidate = "allow"
-too_many_lines = "allow"
-similar_names = "allow"
-doc_markdown = "allow"
-return_self_not_must_use = "allow"
-struct_excessive_bools = "allow"
-fn_params_excessive_bools = "allow"
-redundant_clone = "warn"
-needless_collect = "warn"
-collection_is_never_read = "warn"
-unwrap_used = "deny"
-expect_used = "warn"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
-dbg_macro = "deny"
-indexing_slicing = "deny"
-cast_possible_truncation = "warn"
-cast_sign_loss = "warn"
-cast_precision_loss = "warn"
-cast_lossless = "warn"
-float_cmp = "deny"
-undocumented_unsafe_blocks = "deny"
-multiple_unsafe_ops_per_block = "deny"
-print_stdout = "deny"
-print_stderr = "deny"
-mem_forget = "deny"
-rc_mutex = "deny"
-allow_attributes_without_reason = "deny"
-or_fun_call = "deny"
+[lints]
+workspace = true

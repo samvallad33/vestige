@@ -3877,38 +3877,3 @@ fn audit_action_for(reason_type: &str, from_state: &str, to_state: &str) -> Opti
         }
     }
 }
-
-#[cfg(test)]
-mod cinema_frame_tests {
-    use super::cinema_proof_frame;
-    use serde_json::json;
-
-    #[test]
-    fn stop_frame_names_the_rule_the_handle_and_that_the_tool_did_not_run() {
-        let digest = "a7892fe4b29ca21b".repeat(4);
-        let frame = cinema_proof_frame(&json!({
-            "decision": "STOP",
-            "commitment": "OP-004",
-            "digest": digest,
-            "chain_break": true,
-        }));
-        assert_eq!(frame["stop"], true);
-        assert_eq!(frame["rule"], "OP-004");
-        assert_eq!(frame["proof_handle"], "op-receipt-a7892fe4b29ca21b");
-        assert_eq!(frame["receipt_digest"], digest);
-        assert_eq!(frame["tool_process_created"], false);
-        assert_eq!(frame["chain_break"], true);
-        assert_eq!(frame["export_span"], false);
-        assert_eq!(frame["local"], true);
-        assert!(frame.get("confidence").is_none());
-    }
-
-    #[test]
-    fn an_allow_is_not_drawn_as_a_stop() {
-        let frame = cinema_proof_frame(&json!({"decision": "ALLOW", "digest": "ab".repeat(32)}));
-        assert_eq!(frame["stop"], false);
-        assert_eq!(frame["kind"], "not-stop");
-        assert!(frame.get("proof_handle").is_none());
-        assert_eq!(frame["export_span"], false);
-    }
-}

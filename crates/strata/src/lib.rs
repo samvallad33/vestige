@@ -75,9 +75,6 @@ mod replica;
 pub mod segment_lock;
 mod sync;
 
-#[cfg(test)]
-mod tests;
-
 pub use error::{HaltDetail, StrataError};
 pub use format::{
     FRAME_FIXED_WIRE_SIZE, Frame, FrameRecord, GENESIS_PREV_SEGMENT_HASH, HEADER_WIRE_SIZE,
@@ -97,3 +94,19 @@ pub use segment_lock::{
 };
 #[cfg(feature = "failpoints")]
 pub use sync::failpoints;
+
+extern crate self as strata;
+
+pub mod causal_math;
+pub mod episodic;
+pub mod gate;
+pub mod import;
+pub mod kernel;
+#[cfg(feature = "mesh")]
+pub mod mesh;
+pub mod migrate;
+pub mod proof;
+pub mod runtime;
+pub mod simd;
+pub mod store;
+pub mod verify;

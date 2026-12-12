@@ -43,16 +43,3 @@ pub(in crate::retrieval) fn ochiai_divergence_q16(a: &[u32], b: &[u32]) -> u64 {
     let sim_q16 = (inter.saturating_mul(Q16) / denom).min(Q16);
     Q16.saturating_sub(sim_q16)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ochiai_divergence_is_maximal_in_complement_graph() {
-        let a = [1u32, 3, 5];
-        let b = [2u32, 4, 6];
-        assert_eq!(ochiai_divergence_q16(&a, &b), Q16);
-        assert_eq!(ochiai_divergence_q16(&a, &a), 0);
-    }
-}

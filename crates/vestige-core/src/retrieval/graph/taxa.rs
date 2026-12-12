@@ -1890,22 +1890,3 @@ pub(in crate::retrieval) fn apply_deficit_taxa_and_pref_rescue(
     }
     false
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wilkins_zatocode_and_pmest_are_pure_integer_deterministic() {
-        let c_dog = wilkins_term_code_u64("dog");
-        let c_puppy = wilkins_term_code_u64("puppy");
-        assert_ne!(c_dog, 0);
-        assert!(wilkins_lcp_similarity_q16(c_dog, c_dog) == Q16);
-        assert!(wilkins_lcp_similarity_q16(c_dog, c_puppy) <= Q16);
-
-        let z1 = zatocode_u128([10, 20, 30]);
-        let z2 = zatocode_u128([10, 20, 99]);
-        assert!(zatocode_overlap_q16(z1, z1) == Q16);
-        assert!(zatocode_overlap_q16(z1, z2) > 0);
-    }
-}

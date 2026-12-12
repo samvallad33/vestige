@@ -27,8 +27,8 @@ PLATFORMS = [
     ("x86_64-pc-windows-msvc", "win_amd64", "zip", True),
     ("aarch64-apple-darwin", "macosx_11_0_arm64", "tar.gz", False),
     ("x86_64-apple-darwin", "macosx_10_12_x86_64", "tar.gz", False),
-    ("x86_64-unknown-linux-gnu", "manylinux_2_34_x86_64", "tar.gz", False),
-    ("aarch64-unknown-linux-gnu", "manylinux_2_34_aarch64", "tar.gz", False),
+    ("x86_64-unknown-linux-gnu", "manylinux_2_35_x86_64", "tar.gz", False),
+    ("aarch64-unknown-linux-gnu", "manylinux_2_35_aarch64", "tar.gz", False),
 ]
 
 LAUNCHER_SOURCE = """import os
@@ -143,7 +143,7 @@ def build_wheel(version: str, plat_tag: str, binaries: dict[str, bytes], out_dir
         f"License: AGPL-3.0-only\n"
         f"Project-URL: Homepage, https://github.com/samvallad33/vestige\n"
         f"Project-URL: Repository, https://github.com/samvallad33/vestige\n"
-        f"Requires-Python: >=3.8\n"
+        f"Requires-Python: >=3.11\n"
         f"Description-Content-Type: text/markdown\n"
         f"\n"
         f"# Vestige MCP Server\n"

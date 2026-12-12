@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Vestige v7.2.0 Decision-Why & AST Symbol Backfill CLI.
+// Vestige v7.2.1 Decision-Why & AST Symbol Backfill CLI.
 //
 // Dry-run by default: audits active pinned/decision records lacking structured
 // [DECISION-WHY] rationale, checks AST symbol coverage via dry-run repo ingest,
 // and prints the exact upgrade manifest without mutating Strata.
 //
 // Pass --apply to ingest repo commit/AST symbol handles, idempotently anchor
-// the 5 core v7.2.0 subsystem Decision-Why records, supersede matching legacy
+// the 5 core v7.2.1 subsystem Decision-Why records, supersede matching legacy
 // summary-only records via curate without erasing history, and run post-backfill
 // causal_walk fence and walk readiness gates.
 
@@ -199,7 +199,7 @@ function printUsage() {
   const lines = [
     'Usage: node scripts/backfill-decision-why.mjs [OPTIONS]',
     '',
-    'Audits and upgrades a Strata store with v7.2.0 [DECISION-WHY] subsystem records',
+    'Audits and upgrades a Strata store with v7.2.1 [DECISION-WHY] subsystem records',
     'and AST symbol handles. Runs in read-only DRY-RUN mode unless --apply is passed.',
     '',
     'Options:',
@@ -980,7 +980,7 @@ async function runPostBackfillReadiness(client, { repoDir, scope, activeSubsyste
 function formatHumanReport(report) {
   const out = [];
   const modeLabel = report.mode === 'apply' ? 'APPLY' : 'DRY-RUN';
-  out.push(`Vestige v7.2.0 Decision-Why Backfill [${modeLabel}]`);
+  out.push(`Vestige v7.2.1 Decision-Why Backfill [${modeLabel}]`);
   out.push(`  repo:     ${report.repo}`);
   out.push(`  dataDir:  ${report.dataDir}`);
   out.push(`  scope:    ${report.scope}`);
@@ -1020,7 +1020,7 @@ function formatHumanReport(report) {
   }
   out.push('');
 
-  out.push('3. Core v7.2.0 Subsystem Upgrade Manifest');
+  out.push('3. Core v7.2.1 Subsystem Upgrade Manifest');
   for (const sub of report.subsystems) {
     const fileSummary = `${sub.resolvedFiles.length}/${sub.resolvedFiles.length + sub.missingFiles.length} files`;
     const nodePart = sub.nodeId ? ` node=${sub.nodeId}` : '';
@@ -1211,7 +1211,7 @@ async function main() {
       let symbolAnchors = existingNode ? symbolTagsOf(existingNode) : [];
 
       if (!existingNode) {
-        const tags = ['pinned', 'v7.2.0', keyTag, ...spec.extraTags];
+        const tags = ['pinned', 'v7.2.1', keyTag, ...spec.extraTags];
         const saveRes = await client.callTool('remember', {
           action: 'save',
           node_type: 'decision',

@@ -377,13 +377,13 @@ fn receipt_replay_and_project_complete_over_real_stdio() {
     // existing KIND_STORE_CHECKPOINT seal, the same one the handler test uses
     // before strata-verify. It is not a new op kind.
     {
-        let mut store = strata_store::StrataStore::open(data.path()).unwrap();
+        let mut store = strata::store::StrataStore::open(data.path()).unwrap();
         store.seal_checkpoint().unwrap();
     }
-    let report = strata_verify::verify_path(data.path());
+    let report = strata::verify::verify_path(data.path());
     assert!(report.ok, "strata-verify failed: {}", report.json);
 
-    let store = strata_store::StrataStore::open(data.path()).unwrap();
+    let store = strata::store::StrataStore::open(data.path()).unwrap();
     let edges: Vec<_> = store
         .edges()
         .into_iter()
@@ -408,8 +408,8 @@ fn receipt_replay_and_project_complete_over_real_stdio() {
     assert!(!frames.is_empty());
     for frame in &frames {
         let known = (1..=7).contains(&frame.kind)
-            || frame.kind == strata_store::KIND_STORE_WRITE
-            || frame.kind == strata_store::KIND_STORE_CHECKPOINT;
+            || frame.kind == strata::store::KIND_STORE_WRITE
+            || frame.kind == strata::store::KIND_STORE_CHECKPOINT;
         assert!(known, "unexpected frame kind {}", frame.kind);
     }
 }

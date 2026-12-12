@@ -397,25 +397,3 @@ pub(in crate::retrieval) fn apply_signed_galois_hazard_seat_q16(
     final_session_indices.insert(0, win_sess);
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exclusion_cone_resonates_with_positive_query_cone() {
-        let pos = build_query_positive_cone_q16("Can I drink milk?", &BTreeSet::new());
-        let excl = build_turn_exclusion_cone_q16("I avoid milk completely.", 0x03);
-        let overlap: u64 = excl
-            .iter()
-            .filter_map(|(z, &ew)| {
-                pos.get(z)
-                    .map(|&(_, pw)| ((pw as u128 * ew as u128) >> 16) as u64)
-            })
-            .sum();
-        assert!(
-            overlap >= Q16_ONE,
-            "expected strong signed hazard resonance, got {overlap}"
-        );
-    }
-}

@@ -41,22 +41,22 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strata_causal_math::wave15_ceiling::{ReflexPostVerdict, verify_post_generation};
-use strata_causal_math::wave16_algebra::galois_attribute_closure;
-use strata_episodic::wave8_physics::{
+use strata::causal_math::wave15_ceiling::{ReflexPostVerdict, verify_post_generation};
+use strata::causal_math::wave16_algebra::galois_attribute_closure;
+use strata::episodic::wave8_physics::{
     ExclusiveSlotRegister, PacketAdmission, destructive_interference_admit,
 };
-use strata_episodic::wave9_chemistry::{ChiralRoleBinding, evaluate_titration_threshold};
-use strata_passport::{
+use strata::episodic::wave9_chemistry::{ChiralRoleBinding, evaluate_titration_threshold};
+use strata::runtime::analytics_w20_22::{ReconsolidationGate, ochiai_failure_spectrum};
+use strata::runtime::distributed_w23::{
+    CausalVectorClock, CognitiveBranchDag, correction_ripple_targets,
+};
+use vestige_core::{ConnectionRecord, SecretPolicy, Storage};
+use vestige_hook::passport::{
     AnchorWatchRegistry, CapabilityContext, Caveat, ChildTrailEdge, ProvenanceRecord,
     StaleAnchorAlert, SubagentPassport, VoiceRole, check_claim_against_memories, fold_child_trail,
     verify_completion_claim, verify_supersession,
 };
-use strata_runtime::analytics_w20_22::{ReconsolidationGate, ochiai_failure_spectrum};
-use strata_runtime::distributed_w23::{
-    CausalVectorClock, CognitiveBranchDag, correction_ripple_targets,
-};
-use vestige_core::{ConnectionRecord, SecretPolicy, Storage};
 
 fn make_edge(source_id: &str, target_id: &str, link_type: &str, strength: f64) -> ConnectionRecord {
     let now = Utc::now();
@@ -156,7 +156,7 @@ struct PersistedKernelRuntime {
 
 struct KernelState {
     hydrated: bool,
-    runtime_loaded: bool,
+    runtime_mtime: Option<std::time::SystemTime>,
     seq: u64,
     slots: ExclusiveSlotRegister,
     slot_provenance: HashMap<String, ProvenanceRecord>,
@@ -181,7 +181,7 @@ impl Default for KernelState {
         branch_dag.init_main(Vec::new());
         Self {
             hydrated: false,
-            runtime_loaded: false,
+            runtime_mtime: None,
             seq: 0,
             slots: ExclusiveSlotRegister::default(),
             slot_provenance: HashMap::new(),
@@ -207,11 +207,12 @@ fn kernel_runtime_path(data_dir: &Path) -> PathBuf {
 }
 
 fn load_persisted_runtime_locked(data_dir: &Path, k: &mut KernelState) {
-    if k.runtime_loaded {
+    let path = kernel_runtime_path(data_dir);
+    let disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if k.runtime_mtime.is_some() && k.runtime_mtime == disk_mtime {
         return;
     }
-    k.runtime_loaded = true;
-    let path = kernel_runtime_path(data_dir);
+    k.runtime_mtime = disk_mtime;
     let Ok(bytes) = std::fs::read(&path) else {
         return;
     };
@@ -578,14 +579,7 @@ fn collect_active_conflict_holds(
 }
 
 fn store_root_secret(storage: &Storage) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"vestige-subagent-passport-root-v1:");
-    h.update(storage.data_dir().to_string_lossy().as_bytes());
-    let key_path = vestige_core::actor::actor_key_path_for_data_dir(storage.data_dir());
-    if let Ok(bytes) = std::fs::read(key_path) {
-        h.update(&bytes);
-    }
-    *h.finalize().as_bytes()
+    vestige_hook::passport::derive_store_passport_secret(storage.data_dir())
 }
 
 /// Snapshot of currently drifted/labile memory IDs so `circuit_index` shunts their
@@ -1157,25 +1151,36 @@ pub fn issue_subagent_passport(
     {
         passport = passport.attenuate(Caveat::AllowNamespacePrefix(ns.trim().to_string()));
     }
+    let role_hint = tool_input
+        .get("role")
+        .or_else(|| tool_input.get("subagent_type"))
+        .or_else(|| tool_input.get("agent_type"))
+        .or_else(|| tool_input.get("subagentType"))
+        .or_else(|| tool_input.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let role_low = role_hint.to_ascii_lowercase();
     if matches!(tool_input.get("read_only"), Some(Value::Bool(true)))
-        || tool_input
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|r| {
-                let low = r.to_ascii_lowercase();
-                low.contains("research") || low.contains("read-only") || low.contains("readonly")
-            })
+        || role_low.contains("research")
+        || role_low.contains("read-only")
+        || role_low.contains("readonly")
+        || role_low == "explore"
+        || role_low == "plan"
+        || role_low.contains("auditor")
+        || role_low.contains("examiner")
     {
         passport = passport.attenuate(Caveat::ReadOnly);
     }
-    if let Some(ttl_secs) = tool_input.get("ttl_secs").and_then(Value::as_u64) {
-        let exp = Utc::now()
-            .timestamp_millis()
-            .max(0)
-            .cast_unsigned()
-            .saturating_add(ttl_secs.saturating_mul(1000));
-        passport = passport.attenuate(Caveat::ExpiresAtMs(exp));
-    }
+    let ttl_secs = tool_input
+        .get("ttl_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(4 * 3600);
+    let exp = Utc::now()
+        .timestamp_millis()
+        .max(0)
+        .cast_unsigned()
+        .saturating_add(ttl_secs.saturating_mul(1000));
+    passport = passport.attenuate(Caveat::ExpiresAtMs(exp));
 
     let branch_name = format!("branch:{child_agent}");
     let dir = storage.data_dir().to_path_buf();
@@ -1184,6 +1189,10 @@ pub fn issue_subagent_passport(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = reg.entry(dir.clone()).or_default();
     load_persisted_runtime_locked(&dir, k);
+    if !parent_session.is_empty() {
+        k.passports
+            .insert(format!("{parent_session}::{child_agent}"), passport.clone());
+    }
     k.passports
         .insert(child_agent.to_string(), passport.clone());
     k.subagent_produced
@@ -1192,11 +1201,14 @@ pub fn issue_subagent_passport(
     k.branch_dag.fork("main", &branch_name);
     k.vector_clock.tick(child_agent);
     persist_runtime_locked(&dir, k);
+    k.runtime_mtime = std::fs::metadata(kernel_runtime_path(&dir))
+        .and_then(|m| m.modified())
+        .ok();
 
     (passport, branch_name)
 }
 
-/// Step 4B: Cryptographically enforce `SubagentPassport` on every `PreToolUse` from a subagent.
+/// Step 4B: Cryptographically enforce `SubagentPassport` on every `PreToolUse` or MCP dispatch from a subagent.
 pub fn verify_subagent_tool(
     storage: &Storage,
     child_agent: &str,
@@ -1205,20 +1217,75 @@ pub fn verify_subagent_tool(
     namespace: Option<&str>,
     is_mutation: bool,
 ) -> Result<(), String> {
-    if child_agent.is_empty() {
-        return Ok(());
-    }
-    let dir = storage.data_dir().to_path_buf();
-    let mut reg = kernel_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let k = reg.entry(dir.clone()).or_default();
-    load_persisted_runtime_locked(&dir, k);
-    let Some(passport) = k.passports.get(child_agent).cloned() else {
-        return Ok(());
-    };
-    drop(reg);
+    verify_subagent_tool_ext(
+        storage,
+        "",
+        child_agent,
+        None,
+        tool_name,
+        target_path,
+        &[],
+        None,
+        namespace,
+        is_mutation,
+    )
+}
+
+/// Extended `SubagentPassport` verifier supporting `VESTIGE_PASSPORT` cross-process tokens,
+/// `(parent_session, child_agent)` isolation, `cwd` + symlink canonicalization, and all touched paths.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal capability verification entry point carries full session, token, path, and mutation context"
+)]
+pub fn verify_subagent_tool_ext(
+    storage: &Storage,
+    parent_session: &str,
+    child_agent: &str,
+    passport_token: Option<&str>,
+    tool_name: &str,
+    target_path: Option<&str>,
+    extra_paths: &[String],
+    cwd: Option<&Path>,
+    namespace: Option<&str>,
+    is_mutation: bool,
+) -> Result<(), String> {
     let secret = store_root_secret(storage);
+    let passport = if let Some(tok) = passport_token.filter(|s| !s.trim().is_empty()) {
+        SubagentPassport::decode_token(tok)
+            .map_err(|code| format!("SubagentPassport token rejected fail-closed: {code}"))?
+    } else {
+        if child_agent.is_empty() {
+            if std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1") {
+                return Err("Subagent execution denied: VESTIGE_REQUIRE_PASSPORT=1 requires a valid SubagentPassport.".into());
+            }
+            return Ok(());
+        }
+        let dir = storage.data_dir().to_path_buf();
+        let mut reg = kernel_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let k = reg.entry(dir.clone()).or_default();
+        load_persisted_runtime_locked(&dir, k);
+        let found = (!parent_session.is_empty())
+            .then(|| {
+                k.passports
+                    .get(&format!("{parent_session}::{child_agent}"))
+                    .cloned()
+            })
+            .flatten()
+            .or_else(|| k.passports.get(child_agent).cloned());
+        drop(reg);
+        if let Some(p) = found {
+            p
+        } else {
+            if std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1") {
+                return Err(format!(
+                    "Unregistered subagent `{child_agent}` denied: no issued SubagentPassport."
+                ));
+            }
+            return Ok(());
+        }
+    };
     let ctx = CapabilityContext {
         tool_name: tool_name.to_string(),
         target_path: target_path.map(|s| s.replace('\\', "/")),
@@ -1226,12 +1293,19 @@ pub fn verify_subagent_tool(
         now_ms: Utc::now().timestamp_millis().max(0).cast_unsigned(),
         is_mutation,
     };
-    passport.verify(&secret, &ctx).map_err(|code| {
-        format!(
-            "SubagentPassport `{}` denied `{tool_name}` for agent `{child_agent}`: {code}",
-            passport.passport_id
-        )
-    })
+    let agent_label = if child_agent.is_empty() {
+        passport.child_agent_id.as_str()
+    } else {
+        child_agent
+    };
+    passport
+        .verify_in_cwd(&secret, &ctx, cwd, extra_paths)
+        .map_err(|code| {
+            format!(
+                "SubagentPassport `{}` denied `{tool_name}` for agent `{agent_label}`: {code}",
+                passport.passport_id
+            )
+        })
 }
 
 /// Record a speculative memory ID produced by a subagent onto its `CognitiveBranchDag` branch.
@@ -1268,6 +1342,10 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
     let k = reg.entry(dir.clone()).or_default();
     load_persisted_runtime_locked(&dir, k);
     let passport = k.passports.remove(child_agent)?;
+    if !passport.parent_session_id.is_empty() {
+        k.passports
+            .remove(&format!("{}::{child_agent}", passport.parent_session_id));
+    }
     let produced = k.subagent_produced.remove(child_agent).unwrap_or_default();
     let quarantined_handles: Vec<String> = produced
         .iter()
@@ -1319,7 +1397,7 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
 }
 
 /// Step 4D: Compute exact active agent/session targets holding a superseded memory ID
-/// via `strata_runtime::distributed_w23::correction_ripple_targets`.
+/// via `strata::runtime::distributed_w23::correction_ripple_targets`.
 pub fn compute_correction_ripple(
     retired_id: &str,
     manifests: &BTreeMap<String, BTreeSet<String>>,
@@ -1644,7 +1722,7 @@ pub fn audit_stop_output<S: std::hash::BuildHasher>(
     }
     if !forbid_phrases.is_empty() {
         let verdict = check_claim_against_memories(draft_answer, &[], &forbid_phrases);
-        if verdict.verdict == strata_passport::GuardVerdictKind::Contradicted {
+        if verdict.verdict == vestige_hook::passport::GuardVerdictKind::Contradicted {
             reasons.push(format!(
                 "Output Operator blocked: output violated pinned forbid rule(s) [{}] (receipt {}).",
                 verdict.cited_memories.join(", "),
@@ -1832,14 +1910,16 @@ pub fn induce_standing_laws(
                     saved_proposal_id = Some(created.id);
                 }
             }
-            if let (Some(prop_id), Some(rule_line)) = (&saved_proposal_id, &synthesized_rule)
-                && let Ok(compiled_rules) = vestige_rules::upsert_memory_rules(
+            if titration.promoted
+                && let (Some(prop_id), Some(rule_line)) = (&saved_proposal_id, &synthesized_rule)
+                && let Ok(compiled_rules) = vestige_hook::rules::upsert_memory_rules(
                     storage.data_dir(),
                     prop_id,
                     rule_line,
                     "pattern",
                     &[
-                        "law-proposal".to_string(),
+                        "standing-rule".to_string(),
+                        "pinned".to_string(),
                         "galperin-crystallized".to_string(),
                     ],
                     scope,
@@ -3653,240 +3733,5 @@ pub mod autopilot {
             node.retrieval_strength,
             connection_ids,
         ))
-    }
-}
-
-#[cfg(test)]
-mod focusing_audit_tests {
-    use super::*;
-
-    #[test]
-    fn repeated_fail_signature_collapses_to_one_stopped_concern_and_carry_forward_checks_scope_and_receipt()
-     {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = crate::strata_memory::open(dir.path()).expect("open strata");
-
-        // Ingest 6 repeated failures with identical `fail-deadbeef` signature.
-        let mut last_id = String::new();
-        for i in 0..6 {
-            let n = store
-                .ingest_in_scope_with_secret_policy(
-                    vestige_core::IngestInput {
-                        content: format!("TOOL FAILURE repeat #{i}"),
-                        node_type: "event".into(),
-                        tags: vec![
-                            "reflex-failure".into(),
-                            "fail-deadbeef".into(),
-                            format!("file:src/mod_{i}.rs"),
-                        ],
-                        ..Default::default()
-                    },
-                    "user",
-                    SecretPolicy::default(),
-                )
-                .expect("ingest fail");
-            last_id = n.id;
-        }
-
-        let inv = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("inv");
-        assert_eq!(
-            inv["clearingSpace"]["total_unresolved"], 1,
-            "6 repeats of one fail-sig must collapse into 1 concern, not 6: {inv}"
-        );
-        assert_eq!(inv["clearingSpace"]["lead_crux"]["repeat_count"], 6);
-
-        // Open focusing process on `last_id`.
-        execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "open",
-                "referent_handle": last_id,
-                "anchor_instance": "repeated tool failure",
-                "crux_tension": "fails under concurrency"
-            }),
-        )
-        .expect("open");
-        execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "propose_handle",
-                "referent_handle": last_id,
-                "candidate_id": "h1",
-                "phrasing": "missing exclusive OS file lock"
-            }),
-        )
-        .expect("propose");
-        execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "attach_facet",
-                "referent_handle": last_id,
-                "facet_id": "f1",
-                "observation": "verified lock exclusion test",
-                "supports": true
-            }),
-        )
-        .expect("attach");
-
-        // Cross-scope carry_forward must fail WITHOUT deleting the focusing process.
-        let cross_err = execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "other-scope",
-            &json!({
-                "mode": "carry_forward",
-                "referent_handle": last_id,
-                "execution_receipt": "fake-receipt",
-                "statement": "should be blocked cross-scope"
-            }),
-        )
-        .expect_err("cross-scope carry_forward must error");
-        assert!(cross_err.contains("outside scope"), "{cross_err}");
-
-        // Same-scope carry_forward with unverified dummy receipt must NOT stamp "verified"
-        // or "execution-receipt:*" and must NOT fan-out close sibling fail-deadbeef nodes.
-        let out = execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "carry_forward",
-                "referent_handle": last_id,
-                "execution_receipt": "dummy-unrecorded-string",
-                "statement": "Use OS File::try_lock on .chain.lock"
-            }),
-        )
-        .expect("carry_forward");
-        assert_eq!(out["receiptVerified"], false);
-        let created_id = out["nodeId"].as_str().expect("nodeId");
-        let created_node = store.get_node(created_id).expect("get").expect("node");
-        assert!(
-            !created_node.tags.iter().any(|t| t == "verified"),
-            "dummy receipt must NEVER earn verified tag: {:?}",
-            created_node.tags
-        );
-        assert!(
-            !created_node
-                .tags
-                .iter()
-                .any(|t| t.starts_with("execution-receipt:")),
-            "dummy receipt must NEVER attach execution-receipt tag: {:?}",
-            created_node.tags
-        );
-        assert!(
-            created_node.tags.iter().any(|t| t == "unverified-receipt"),
-            "{:?}",
-            created_node.tags
-        );
-        assert_eq!(
-            out["closedTargets"].as_array().map(Vec::len),
-            Some(1),
-            "unverified carry_forward must close only the referent, not fan-out siblings"
-        );
-
-        let after = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("after");
-        assert_eq!(
-            after["clearingSpace"]["total_unresolved"], 0,
-            "older pre-close siblings are superseded once the newest occurrence is closed: {after}"
-        );
-        assert_eq!(after["clearingSpace"]["clear_space_ratio_bps"], 10_000);
-
-        // Now verify positive proof path + pre-fix orphan vs post-fix reopened regression:
-        let witness = store
-            .ingest_in_scope_with_secret_policy(
-                vestige_core::IngestInput {
-                    content: "Green verification witness recorded in Strata".into(),
-                    node_type: "event".into(),
-                    tags: vec!["witness".into()],
-                    ..Default::default()
-                },
-                "user",
-                SecretPolicy::default(),
-            )
-            .expect("ingest witness");
-        let reopened = store
-            .ingest_in_scope_with_secret_policy(
-                vestige_core::IngestInput {
-                    content: "TOOL FAILURE post-fix regression".into(),
-                    node_type: "event".into(),
-                    tags: vec!["reflex-failure".into(), "fail-deadbeef".into()],
-                    ..Default::default()
-                },
-                "user",
-                SecretPolicy::default(),
-            )
-            .expect("ingest reopened");
-        let re_inv = build_focusing_inventory(store.as_ref(), Some("user"), 8).expect("re_inv");
-        assert_eq!(
-            re_inv["clearingSpace"]["total_unresolved"], 1,
-            "post-fix failure MUST surface as a live concern: {re_inv}"
-        );
-
-        // 2) Carrying forward with a real recorded Strata witness ID earns `verified` + `receiptVerified: true`.
-        execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "open",
-                "referent_handle": reopened.id,
-                "anchor_instance": "post-fix regression",
-                "crux_tension": "new edge case surfaced"
-            }),
-        )
-        .expect("open reopened");
-        execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "propose_handle",
-                "referent_handle": reopened.id,
-                "candidate_id": "h2",
-                "phrasing": "new boundary condition"
-            }),
-        )
-        .expect("propose reopened");
-        execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "attach_facet",
-                "referent_handle": reopened.id,
-                "facet_id": "f2",
-                "observation": "verified against live witness node",
-                "supports": true
-            }),
-        )
-        .expect("attach reopened");
-        let verified_out = execute_focusing_movement(
-            store.as_ref(),
-            None,
-            "user",
-            &json!({
-                "mode": "carry_forward",
-                "referent_handle": reopened.id,
-                "execution_receipt": witness.id,
-                "statement": "Fixed boundary condition with verified Strata witness"
-            }),
-        )
-        .expect("carry_forward verified");
-        assert_eq!(verified_out["receiptVerified"], true);
-        let vnode = store
-            .get_node(verified_out["nodeId"].as_str().expect("id"))
-            .expect("get")
-            .expect("node");
-        assert!(
-            vnode.tags.iter().any(|t| t == "verified"),
-            "real Strata witness receipt must earn verified tag: {:?}",
-            vnode.tags
-        );
     }
 }

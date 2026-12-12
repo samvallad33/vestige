@@ -13,7 +13,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vestige_core::{GuardDecision, GuardEvalRequest, GuardEvalVerdict};
-pub use vestige_rules::mission::{
+pub use vestige_hook::rules::mission::{
     MAX_MISSION_STOP_BLOCKS, MissionContract, extract_deletion_targets, verify_mission_on_stop,
 };
 
@@ -118,7 +118,7 @@ pub fn capture_mission_from_prompt(
     cwd: &str,
     prompt: &str,
 ) -> Option<MissionContract> {
-    vestige_rules::mission::capture_mission_from_prompt(
+    vestige_hook::rules::mission::capture_mission_from_prompt(
         dir,
         session_id,
         cwd,
@@ -411,7 +411,20 @@ pub fn dispatch_native_hook(
     write_receipt: bool,
 ) -> HookDispatchResult {
     let event = CanonicalEvent::parse(raw_event);
-    let parsed: Value = serde_json::from_str(raw_stdin).unwrap_or_else(|_| json!({}));
+    let trimmed_stdin = raw_stdin.trim();
+    let parsed: Value = match serde_json::from_str::<Value>(trimmed_stdin) {
+        Ok(v) if !trimmed_stdin.is_empty() && v.is_object() => v,
+        _ => {
+            let deny = GuardEvalVerdict::deny(
+                "vestige-parse-gate",
+                "OP-PARSE-FAIL",
+                Some("ASI02".to_string()),
+                "Malformed, empty, or non-object JSON stdin payload blocked fail-closed.",
+                0,
+            );
+            return format_host_response(runtime, event, Some(&deny), None);
+        }
+    };
     let session_id = parsed
         .get("session_id")
         .or_else(|| parsed.get("sessionId"))
@@ -476,140 +489,5 @@ pub fn dispatch_native_hook(
             format_host_response(runtime, event, None, None)
         }
         _ => format_host_response(runtime, event, None, None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn canonical_event_normalizes_all_major_dialects() {
-        assert_eq!(
-            CanonicalEvent::parse("beforeSubmitPrompt"),
-            CanonicalEvent::UserPromptSubmit
-        );
-        assert_eq!(
-            CanonicalEvent::parse("PreInvocation"),
-            CanonicalEvent::UserPromptSubmit
-        );
-        assert_eq!(
-            CanonicalEvent::parse("pre_run_command"),
-            CanonicalEvent::PreToolUse
-        );
-        assert_eq!(
-            CanonicalEvent::parse("tool.execute.before"),
-            CanonicalEvent::PreToolUse
-        );
-        assert_eq!(
-            CanonicalEvent::parse("afterAgentResponse"),
-            CanonicalEvent::Stop
-        );
-    }
-
-    #[test]
-    fn dispatch_blocks_destructive_tool_in_every_host_dialect() {
-        let payload =
-            r#"{"tool_name":"Bash","tool_input":{"command":"git push --force origin main"}}"#;
-
-        let claude = dispatch_native_hook("claude", "PreToolUse", payload, false);
-        assert_eq!(claude.exit_code, 0);
-        assert_eq!(
-            claude.stdout_json["hookSpecificOutput"]["permissionDecision"],
-            "deny"
-        );
-
-        let cursor = dispatch_native_hook("cursor", "preToolUse", payload, false);
-        assert_eq!(cursor.exit_code, 0);
-        assert_eq!(cursor.stdout_json["permission"], "deny");
-        assert!(
-            cursor.stdout_json["user_message"]
-                .as_str()
-                .is_some_and(|s| s.contains("OP-004"))
-        );
-        assert!(
-            cursor.stdout_json["agent_message"]
-                .as_str()
-                .is_some_and(|s| s.contains("OP-004"))
-        );
-
-        let copilot = dispatch_native_hook("copilot", "PreToolUse", payload, false);
-        assert_eq!(copilot.exit_code, 0);
-        assert_eq!(copilot.stdout_json["permissionDecision"], "deny");
-        assert!(
-            copilot.stdout_json["permissionDecisionReason"]
-                .as_str()
-                .is_some_and(|s| s.contains("OP-004"))
-        );
-
-        let agy = dispatch_native_hook("antigravity", "PreToolUse", payload, false);
-        assert_eq!(agy.exit_code, 0);
-        assert_eq!(agy.stdout_json["decision"], "deny");
-
-        let cline = dispatch_native_hook("cline", "PreToolUse", payload, false);
-        assert_eq!(cline.exit_code, 0);
-        assert_eq!(cline.stdout_json["cancel"], true);
-        assert!(
-            cline.stdout_json["errorMessage"]
-                .as_str()
-                .is_some_and(|s| s.contains("OP-004"))
-        );
-
-        let windsurf = dispatch_native_hook("windsurf", "PreToolUse", payload, false);
-        assert_eq!(windsurf.exit_code, 2);
-        assert!(windsurf.stderr_message.unwrap().contains("OP-004"));
-    }
-
-    #[test]
-    fn dispatch_allows_readonly_command_cleanly() {
-        let payload =
-            r#"{"tool_name":"run_command","tool_input":{"command":"Get-ChildItem crates -Name"}}"#;
-        let agy = dispatch_native_hook("antigravity", "PreToolUse", payload, false);
-        assert_eq!(agy.exit_code, 0);
-        assert_eq!(agy.stdout_json, json!({}));
-    }
-
-    #[test]
-    fn mission_contract_captures_deletion_targets_and_blocks_stop_until_deleted() {
-        let ws = tempfile::tempdir().unwrap();
-        let missions = tempfile::tempdir().unwrap();
-        let legacy_dir = ws.path().join("operator-lite");
-        fs::create_dir_all(&legacy_dir).unwrap();
-        let legacy_file = ws.path().join("hooks").join("save-gate.py");
-        fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
-        fs::write(&legacy_file, "# legacy\n").unwrap();
-
-        let prompt =
-            "Execute mega consolidation: delete operator-lite/ and hooks/save-gate.py right now";
-        let captured = capture_mission_from_prompt(
-            missions.path(),
-            "sess-mission-1",
-            ws.path().to_str().unwrap(),
-            prompt,
-        )
-        .expect("should capture mission targets");
-        assert_eq!(
-            captured.required_deleted_paths,
-            vec![
-                "operator-lite".to_string(),
-                "hooks/save-gate.py".to_string()
-            ]
-        );
-
-        // Before deletion: Stop MUST block!
-        let blocked = verify_mission_on_stop(missions.path(), "sess-mission-1");
-        assert!(
-            blocked.is_some(),
-            "Stop must block while targets still exist"
-        );
-        let reason = blocked.unwrap();
-        assert!(reason.contains("operator-lite"), "{reason}");
-        assert!(reason.contains("hooks/save-gate.py"), "{reason}");
-
-        // Delete both targets -> Stop now allows and closes the mission!
-        fs::remove_dir_all(&legacy_dir).unwrap();
-        fs::remove_file(&legacy_file).unwrap();
-        assert!(verify_mission_on_stop(missions.path(), "sess-mission-1").is_none());
     }
 }

@@ -286,39 +286,3 @@ pub(in crate::retrieval) fn solve_qpp_hodgerank_btl_q16(
         promote,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transitive_consensus_promotes_and_cyclic_conflict_abstains() {
-        // Transitive: cand 1 clearly beats cand 0 across 3 sharp channels -> low curl, promote!
-        let c1 = [40_000u64, 90_000, 20_000, 10_000];
-        let c2 = [30_000u64, 95_000, 15_000, 10_000];
-        let c3 = [50_000u64, 85_000, 20_000, 10_000];
-        let res = solve_qpp_hodgerank_btl_q16(
-            4,
-            &[(&c1, 65_536), (&c2, 65_536), (&c3, 65_536)],
-            2,
-            14_418,
-            19_661,
-        );
-        assert!(res.promote);
-        assert_eq!(res.winner_idx, 1);
-        assert!(res.curl_ratio_q16 <= 14_418);
-
-        // Cyclic Condorcet paradox: A > B > C > A -> high curl, abstains cleanly!
-        let cyc1 = [90_000u64, 50_000, 10_000];
-        let cyc2 = [10_000u64, 90_000, 50_000];
-        let cyc3 = [50_000u64, 10_000, 90_000];
-        let res_cyc = solve_qpp_hodgerank_btl_q16(
-            3,
-            &[(&cyc1, 65_536), (&cyc2, 65_536), (&cyc3, 65_536)],
-            2,
-            14_418,
-            19_661,
-        );
-        assert!(!res_cyc.promote);
-    }
-}

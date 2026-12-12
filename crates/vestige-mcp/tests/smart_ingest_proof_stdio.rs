@@ -504,13 +504,13 @@ fn proof_carrying_write_path_over_real_stdio() {
 
     // --- on-disk proofs: seal, verify, inspect edges and echo records ---
     {
-        let mut store = strata_store::StrataStore::open(data.path()).unwrap();
+        let mut store = strata::store::StrataStore::open(data.path()).unwrap();
         store.seal_checkpoint().unwrap();
     }
-    let report = strata_verify::verify_path(data.path());
+    let report = strata::verify::verify_path(data.path());
     assert!(report.ok, "strata-verify failed: {}", report.json);
 
-    let store = strata_store::StrataStore::open(data.path()).unwrap();
+    let store = strata::store::StrataStore::open(data.path()).unwrap();
     let echo_record = store
         .get_node(&echo)
         .unwrap_or_else(|| panic!("echo node {echo} must exist"));

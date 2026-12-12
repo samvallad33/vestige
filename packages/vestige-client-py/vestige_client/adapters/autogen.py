@@ -41,7 +41,7 @@ class VestigeCausalMemory:
 
     def query(self, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
         res = self.client.recall(query=query, limit=limit, scope=self.scope)
-        return list(res.get("results") or res.get("memories") or [])
+        return list(res.get("nodes") or res.get("results") or res.get("memories") or [])
 
     def trace_cause(self, handle: str, *, depth: int = 5) -> dict[str, Any]:
         return self.client.causal_walk(handle, direction="backward", depth=depth)

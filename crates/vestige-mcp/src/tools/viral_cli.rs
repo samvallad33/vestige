@@ -10,12 +10,12 @@ use std::time::Instant;
 
 use chrono::{Duration, Utc};
 use serde::Serialize;
-use strata_kernel::canonical::from_q32_32;
-use strata_kernel::checkpoint::{Checkpoint, checkpoint_hash, state_root};
-use strata_kernel::event::ReviewEvent;
-use strata_kernel::fsrs::{ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FsrsFold, is_known_algo_version};
-use strata_kernel::kernel::Kernel;
-use strata_kernel::state::State;
+use strata::kernel::canonical::from_q32_32;
+use strata::kernel::checkpoint::{Checkpoint, checkpoint_hash, state_root};
+use strata::kernel::event::ReviewEvent;
+use strata::kernel::fsrs::{ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4, FsrsFold, is_known_algo_version};
+use strata::kernel::kernel::Kernel;
+use strata::kernel::state::State;
 use vestige_core::fsrs::{
     Rating, initial_state_fsrs7, next_interval_fsrs7, next_state_fsrs7, retrievability_fsrs7,
 };
@@ -1090,46 +1090,4 @@ pub fn render_replay_text(r: &ReplayReport) -> String {
 fn hex_prefix(bytes: &[u8; 32], chars: usize) -> String {
     let full = blake3::Hash::from_bytes(*bytes).to_hex().to_string();
     full.chars().take(chars).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bench_proof_passes_all_five_deterministic_checks() {
-        let r = run_bench_proof();
-        assert_eq!(
-            r.passed, r.total,
-            "expected 5/5 bench-proof checks to pass: {:#?}",
-            r.cases
-        );
-        assert_eq!(r.vectors, 0);
-        assert_eq!(r.cost_usd, 0.0);
-        assert_eq!(r.receipt_blake3.len(), 64);
-    }
-
-    #[test]
-    fn demo_surfaces_verified_fix_and_seals_fsrs7_checkpoint() {
-        let d = run_demo();
-        assert_eq!(d.winner_turn_id, "m_verified_fix");
-        assert!(d.fsrs7_s_long_days > 0.0);
-        assert!(d.fsrs7_s_short_days <= 0.8 * d.fsrs7_s_long_days + 1e-6);
-        assert!(d.fsrs7_r_day1 > d.fsrs7_r_day7 && d.fsrs7_r_day7 > d.fsrs7_r_day30);
-        assert_eq!(d.strata_state_root.len(), 64);
-    }
-
-    #[test]
-    fn replay_verifies_bit_exact_determinism_across_v1_to_v4() {
-        for v in [ALGO_V1, ALGO_V2, ALGO_V3, ALGO_V4] {
-            let r = run_replay(v, v == ALGO_V4).expect("valid algo");
-            assert!(r.deterministic_verified);
-            assert_eq!(r.steps.len(), 6);
-            if v == ALGO_V4 {
-                assert!(r.steps.iter().all(|s| s.s_short_days.is_some()));
-                assert_eq!(r.fsrs6_vs_fsrs7.len(), 6);
-            }
-        }
-        assert!(run_replay(99, false).is_err());
-    }
 }

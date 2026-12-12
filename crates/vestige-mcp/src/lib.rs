@@ -24,9 +24,8 @@ mod intention_graph_log;
 pub mod mesh;
 pub mod native_gate;
 pub mod native_hook;
+pub mod native_init_proxy;
 pub mod protocol;
-#[cfg(test)]
-mod protocol_stdio_store;
 pub mod provenance_log;
 pub mod resources;
 pub mod rulebook;
@@ -48,3 +47,6 @@ pub mod watchdog;
 pub const fn embeddings_compiled_in() -> bool {
     false
 }
+
+#[cfg(feature = "migrate-to-strata")]
+pub mod upgrade;

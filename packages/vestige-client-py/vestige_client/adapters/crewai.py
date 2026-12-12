@@ -38,7 +38,7 @@ class VestigeMemory:
 
     def search(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         res = self.client.recall(query=query, limit=limit, scope=self.scope)
-        return list(res.get("results") or res.get("memories") or [])
+        return list(res.get("nodes") or res.get("results") or res.get("memories") or [])
 
     def reset(self) -> dict[str, Any]:
         # Append-only safety invariant: never erases bytes; suppresses crew tag view.

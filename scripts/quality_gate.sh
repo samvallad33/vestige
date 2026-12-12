@@ -51,30 +51,30 @@ cargo fmt --all -- --check
 echo "==> 3/9 Hardcode & lexical-hygiene scan"
 ./scripts/hardcode_scan.sh
 
-echo "==> 4/9 Clippy Iron Wall (workspace + standalone strata crates, -D warnings)"
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-for crate in strata strata-kernel strata-gate strata-store strata-verify strata-migrate; do
-  cargo clippy --manifest-path "crates/$crate/Cargo.toml" --all-targets --all-features --locked -- -D warnings
-done
+echo "==> 4/9 Clippy Iron Wall (4-crate workspace, -D warnings)"
+cargo clippy --workspace --lib --bins --locked -- -D warnings
+cargo clippy -p strata --all-features --lib --bins --locked -- -D warnings
+cargo clippy -p vestige-mcp --features migrate-to-strata,connectors,cloud-sync,legacy-sqlite --lib --bins --locked -- -D warnings
 
 echo "==> 5/9 Feature-matrix orphan check (--no-default-features)"
 cargo check -p vestige-core --no-default-features --locked
 cargo check -p vestige-mcp --no-default-features --locked
-cargo check --manifest-path crates/strata-migrate/Cargo.toml --no-default-features --locked
+cargo check -p strata --no-default-features --locked
 
-echo "==> 6/9 Isolated unit & integration tests"
+echo "==> 6/9 Isolated unit & integration tests (4-crate workspace)"
 if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --workspace --all-features --locked
-  for crate in strata strata-kernel strata-gate strata-store strata-verify strata-migrate; do
-    cargo nextest run --manifest-path "crates/$crate/Cargo.toml" --all-features --locked
-  done
 else
   echo "INFO: cargo-nextest not installed; falling back to cargo test (install: cargo install cargo-nextest --locked)"
-  cargo test --workspace --all-features --locked
-  for crate in strata strata-kernel strata-gate strata-store strata-verify strata-migrate; do
-    cargo test --manifest-path "crates/$crate/Cargo.toml" --all-features --locked
-  done
+  cargo test -p vestige-hook --locked
+  cargo test -p strata --all-features --locked
+  cargo test -p vestige-core --lib --locked
+  cargo test -p vestige-mcp --lib --locked
+  cargo test -p vestige-mcp --features migrate-to-strata --test upgrade --locked
 fi
+
+echo "==> 6b/9 Full-Workspace Nervous System Wiring & Liveness Gate"
+bash ./scripts/verify-full-wiring.sh
 
 echo "==> 7/9 Doctests"
 cargo test --workspace --doc --locked

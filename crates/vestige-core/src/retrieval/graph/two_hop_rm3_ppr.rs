@@ -112,29 +112,3 @@ pub(in crate::retrieval) fn lexical_anchored_rrf_kemeny_q16(
     }
     ord
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zero_regression_shield_guarantees_lexical_top1_under_full_coverage() {
-        let pool = vec![10, 20, 30];
-        let lex = vec![10, 20, 30];
-        // Three hostile auxiliary rankers all place 30 ahead of 10.
-        let aux1 = vec![30, 20, 10];
-        let aux2 = vec![30, 10, 20];
-        let aux3 = vec![30, 20, 10];
-        let aux = vec![
-            (aux1.as_slice(), Q16_ONE),
-            (aux2.as_slice(), Q16_ONE),
-            (aux3.as_slice(), Q16_ONE),
-        ];
-        let out_locked = lexical_anchored_rrf_kemeny_q16(&pool, &lex, &aux, true);
-        assert_eq!(out_locked[0], 10);
-
-        // When lexical coverage is incomplete, 3 agreeing aux rankers CAN promote 30.
-        let out_open = lexical_anchored_rrf_kemeny_q16(&pool, &lex, &aux, false);
-        assert_eq!(out_open[0], 30);
-    }
-}

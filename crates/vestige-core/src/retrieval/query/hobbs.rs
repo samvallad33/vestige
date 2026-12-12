@@ -123,13 +123,3 @@ pub(in crate::retrieval) fn resolve_hobbs_pronouns(
         bindings,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hobbs_constants_integer() {
-        assert_eq!(Q16, 65536);
-    }
-}

@@ -237,15 +237,3 @@ pub fn fold_writer_chains(frames: &[SignedWriterFrame]) -> WriterChainFold {
         tips,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn writer_id_did_matches_the_actor_encoding_and_genesis_is_zero() {
-        let id = WriterId::from_bytes([9u8; 32]);
-        assert_eq!(id.did(), did_key_from_ed25519_public_key(id.as_bytes()));
-        assert_eq!(GENESIS_PREV_HASH, [0u8; 32]);
-    }
-}

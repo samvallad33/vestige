@@ -3,70 +3,135 @@ name = "strata"
 version = "7.2.1"
 edition.workspace = true
 rust-version.workspace = true
-description = "Strata: append-only, fail-stop write-ahead log with hash-chained, signed segments"
+authors.workspace = true
+repository.workspace = true
+description = "Strata: unified Bitemporal Causal Proof Engine, FSRS-7 determinism kernel, gate runtime, store, verifier, hybrid Ed25519 + ML-DSA-65 proofs, and optional QUIC mesh"
 license = "AGPL-3.0-only"
 publish = false
+autobins = false
 
-# Intentionally standalone: the empty [workspace] table keeps this crate out of
-# the repository root workspace so it builds and tests on its own. Integration
-# wiring removes this table (and adds the crate to the root members) later.
+[lib]
+name = "strata"
+path = "src/lib.rs"
+
+[[bin]]
+name = "strata-verify"
+path = "src/bin/strata_verify.rs"
+
+[[bin]]
+name = "vestige-verify-proof"
+path = "src/bin/verify_proof.rs"
+
+[[bin]]
+name = "make-v3-fixture"
+path = "src/bin/make-v3-fixture.rs"
+required-features = ["sqlite-reader"]
+
+[features]
+default = ["std"]
+std = []
+# Test-only fault injection (simulated full disk).
+failpoints = []
+# Peer-to-peer chain sync over iroh QUIC.
+mesh = ["dep:iroh", "dep:aws-lc-rs", "dep:spake2", "dep:qrcode"]
+# Read-only v3 SQLite migration source reader. Off by default so shipped binaries never link SQLite.
+sqlite-reader = ["dep:rusqlite", "dep:vestige-core", "dep:chrono", "dep:anyhow"]
 
 [dependencies]
-# borsh >= 1.6 ships derive macros behind an opt-in feature.
 borsh = { version = "1", features = ["derive"] }
 blake3 = "1.8.8"
-ed25519-dalek = "3"
-# OS CSPRNG for the log signing seed and ids on every platform, so the
-# Windows path is the same code CI exercises on unix.
+ed25519-dalek = { version = "3", features = ["fast", "rand_core"] }
+fips204 = "0.5"
 getrandom = "0.4"
+libm = "0.2"
+rapidhash = "4.5"
+lz4_flex = { version = "0.11", default-features = false, features = ["frame", "std"] }
+unicode-normalization = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+base64 = "0.23"
+thiserror = "2"
 
-# Unix-only: libc provides fcntl(F_FULLFSYNC) on macOS and kill(pid, 0) for the
-# stale single-writer lock probe; neither is reachable from std.
-[features]
-# Test-only fault injection (simulated full disk). Off by default; the store's
-# integration tests enable it through a dev-dependency.
-failpoints = []
+# Optional mesh dependencies
+iroh = { version = "1.5.0", default-features = false, features = ["metrics", "portmapper", "tls-aws-lc-rs"], optional = true }
+aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
+spake2 = { version = "0.4", optional = true }
+qrcode = { version = "0.14", optional = true }
+
+# Optional v3 SQLite migration reader dependencies (never enabled in default feature graph)
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+anyhow = { version = "1", optional = true }
+vestige-core = { path = "../vestige-core", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+vestige-core = { path = "../vestige-core", default-features = false, features = ["codebase-git"] }
 
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-must_use_candidate = "allow"
-too_many_lines = "allow"
-similar_names = "allow"
-doc_markdown = "allow"
-return_self_not_must_use = "allow"
-struct_excessive_bools = "allow"
-fn_params_excessive_bools = "allow"
-redundant_clone = "warn"
-needless_collect = "warn"
-collection_is_never_read = "warn"
-unwrap_used = "deny"
-expect_used = "warn"
-panic = "deny"
-todo = "deny"
-unimplemented = "deny"
-dbg_macro = "deny"
-indexing_slicing = "deny"
-cast_possible_truncation = "warn"
-cast_sign_loss = "warn"
-cast_precision_loss = "warn"
-cast_lossless = "warn"
-float_cmp = "deny"
-undocumented_unsafe_blocks = "deny"
-multiple_unsafe_ops_per_block = "deny"
-print_stdout = "deny"
-print_stderr = "deny"
-mem_forget = "deny"
-rc_mutex = "deny"
-allow_attributes_without_reason = "deny"
-or_fun_call = "deny"
+[[test]]
+name = "disk_full"
+path = "tests/disk_full.rs"
+required-features = ["failpoints"]
+
+[[test]]
+name = "carryover"
+path = "tests/carryover.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "dangling"
+path = "tests/dangling.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "fsrs_state"
+path = "tests/fsrs_state.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "migrate"
+path = "tests/migrate.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "receipt_honesty"
+path = "tests/receipt_honesty.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "scratch"
+path = "tests/scratch.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "staging"
+path = "tests/staging.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "v3_acceptance"
+path = "tests/v3_acceptance.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "key_pin"
+path = "tests/key_pin.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "migration"
+path = "tests/migration.rs"
+required-features = ["sqlite-reader"]
+
+[[test]]
+name = "readonly"
+path = "tests/readonly.rs"
+required-features = ["sqlite-reader"]
+
+[lints]
+workspace = true

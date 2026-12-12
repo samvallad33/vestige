@@ -721,6 +721,26 @@ function checkCargoFastPath(cmd, cfg) {
   return null;
 }
 
+function defaultPlatformDataDir(home = os.homedir(), platform = process.platform, env = process.env) {
+  if (env && env.VESTIGE_DATA_DIR && String(env.VESTIGE_DATA_DIR).trim()) {
+    const raw = String(env.VESTIGE_DATA_DIR).trim();
+    return raw === '~' ? home : raw.replace(/^~(?=[\\/])/, home);
+  }
+  let primary;
+  if (platform === 'win32') {
+    const roaming = (env && env.APPDATA) || path.join(home, 'AppData', 'Roaming');
+    primary = path.join(roaming, 'vestige', 'core', 'data');
+  } else if (platform === 'darwin') {
+    primary = path.join(home, 'Library', 'Application Support', 'com.vestige.core');
+  } else {
+    const xdg = (env && env.XDG_DATA_HOME) || path.join(home, '.local', 'share');
+    primary = path.join(xdg, 'vestige');
+  }
+  const legacy = path.join(home, '.vestige', 'store');
+  if (!fs.existsSync(primary) && fs.existsSync(legacy)) return legacy;
+  return primary;
+}
+
 function readCompiledRulesSnapshot(cfg) {
   const dirs = [];
   if (cfg && cfg.dataDir) dirs.push(cfg.dataDir);
@@ -742,7 +762,7 @@ function readCompiledRulesSnapshot(cfg) {
       const parsed = JSON.parse(fs.readFileSync(storesPath, 'utf8'));
       const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed && parsed.stores) ? parsed.stores : []);
       for (const item of arr) {
-        const d = typeof item === 'string' ? item : (item && item.data_dir);
+        const d = typeof item === 'string' ? item : (item && (item.path || item.data_dir));
         if (d && !dirs.includes(d)) dirs.push(d);
       }
     }
@@ -915,6 +935,7 @@ function evaluateCompiledToolOrder(snap, toolName, command, completedTools, cand
         return `Vestige Active Rule Gate [MEM-RULE ${rule.source_memory_id}]: ${rule.summary} (matched: \`${verbHit || toolName}\`).`;
       }
     } else if (pred.kind === 'forbid_path_prefix') {
+      if (batesonRemediationExempt) continue;
       const frag = lexicalNormalizePath(pred.path_fragment || '').replace(/^\/+|\/+$/g, '');
       if (!frag || normPaths.length === 0) continue;
       const hitPath = normPaths.find((np) => (
@@ -1597,6 +1618,7 @@ module.exports = {
   isShellBlindRead,
   hasFreshSlowBuildPermit,
   checkCargoFastPath,
+  defaultPlatformDataDir,
   readCompiledRulesSnapshot,
   evaluateCompiledToolOrder,
   canonicalToolFamily,

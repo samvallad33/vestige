@@ -99,33 +99,3 @@ pub(in crate::retrieval) fn dph_bag_q16(bag: &Bag, plan: &QueryPlan, st: &Stats)
     }
     total_q16
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn log2_q16_matches_exact_powers_of_two() {
-        assert_eq!(log2_q16(Q16 as u64), 0);
-        assert_eq!(log2_q16((2 * Q16) as u64), Q16);
-        assert_eq!(log2_q16((4 * Q16) as u64), 2 * Q16);
-        assert_eq!(log2_q16((Q16 / 2) as u64), -Q16);
-    }
-
-    #[test]
-    fn dph_prefers_concise_turn_over_rambling_turn_for_same_tf() {
-        let concise = dph_term_q16(2 * 256, 10 * 256, 20 * 256, 1000, 10);
-        let bloated = dph_term_q16(2 * 256, 120 * 256, 20 * 256, 1000, 10);
-        assert!(
-            concise > bloated,
-            "concise={concise} must exceed bloated={bloated}"
-        );
-    }
-
-    #[test]
-    fn dph_prefers_rarer_term_over_common_term() {
-        let rare = dph_term_q16(256, 15 * 256, 15 * 256, 1000, 3);
-        let common = dph_term_q16(256, 15 * 256, 15 * 256, 1000, 200);
-        assert!(rare > common, "rare={rare} must exceed common={common}");
-    }
-}

@@ -271,7 +271,7 @@ function loadConfig(runtime, explicitConfig) {
   const dataDir = resolveHome(
     cfg.dataDir
     || process.env.VESTIGE_DATA_DIR
-    || path.join(home, '.vestige', 'store')
+    || hardGates.defaultPlatformDataDir(home, process.platform, process.env)
   );
 
   // Ephemeral runtime config in case user copied only hooks/runtimes/<host> without running setup.
@@ -625,7 +625,7 @@ function toCanonicalPayload(runtime, nativeEvent, canonEvent, input) {
     out.tool_use_id = String(
       input.tool_use_id || input.toolUseId || input.call_id ||
       (input.toolCall && input.toolCall.id) || (input.tool_call && input.tool_call.id) ||
-      `${runtime}-${session.slice(0, 8)}`
+      `${runtime}-${session.slice(0, 8)}-${crypto.createHash('sha256').update(JSON.stringify({ t: tc.tool_name, i: tc.tool_input })).digest('hex').slice(0, 10)}`
     );
   }
 
@@ -1024,12 +1024,13 @@ async function handlePreToolUse(cfg, payload, nativeEvent) {
   if (preGate.deny) {
     return { deny: true, reason: preGate.reason };
   }
-  if (preGate.fastAllow) {
+  if (preGate.fastAllow && !(process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim())) {
     return { allow: true };
   }
 
-  // 1. Native Rust Operator Gate (if enabled/present)
-  if (cfg.gate || cfg.enforceGuard) {
+  // 1. Native Rust Operator Gate (if enabled/present or VESTIGE_PASSPORT active)
+  const hasPassportEnv = Boolean(process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim());
+  if (cfg.gate || cfg.enforceGuard || hasPassportEnv) {
     const useNative = !cfg.gate || cfg.gate === 'native';
     let r;
     const gateInput = JSON.stringify({ ...payload, completed_tools: completedTools });
@@ -1683,15 +1684,33 @@ module.exports = {
 
 if (require.main === module) {
   let raw = '';
-  try {
-    raw = fs.readFileSync(0, 'utf8');
-  } catch (err) {
-    if (process.env.VESTIGE_DEBUG_HOOK === '1') {
-      process.stderr.write(`[vestige-bridge] stdin read warning: ${err.message}\n`);
+  let stdinReadErr = '';
+  {
+    const chunks = [];
+    const buf = Buffer.alloc(65536);
+    for (let retries = 0; retries < 50; ) {
+      try {
+        const n = fs.readSync(0, buf, 0, buf.length, null);
+        if (n === 0) break;
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+      } catch (err) {
+        if (err && (err.code === 'EAGAIN' || err.code === 'EINTR')) {
+          retries += 1;
+          hardGates.sleepMsSync(2);
+          continue;
+        }
+        if (err && err.code === 'EOF') break;
+        stdinReadErr = (err && (err.code || err.message)) || 'stdin read error';
+        if (process.env.VESTIGE_DEBUG_HOOK === '1') {
+          process.stderr.write(`[vestige-bridge] stdin read warning: ${stdinReadErr}\n`);
+        }
+        break;
+      }
     }
+    raw = Buffer.concat(chunks).toString('utf8');
   }
   let input = {};
-  let parseErr = '';
+  let parseErr = stdinReadErr && !raw ? stdinReadErr : '';
   if (raw && raw.trim()) {
     try {
       const parsed = JSON.parse(raw);

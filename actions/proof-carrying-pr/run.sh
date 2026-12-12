@@ -19,7 +19,7 @@ bin="${VESTIGE_VERIFY_PROOF_BIN:-}"
 if [ -z "$bin" ]; then
   echo "::group::Build vestige-verify-proof"
   cargo build --release --locked --quiet \
-    --manifest-path "$source_root/crates/vestige-proof/Cargo.toml" \
+    --manifest-path "$source_root/crates/strata/Cargo.toml" \
     --bin vestige-verify-proof
   bin="$source_root/target/release/vestige-verify-proof"
   echo "::endgroup::"

@@ -4,7 +4,7 @@
 # archives (with SHA-256 verification) onto Debian Bookworm (glibc 2.36 >= 2.34).
 # Stamps the Official MCP Registry OCI ownership annotation.
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 ARG VESTIGE_VERSION=7.2.1
 ARG TARGETARCH

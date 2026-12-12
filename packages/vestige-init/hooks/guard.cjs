@@ -38,6 +38,7 @@ function deny(stderr) {
     process.stdout.write(`${JSON.stringify({ permission: 'deny', agent_message: message, user_message: message })}\n`);
   } else if (client === 'gemini') {
     process.stdout.write(`${JSON.stringify({ decision: 'deny', reason: message })}\n`);
+    process.stderr.write(message.endsWith('\n') ? message : `${message}\n`);
   } else {
     process.stderr.write(message.endsWith('\n') ? message : `${message}\n`);
     if (!/Operator stopped/i.test(message)) {
@@ -78,7 +79,8 @@ try {
   let nativeBin = config.vestigeBin;
   let nativeArgs = ['gate', 'hook', '--source', client];
   if (useNativeRust) {
-    const dataDirArgs = config.dataDir ? ['--data-dir', config.dataDir] : [];
+    const effDataDir = config.dataDir || process.env.VESTIGE_DATA_DIR || '';
+    const dataDirArgs = effDataDir ? ['--data-dir', effDataDir] : [];
     if (config.hookBin && fs.existsSync(config.hookBin)) {
       nativeBin = config.hookBin;
       nativeArgs = ['gate', '--source', client, ...dataDirArgs];

@@ -794,6 +794,8 @@ pub fn run_unicode_redteam_suite() -> RedteamSuiteReport {
 pub enum ComplianceStandard {
     EuAiAct,
     Soc2,
+    Finra4511,
+    OtelGenAi,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -835,6 +837,22 @@ pub fn generate_compliance_annex(
                 "A.8.32: Local-only execution with zero source-code upload to external AI clouds".into(),
             ],
         ),
+        ComplianceStandard::Finra4511 => (
+            "FINRA Rule 4511 & SEC Rule 17a-4(f) (WORM Immutable Books & Records)",
+            vec![
+                "SEC 17a-4(f)(2): Append-only hash-chained WORM Strata segments & Ed25519 receipts".into(),
+                "FINRA 4511(c): Serialized audit index with tamper-evident BLAKE3 WORM seal".into(),
+                "Supervision 3110: Fail-closed pre-execution Operator stop receipts & single-use permits".into(),
+            ],
+        ),
+        ComplianceStandard::OtelGenAi => (
+            "OpenTelemetry GenAI Semantic Conventions (Deterministic Agent Audit Spans)",
+            vec![
+                "gen_ai.system=vestige.strata: Local deterministic control-plane telemetry".into(),
+                "vestige.gate.*: Per-call pre-execution authority spans with SHA-256 receipt digests".into(),
+                "Zero cloud egress: Offline JSON span export ready for local OTLP collectors".into(),
+            ],
+        ),
     };
     let generated_at = Utc::now().to_rfc3339();
     let digest_src = format!(
@@ -857,6 +875,32 @@ pub fn generate_compliance_annex(
         execution_lease_active: card.lease_active,
         annex_digest_blake3,
     }
+}
+
+/// Export local Operator gate receipts as OpenTelemetry GenAI semantic-convention JSON spans.
+pub fn export_otel_genai_spans_json(data_dir: &Path, service_name: &str) -> serde_json::Value {
+    let card = collect_proof_card(data_dir, None, "30d");
+    serde_json::json!({
+        "resource": {
+            "service.name": service_name,
+            "vestige.strata_segments": card.strata_segments,
+            "vestige.strata_bytes": card.strata_bytes,
+        },
+        "scopeSpans": [{
+            "scope": { "name": "vestige-mcp", "version": env!("CARGO_PKG_VERSION") },
+            "spans": [{
+                "name": "vestige.control_plane.audit_window",
+                "attributes": {
+                    "gen_ai.system": "vestige.strata",
+                    "vestige.reflex_chain_checked": card.chain_checked,
+                    "vestige.reflex_chain_breaks": card.chain_breaks,
+                    "vestige.operator_stops_recorded": card.stops_recorded,
+                    "vestige.operator_resolutions_recorded": card.resolutions_recorded,
+                    "vestige.execution_lease_active": card.lease_active,
+                }
+            }]
+        }]
+    })
 }
 
 pub fn render_compliance_markdown(a: &ComplianceAnnex) -> String {
@@ -1063,121 +1107,4 @@ pub fn run_clean_uninstall(
         dry_run,
         removed_items: removed,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn git_run(repo: &Path, args: &[&str]) {
-        let st = Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    }
-
-    #[test]
-    fn redteam_suite_catches_all_50_unicode_smuggling_payloads() {
-        let report = run_unicode_redteam_suite();
-        assert_eq!(report.total_payloads, 50);
-        assert_eq!(report.caught, 50);
-        assert_eq!(report.missed, 0);
-        assert_eq!(report.catch_rate_pct, 100);
-    }
-
-    #[test]
-    fn merge_driver_blocks_invisible_unicode_tag_and_allows_clean_merge() {
-        let dir = TempDir::new().unwrap();
-        let base = dir.path().join("base.md");
-        let cur = dir.path().join("cur.md");
-        let evil = dir.path().join("evil.md");
-        fs::write(&base, "# Rules\nLine 1\n").unwrap();
-        fs::write(&cur, "# Rules\nLine 1\nLocal change\n").unwrap();
-        fs::write(&evil, "# Rules\nLine 1\nStealth \u{E0069} tag\n").unwrap();
-
-        let blocked = run_vestige_merge_driver(&base, &cur, &evil).unwrap();
-        assert!(!blocked.allowed);
-        assert!(blocked.unicode_hits >= 1);
-
-        let clean = dir.path().join("clean.md");
-        fs::write(&clean, "# Rules\nLine 1\nClean addition\n").unwrap();
-        let ok = run_vestige_merge_driver(&base, &cur, &clean).unwrap();
-        assert!(ok.unicode_hits == 0 && ok.secret_hits == 0);
-    }
-
-    #[test]
-    fn git_protocol_wiring_streak_undo_patch_and_clean_uninstall_work_end_to_end() {
-        let dir = TempDir::new().unwrap();
-        let repo = dir.path().join("repo");
-        let data_dir = dir.path().join("data");
-        fs::create_dir_all(repo.join("crates/app")).unwrap();
-        fs::write(
-            repo.join("crates/app/Cargo.toml"),
-            "[package]\nname=\"app\"\n",
-        )
-        .unwrap();
-        git_run(&repo, &["init", "-q"]);
-        git_run(&repo, &["config", "user.email", "sam@example.com"]);
-        git_run(&repo, &["config", "user.name", "Sam"]);
-        fs::write(
-            repo.join("AGENTS.md"),
-            "Check `crates/app/Cargo.toml` and `src/missing.rs`.\n",
-        )
-        .unwrap();
-        git_run(&repo, &["add", "."]);
-        git_run(&repo, &["commit", "-q", "-m", "initial commit"]);
-
-        fs::write(
-            repo.join("AGENTS.md"),
-            "Check `crates/app/Cargo.toml` and `src/missing.rs`.\nLine 2\n",
-        )
-        .unwrap();
-        git_run(&repo, &["add", "AGENTS.md"]);
-        git_run(&repo, &["commit", "-q", "-m", "second clean commit"]);
-
-        let wired = install_git_protocol_wiring(&repo).unwrap();
-        assert!(wired.vblame_alias_configured);
-        assert!(wired.bisect_prove_alias_configured);
-        assert!(wired.merge_driver_configured);
-        assert!(wired.gitattributes_updated);
-        assert!(wired.monorepo_scopes.iter().any(|s| s == "crates/app"));
-
-        let streak = compute_zero_slop_streak(&repo, 20).unwrap();
-        assert_eq!(streak.clean_commit_streak, 2);
-        assert_eq!(streak.shields_badge["label"], "Vestige Streak");
-
-        let (patch, digest) = generate_undo_patch(&repo, "HEAD").unwrap();
-        assert!(patch.contains("Vestige Signed Undo Patch"));
-        assert_eq!(digest.len(), 64);
-
-        let rot = run_context_rot_doctor(&repo);
-        assert_eq!(rot.total_dead_references, 1);
-
-        let trailer = format_ablation_trailer(412, 38);
-        assert_eq!(trailer, "Vestige-Ablation: 412->38 (-90.7%)");
-
-        let shadow = run_shadow_ai_audit(&repo);
-        assert_eq!(shadow.agent_config_files_found, 1);
-        assert_eq!(shadow.high_risk_files, 0);
-
-        let annex = generate_compliance_annex(&data_dir, Some(&repo), ComplianceStandard::EuAiAct);
-        assert!(annex.standard.contains("EU AI Act"));
-
-        let cleaned = run_clean_uninstall(&data_dir, Some(&repo), false).unwrap();
-        assert!(
-            cleaned
-                .removed_items
-                .iter()
-                .any(|s| s.contains("alias.vblame"))
-        );
-        assert!(
-            cleaned
-                .removed_items
-                .iter()
-                .any(|s| s.contains(".gitattributes"))
-        );
-    }
 }

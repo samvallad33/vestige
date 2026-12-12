@@ -194,7 +194,7 @@ fn dream_compile_stdio_completes_from_recorded_edges() {
     {
         // The first ingest was written a month ago, so it has decayed with
         // elapsed time and has the lowest retrievability.
-        let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
+        let mut store = strata::store::StrataStore::open(dir.path()).unwrap();
         let month_ago = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -236,7 +236,7 @@ fn dream_compile_stdio_completes_from_recorded_edges() {
 
     // Live-store verify keys off store.meta, which a checkpoint seal writes.
     {
-        let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
+        let mut store = strata::store::StrataStore::open(dir.path()).unwrap();
         store.seal_checkpoint().unwrap();
     }
     let bin = verify_bin();

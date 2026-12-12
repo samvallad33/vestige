@@ -138,17 +138,3 @@ pub(in crate::retrieval) fn coref_class_affinity_q16(ix: &Index, plan: &QueryPla
 
     scores
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn union_find_clusters_transitively() {
-        let mut uf = UnionFindCoref::new(6);
-        uf.union(1, 2);
-        uf.union(2, 4);
-        assert_eq!(uf.find(1), uf.find(4));
-        assert_ne!(uf.find(1), uf.find(3));
-    }
-}

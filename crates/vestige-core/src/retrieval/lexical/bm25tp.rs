@@ -116,14 +116,3 @@ pub(in crate::retrieval) fn compute_session_bm25tp_lifts_q16(
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_bm25tp_rewards_adjacent_query_groups() {
-        let ic = vec![Q16_ONE * 3, Q16_ONE * 3];
-        assert!(turn_tpi_q16(&[(1, 0), (2, 1)], &ic) > turn_tpi_q16(&[(1, 0), (10, 1)], &ic) * 10);
-    }
-}

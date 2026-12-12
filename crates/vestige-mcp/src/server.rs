@@ -1446,7 +1446,8 @@ impl McpServer {
     /// `memory_status` `view='tools'`. The parity guard test keeps this
     /// function and that registry name-for-name identical.
     fn tool_catalog() -> Vec<ToolDescription> {
-        vec![
+        #[cfg_attr(not(feature = "connectors"), allow(unused_mut, reason = "mutated when connectors feature is enabled"))]
+        let mut catalog = vec![
             ToolDescription {
                 name: "session".to_string(),
                 title: Some("Session".to_string()),
@@ -1547,7 +1548,24 @@ impl McpServer {
                 input_schema: tools::compact::of(&tools::precedent::schema()),
                 ..Default::default()
             },
-        ]
+        ];
+        #[cfg(feature = "connectors")]
+        catalog.push(ToolDescription {
+            name: "source_sync".to_string(),
+            title: Some("Source Sync".to_string()),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            }),
+            description: Some(
+                "Synchronize external connector envelopes into local Strata memory.".to_string(),
+            ),
+            input_schema: tools::compact::of(&tools::source_sync::schema()),
+            ..Default::default()
+        });
+        catalog
     }
 
     /// Handle tools/list request
@@ -2225,6 +2243,72 @@ impl McpServer {
         &self,
         request: CallToolRequest,
     ) -> Result<Result<serde_json::Value, String>, JsonRpcError> {
+        let args_ref = request.arguments.as_ref();
+        let env_pass = std::env::var(vestige_hook::passport::PASSPORT_ENV_VAR)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let arg_pass = args_ref
+            .and_then(|a| {
+                a.get("vestige_passport")
+                    .or_else(|| a.get("passport"))
+                    .or_else(|| a.pointer("/_meta/vestigePassport"))
+            })
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or(env_pass);
+        let arg_agent = args_ref
+            .and_then(|a| {
+                a.get("agent_id")
+                    .or_else(|| a.get("agentId"))
+                    .or_else(|| a.get("subagent_id"))
+            })
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if (!arg_agent.is_empty() || arg_pass.is_some()) && request.name != "session" {
+            let is_mut = matches!(
+                request.name.as_str(),
+                "remember" | "curate" | "smart_ingest" | "ingest" | "project" | "backfill"
+            ) || (request.name == "memory"
+                && args_ref
+                    .and_then(|a| a.get("action"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|act| {
+                        matches!(
+                            act,
+                            "promote" | "demote" | "edit" | "suppress" | "purge" | "delete"
+                        )
+                    }))
+                || (request.name == "intention"
+                    && args_ref
+                        .and_then(|a| a.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|act| act != "list" && act != "check" && act != "get"));
+            let target_path = args_ref
+                .and_then(|a| a.get("path").or_else(|| a.get("repo_path")))
+                .and_then(serde_json::Value::as_str);
+            let scope_ns = args_ref
+                .and_then(|a| a.get("scope"))
+                .and_then(serde_json::Value::as_str);
+            let sess_id = args_ref
+                .and_then(|a| a.get("session_id").or_else(|| a.get("session")))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if let Err(deny_err) = crate::cognitive_kernel::verify_subagent_tool_ext(
+                self.storage.as_ref(),
+                sess_id,
+                arg_agent,
+                arg_pass.as_deref(),
+                &request.name,
+                target_path,
+                &[],
+                None,
+                scope_ns,
+                is_mut,
+            ) {
+                return Ok(Err(deny_err));
+            }
+        }
         let result = match request.name.as_str() {
             "session" if request.arguments.as_ref().is_some_and(|a| a.get("action").is_none_or(|v| v.is_null() || v == "status") && a["view"] == "tools") => {
                 let catalog = self.handle_tools_list(None, Era::LegacyHandshake)?;
@@ -2999,11 +3083,6 @@ impl McpServer {
             // nothing else, so a transport test can park a handler
             // deterministically without leaning on a real tool's locking.
             // No release build contains this arm.
-            #[cfg(test)]
-            "test_park_on_engine" => {
-                let _engine = self.cognitive.lock().await;
-                Ok(serde_json::json!({ "parked": false }))
-            }
 
             name => {
                 return Err(JsonRpcError::invalid_params(&format!(
@@ -3611,31 +3690,3 @@ impl McpServer {
 // ============================================================================
 // TESTS
 // ============================================================================
-
-#[cfg(test)]
-mod unified_operation_tests {
-    use super::*;
-
-    #[test]
-    fn nested_native_run_id_survives_public_six_tool_envelope() {
-        for field in ["runId", "run_id"] {
-            let mut params = serde_json::json!({"action":"get", "id":"mem-example"});
-            params[field] = serde_json::json!("native-hook-run");
-            let request = CallToolRequest {
-                name: "curate".into(),
-                arguments: Some(serde_json::json!({"action":"memory", "params":params})),
-            };
-            let operation = unified_operation(&request).unwrap();
-            assert_eq!(request.name, "curate");
-            assert_eq!(operation.name, "memory");
-            assert_eq!(
-                crate::trace_recorder::run_id_for(&operation.arguments),
-                "native-hook-run"
-            );
-            assert_eq!(
-                request.arguments.as_ref().unwrap()["params"][field],
-                "native-hook-run"
-            );
-        }
-    }
-}

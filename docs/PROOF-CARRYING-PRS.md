@@ -9,7 +9,7 @@ witness, and a command with no witness shows as `unwitnessed`.
 
 ## How it works
 
-1. **Witness.** Reflex watches every shell call through the hooks `@vestige/init` installs. When the
+1. **Witness.** Reflex watches every shell call through the hooks `vestige init` installs. When the
    whole command equals an entry on your allowlist, it records a witness: the command, its exit code,
    the SHA-256 of the output the host reported, and the git tree just before and just after the run.
    The witness is signed by your store's actor key and saved as a memory tagged `tree-<tree>`.

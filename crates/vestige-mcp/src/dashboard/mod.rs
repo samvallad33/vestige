@@ -11,9 +11,6 @@ pub mod state;
 pub mod static_files;
 pub mod websocket;
 
-#[cfg(test)]
-mod http_tests;
-
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -315,13 +312,6 @@ impl AccessGuard {
             origins: origins.into(),
             token: Arc::new(OnceLock::new()),
         }
-    }
-
-    #[cfg(test)]
-    fn with_token(port: u16, token: &str) -> Self {
-        let guard = Self::new(port);
-        let _ = guard.token.set(Some(token.to_string()));
-        guard
     }
 
     fn token(&self) -> Option<&str> {

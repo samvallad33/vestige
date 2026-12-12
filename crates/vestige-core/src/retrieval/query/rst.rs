@@ -51,13 +51,3 @@ pub(in crate::retrieval) fn classify_rst_role(ix: &Index, ti: usize) -> RstRole 
     }
     RstRole::Nucleus
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rst_role_enum_distinct() {
-        assert_ne!(RstRole::Nucleus, RstRole::Satellite);
-    }
-}

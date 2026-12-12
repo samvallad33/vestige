@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use strata_store::StrataStore;
+use strata::store::StrataStore;
 use vestige_mcp::provenance_log::{quarantine_store, release_store, status_store};
 
 const SUMMARY: &str = "orphan memory with no anchor";
@@ -84,7 +84,7 @@ fn two_fresh_stores_write_identical_quarantine_payloads() {
     assert!(
         left_payloads
             .iter()
-            .any(|(kind, payload)| *kind == strata_store::KIND_STORE_WRITE && !payload.is_empty())
+            .any(|(kind, payload)| *kind == strata::store::KIND_STORE_WRITE && !payload.is_empty())
     );
     assert_eq!(left.nodes(), right.nodes());
 }

@@ -12,7 +12,7 @@ Build the branch, then make a take. Each run of `setup.sh` makes a fresh take fo
 `current` at it, so it is also the reset.
 
 ```bash
-cargo build -p vestige-mcp -p vestige-proof
+cargo build -p vestige-mcp -p strata --bin vestige-mcp --bin vestige-verify-proof
 ```
 
 ```bash

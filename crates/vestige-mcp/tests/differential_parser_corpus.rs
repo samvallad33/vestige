@@ -7,8 +7,8 @@
 //!   continuations, quote/backslash breakouts, zero-width formatters, Unicode
 //!   Tag plane codepoints, and Bidi controls constructed strictly at runtime via
 //!   `char::from_u32(...)` so zero literal Trojan-Source bytes exist in source.
-//! - Exercises `vestige_mcp::native_gate`, `vestige_rules::RuleEngine`,
-//!   `vestige_rules::mission`, and `vestige_core::codebase::DecisionWhy` for
+//! - Exercises `vestige_mcp::native_gate`, `vestige_hook::rules::RuleEngine`,
+//!   `vestige_hook::rules::mission`, and `vestige_core::codebase::DecisionWhy` for
 //!   zero-panic resilience, idempotence, and differential destructive-smuggling denial.
 
 #![allow(
@@ -23,15 +23,15 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use vestige_core::codebase::DecisionWhy;
 use vestige_core::{GuardAuthority, GuardDecision, GuardEvalRequest};
-use vestige_mcp::native_gate::{evaluate_gate_request, request_from_hook_stdin};
-use vestige_rules::automaton::normalize_for_scan;
-use vestige_rules::mission::{
+use vestige_hook::rules::automaton::normalize_for_scan;
+use vestige_hook::rules::mission::{
     MissionContract, extract_deletion_targets, prompt_requires_net_loc_shrink,
 };
-use vestige_rules::{
+use vestige_hook::rules::{
     CompiledPredicate, CompiledRule, CompiledRuleSet, RULES_SCHEMA_VERSION, RuleEngine,
     RuleSurface, compile_memory_to_rules, extract_shell_copy_payloads,
 };
+use vestige_mcp::native_gate::{evaluate_gate_request, request_from_hook_stdin};
 
 struct DeterministicRng {
     state: u64,

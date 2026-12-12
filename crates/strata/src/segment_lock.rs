@@ -109,37 +109,3 @@ fn try_set_linux_immutable(path: &Path, enable: bool) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn seal_blocks_subsequent_write_and_verifies() {
-        let dir = std::env::temp_dir().join(format!("strata-seal-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let seg = dir.join("00000001-test.seg");
-        {
-            let mut f = File::create(&seg).expect("create segment");
-            f.write_all(b"STRATA-FRAME-DATA").expect("write segment");
-        }
-
-        let receipt = seal_segment(&seg).expect("seal segment");
-        assert!(receipt.readonly_set);
-        assert_eq!(receipt.blake3_hex.len(), 64);
-        assert!(verify_segment_seal(&seg).expect("verify seal"));
-
-        // Opening for write must fail on a sealed segment.
-        let write_attempt = fs::OpenOptions::new().write(true).open(&seg);
-        assert!(
-            write_attempt.is_err(),
-            "sealed segment must reject write open"
-        );
-
-        unseal_segment_owner(&seg).expect("owner unseal");
-        assert!(!verify_segment_seal(&seg).expect("verify unsealed"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-}

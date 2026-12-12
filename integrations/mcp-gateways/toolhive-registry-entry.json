@@ -35,6 +35,6 @@
   "provenance": {
     "sigstore_url": "https://github.com/samvallad33/vestige/releases/tag/v7.2.1",
     "repository_uri": "https://github.com/samvallad33/vestige",
-    "metadata_url": "https://samvallad33.github.io/.well-known/mcp/server-card.json"
+    "metadata_url": "https://samvallad33.github.io/vestige/.well-known/mcp/server-card.json"
   }
 }

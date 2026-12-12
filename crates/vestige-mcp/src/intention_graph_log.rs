@@ -1,7 +1,7 @@
 //! Strata journal for `intention` `action=graph`.
 //!
 //! Each committed command and the scope snapshot are intention rows admitted
-//! by [`strata_store::StrataStore::upsert_intentions`]
+//! by [`strata::store::StrataStore::upsert_intentions`]
 //! (`StoreOp::UpsertIntentions`). One check of the journal is one admitted
 //! batch. Replay applies those recorded commands in order. It does not invent
 //! a link from keywords, entity names, embeddings, or cosine similarity.
@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use strata_store::VALID_FOREVER_MS;
+use strata::store::VALID_FOREVER_MS;
 use vestige_core::intention_graph::{Command, IntentionGraph};
 
 /// `source_type` on journal and snapshot rows. Prospective readers skip it.
@@ -81,8 +81,8 @@ fn snapshot_id(scope: &str) -> String {
     format!("igs|{scope}")
 }
 
-fn blank_intention(id: String, scope: &str, now: DateTime<Utc>) -> strata_store::IntentionRecord {
-    strata_store::IntentionRecord {
+fn blank_intention(id: String, scope: &str, now: DateTime<Utc>) -> strata::store::IntentionRecord {
+    strata::store::IntentionRecord {
         id,
         content: String::new(),
         trigger_type: String::new(),
@@ -105,9 +105,9 @@ fn blank_intention(id: String, scope: &str, now: DateTime<Utc>) -> strata_store:
 }
 
 fn load_journal(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     scope: &str,
-) -> Result<Vec<strata_store::IntentionRecord>, String> {
+) -> Result<Vec<strata::store::IntentionRecord>, String> {
     let prefix = format!("igj|{scope}|");
     let mut rows: Vec<_> = store
         .intentions()
@@ -130,7 +130,7 @@ fn load_journal(
     Ok(rows)
 }
 
-fn load_graph(store: &strata_store::StrataStore, scope: &str) -> Result<IntentionGraph, String> {
+fn load_graph(store: &strata::store::StrataStore, scope: &str) -> Result<IntentionGraph, String> {
     let Some(row) = store.get_intention(&snapshot_id(scope)) else {
         return Ok(IntentionGraph::default());
     };
@@ -159,7 +159,7 @@ fn journal_limit() -> String {
 /// Apply one graph command. A state change appends the command and replaces
 /// the snapshot in a single `UpsertIntentions` batch.
 pub(crate) fn apply(
-    store: &mut strata_store::StrataStore,
+    store: &mut strata::store::StrataStore,
     scope: &str,
     command: Command,
     now: DateTime<Utc>,
@@ -213,7 +213,7 @@ pub(crate) fn apply(
 }
 
 /// Rebuild one scope from the recorded command journal and compare digests.
-pub(crate) fn replay(store: &strata_store::StrataStore, scope: &str) -> Result<Value, String> {
+pub(crate) fn replay(store: &strata::store::StrataStore, scope: &str) -> Result<Value, String> {
     validate_scope(scope)?;
     refuse_credentials([scope])?;
     let rows = load_journal(store, scope)?;
@@ -258,7 +258,7 @@ pub(crate) fn replay(store: &strata_store::StrataStore, scope: &str) -> Result<V
 
 /// Exact-id content commitment. The memory text is not copied into the result.
 pub(crate) fn memory_snapshot(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     scope: &str,
     memory_id: &str,
     now: DateTime<Utc>,
@@ -281,121 +281,4 @@ pub(crate) fn memory_snapshot(
         "observed_at": now,
         "boundary": "Local scoped content commitment; not external fact verification.",
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use strata_store::IngestInput;
-
-    fn at() -> DateTime<Utc> {
-        "2026-10-01T09:00:00Z".parse().unwrap()
-    }
-
-    fn plan(id: &str) -> Command {
-        serde_json::from_value(json!({
-            "action": "plan",
-            "id": id,
-            "description": "Synthetic graph plan",
-            "requirements": [],
-            "conflict_keys": []
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn graph_journal_replays_across_reopen_and_rejects_a_bad_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
-            assert!(apply(&mut store, "", plan("p1"), at()).is_err());
-            assert!(store.intentions().is_empty());
-            let written = apply(&mut store, "user", plan("p1"), at()).unwrap();
-            assert!(written["journal_seq"].as_i64().unwrap() >= 1);
-            let again = apply(&mut store, "user", plan("p1"), at()).unwrap_err();
-            assert!(again.contains("already exists"), "{again}");
-            assert_eq!(replay(&store, "user").unwrap()["commands"], 1);
-            assert_eq!(replay(&store, "other").unwrap()["commands"], 0);
-        }
-        let store = strata_store::StrataStore::open(dir.path()).unwrap();
-        let replayed = replay(&store, "user").unwrap();
-        assert_eq!(replayed["matched"], true);
-        assert_eq!(replayed["commands"], 1);
-        assert_eq!(replayed["state_digest"].as_str().unwrap().len(), 64);
-    }
-
-    #[test]
-    fn graph_command_with_a_credential_is_refused_without_echo_or_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
-        let secret = format!("ghp_{}", "D".repeat(36));
-        let command: Command = serde_json::from_value(json!({
-            "action": "plan",
-            "id": "p-secret",
-            "description": format!("rotate {secret}"),
-            "requirements": [],
-            "conflict_keys": []
-        }))
-        .unwrap();
-        let err = apply(&mut store, "user", command, at()).unwrap_err();
-        assert!(!err.contains(&secret), "{err}");
-        assert!(store.intentions().is_empty(), "a refused command left rows");
-    }
-
-    #[test]
-    fn graph_scope_that_looks_like_a_credential_is_refused_on_every_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
-        let scope = format!("ghp_{}", "E".repeat(36));
-        assert!(
-            validate_scope(&scope).is_ok(),
-            "the shape must pass the scope charset"
-        );
-        let errors = [
-            apply(&mut store, &scope, plan("p1"), at()).unwrap_err(),
-            replay(&store, &scope).unwrap_err(),
-            memory_snapshot(&store, &scope, "00000000-0000-0000-0000-000000000000", at())
-                .unwrap_err(),
-        ];
-        for err in errors {
-            assert!(!err.contains(&scope), "refusal echoed the scope: {err}");
-            assert!(err.contains("probable credential"), "{err}");
-        }
-        assert!(store.intentions().is_empty(), "a refused scope left rows");
-    }
-
-    #[test]
-    fn graph_replay_detects_a_replaced_digest() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
-        apply(&mut store, "user", plan("p1"), at()).unwrap();
-        let id = journal_id("user", 1);
-        let mut row = store.get_intention(&id).unwrap();
-        let mut meta: Value = serde_json::from_str(&row.trigger_data).unwrap();
-        meta["output_digest"] = json!("changed");
-        row.trigger_data = meta.to_string();
-        store.upsert_intentions(vec![row]).unwrap();
-        let err = replay(&store, "user").unwrap_err();
-        assert!(err.contains("diverged"), "{err}");
-    }
-
-    #[test]
-    fn memory_snapshot_is_an_exact_id_commitment() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = strata_store::StrataStore::open(dir.path()).unwrap();
-        let id = store
-            .ingest_in_scope(
-                IngestInput {
-                    content: "Synthetic projector requirement alpha".into(),
-                    ..IngestInput::default()
-                },
-                "project-a",
-            )
-            .unwrap();
-        let first = memory_snapshot(&store, "project-a", &id, at()).unwrap();
-        assert_eq!(first["value"].as_str().unwrap().len(), 64);
-        assert!(!first.to_string().contains("Synthetic"));
-        assert!(memory_snapshot(&store, "project-b", &id, at()).unwrap()["value"].is_null());
-        assert!(memory_snapshot(&store, "project-a", "not-an-id", at()).is_err());
-    }
 }

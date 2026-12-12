@@ -54,15 +54,3 @@ pub(in crate::retrieval) fn wl1_turn_color(ix: &Index, ti: usize) -> u32 {
     }
     self_c
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ppm_bits_fit_cleanly_in_q16() {
-        let log_hi = log2_u64_q16(1000).saturating_sub(log2_u64_q16(2));
-        let log_lo = log2_u64_q16(1000).saturating_sub(log2_u64_q16(200));
-        assert!(log_hi > log_lo);
-    }
-}

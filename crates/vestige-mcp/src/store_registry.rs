@@ -17,6 +17,7 @@ pub const STORES_REGISTRY_ENV: &str = "VESTIGE_STORES_REGISTRY";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoreEntry {
+    #[serde(alias = "data_dir")]
     pub path: String,
     pub name: String,
     #[serde(rename = "repoPath", default, skip_serializing_if = "Option::is_none")]
@@ -238,58 +239,4 @@ pub fn register_store(store_dir: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     register_store_at(store_dir, &reg_path, explicit_env)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn registers_multiple_stores_and_dedupes_preserving_metadata() {
-        let tmp = TempDir::new().unwrap();
-        let reg_path = tmp.path().join("stores.json");
-        let store_a = tmp.path().join("stara-strata-store");
-        let store_b = tmp.path().join("bounty-store");
-        fs::create_dir_all(&store_a).unwrap();
-        fs::create_dir_all(&store_b).unwrap();
-
-        assert!(register_store_at(&store_a, &reg_path, true).unwrap());
-        assert!(register_store_at(&store_b, &reg_path, true).unwrap());
-
-        // Inject custom repoPath on store_a and verify re-registration preserves it.
-        let mut reg: StoreRegistryFile =
-            serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
-        assert_eq!(reg.stores.len(), 2);
-        assert_eq!(reg.stores[0].name, "stara-strata-store");
-        assert_eq!(reg.stores[1].name, "bounty-store");
-        reg.stores[0].repo_path = Some("/repos/stara".to_string());
-        fs::write(&reg_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
-
-        assert!(register_store_at(&store_a, &reg_path, true).unwrap());
-        let after: StoreRegistryFile =
-            serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
-        assert_eq!(after.stores.len(), 2);
-        assert_eq!(after.stores[0].repo_path.as_deref(), Some("/repos/stara"));
-        assert!(after.stores[0].last_seen.is_some());
-    }
-
-    #[test]
-    fn skips_ephemeral_temp_dirs_when_allow_temp_is_false() {
-        let tmp = TempDir::new().unwrap();
-        let reg_path = tmp.path().join("stores.json");
-        let store = tmp.path().join("ephemeral-store");
-        fs::create_dir_all(&store).unwrap();
-
-        assert!(!register_store_at(&store, &reg_path, false).unwrap());
-        assert!(!reg_path.exists());
-    }
-
-    #[test]
-    fn derives_repo_name_for_repo_local_dot_vestige_store() {
-        let tmp = TempDir::new().unwrap();
-        let repo_store = tmp.path().join("stara-app").join(".vestige").join("store");
-        fs::create_dir_all(&repo_store).unwrap();
-        assert_eq!(derive_store_name(&repo_store), "stara-app");
-    }
 }

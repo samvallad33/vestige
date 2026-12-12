@@ -9,7 +9,7 @@
 //!
 //! Each witness envelope is opened against the store's actor key before it is
 //! used, a witness is kept only when it is bound to the tree, and the claims
-//! are derived from the kept witnesses by `vestige_proof::claims::derive`. The
+//! are derived from the kept witnesses by `strata::proof::claims::derive`. The
 //! statement is signed by the same key and written to
 //! `.vestige/proof/<tree>.intoto.jsonl`, as a git note under
 //! `refs/notes/vestige-proof`, or both.
@@ -19,15 +19,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vestige_core::Storage;
-use vestige_core::storage::HandleKind;
-use vestige_proof::didkey::TrustedKey;
-use vestige_proof::dsse::Envelope;
-use vestige_proof::statement::{
+use strata::proof::didkey::TrustedKey;
+use strata::proof::dsse::Envelope;
+use strata::proof::statement::{
     CLAIM_BOUNDARY, Pairing, Predicate, Statement, Stop, WitnessEntry, bundle_text,
 };
-use vestige_proof::witness::WitnessRecord;
-use vestige_proof::{NOTES_REF, PROOF_DIR, bundle_file_name, claims, config, git};
+use strata::proof::witness::WitnessRecord;
+use strata::proof::{NOTES_REF, PROOF_DIR, bundle_file_name, claims, config, git};
+use vestige_core::Storage;
+use vestige_core::storage::HandleKind;
 
 use super::reflex;
 
@@ -208,7 +208,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         }
     }
 
-    let repo_cfg = git::show_file(&root, &commit, vestige_proof::REPO_CONFIG)
+    let repo_cfg = git::show_file(&root, &commit, strata::proof::REPO_CONFIG)
         .map_or_default(|t| config::WitnessConfig::parse(&t));
     let allowlist = reflex::config_for(storage.data_dir(), None)
         .merge(repo_cfg)
@@ -274,7 +274,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         },
         "unverifiedWitnesses": unverified,
         "written": written,
-        "bundleSha256": vestige_proof::sha256_hex(text.as_bytes()),
+        "bundleSha256": strata::proof::sha256_hex(text.as_bytes()),
         "verify": format!(
             "vestige-verify-proof --repo . --commit {commit} --trust {}",
             actor.did()

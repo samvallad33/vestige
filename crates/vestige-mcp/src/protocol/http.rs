@@ -283,6 +283,9 @@ fn validate_protocol_version(
     expected: &str,
 ) -> Result<(), (StatusCode, &'static str)> {
     let Some(version) = protocol_version_from_headers(headers) else {
+        if matches!(expected, "2025-03-26" | "2024-11-05") {
+            return Ok(());
+        }
         return Err((
             StatusCode::BAD_REQUEST,
             "MCP-Protocol-Version header required",
@@ -341,6 +344,25 @@ async fn post_mcp(
     // Auth check
     if let Err((status, msg)) = validate_auth(&headers, &state.auth_token) {
         return (status, HeaderMap::new(), msg.to_string()).into_response();
+    }
+
+    let is_stateless = request.method == "server/discover"
+        || (session_id_from_headers(&headers).is_none()
+            && request
+                .params
+                .as_ref()
+                .and_then(|p| p.pointer("/_meta/io.modelcontextprotocol~1protocolVersion"))
+                .is_some());
+    if is_stateless {
+        let server = McpServer::new_with_events(
+            Arc::clone(&state.storage),
+            Arc::clone(&state.cognitive),
+            state.event_tx,
+        );
+        return match server.handle_request(request).await {
+            Some(resp) => (StatusCode::OK, HeaderMap::new(), Json(resp)).into_response(),
+            None => (StatusCode::ACCEPTED, HeaderMap::new()).into_response(),
+        };
     }
 
     let is_initialize = request.method == "initialize";

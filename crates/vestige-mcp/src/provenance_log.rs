@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
-use strata_store::{IngestInput, StrataStore};
+use strata::store::{IngestInput, StrataStore};
 use vestige_core::Storage;
 use vestige_core::provenance::{
     decode_hex_32, encode_hex, project_provenance_bodies, quarantine_body, release_body,

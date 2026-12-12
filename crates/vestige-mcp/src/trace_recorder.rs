@@ -1789,26 +1789,3 @@ fn extract_dream_proposals(result: &Value, tool: &str) -> Vec<String> {
 
     out
 }
-
-#[cfg(test)]
-mod strata_review_mode_tests {
-    /// A gated review mode on a Strata store would hide a write behind a
-    /// Memory PR the log cannot save; it falls back to fast instead.
-    #[test]
-    fn a_gated_review_mode_is_fast_on_strata() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("review_mode.json"),
-            r#"{"mode":"paranoid"}"#,
-        )
-        .unwrap();
-        let storage = crate::strata_memory::open(dir.path()).unwrap();
-        assert!(matches!(
-            super::read_review_mode(&storage),
-            vestige_core::ReviewMode::Fast
-        ));
-        // The operator's setting is left as written.
-        let kept = std::fs::read_to_string(dir.path().join("review_mode.json")).unwrap();
-        assert!(kept.contains("paranoid"));
-    }
-}

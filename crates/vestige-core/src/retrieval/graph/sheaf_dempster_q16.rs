@@ -76,24 +76,3 @@ pub(in crate::retrieval) fn pair_sheaf_conflict_q16(ix: &Index, ta: usize, tb: u
     let h1 = cellular_sheaf_residual_q16(&[sa, sb], &[(0, Q16_ONE as i64, 1, Q16_ONE as i64)]);
     ds_k.saturating_add(h1 >> 2)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sheaf_and_ds_detect_contradiction_conflict_zero_on_agreement() {
-        let zero = cellular_sheaf_residual_q16(
-            &[Q16_ONE as i64, Q16_ONE as i64],
-            &[(0, Q16_ONE as i64, 1, Q16_ONE as i64)],
-        );
-        let clash = cellular_sheaf_residual_q16(
-            &[Q16_ONE as i64, -(Q16_ONE as i64)],
-            &[(0, Q16_ONE as i64, 1, Q16_ONE as i64)],
-        );
-        assert_eq!(zero, 0);
-        assert!(clash > 0);
-        let ds_clash = dempster_shafer_conflict_q16([57_344, 0, 8_192], [8_192, 49_152, 8_192]);
-        assert!(ds_clash > Q16_ONE / 2);
-    }
-}

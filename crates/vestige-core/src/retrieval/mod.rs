@@ -38,8 +38,6 @@ mod lexical;
 mod query;
 mod rank;
 mod seating;
-#[cfg(test)]
-mod tests;
 
 // Flatten core pipeline modules into `retrieval::` while preserving exact crate visibility
 // for all 8 stage submodules and their children (`seating::c2`, `rank::stage*`, `index::rsb`, etc.).

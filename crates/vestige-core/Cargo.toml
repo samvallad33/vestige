@@ -20,10 +20,9 @@ bundled-sqlite = []
 codebase-git = []
 encryption = []
 connectors = ["dep:reqwest", "dep:aws-lc-rs"]
-cloud-sync = ["dep:reqwest", "reqwest/blocking", "dep:aws-lc-rs", "dep:chacha20poly1305", "dep:argon2"]
+cloud-sync = ["dep:reqwest", "reqwest/blocking", "dep:aws-lc-rs"]
 
 [dependencies]
-vestige-lexicons = { path = "../vestige-lexicons" }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
@@ -68,8 +67,6 @@ aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
 # XChaCha20-Poly1305 AEAD + Argon2id passphrase KDF. The archive is encrypted on
 # the client before upload, so the hosted service only ever stores ciphertext.
 # Behind the `cloud-sync` feature — the default local-first build links neither.
-chacha20poly1305 = { version = "0.11", optional = true }
-argon2 = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

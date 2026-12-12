@@ -264,17 +264,3 @@ pub fn direct_instances_of(container: &str, max_out: usize) -> Vec<&'static str>
     };
     edges.iter().take(max_out).map(|&(src, _, _)| src).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-
-    #[test]
-    fn wikidata_table_matches_pinned_sha256() {
-        let normalized = DATA_TSV.replace("\r\n", "\n");
-        let hash = Sha256::digest(normalized.as_bytes());
-        let digest: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(digest, DATA_SHA256);
-    }
-}

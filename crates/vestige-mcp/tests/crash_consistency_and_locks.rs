@@ -22,6 +22,10 @@ use std::sync::{Arc, Barrier};
 
 use serde_json::{Value, json};
 use vestige_core::{GuardAuthority, GuardEvalRequest, IngestInput};
+use vestige_hook::rules::{
+    RULES_SCHEMA_VERSION, load_merged_snapshot, load_snapshot, rules_snapshot_path,
+    upsert_memory_rules,
+};
 use vestige_mcp::cognitive_kernel::{
     fold_subagent_stop, issue_subagent_passport, verify_subagent_tool,
 };
@@ -34,10 +38,6 @@ use vestige_mcp::tools::reflex::lease::{
     ExecutionLease, PostBatchCheck, PreToolCheck, check_post_batch, check_pre_tool,
     consume_steers_for_session, lease_path, load_lease, load_mutex, load_steer_queue, mutex_path,
     push_steer, save_lease, set_emergency_halt, steer_path,
-};
-use vestige_rules::{
-    RULES_SCHEMA_VERSION, load_merged_snapshot, load_snapshot, rules_snapshot_path,
-    upsert_memory_rules,
 };
 
 fn find_active_strata_segment(data_dir: &Path) -> PathBuf {

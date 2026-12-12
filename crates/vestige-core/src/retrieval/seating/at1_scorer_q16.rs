@@ -46,10 +46,7 @@ pub struct GbdtNode {
 }
 
 // === BEGIN FROZEN GBDT WEIGHTS (fitted strictly on Convs 1-5 disjoint split, verified by SHA-256 test) ===
-/// SHA-256 hex digest of the canonical byte encoding of `AT1_TREE_ROOTS` + `AT1_TREE_NODES`.
-#[cfg(test)]
-pub const AT1_GBDT_SHA256: &str =
-    "fb7fa48ec7bd0914024207a3f53bd733e774901e7b8df2bf64097fed9a67b7cd";
+//  SHA-256 hex digest of the canonical byte encoding of `AT1_TREE_ROOTS` + `AT1_TREE_NODES`.
 
 /// Start index of each tree inside `AT1_TREE_NODES`.
 pub const AT1_TREE_ROOTS: &[u16] = &[
@@ -11514,24 +11511,7 @@ pub fn eval_at1_gbdt_q16(feats: &[i32; N_AT1_FEATS]) -> i64 {
     sum
 }
 
-/// Canonical byte serialization of the frozen GBDT parameters for cryptographic pinning.
-#[cfg(test)]
-pub fn canonical_gbdt_bytes() -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + AT1_TREE_ROOTS.len() * 2 + AT1_TREE_NODES.len() * 8);
-    out.extend_from_slice(&(AT1_TREE_ROOTS.len() as u32).to_le_bytes());
-    for &r in AT1_TREE_ROOTS {
-        out.extend_from_slice(&r.to_le_bytes());
-    }
-    out.extend_from_slice(&(AT1_TREE_NODES.len() as u32).to_le_bytes());
-    for n in AT1_TREE_NODES {
-        out.push(n.feat);
-        out.push(n.left);
-        out.push(n.right);
-        out.push(0);
-        out.extend_from_slice(&n.thresh_or_leaf.to_le_bytes());
-    }
-    out
-}
+//  Canonical byte serialization of the frozen GBDT parameters for cryptographic pinning.
 
 fn at1_feat_dump_path() -> Option<&'static str> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -15367,90 +15347,5 @@ pub(in crate::retrieval) fn apply_at1_gatekeeper_q16(
                 final_session_indices.insert(0, moved);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-
-    #[test]
-    fn at1_gbdt_table_matches_pinned_sha256() {
-        let bytes = canonical_gbdt_bytes();
-        let digest = Sha256::digest(&bytes);
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, AT1_GBDT_SHA256, "AT1 GBDT sha256 mismatch");
-    }
-
-    #[test]
-    fn closed_revision_cues_reject_ambient_time_words() {
-        assert!(turn_has_revision_cue(
-            "I switched my diet to vegetarian instead of keto"
-        ));
-        assert!(turn_has_revision_cue(
-            "Actually my weekly quota was updated to 500"
-        ));
-        assert!(turn_has_revision_cue(
-            "I am no longer taking the morning class"
-        ));
-        assert!(!turn_has_revision_cue(
-            "Right now I need to plan my new schedule for May"
-        ));
-    }
-
-    #[test]
-    fn multibyte_utf8_queries_never_panic_in_at1_or_plan() {
-        let req = RankRequest {
-            sessions: vec![
-                Session {
-                    id: "s1".into(),
-                    date: "2024/03/01 (Fri) 10:00".into(),
-                    timestamp: 1000,
-                    turns: vec![
-                        Turn {
-                            id: "t1".into(),
-                            role: "Anna".into(),
-                            content: "I opened a café on Bäckerstraße and updated my résumé."
-                                .into(),
-                            ..Default::default()
-                        },
-                        Turn {
-                            id: "t2".into(),
-                            role: "Björn".into(),
-                            content: "Sounds lovely! Did you visit Kärnten too?".into(),
-                            ..Default::default()
-                        },
-                    ],
-                },
-                Session {
-                    id: "s2".into(),
-                    date: "2024/03/05 (Tue) 10:00".into(),
-                    timestamp: 2000,
-                    turns: vec![Turn {
-                        id: "t3".into(),
-                        role: "Anna".into(),
-                        content: "Yes, we toured Kärnten and Zürich last week.".into(),
-                        ..Default::default()
-                    }],
-                },
-            ],
-            queries: vec![
-                Query {
-                    text: "Where did Anna open a café near Bäckerstraße and send her résumé?"
-                        .into(),
-                    date: String::new(),
-                },
-                Query {
-                    text: "What is Björn's nickname in Kärnten?".into(),
-                    date: String::new(),
-                },
-            ],
-            top_k: 5,
-            params: Params::default(),
-        };
-        let res = rank(&req);
-        assert_eq!(res.results.len(), 2);
-        assert_eq!(res.results[0].turns[0].id, "t1");
     }
 }

@@ -52,7 +52,7 @@ class VestigeStore(_LCBaseStore):
     def get(self, namespace: tuple[str, ...], key: str) -> Optional[StoreItem]:
         tag = self._tag_for(namespace, key)
         res = self.client.recall(handle=tag, limit=1, scope=self.scope)
-        items = res.get("results") or res.get("memories") or []
+        items = res.get("nodes") or res.get("results") or res.get("memories") or []
         if not items:
             return None
         top = items[0]
@@ -75,7 +75,7 @@ class VestigeStore(_LCBaseStore):
     def search(self, namespace_prefix: tuple[str, ...], *, query: Optional[str] = None, limit: int = 10) -> list[dict[str, Any]]:
         ns_tag = f"ns:{'/'.join(namespace_prefix)}" if namespace_prefix else None
         res = self.client.recall(handle=ns_tag, query=query, limit=limit, scope=self.scope)
-        return list(res.get("results") or res.get("memories") or [])
+        return list(res.get("nodes") or res.get("results") or res.get("memories") or [])
 
     # LangChain BaseStore batch interface
     def mget(self, keys: Iterable[str]) -> list[Optional[dict[str, Any]]]:

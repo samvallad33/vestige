@@ -17,11 +17,11 @@ curl -fsSL "${BASE}.sha256" -o "${ARCHIVE}.sha256"
 sha256sum -c "${ARCHIVE}.sha256"
 
 tar -xzf "$ARCHIVE" -C "$PREFIX/bin"
-chmod 755 "$PREFIX/bin/vestige-mcp" "$PREFIX/bin/vestige-upgrade"
+chmod 755 "$PREFIX/bin/vestige-mcp" "$PREFIX/bin/vestige-hook" "$PREFIX/bin/vestige-upgrade"
 vestige-mcp --version
 ```
 
-The verified `v7.2.1` archive ships `vestige-mcp` and `vestige-upgrade` compiled for `aarch64-linux-android` linking only `libc`, `libm`, `libdl`, and `liblog`.
+The verified `v7.2.1` archive ships `vestige-mcp`, `vestige-hook`, and `vestige-upgrade` compiled for `aarch64-linux-android` linking only `libc`, `libm`, `libdl`, and `liblog`.
 
 ## What you get in this build
 
@@ -40,8 +40,8 @@ pkg install rust clang cmake make pkg-config git
 git clone https://github.com/samvallad33/vestige.git
 cd vestige
 cargo build --release -p vestige-mcp --no-default-features
-cargo build --release -p vestige-upgrade
-install -m 755 target/release/vestige-mcp target/release/vestige target/release/vestige-restore target/release/vestige-upgrade "$PREFIX/bin/"
+cargo build --release -p vestige-hook -p vestige-upgrade
+install -m 755 target/release/vestige-mcp target/release/vestige target/release/vestige-hook target/release/vestige-restore target/release/vestige-upgrade "$PREFIX/bin/"
 ```
 
 ## Verify and connect an MCP client

@@ -259,15 +259,15 @@ fn an_agent_test_run_becomes_a_bundle_the_offline_verifier_accepts() {
 
     let file = repo
         .path()
-        .join(vestige_proof::PROOF_DIR)
-        .join(vestige_proof::bundle_file_name(&tree));
+        .join(strata::proof::PROOF_DIR)
+        .join(strata::proof::bundle_file_name(&tree));
     let bytes = std::fs::read(&file).unwrap();
-    let key = vestige_proof::didkey::TrustedKey::parse(&signer).unwrap();
-    let report = vestige_proof::verify::verify_bundle(
+    let key = strata::proof::didkey::TrustedKey::parse(&signer).unwrap();
+    let report = strata::proof::verify::verify_bundle(
         &bytes,
         &[key],
         Some(&tree),
-        &vestige_proof::verify::Policy::default(),
+        &strata::proof::verify::Policy::default(),
     );
     assert!(report.ok, "{:?}", report.failures);
 

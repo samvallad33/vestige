@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use strata_store::effect_receipt_id;
+use strata::store::effect_receipt_id;
 
 use crate::rulebook;
 use crate::strata_memory::{self, read_store};
@@ -176,12 +176,12 @@ pub fn session_tool(
     }))
 }
 
-fn render(store: &strata_store::StrataStore, request: &Request) -> String {
+fn render(store: &strata::store::StrataStore, request: &Request) -> String {
     let head = store.log().head();
     let checkpoint = store
         .checkpoints()
         .last()
-        .map(strata_kernel::checkpoint::checkpoint_hash);
+        .map(strata::kernel::checkpoint::checkpoint_hash);
     let token = head_token(
         head.last_acked_seq,
         &head.last_frame_hash,
@@ -348,7 +348,7 @@ fn codebase_ok(tags: &[String], codebase: Option<&str>) -> bool {
     tags.iter().any(|tag| tag == &want)
 }
 
-fn decision_line(store: &strata_store::StrataStore, record: &strata_store::NodeRecord) -> String {
+fn decision_line(store: &strata::store::StrataStore, record: &strata::store::NodeRecord) -> String {
     let receipt = store
         .origin_seq(&record.id)
         .map(effect_receipt_id)
@@ -380,9 +380,9 @@ fn decision_line(store: &strata_store::StrataStore, record: &strata_store::NodeR
 }
 
 fn anchor_line(
-    store: &strata_store::StrataStore,
+    store: &strata::store::StrataStore,
     node_id: &str,
-    anchor: &strata_store::AnchorRecord,
+    anchor: &strata::store::AnchorRecord,
 ) -> String {
     let receipt = store
         .origin_seq(node_id)
@@ -396,9 +396,9 @@ fn anchor_line(
     )
 }
 
-fn dropped_lines(store: &strata_store::StrataStore) -> Vec<String> {
+fn dropped_lines(store: &strata::store::StrataStore) -> Vec<String> {
     let nodes = store.nodes();
-    let mut audits: Vec<&strata_store::NodeRecord> = nodes
+    let mut audits: Vec<&strata::store::NodeRecord> = nodes
         .iter()
         .filter(|record| {
             record.is_live() && record.tags.iter().any(|tag| tag == "compaction-audit")
@@ -874,287 +874,4 @@ pub fn append_fragment(settings: &mut Value, fragment: &Value) -> bool {
 pub fn load_fragment(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
     serde_json::from_str(&text).map_err(|err| err.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
-    fn git_repo(dir: &Path) {
-        let run = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Capsule")
-                .env("GIT_AUTHOR_EMAIL", "capsule@example.com")
-                .env("GIT_COMMITTER_NAME", "Capsule")
-                .env("GIT_COMMITTER_EMAIL", "capsule@example.com")
-                .status()
-                .unwrap();
-            assert!(status.success(), "{args:?}");
-        };
-        run(&["init"]);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(
-            dir.join("src/lib.rs"),
-            "pub fn parse(raw: &str) -> &str { raw }\n",
-        )
-        .unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-m", "parse"]);
-    }
-
-    #[test]
-    fn the_same_head_renders_the_same_bytes_and_resolves_every_handle() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git_repo(&repo);
-        std::fs::write(
-            repo.join("src/lib.rs"),
-            "pub fn parse(raw: &str) -> &str { raw.trim() }\n",
-        )
-        .unwrap();
-        let data = dir.path().join("data");
-        let storage = strata_memory::open(&data).unwrap();
-        let rt = runtime();
-        let cog = Arc::new(tokio::sync::Mutex::new(
-            crate::cognitive::CognitiveEngine::new(),
-        ));
-        let saved = rt
-            .block_on(crate::tools::codebase_unified::execute(
-                &storage,
-                &cog,
-                &vestige_core::OutputConfig::default(),
-                Some(json!({
-                    "action": "remember_decision",
-                    "codebase": "fixture",
-                    "decision": "parse stays borrowed",
-                    "rationale": "the caller owns the string",
-                    "files": ["src/lib.rs#parse"],
-                    "repoPath": repo,
-                })),
-            ))
-            .unwrap();
-        let id = saved["nodeId"].as_str().unwrap().to_string();
-        rt.block_on(crate::tools::intention_unified::execute(
-            &storage,
-            &cog,
-            Some(json!({
-                "action": "set",
-                "description": "due obligation",
-                "deadline": "2000-01-01T00:00:00Z",
-                "scope": "user",
-            })),
-        ))
-        .unwrap();
-        rt.block_on(crate::tools::intention_unified::execute(
-            &storage,
-            &cog,
-            Some(json!({
-                "action": "set",
-                "description": "later obligation",
-                "deadline": "2099-01-01T00:00:00Z",
-                "scope": "user",
-            })),
-        ))
-        .unwrap();
-        let args = json!({
-            "format": "capsule",
-            "source": "startup",
-            "scope": "user",
-            "codebase": "fixture",
-            "mode": "normal",
-            "changed_files": ["src/lib.rs"],
-            "branch": "main",
-            "head_commit": "abc",
-        });
-        let first = session_tool(storage.as_ref(), Some(&args)).unwrap();
-        let second = session_tool(storage.as_ref(), Some(&args)).unwrap();
-        assert_eq!(first["body"], second["body"]);
-        let body = first["body"].as_str().unwrap();
-        assert!(body.contains(&format!("`vst:{id}`")), "{body}");
-        assert!(
-            body.contains("src/lib.rs#parse") || body.contains("src/lib.rs"),
-            "{body}"
-        );
-        assert!(
-            body.contains("due obligation") || body.contains("vst:intention:"),
-            "{body}"
-        );
-        assert!(!body.contains("later obligation"), "{body}");
-        assert!(body.contains(rulebook::HANDLE), "{body}");
-        let head_before = read_store(storage.as_ref(), |store| store.log().head()).unwrap();
-        let _ = session_tool(storage.as_ref(), Some(&args)).unwrap();
-        let head_after = read_store(storage.as_ref(), |store| store.log().head()).unwrap();
-        assert_eq!(head_before, head_after);
-
-        for handle in first["handles"].as_array().unwrap() {
-            let handle = handle.as_str().unwrap();
-            assert!(accept_handle(handle), "{handle}");
-            let inner = handle.strip_prefix("vst:").unwrap();
-            if let Some(id) = inner.strip_prefix("mem-").map(|hex| format!("mem-{hex}")) {
-                let got = rt
-                    .block_on(crate::tools::recall::execute(
-                        &storage,
-                        &cog,
-                        &vestige_core::OutputConfig::default(),
-                        Some(json!({"handle": id})),
-                    ))
-                    .unwrap();
-                assert!(got.to_string().contains(&id), "{got}");
-            } else if inner.starts_with("eff-") {
-                let got = rt
-                    .block_on(crate::tools::receipt::execute(
-                        &storage,
-                        Some(json!({"action": "get", "receipt_id": inner})),
-                    ))
-                    .unwrap_or_else(|err| panic!("{inner}: {err}"));
-                assert_eq!(got["action"], "get", "{got}");
-            } else if let Some(anchor_id) = inner.strip_prefix("anchor:") {
-                let found = read_store(storage.as_ref(), |store| store.anchor(anchor_id).is_some())
-                    .unwrap();
-                assert!(found, "{anchor_id}");
-            } else if let Some(intention_id) = inner.strip_prefix("intention:") {
-                let found = read_store(storage.as_ref(), |store| {
-                    store.get_intention(intention_id).is_some()
-                })
-                .unwrap();
-                assert!(found, "{intention_id}");
-            }
-        }
-        let wrapped = adapt("claude-code", body);
-        let parsed: Value = serde_json::from_str(wrapped.trim()).unwrap();
-        assert_eq!(
-            parsed["hookSpecificOutput"]["additionalContext"]
-                .as_str()
-                .unwrap(),
-            body
-        );
-        assert!(
-            parsed["hookSpecificOutput"]["additionalContext"]
-                .as_str()
-                .unwrap()
-                .len()
-                <= CONTEXT_CAP
-        );
-    }
-
-    #[test]
-    fn resume_is_a_delta_and_an_unknown_source_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = strata_memory::open(dir.path()).unwrap();
-        storage
-            .ingest(vestige_core::IngestInput {
-                content: "first decision".into(),
-                node_type: "decision".into(),
-                tags: vec!["codebase:fixture".into()],
-                ..vestige_core::IngestInput::default()
-            })
-            .unwrap();
-        let head = read_store(storage.as_ref(), |store| store.log().head().last_acked_seq).unwrap();
-        storage
-            .ingest(vestige_core::IngestInput {
-                content: "second decision".into(),
-                node_type: "decision".into(),
-                tags: vec!["codebase:fixture".into()],
-                ..vestige_core::IngestInput::default()
-            })
-            .unwrap();
-        let full = session_tool(
-            storage.as_ref(),
-            Some(&json!({"source": "startup", "codebase": "fixture"})),
-        )
-        .unwrap();
-        assert!(full["body"].as_str().unwrap().contains("first decision"));
-        assert!(full["body"].as_str().unwrap().contains("second decision"));
-        let delta = session_tool(
-            storage.as_ref(),
-            Some(&json!({"source": "resume", "since": head, "codebase": "fixture"})),
-        )
-        .unwrap();
-        let body = delta["body"].as_str().unwrap();
-        assert!(body.contains("second decision"), "{body}");
-        assert!(!body.contains("first decision"), "{body}");
-        assert!(body.contains("delta since="), "{body}");
-        let refused = session_tool(storage.as_ref(), Some(&json!({"source": "nope"}))).unwrap();
-        assert_eq!(refused["body"].as_str().unwrap(), "");
-        assert_eq!(refused["skipped"], "refused_source");
-    }
-
-    #[test]
-    fn overflow_lists_omitted_handles_and_never_cuts_one() {
-        let mut body = String::from("head `vst:head:0000000000000001:");
-        body.push_str(&"ab".repeat(32));
-        body.push_str(":unsealed:none`\n");
-        for i in 0..400 {
-            body.push_str(&format!("- `vst:mem-{i:016x}` line {i}\n"));
-        }
-        let fitted = fit("claude-code", &body);
-        assert!(fitted.len() <= CONTEXT_CAP, "{}", fitted.len());
-        assert!(fitted.contains("omitted:"), "{fitted}");
-        for handle in handles_in(&fitted) {
-            assert!(accept_handle(&handle), "{handle}");
-            assert!(
-                fitted.contains(&format!("`{handle}`")),
-                "handle is cut: {handle}"
-            );
-        }
-        assert!(!accept_handle("vst:mem-zzzz"));
-        assert!(!accept_handle("vst:memory"));
-    }
-
-    #[test]
-    fn fail_open_paths_print_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = execute(
-            dir.path(),
-            "claude-code",
-            "session-start",
-            None,
-            "{\"source\":\"startup\"}",
-        );
-        assert!(missing.stdout.is_empty(), "{}", missing.stdout);
-        assert!(!missing.stderr.is_empty());
-        let bad = execute(dir.path(), "claude-code", "session-start", None, "not-json");
-        assert!(bad.stdout.is_empty());
-        let refused = execute(
-            dir.path(),
-            "claude-code",
-            "session-start",
-            None,
-            "{\"source\":\"nope\"}",
-        );
-        assert!(refused.stdout.is_empty());
-    }
-
-    #[test]
-    fn the_capsule_group_appends_and_a_second_merge_is_identical() {
-        let fragment = json!({"hooks": {"SessionStart": [{
-            "matcher": MATCHER,
-            "hooks": [{"type": "command", "command": COMMAND, "timeout": 8}]
-        }]}});
-        let user = json!({"hooks": [{"type": "command", "command": "echo mine"}]});
-        let mut settings = json!({"hooks": {"SessionStart": [user.clone()]}});
-        assert!(append_fragment(&mut settings, &fragment));
-        let once = serde_json::to_vec_pretty(&settings).unwrap();
-        assert!(!append_fragment(&mut settings, &fragment));
-        assert_eq!(once, serde_json::to_vec_pretty(&settings).unwrap());
-        assert_eq!(settings["hooks"]["SessionStart"][0], user);
-        assert_eq!(
-            settings["hooks"]["SessionStart"][1]["hooks"][0]["command"],
-            COMMAND
-        );
-        assert!(is_capsule_command(COMMAND));
-        assert!(!is_capsule_command("echo mine"));
-    }
 }

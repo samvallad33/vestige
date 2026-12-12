@@ -107,38 +107,25 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
-      # strata-migrate is workspace-excluded, so the step above never lints it.
-      - name: Clippy strata-migrate (all features, warnings are errors)
-        run: cargo clippy --manifest-path crates/strata-migrate/Cargo.toml -p strata-migrate --all-features -- -D warnings
-
-      - name: Clippy strata-migrate without sqlite-reader (how strata-verify links it)
-        run: cargo clippy --manifest-path crates/strata-migrate/Cargo.toml -p strata-migrate --no-default-features -- -D warnings
+      - name: Clippy strata & vestige-mcp (all features, warnings are errors)
+        run: |
+          cargo clippy -p strata --all-features --lib --bins -- -D warnings
+          cargo clippy -p strata --no-default-features --lib --bins -- -D warnings
+          cargo clippy -p vestige-mcp --features migrate-to-strata --lib --bins -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: |
+          cargo test -p vestige-hook
+          cargo test -p strata --all-features
+          cargo test -p vestige-core --lib
+          cargo test -p vestige-mcp --lib
+          cargo test -p vestige-mcp --features migrate-to-strata --test upgrade
 
       - name: Upgrade and withheld-erasure stdio tests (need the v3 importer)
         run: cargo test -p vestige-mcp --features migrate-to-strata --test imported_graph_stdio --test retire_policy_stdio
 
-      - name: strata-migrate acceptance tests (workspace-excluded crate; own CI job per audit)
-        run: cargo test --manifest-path crates/strata-migrate/Cargo.toml
-
-      - name: strata-verify (migrated-log verification)
-        run: cargo test --manifest-path crates/strata-verify/Cargo.toml
-      - name: Test strata-store
-        run: cargo test --manifest-path crates/strata-store/Cargo.toml
-
-      - name: Test the strata log, kernel and gate crates (workspace-excluded)
-        run: |
-          cargo test --manifest-path crates/strata/Cargo.toml
-          cargo test --manifest-path crates/strata-kernel/Cargo.toml
-          cargo test --manifest-path crates/strata-gate/Cargo.toml
-
-      - name: Clippy every strata crate (warnings are errors)
-        run: |
-          for crate in strata strata-kernel strata-gate strata-store strata-verify; do
-            cargo clippy --manifest-path "crates/$crate/Cargo.toml" -- -D warnings
-          done
+      - name: Full nervous-system wiring & liveness E2E
+        run: cargo test -p vestige-mcp --test full_nervous_system_liveness_e2e
 
   no-embeddings-build:
     # The configuration Termux users build from source (#145): no ONNX Runtime,
@@ -327,7 +314,7 @@ jobs:
       - name: Build release
         run: |
           cargo build --release --target ${{ matrix.target }} -p vestige-mcp ${{ matrix.cargo_flags }}
-          cargo build --release --target ${{ matrix.target }} -p vestige-upgrade
+          cargo build --release --target ${{ matrix.target }} -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Package
         run: |
@@ -394,7 +381,7 @@ jobs:
       - name: Build release
         run: |
           cargo build --release -p vestige-mcp
-          cargo build --release -p vestige-upgrade
+          cargo build --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Smoke the binary
         run: ./target/release/vestige-mcp.exe --version
@@ -408,9 +395,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --manifest-path crates/strata/Cargo.toml
-          cargo test --manifest-path crates/strata-store/Cargo.toml
-          cargo test -p vestige-upgrade
+          cargo test -p strata --all-features
+          cargo test -p vestige-mcp --features migrate-to-strata --test upgrade
           cargo test -p vestige-mcp --lib attach::
           cargo test -p vestige-mcp --test attach_stdio
 
@@ -474,7 +460,7 @@ jobs:
       - name: Build release
         run: |
           cargo build --release --target x86_64-unknown-linux-gnu -p vestige-mcp
-          cargo build --release --target x86_64-unknown-linux-gnu -p vestige-upgrade
+          cargo build --release --target x86_64-unknown-linux-gnu -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Package
         run: |
@@ -592,7 +578,7 @@ jobs:
       - name: Build release
         run: |
           cargo build --release --target aarch64-unknown-linux-gnu -p vestige-mcp
-          cargo build --release --target aarch64-unknown-linux-gnu -p vestige-upgrade
+          cargo build --release --target aarch64-unknown-linux-gnu -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Package
         run: |

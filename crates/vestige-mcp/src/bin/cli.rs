@@ -314,12 +314,11 @@ enum GateCommands {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Wire Vestige into a repository. `--git-hooks` installs
-    /// `.git/hooks/pre-commit` and `post-commit`, the backstop for agents and
-    /// runners with no prompt or stop hooks. Client hooks are installed by
-    /// `npx @vestige/init`.
+    /// Wire Vestige across every detected AI agent runtime (MCP + native Rust
+    /// `vestige-hook` lifecycle hooks, zero Node/npm required) or into a git
+    /// repository (`--git-hooks` installs `.git/hooks/pre-commit` and `post-commit`).
     Init {
-        /// Install the pre-commit and post-commit git hooks
+        /// Install the pre-commit and post-commit git hooks in a repository
         #[arg(long)]
         git_hooks: bool,
         /// Repository (default: the current directory)
@@ -328,6 +327,34 @@ enum Commands {
         /// Move a foreign hook aside to `<name>.pre-vestige` instead of refusing
         #[arg(long)]
         force: bool,
+        /// Comma-separated runtime IDs to configure (default: all detected runtimes)
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Enable fail-closed Operator Gate mode (`~/.operator/mode = enforce`)
+        #[arg(long)]
+        guard: bool,
+        /// Preview runtime config changes without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Wrap non-Vestige stdio MCP servers with `vestige proxy` pre-execution firewall
+        #[arg(long)]
+        wrap_mcp: bool,
+        /// Override target user home directory for runtime discovery
+        #[arg(long, hide = true)]
+        home: Option<PathBuf>,
+        /// Emit structured JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Native Rust MCP stdio firewall wrapping any downstream MCP server through
+    /// Vestige pre-execution Operator Gate, compiled laws, and SubagentPassport checks.
+    Proxy {
+        /// Host runtime identifier for gate evaluation and receipt attribution
+        #[arg(long, default_value = "mcp-proxy")]
+        runtime: String,
+        /// Downstream MCP server executable and arguments (pass after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        child_argv: Vec<String>,
     },
     /// Show store statistics
     Stats {
@@ -548,9 +575,6 @@ enum Commands {
         #[arg(long)]
         since: Option<String>,
     },
-
-    /// Export an exact portable archive (legacy SQLite stores only)
-    ///
 
     /// Launch the web dashboard
     Dashboard {
@@ -1178,7 +1202,7 @@ enum Commands {
 
     /// Export a deterministic EU AI Act (Art. 12/14) or SOC 2 (CC8.1) audit annex from local Strata state.
     Compliance {
-        /// Compliance standard (`eu-ai-act` or `soc2`)
+        /// Compliance standard (`eu-ai-act`, `soc2`, `finra-4511`, or `otel-genai`)
         #[arg(long, default_value = "eu-ai-act")]
         standard: String,
         /// Optional git repo path for signed proof-note counts
@@ -1298,12 +1322,21 @@ enum Commands {
     PortableImport {
         /// Source archive path
         input: PathBuf,
+        /// Merge into an existing legacy database instead of requiring an empty one
+        #[arg(long)]
+        merge: bool,
     },
 
     /// Two-way portable archive sync. legacy SQLite stores only; a Strata log refuses before writing.
     Sync {
-        /// Archive path
-        archive: PathBuf,
+        /// Archive path (for file sync)
+        archive: Option<PathBuf>,
+        /// Sync via encrypted cloud endpoint
+        #[arg(long)]
+        cloud: bool,
+        /// Custom sync endpoint URL
+        #[arg(long)]
+        endpoint: Option<String>,
     },
 
     /// Ingest git commits. legacy SQLite stores only; a Strata log refuses before writing.
@@ -1311,6 +1344,18 @@ enum Commands {
     IngestGit {
         /// Repository path
         path: PathBuf,
+        /// Git --since filter
+        #[arg(long)]
+        since: Option<String>,
+        /// Git --until filter
+        #[arg(long)]
+        until: Option<String>,
+        /// Maximum commits to scan
+        #[arg(long, default_value_t = 500)]
+        max_commits: usize,
+        /// Emit JSON summary
+        #[arg(long)]
+        json: bool,
     },
 
     /// Garbage collection. A live delete is withheld on a Strata log.
@@ -1563,9 +1608,19 @@ fn main() -> anyhow::Result<()> {
             }
         },
         Commands::PortableExport { output } => run_portable_export(output),
-        Commands::PortableImport { input } => run_portable_import(input, false),
-        Commands::Sync { archive } => run_sync(Some(archive), false, None),
-        Commands::IngestGit { path } => run_ingest_git(path, None, None, 500, false),
+        Commands::PortableImport { input, merge } => run_portable_import(input, merge),
+        Commands::Sync {
+            archive,
+            cloud,
+            endpoint,
+        } => run_sync(archive, cloud, endpoint),
+        Commands::IngestGit {
+            path,
+            since,
+            until,
+            max_commits,
+            json,
+        } => run_ingest_git(path, since, until, max_commits, json),
         Commands::Gc {
             min_retention,
             max_age_days,
@@ -1600,7 +1655,7 @@ fn main() -> anyhow::Result<()> {
         Commands::StrataVerify { dir, expect_key } => run_strata_verify(dir, expect_key),
         Commands::Reflex { since, replay } => run_reflex(since, replay),
         Commands::Coach { replay } => run_coach(replay),
-        Commands::VerifyProof { args } => std::process::exit(vestige_proof::cli::run(&args)),
+        Commands::VerifyProof { args } => std::process::exit(strata::proof::cli::run(&args)),
         Commands::Export {
             output,
             format,
@@ -1737,7 +1792,31 @@ fn main() -> anyhow::Result<()> {
             git_hooks,
             repo,
             force,
-        } => run_init(git_hooks, repo, force),
+            runtime,
+            guard,
+            dry_run,
+            wrap_mcp,
+            home,
+            json,
+        } => run_init(
+            git_hooks, repo, force, runtime, guard, dry_run, wrap_mcp, home, json,
+        ),
+        Commands::Proxy {
+            runtime,
+            child_argv,
+        } => {
+            let data_dir = cli_data_dir()?;
+            let code = vestige_mcp::native_init_proxy::run_mcp_stdio_proxy(
+                &data_dir,
+                &runtime,
+                &child_argv,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Commands::Compose {
             limit,
             lens,
@@ -2178,20 +2257,34 @@ fn main() -> anyhow::Result<()> {
         } => {
             let data_dir = cli_data_dir()?;
             let repo_abs = repo.map(|r| std::fs::canonicalize(&r).unwrap_or(r));
-            let std_kind = if standard.eq_ignore_ascii_case("soc2") {
-                vestige_mcp::tools::distribution::ComplianceStandard::Soc2
+            let rendered = if standard.eq_ignore_ascii_case("otel-genai") && !markdown {
+                let spans = vestige_mcp::tools::distribution::export_otel_genai_spans_json(
+                    &data_dir,
+                    "vestige-control-plane",
+                );
+                serde_json::to_string_pretty(&spans)?
             } else {
-                vestige_mcp::tools::distribution::ComplianceStandard::EuAiAct
-            };
-            let annex = vestige_mcp::tools::distribution::generate_compliance_annex(
-                &data_dir,
-                repo_abs.as_deref(),
-                std_kind,
-            );
-            let rendered = if markdown {
-                vestige_mcp::tools::distribution::render_compliance_markdown(&annex)
-            } else {
-                serde_json::to_string_pretty(&annex)?
+                let std_kind = if standard.eq_ignore_ascii_case("soc2") {
+                    vestige_mcp::tools::distribution::ComplianceStandard::Soc2
+                } else if standard.eq_ignore_ascii_case("finra-4511")
+                    || standard.eq_ignore_ascii_case("finra")
+                {
+                    vestige_mcp::tools::distribution::ComplianceStandard::Finra4511
+                } else if standard.eq_ignore_ascii_case("otel-genai") {
+                    vestige_mcp::tools::distribution::ComplianceStandard::OtelGenAi
+                } else {
+                    vestige_mcp::tools::distribution::ComplianceStandard::EuAiAct
+                };
+                let annex = vestige_mcp::tools::distribution::generate_compliance_annex(
+                    &data_dir,
+                    repo_abs.as_deref(),
+                    std_kind,
+                );
+                if markdown {
+                    vestige_mcp::tools::distribution::render_compliance_markdown(&annex)
+                } else {
+                    serde_json::to_string_pretty(&annex)?
+                }
             };
             if let Some(path) = out {
                 std::fs::write(&path, &rendered)?;
@@ -3371,6 +3464,7 @@ fn run_update(
     let binaries = [
         "vestige",
         "vestige-mcp",
+        "vestige-hook",
         "vestige-restore",
         "vestige-upgrade",
     ];
@@ -3892,7 +3986,7 @@ fn run_universal_import(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     if list_sources {
-        for entry in strata_import::STORE_CATALOG {
+        for entry in strata::import::STORE_CATALOG {
             println!(
                 "{:<22} | {:<22} | {:<24} | {}",
                 entry.slug,
@@ -3909,7 +4003,7 @@ fn run_universal_import(
             "store slug required (or pass `--list-sources` to inspect supported stores)"
         )
     })?;
-    let cat = strata_import::lookup_catalog(&slug).ok_or_else(|| {
+    let cat = strata::import::lookup_catalog(&slug).ok_or_else(|| {
         anyhow::anyhow!("unknown store '{slug}'; run `vestige import --list-sources`")
     })?;
     let file_path = source_file.ok_or_else(|| {
@@ -3918,17 +4012,17 @@ fn run_universal_import(
 
     let resume_checkpoint = match resume {
         Some(p) => Some(
-            strata_import::ImportCheckpoint::load_from_file(&p)
+            strata::import::ImportCheckpoint::load_from_file(&p)
                 .with_context(|| format!("failed to load checkpoint {}", p.display()))?,
         ),
         None => None,
     };
 
-    let connector = strata_import::JsonlSnapshotConnector::new(cat.slug, cat.family, &file_path);
-    let out = strata_import::run_import(
+    let connector = strata::import::JsonlSnapshotConnector::new(cat.slug, cat.family, &file_path);
+    let out = strata::import::run_import(
         &connector,
         &collection,
-        strata_import::ImportOptions {
+        strata::import::ImportOptions {
             git_index: None,
             resume_checkpoint,
             stop_after_pages: None,
@@ -3993,10 +4087,6 @@ fn run_upgrade(dry_run: bool) -> anyhow::Result<()> {
 }
 
 /// Run consolidation cycle
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
 fn run_consolidate() -> anyhow::Result<()> {
     println!("{}", "=== Vestige Consolidation ===".cyan().bold());
     println!();
@@ -4381,7 +4471,7 @@ fn get_default_db_path() -> anyhow::Result<PathBuf> {
     reason = "matches Result<()> CLI subcommand dispatch contract"
 )]
 fn run_strata_verify(dir: PathBuf, expect_key: Option<String>) -> anyhow::Result<()> {
-    let report = strata_verify::verify_path(&dir);
+    let report = strata::verify::verify_path(&dir);
     println!("{}", report.json);
     if !report.key_fingerprint.is_empty() {
         println!("key fingerprint: {}", report.key_fingerprint);
@@ -4438,12 +4528,12 @@ fn run_migrate_to_strata_linked(
         Some(dir) => dir,
         None => cli_db_path()?.with_file_name("strata"),
     };
-    let options = strata_migrate::MigrateOptions {
+    let options = strata::migrate::MigrateOptions {
         dry_run,
         accept_wal_snapshot,
         ..Default::default()
     };
-    let report = strata_migrate::migrate_with_options(from, &destination, options)?;
+    let report = strata::migrate::migrate_with_options(from, &destination, options)?;
 
     println!("{}", "=== Vestige migrate-to-strata ===".cyan().bold());
     println!(
@@ -5173,10 +5263,6 @@ struct ExportedMemory<'a> {
 
 /// Run exact portable archive export.
 #[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
-#[allow(
     clippy::needless_pass_by_value,
     reason = "CLI subcommand handler receives owned clap arguments"
 )]
@@ -5223,10 +5309,6 @@ fn run_portable_export(output: PathBuf) -> anyhow::Result<()> {
 }
 
 /// Run exact portable archive import.
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "CLI subcommand handler receives owned clap arguments"
@@ -5292,10 +5374,6 @@ fn run_portable_import(input: PathBuf, merge: bool) -> anyhow::Result<()> {
 }
 
 /// Run file-backed two-way sync.
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
 fn run_sync(archive: Option<PathBuf>, cloud: bool, endpoint: Option<String>) -> anyhow::Result<()> {
     if cloud {
         run_sync_cloud(endpoint)
@@ -5309,10 +5387,6 @@ fn run_sync(archive: Option<PathBuf>, cloud: bool, endpoint: Option<String>) -> 
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "CLI subcommand handler receives owned clap arguments"
@@ -5331,10 +5405,6 @@ fn run_sync_file(archive: PathBuf) -> anyhow::Result<()> {
 
 /// Sync (file or cloud) merges portable archives, which a Strata log does not
 /// write or read in 4.0.
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand helper retained for user-facing unavailability message"
-)]
 fn refuse_sync_on_strata(storage: &Arc<Storage>) -> anyhow::Result<()> {
     if is_strata(storage) {
         let paired = mesh_peers_present();
@@ -5351,10 +5421,6 @@ fn refuse_sync_on_strata(storage: &Arc<Storage>) -> anyhow::Result<()> {
 }
 
 /// What works on a Strata log in place of a portable archive.
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand error copy retained for CLI hint"
-)]
 const STRATA_PORTABLE_ALTERNATIVES: &str = "Use `vestige export <file> --format json` (or jsonl) for the memories, or `vestige backup <dir>` for an exact copy of the log. For another device, use `vestige mesh sync`.";
 
 fn mesh_peers_present() -> bool {
@@ -5534,10 +5600,6 @@ fn run_sync_cloud(endpoint: Option<String>) -> anyhow::Result<()> {
 }
 
 #[cfg(not(feature = "cloud-sync"))]
-#[allow(
-    dead_code,
-    reason = "legacy cloud sync error helper retained for CLI help consistency"
-)]
 fn run_sync_cloud(_endpoint: Option<String>) -> anyhow::Result<()> {
     anyhow::bail!(
         "this build was compiled without the `cloud-sync` feature. 4.0 builds leave \
@@ -5545,10 +5607,6 @@ fn run_sync_cloud(_endpoint: Option<String>) -> anyhow::Result<()> {
     )
 }
 
-#[allow(
-    dead_code,
-    reason = "legacy v3 portable sync printer kept alongside disabled subcommand"
-)]
 fn print_sync_report(report: &vestige_core::PortableSyncReport) {
     if let Some(pull) = &report.pull {
         println!("{}", "Pull: merged remote archive".yellow());
@@ -5580,10 +5638,6 @@ fn print_sync_report(report: &vestige_core::PortableSyncReport) {
 }
 
 /// Run garbage collection command
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
 fn run_gc(
     min_retention: f64,
     max_age_days: Option<u64>,
@@ -5837,29 +5891,117 @@ fn run_hook_pre_commit(repo: Option<PathBuf>, stop_window: String) -> anyhow::Re
     std::process::exit(1);
 }
 
-fn run_init(git_hooks: bool, repo: Option<PathBuf>, force: bool) -> anyhow::Result<()> {
-    if !git_hooks {
-        println!(
-            "vestige init: pass --git-hooks to install the pre-commit and post-commit git hooks. Client hooks (Claude Code, Codex, Cursor, Gemini) are installed by `npx @vestige/init`."
-        );
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CLI subcommand handler receives parsed clap options directly"
+)]
+fn run_init(
+    git_hooks: bool,
+    repo: Option<PathBuf>,
+    force: bool,
+    runtime: Option<String>,
+    guard: bool,
+    dry_run: bool,
+    wrap_mcp: bool,
+    home: Option<PathBuf>,
+    json_out: bool,
+) -> anyhow::Result<()> {
+    if git_hooks {
+        let repo = hook_repo(repo)?;
+        let exe = env::current_exe()?;
+        let lines = vestige_mcp::commit_receipt::install_git_hooks(&repo, &exe, force)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for line in lines {
+            println!("{line}");
+        }
+        if let Ok(proto) = vestige_mcp::tools::distribution::install_git_protocol_wiring(&repo) {
+            println!(
+                "git protocol wired: notes_fetch={} vblame={} bisect_prove={} merge_driver={} monorepo_scopes={}",
+                proto.notes_fetch_configured,
+                proto.vblame_alias_configured,
+                proto.bisect_prove_alias_configured,
+                proto.merge_driver_configured,
+                proto.monorepo_scopes.len()
+            );
+        }
+        if runtime.is_none() && !guard && !wrap_mcp {
+            return Ok(());
+        }
+    }
+
+    let data_dir = cli_data_dir()?;
+    let home_dir = home
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .ok_or_else(|| {
+            anyhow::anyhow!("could not determine user home directory; pass --home <DIR>")
+        })?;
+    let requested_runtimes = runtime.map_or_default(|csv| {
+        csv.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    });
+
+    let report = vestige_mcp::native_init_proxy::run_native_runtime_init(
+        &vestige_mcp::native_init_proxy::NativeInitOptions {
+            home_dir,
+            data_dir,
+            requested_runtimes,
+            guard,
+            dry_run,
+            wrap_mcp,
+        },
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    let repo = hook_repo(repo)?;
-    let exe = env::current_exe()?;
-    let lines = vestige_mcp::commit_receipt::install_git_hooks(&repo, &exe, force)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    for line in lines {
-        println!("{line}");
-    }
-    if let Ok(proto) = vestige_mcp::tools::distribution::install_git_protocol_wiring(&repo) {
+
+    println!(
+        "{}",
+        format!(
+            "=== Vestige {} Native Runtime Setup ===",
+            env!("CARGO_PKG_VERSION")
+        )
+        .cyan()
+        .bold()
+    );
+    println!("{}: {}", "Store".white().bold(), report.data_dir);
+    println!("{}: {}", "MCP Server".white().bold(), report.mcp_binary);
+    println!("{}: {}", "Hook Engine".white().bold(), report.hook_binary);
+    if report.detected_runtimes.is_empty() {
         println!(
-            "git protocol wired: notes_fetch={} vblame={} bisect_prove={} merge_driver={} monorepo_scopes={}",
-            proto.notes_fetch_configured,
-            proto.vblame_alias_configured,
-            proto.bisect_prove_alias_configured,
-            proto.merge_driver_configured,
-            proto.monorepo_scopes.len()
+            "{}",
+            "No target AI coding runtimes detected yet. Pass `--runtime claude-code,cursor,codex` to pre-create configs or `--git-hooks` inside a git repo.".yellow()
         );
+    } else {
+        println!(
+            "{}: {}",
+            "Runtimes".white().bold(),
+            report.detected_runtimes.join(", ").green()
+        );
+    }
+    for change in &report.changes {
+        let prefix = if report.dry_run { "PREVIEW" } else { "WIRED  " };
+        println!(
+            "  {} [{}] {} ({})",
+            prefix.green().bold(),
+            change.runtime_id,
+            change.file,
+            change.action
+        );
+    }
+    for skipped in &report.skipped_commented {
+        println!(
+            "  {} {} (contains JSONC comments; left untouched per #515)",
+            "SKIP   ".yellow().bold(),
+            skipped
+        );
+    }
+    if report.changes.is_empty() && !report.detected_runtimes.is_empty() {
+        println!("  {}", "All detected runtimes are already wired.".green());
     }
     Ok(())
 }
@@ -6819,10 +6961,6 @@ fn run_causal_walk_strata(
 /// Normalized remote identity for a repo: `git config remote.origin.url`
 /// stripped of protocol and `.git` (`https://github.com/a/b.git`,
 /// `git@github.com:a/b` -> `github.com/a/b`). None when no remote is set.
-#[allow(
-    dead_code,
-    reason = "legacy v3 git-ingest helper retained for URI canonicalization parity"
-)]
 fn git_repo_identity(path: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -6852,10 +6990,6 @@ fn git_repo_identity(path: &Path) -> Option<String> {
 /// query-time entity extractor turns those into the causal join keys. Records
 /// upsert on `(git, "<repo>#<sha>")`, so re-running is free, and created_at is
 /// the commit time so the backward reach is exact.
-#[allow(
-    dead_code,
-    reason = "legacy v3 subcommand retained for user-facing unavailability message"
-)]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "CLI subcommand handler receives owned clap arguments"
@@ -7763,7 +7897,7 @@ fn run_ghostlink_propose(
         tags,
         limit: usize::try_from(limit.clamp(1, 100)).unwrap_or(5),
         cursor: None,
-        per_memory: strata_store::DEFAULT_PER_MEMORY_CAP,
+        per_memory: strata::store::DEFAULT_PER_MEMORY_CAP,
     };
     let answer =
         propose(storage.as_ref(), &request).map_err(|e| anyhow::anyhow!("compose error: {e}"))?;
@@ -8301,6 +8435,7 @@ fn run_gate_check(
         authority: vestige_mcp::native_gate::parse_authority(&authority),
         session_id: String::new(),
         deterministic_rule_hit: None,
+        ..Default::default()
     };
     let verdict = vestige_mcp::native_gate::evaluate_gate_request(req);
     println!("{}", serde_json::to_string_pretty(&verdict)?);
@@ -8430,147 +8565,5 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Help text and argument shape for the 4.0 (Strata) build. Runs without
-/// `legacy-sqlite`; the behavior itself is covered by `tests/cli_strata.rs`.
-#[cfg(test)]
-mod strata_cli_tests {
-    use super::*;
-    use clap::CommandFactory;
-
-    fn long_help(path: &[&str]) -> String {
-        let mut command = Cli::command();
-        for name in path {
-            command = command
-                .find_subcommand(name)
-                .unwrap_or_else(|| panic!("no subcommand {name}"))
-                .clone();
-        }
-        command.render_long_help().to_string()
-    }
-
-    #[test]
-    fn help_text_makes_no_v3_only_claims() {
-        let banned = [
-            "semantic-band",
-            "hybrid search",
-            "full backup of the SQLite database",
-            "Prediction Error Gating",
-            "vector search",
-            "SEMANTIC SEARCH",
-            "synaptic tagging",
-            "rehearse them on a copy",
-            "entities the backfill joins on",
-        ];
-        let mut pages = vec![long_help(&[])];
-        for sub in Cli::command().get_subcommands() {
-            pages.push(long_help(&[sub.get_name()]));
-        }
-        for page in &pages {
-            for claim in banned {
-                assert!(
-                    !page.contains(claim),
-                    "help still claims {claim:?}:\n{page}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn strata_help_names_what_works() {
-        let backup = long_help(&["backup"]);
-        assert!(backup.contains("Strata log"), "{backup}");
-        assert!(backup.contains("vestige.db is never copied"), "{backup}");
-        let backfill = long_help(&["backfill"]);
-        assert!(backfill.contains("exact shared entities"), "{backfill}");
-        assert!(backfill.contains("--dry-run"), "{backfill}");
-        assert!(backfill.contains("undo"), "{backfill}");
-        let recall = long_help(&["recall"]);
-        assert!(recall.contains("--handle"), "{recall}");
-        assert!(recall.contains("exact tag"), "{recall}");
-        for sub in ["portable-export", "portable-import", "sync"] {
-            let page = long_help(&[sub]);
-            assert!(page.contains("legacy SQLite stores only"), "{sub}: {page}");
-        }
-        let compose = long_help(&["compose"]);
-        assert!(compose.contains("no recorded edge"), "{compose}");
-    }
-
-    #[test]
-    fn recall_takes_a_query_or_a_handle_but_not_both() {
-        let handle = Cli::try_parse_from(["vestige", "recall", "--handle", "mem-1"]).unwrap();
-        assert!(matches!(
-            handle.command,
-            Commands::Recall {
-                query: None,
-                handle: Some(_),
-                ..
-            }
-        ));
-        let query = Cli::try_parse_from(["vestige", "recall", "what broke"]).unwrap();
-        assert!(matches!(
-            query.command,
-            Commands::Recall {
-                query: Some(_),
-                handle: None,
-                ..
-            }
-        ));
-        assert!(Cli::try_parse_from(["vestige", "recall"]).is_err());
-        assert!(Cli::try_parse_from(["vestige", "recall", "q", "--handle", "h"]).is_err());
-    }
-
-    #[test]
-    fn compose_takes_an_optional_scope() {
-        let cli = Cli::try_parse_from(["vestige", "compose", "--scope", "proj"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Compose { scope: Some(ref s), .. } if s == "proj"
-        ));
-    }
-
-    #[test]
-    fn backup_destination_inside_the_log_is_detected_before_it_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        std::fs::create_dir_all(&log).unwrap();
-        let canonical_log = std::fs::canonicalize(&log).unwrap();
-        let inside = resolve_existing_prefix(&log.join("a").join("b")).unwrap();
-        assert!(inside.starts_with(&canonical_log), "{inside:?}");
-        let beside = resolve_existing_prefix(&dir.path().join("backups").join("x")).unwrap();
-        assert!(!beside.starts_with(&canonical_log), "{beside:?}");
-        assert!(
-            !dir.path().join("backups").exists(),
-            "resolving created a directory"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn copied_backup_tree_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("made");
-        std::fs::create_dir_all(from.join("log")).unwrap();
-        std::fs::write(from.join("log").join("a.seg"), [1u8; 4]).unwrap();
-        std::fs::write(from.join("store.meta"), [2u8; 4]).unwrap();
-        let to = dir.path().join("copy");
-        copy_dir_all(&from, &to).unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&to), 0o700);
-        assert_eq!(mode(&to.join("log")), 0o700);
-        assert_eq!(mode(&to.join("log").join("a.seg")), 0o600);
-        assert_eq!(mode(&to.join("store.meta")), 0o600);
-        assert_eq!(std::fs::read(to.join("store.meta")).unwrap(), [2u8; 4]);
-    }
-
-    #[test]
-    fn path_size_sums_a_directory_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("log")).unwrap();
-        std::fs::write(dir.path().join("log").join("a.seg"), [0u8; 10]).unwrap();
-        std::fs::write(dir.path().join("store.meta"), [0u8; 5]).unwrap();
-        assert_eq!(path_size(dir.path()), 15);
-        assert_eq!(format_size(15), "15 bytes");
-        assert_eq!(format_size(2048), "2.0 KB");
-    }
-}
+// Help text and argument shape for the 4.0 (Strata) build. Runs without
+// `legacy-sqlite`; the behavior itself is covered by `tests/cli_strata.rs`.

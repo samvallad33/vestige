@@ -18,8 +18,8 @@ Add Vestige to your Cline or Kilo Code `cline_mcp_settings.json`:
 {
   "mcpServers": {
     "vestige": {
-      "command": "npx",
-      "args": ["-y", "vestige-mcp-server"],
+      "command": "vestige-mcp",
+      "args": [],
       "disabled": false,
       "autoApprove": ["session", "recall", "causal_walk", "precedent"]
     }

@@ -166,7 +166,7 @@ pub async fn execute(
                 })),
             )
             .await?;
-            let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), &id);
             Ok(res)
         }
         "edit" => {
@@ -188,7 +188,7 @@ pub async fn execute(
                 })),
             )
             .await?;
-            let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), &id);
             let new_id = res
                 .get("nodeId")
                 .and_then(Value::as_str)
@@ -203,7 +203,7 @@ pub async fn execute(
                     .as_deref()
                     .or(args.scope.as_deref())
                     .unwrap_or("user");
-                if let Ok(compiled) = vestige_rules::upsert_memory_rules(
+                if let Ok(compiled) = vestige_hook::rules::upsert_memory_rules(
                     storage.data_dir(),
                     &node.id,
                     &node.content,
@@ -253,7 +253,7 @@ pub async fn execute(
                 })),
             )
             .await?;
-            let _ = vestige_rules::remove_memory_rules(storage.data_dir(), &id);
+            let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), &id);
             crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), &id);
             if let Some(entries) = res
                 .pointer("/cascadeDerivedFrom/entries")
@@ -263,7 +263,7 @@ pub async fn execute(
                     if entry.get("outcome").and_then(Value::as_str) == Some("suppressed")
                         && let Some(cid) = entry.get("id").and_then(Value::as_str)
                     {
-                        let _ = vestige_rules::remove_memory_rules(storage.data_dir(), cid);
+                        let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), cid);
                         crate::cognitive_kernel::on_node_suppressed(storage.as_ref(), cid);
                     }
                 }

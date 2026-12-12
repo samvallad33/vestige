@@ -20,7 +20,7 @@ export class VestigeLettaAdapter {
 
   async archivalMemorySearch(query, { count = 5 } = {}) {
     const res = await this.client.recall({ query, limit: count, scope: this.scope });
-    return res.results || res.memories || [];
+    return res.nodes || res.results || res.memories || [];
   }
 
   async archivalMemoryDelete(memoryHandle) {

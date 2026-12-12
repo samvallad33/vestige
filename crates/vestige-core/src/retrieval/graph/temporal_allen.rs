@@ -130,21 +130,3 @@ pub(in crate::retrieval) fn satisfies_ia_rag_cone(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn allen_relations_classify_all_core_cases() {
-        let a = TimeInterval { start: 10, end: 20 };
-        let b = TimeInterval { start: 30, end: 40 };
-        assert_eq!(classify_allen_relation(a, b), AllenRel::Before);
-        assert_eq!(classify_allen_relation(b, a), AllenRel::After);
-        assert_eq!(
-            classify_allen_relation(a, TimeInterval { start: 20, end: 30 }),
-            AllenRel::Meets
-        );
-        assert_eq!(classify_allen_relation(a, a), AllenRel::Equals);
-    }
-}

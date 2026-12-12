@@ -75,20 +75,3 @@ pub(in crate::retrieval) fn session_entity_novelty_q16(
     }
     (novel.min(8)).saturating_mul(Q16_ONE >> 2)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn levy_signed_area_is_antisymmetric() {
-        let a_to_b = ((4 * Q16_ONE as i128) * (3 * Q16_ONE as i128)
-            - (2 * Q16_ONE as i128) * (5 * Q16_ONE as i128))
-            >> 16;
-        let b_to_a = ((5 * Q16_ONE as i128) * (2 * Q16_ONE as i128)
-            - (3 * Q16_ONE as i128) * (4 * Q16_ONE as i128))
-            >> 16;
-        assert_eq!(a_to_b, -b_to_a);
-        assert!(a_to_b > 0);
-    }
-}

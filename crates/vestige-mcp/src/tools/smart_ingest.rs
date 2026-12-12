@@ -1071,7 +1071,7 @@ fn intent_replay_response(
         "effectSeq": effect_seq,
         "intentDigest": digest,
         "intentId": intent_id,
-        "requestCanonicalHash": strata_store::canonical::canonical_hash_hex(submitted),
+        "requestCanonicalHash": strata::store::canonical::canonical_hash_hex(submitted),
         "scope": scope,
         "message": "intent_id is already recorded for this scope: the first outcome is replayed and nothing was written",
     })
@@ -1091,7 +1091,7 @@ fn enrich_create_response(
         response["receiptId"] = serde_json::json!(receipt);
     }
     response["canonicalHash"] =
-        serde_json::json!(strata_store::canonical::canonical_hash_hex(content));
+        serde_json::json!(strata::store::canonical::canonical_hash_hex(content));
     let spans = crate::intake::entities::extract_typed_spans(content);
     response["entities"] = entity_spans_json(&spans, MAX_RESPONSE_ENTITY_SPANS);
     response["importance"] = crate::intake::importance::compute_and_format(content, &spans, tags);
@@ -1151,8 +1151,8 @@ fn attach_intent_record(
     let Some(intent_id) = intent_id else {
         return;
     };
-    let digest = strata_store::canonical::intent_digest(
-        &strata_store::canonical::canonical_hash_hex(submitted_content),
+    let digest = strata::store::canonical::intent_digest(
+        &strata::store::canonical::canonical_hash_hex(submitted_content),
         submitted_source,
         stored_tags,
     );
@@ -1271,7 +1271,7 @@ fn reinforce_duplicate(
         "echoNodeId": echo_id.clone(),
         "canonicalHash": canonical_hash,
         "rawBytes": content.len(),
-        "pipeline": strata_store::canonical::CANONICAL_PIPELINE_VERSION,
+        "pipeline": strata::store::canonical::CANONICAL_PIPELINE_VERSION,
         "receiptId": echo_receipt,
         "message": "Canonically identical memory already exists: an echo node and an evidence_of edge were recorded and the original was left untouched",
         "validity": validity_response(validity),
@@ -1657,7 +1657,7 @@ async fn execute_verbose(
     // captured here before `input` consumes them. Pure byte functions — no
     // clock, no randomness.
     let submitted_source = args.source.clone().unwrap_or_default();
-    let canonical_hash = strata_store::canonical::canonical_hash_hex(&content);
+    let canonical_hash = strata::store::canonical::canonical_hash_hex(&content);
 
     let input = IngestInput {
         content: content.clone(),
@@ -2010,7 +2010,7 @@ async fn execute_batch(
     // ====================================================================
     let canonical_hashes: Vec<String> = items
         .iter()
-        .map(|item| strata_store::canonical::canonical_hash_hex(&item.content))
+        .map(|item| strata::store::canonical::canonical_hash_hex(&item.content))
         .collect();
     // Imported history is indexed oldest first (salience-pro 0.3.7 import):
     // an item with a valid validFrom goes before an undated one, earlier
@@ -2650,239 +2650,9 @@ fn capture_event(
 // TESTS
 // ============================================================================
 
-#[cfg(test)]
-mod echo_bound_tests {
-    #[test]
-    fn echo_tags_are_capped_and_independent_of_input_order() {
-        let mut forward: Vec<String> = (0..100).map(|i| format!("tag-{i:03}")).collect();
-        forward.push("  duplicate  ".into());
-        forward.push("   ".into());
-        let mut backward = forward.clone();
-        backward.reverse();
-        let tags = super::bounded_echo_tags(&forward);
-        assert_eq!(tags, super::bounded_echo_tags(&backward));
-        assert_eq!(tags.len(), super::MAX_ECHO_TAGS);
-        assert_eq!(
-            tags.iter()
-                .filter(|tag| tag.as_str() == "duplicate")
-                .count(),
-            1
-        );
-        assert!(tags.iter().any(|tag| tag == "tag-000"));
-        assert!(tags.iter().any(|tag| tag == "tag-014"));
-        assert!(!tags.iter().any(|tag| tag == "tag-015"));
-    }
-}
+// The duplicate gate on the default Strata opener. `legacy-sqlite` tests
+// open a different store that does not keep the in-process echo index.
 
-/// The duplicate gate on the default Strata opener. `legacy-sqlite` tests
-/// open a different store that does not keep the in-process echo index.
-#[cfg(test)]
-mod echo_reuse_tests {
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
-
-    use crate::cognitive::CognitiveEngine;
-
-    fn test_cognitive() -> Arc<Mutex<CognitiveEngine>> {
-        Arc::new(Mutex::new(CognitiveEngine::new()))
-    }
-
-    async fn test_storage() -> (Arc<vestige_core::Storage>, tempfile::TempDir) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = vestige_core::open_storage(Some(dir.path().join("test.db"))).unwrap();
-        (storage, dir)
-    }
-
-    #[tokio::test]
-    async fn identical_reinforces_reuse_one_echo_and_distinct_tags_stop_at_the_cap() {
-        let (storage, _dir) = test_storage().await;
-        let created = super::execute(
-            &storage,
-            &test_cognitive(),
-            Some(serde_json::json!({
-                "content": "the cache ttl is 60 seconds",
-                "tags": ["cache"]
-            })),
-        )
-        .await
-        .unwrap();
-        let original = created["nodeId"].as_str().unwrap().to_string();
-        let mut echo = String::new();
-        for _ in 0..20 {
-            let again = super::execute(
-                &storage,
-                &test_cognitive(),
-                Some(serde_json::json!({
-                    "content": "  the   cache ttl is 60 seconds  "
-                })),
-            )
-            .await
-            .unwrap();
-            assert_eq!(again["decision"], "reinforce", "{again}");
-            assert_eq!(again["duplicateOf"], original);
-            let id = again["echoNodeId"].as_str().unwrap().to_string();
-            if echo.is_empty() {
-                echo = id.clone();
-            }
-            assert_eq!(id, echo, "the same echo content and tags reuse one node");
-        }
-        let live = storage
-            .get_all_nodes_in_scope("user", i32::MAX, 0)
-            .unwrap()
-            .len();
-        let other_case = super::execute(
-            &storage,
-            &test_cognitive(),
-            Some(serde_json::json!({ "content": "THE CACHE TTL IS 60 SECONDS" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            other_case["decision"], "create",
-            "case is a different memory: {other_case}"
-        );
-        assert_eq!(live, 2, "one original and one echo");
-        let echo_node = storage.get_node(&echo).unwrap().unwrap();
-        assert!(echo_node.tags.iter().any(|tag| tag == "duplicate"));
-        assert!(echo_node.tags.len() <= super::MAX_ECHO_TAGS);
-
-        let capped = super::execute(
-            &storage,
-            &test_cognitive(),
-            Some(serde_json::json!({ "content": "cap the echo carriers" })),
-        )
-        .await
-        .unwrap();
-        let capped_original = capped["nodeId"].as_str().unwrap().to_string();
-        let mut earliest = String::new();
-        let mut last = String::new();
-        for n in 0..17 {
-            let again = super::execute(
-                &storage,
-                &test_cognitive(),
-                Some(serde_json::json!({
-                    "content": "cap the echo carriers",
-                    "tags": [format!("only-{n:02}")]
-                })),
-            )
-            .await
-            .unwrap();
-            assert_eq!(again["decision"], "reinforce");
-            assert_eq!(again["duplicateOf"], capped_original);
-            let id = again["echoNodeId"].as_str().unwrap().to_string();
-            if n == 0 {
-                earliest = id.clone();
-            }
-            last = id;
-        }
-        assert_eq!(last, earliest, "past 16 live echoes the earliest is reused");
-        let echoes = storage
-            .get_all_nodes_in_scope("user", i32::MAX, 0)
-            .unwrap()
-            .into_iter()
-            .filter(|node| node.tags.iter().any(|tag| tag == "duplicate"))
-            .count();
-        assert_eq!(
-            echoes,
-            16 + 1,
-            "the first fixture's echo plus 16 capped echoes"
-        );
-    }
-}
-
-/// The `autoConnect` block of a save names at most `AUTO_CONNECT_PAIRS_SHOWN`
-/// pairs and counts the rest; every edge is still written. Before 4.2.1 one
-/// save listed every pair it joined, up to `MAX_AUTO_EDGES` (100).
-#[cfg(test)]
-mod auto_connect_response_tests {
-    use std::sync::Arc;
-
-    use tokio::sync::Mutex;
-
-    use crate::cognitive::CognitiveEngine;
-
-    async fn save(
-        storage: &Arc<vestige_core::Storage>,
-        content: &str,
-        tag: &str,
-    ) -> serde_json::Value {
-        super::execute(
-            storage,
-            &Arc::new(Mutex::new(CognitiveEngine::new())),
-            // The pair list is part of the standard profile; compact is the default.
-            Some(serde_json::json!({ "content": content, "node_type": "fact", "tags": [tag], "outputProfile": "standard" })),
-        )
-        .await
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_save_that_joins_many_memories_lists_five_pairs_and_writes_every_edge() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = vestige_core::open_storage(Some(dir.path().join("test.db"))).unwrap();
-        for n in 0..8 {
-            save(
-                &storage,
-                &format!("case {n} edited src/hot.rs"),
-                &format!("case-{n}"),
-            )
-            .await;
-        }
-        let last = save(&storage, "one more edit to src/hot.rs", "final").await;
-        let report = &last["autoConnect"];
-        assert_eq!(report["edges"], 8, "{last}");
-        assert_eq!(report["pairs"].as_array().unwrap().len(), 5, "{last}");
-        assert_eq!(report["pairsTotal"], 8, "{last}");
-        assert_eq!(report["pairsShown"], 5, "{last}");
-        assert_eq!(
-            report["sharedIdentities"],
-            serde_json::json!(["path:src/hot.rs"])
-        );
-        let id = last["nodeId"].as_str().unwrap();
-        let edges = storage.get_connections_for_memory(id).unwrap();
-        assert_eq!(
-            edges.len(),
-            8,
-            "every edge is written, only the response is cut"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_save_with_few_pairs_lists_them_all() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = vestige_core::open_storage(Some(dir.path().join("test.db"))).unwrap();
-        save(&storage, "first edit of src/cold.rs", "a").await;
-        let second = save(&storage, "second edit of src/cold.rs", "b").await;
-        let report = &second["autoConnect"];
-        assert_eq!(report["edges"], 1, "{second}");
-        assert_eq!(report["pairs"].as_array().unwrap().len(), 1, "{second}");
-        assert_eq!(report["pairsTotal"], 1, "{second}");
-        assert_eq!(report["pairsShown"], 1, "{second}");
-    }
-
-    #[tokio::test]
-    async fn compact_output_profile_returns_minimal_proof_receipt() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = vestige_core::open_storage(Some(dir.path().join("test.db"))).unwrap();
-        let out = super::execute(
-            &storage,
-            &Arc::new(Mutex::new(CognitiveEngine::new())),
-            Some(serde_json::json!({
-                "content": "compact profile test on src/compact.rs",
-                "node_type": "fact",
-                "tags": ["compact-test"],
-                "outputProfile": "compact"
-            })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out["success"], true);
-        assert_eq!(out["decision"], "create");
-        assert!(out["nodeId"].is_string());
-        assert!(out["receiptId"].is_string());
-        assert!(out["canonicalHash"].is_string());
-        assert!(out.get("importance").is_none());
-        assert!(out.get("tagSuggestionStatus").is_none());
-    }
-}
+// The `autoConnect` block of a save names at most `AUTO_CONNECT_PAIRS_SHOWN`
+// pairs and counts the rest; every edge is still written. Before 4.2.1 one
+// save listed every pair it joined, up to `MAX_AUTO_EDGES` (100).

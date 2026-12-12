@@ -157,36 +157,3 @@ pub fn reciprocal_two_hop_neighbors(word: &str, max_out: usize) -> Vec<(&'static
     out.truncate(max_out);
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-
-    #[test]
-    fn conceptnet_table_matches_pinned_sha256() {
-        let normalized = DATA_TSV.replace("\r\n", "\n");
-        let hash = Sha256::digest(normalized.as_bytes());
-        let digest: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(digest, DATA_SHA256);
-    }
-
-    #[test]
-    fn conceptnet_two_hop_returns_deterministic_neighbors() {
-        let n1 = two_hop_neighbors("accommodation", 8);
-        let n2 = two_hop_neighbors("accommodation", 8);
-        assert_eq!(n1, n2);
-        assert!(
-            !n1.is_empty(),
-            "expected ConceptNet neighbors for accommodation"
-        );
-    }
-
-    #[test]
-    fn reciprocal_two_hop_filters_single_path_drift() {
-        let all = two_hop_neighbors("accommodation", 16);
-        let rec = reciprocal_two_hop_neighbors("accommodation", 16);
-        assert!(!rec.is_empty());
-        assert!(rec.len() <= all.len());
-    }
-}

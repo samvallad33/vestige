@@ -51,6 +51,20 @@
         "command": "node bridge/agy-bridge.cjs --event Stop",
         "timeout": 20
       }
+    ],
+    "SubagentStart": [
+      {
+        "type": "command",
+        "command": "node bridge/agy-bridge.cjs --event SubagentStart",
+        "timeout": 15
+      }
+    ],
+    "SubagentStop": [
+      {
+        "type": "command",
+        "command": "node bridge/agy-bridge.cjs --event SubagentStop",
+        "timeout": 20
+      }
     ]
   }
 }

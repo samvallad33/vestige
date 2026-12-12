@@ -26,7 +26,7 @@ vestige/
 ├── apps/
 │   └── dashboard/          # SvelteKit + Three.js dashboard
 ├── packages/               # npm installer and per-platform binary packages
-├── operator-lite/          # The Operator Lite gate (Python, stdlib only)
+├── crates/vestige-hook/          # The Operator Lite gate (Python, stdlib only)
 └── tests/                  # e2e, phase_1 and differential test crates
 ```
 

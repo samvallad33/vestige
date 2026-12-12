@@ -57,7 +57,7 @@ pub async fn sync(
 
 #[cfg(feature = "mesh")]
 mod enabled {
-    use super::*;
+    use super::{Arc, Storage, Value, json};
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::net::{SocketAddr, SocketAddrV4};
@@ -66,11 +66,11 @@ mod enabled {
 
     use crate::strata_memory::with_store;
 
-    use strata_mesh::{
+    use strata::mesh::{
         IrohSession, RelaySetting, accept_response, apply_export, load_peers, offer_ticket,
         pack_export, peer_addr, respond_ticket, serve, unpair,
     };
-    use strata_store::mesh_grant_context;
+    use strata::store::mesh_grant_context;
 
     const TICKET_WAIT: Duration = Duration::from_secs(90);
 
@@ -95,8 +95,8 @@ mod enabled {
                     storage,
                     required(args, "code")?,
                     args.get("bind").and_then(Value::as_str),
-                    path_arg(args, "ticket_file")?,
-                    path_arg(args, "wait_file")?,
+                    path_arg(args, "ticket_file"),
+                    path_arg(args, "wait_file"),
                     args.get("confirm")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
@@ -108,8 +108,8 @@ mod enabled {
                     storage,
                     required(args, "code")?,
                     args.get("bind").and_then(Value::as_str),
-                    path_arg(args, "ticket_file")?,
-                    path_arg(args, "response_file")?,
+                    path_arg(args, "ticket_file"),
+                    path_arg(args, "response_file"),
                     args.get("ticket")
                         .and_then(Value::as_str)
                         .map(str::to_string),
@@ -121,10 +121,10 @@ mod enabled {
             }
             "unpair" => unpair_peer(storage, required(args, "did")?),
             "fork" => fork(storage),
-            "export" => export_chain(storage, PathBuf::from(required(args, "dir")?)),
+            "export" => export_chain(storage, Path::new(required(args, "dir")?)),
             "import" => import_chain(
                 storage,
-                PathBuf::from(required(args, "dir")?),
+                Path::new(required(args, "dir")?),
                 args.get("confirm")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
@@ -140,10 +140,10 @@ mod enabled {
             .ok_or_else(|| format!("mesh requires {key}"))
     }
 
-    fn path_arg(args: &Value, key: &str) -> Result<Option<PathBuf>, String> {
+    fn path_arg(args: &Value, key: &str) -> Option<PathBuf> {
         match args.get(key).and_then(Value::as_str) {
-            Some(value) if !value.is_empty() => Ok(Some(PathBuf::from(value))),
-            _ => Ok(None),
+            Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
+            _ => None,
         }
     }
 
@@ -162,7 +162,7 @@ mod enabled {
                         "writer": writer,
                         "from_seq": from_seq,
                         "to_seq": to_seq,
-                        "receipt": strata_store::effect_receipt_id(effect_seq),
+                        "receipt": strata::store::effect_receipt_id(effect_seq),
                     })
                 })
                 .collect();
@@ -205,7 +205,7 @@ mod enabled {
         let session = open_session(&dir, None).await?;
         let ack = dir.join("mesh/acks.log");
         if listen {
-            let mut served = 0u32;
+            let mut served = 0usize;
             loop {
                 session
                     .accept_one(|request| {
@@ -217,7 +217,7 @@ mod enabled {
                     .await
                     .map_err(|err| err.to_string())?;
                 served += 1;
-                if once || served >= peers.len() as u32 {
+                if once || served >= peers.len() {
                     break;
                 }
             }
@@ -237,17 +237,22 @@ mod enabled {
             }
         }
         let mut status = status_of(storage)?;
-        if let Some(handle) = handle {
-            status["pull"] = json!(handle);
+        if let Some(obj) = status.as_object_mut() {
+            if let Some(handle) = handle {
+                obj.insert("pull".to_string(), json!(handle));
+            }
+            obj.insert(
+                "bound".to_string(),
+                json!(
+                    session
+                        .bound
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>()
+                ),
+            );
+            obj.insert("relay".to_string(), json!(session.relay().as_str()));
         }
-        status["bound"] = json!(
-            session
-                .bound
-                .iter()
-                .map(|addr| addr.to_string())
-                .collect::<Vec<_>>()
-        );
-        status["relay"] = json!(session.relay().as_str());
         Ok(status)
     }
 
@@ -303,12 +308,11 @@ mod enabled {
         ticket: Option<String>,
         confirm: bool,
     ) -> Result<Value, String> {
-        let ticket = match ticket {
-            Some(ticket) => ticket,
-            None => {
-                let path = ticket_file.ok_or("join needs --ticket or --ticket-file")?;
-                wait_text(&path).await?
-            }
+        let ticket = if let Some(ticket) = ticket {
+            ticket
+        } else {
+            let path = ticket_file.ok_or("join needs --ticket or --ticket-file")?;
+            wait_text(&path).await?
         };
         let dir = data_dir(storage)?;
         let session = open_session(&dir, bind_addr(bind)?).await?;
@@ -356,9 +360,9 @@ mod enabled {
         })?
     }
 
-    fn export_chain(storage: &Arc<Storage>, dir: PathBuf) -> Result<Value, String> {
+    fn export_chain(storage: &Arc<Storage>, dir: &Path) -> Result<Value, String> {
         with_store(storage.as_ref(), |store| {
-            store.export_chain(&dir).map_err(|err| err.to_string())?;
+            store.export_chain(dir).map_err(|err| err.to_string())?;
             if dir.join("strata.key").exists() {
                 return Err("export wrote strata.key".into());
             }
@@ -370,20 +374,20 @@ mod enabled {
         })?
     }
 
-    fn import_chain(storage: &Arc<Storage>, dir: PathBuf, confirm: bool) -> Result<Value, String> {
+    fn import_chain(storage: &Arc<Storage>, dir: &Path, confirm: bool) -> Result<Value, String> {
         with_store(storage.as_ref(), |store| {
-            let ctx = if confirm || strata_mesh::test_confirm() {
+            let ctx = if confirm || strata::mesh::test_confirm() {
                 mesh_grant_context()
             } else {
-                strata_store::AdmissionContext::default()
+                strata::store::AdmissionContext::default()
             };
             let report = store
-                .import_chain(&dir, &ctx)
+                .import_chain(dir, &ctx)
                 .map_err(|err| err.to_string())?;
             Ok(json!({
                 "mesh_digest": hex(&report.mesh_digest),
                 "receipt_seq": report.receipt_seq,
-                "receipt": report.receipt_seq.map(strata_store::effect_receipt_id),
+                "receipt": report.receipt_seq.map(strata::store::effect_receipt_id),
                 "receipt_only": report.receipt_only,
                 "denied": report.denied,
                 "policy_mismatch": report.policy_mismatch,
@@ -393,7 +397,11 @@ mod enabled {
     }
 
     fn addresses_of(session: &IrohSession) -> Vec<String> {
-        session.bound.iter().map(|addr| addr.to_string()).collect()
+        session
+            .bound
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
     }
 
     fn bind_addr(text: Option<&str>) -> Result<Option<SocketAddrV4>, String> {
@@ -497,11 +505,10 @@ mod enabled {
     }
 
     fn hex(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
+        use std::fmt::Write as _;
         let mut out = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0xf) as usize] as char);
+            let _ = write!(out, "{byte:02x}");
         }
         out
     }

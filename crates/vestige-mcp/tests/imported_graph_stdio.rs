@@ -238,10 +238,10 @@ fn imported_graph_chain_over_stdio() {
     let source_sha = sha256_file(&source);
     let data = root.path().join("data");
     let log = data.join("log");
-    strata_migrate::migrate(&source, &log).expect("import");
+    strata::migrate::migrate(&source, &log).expect("import");
     assert_eq!(sha256_file(&fixture()), FIXTURE_SHA256);
     assert_eq!(sha256_file(&source), source_sha);
-    let verified = strata_verify::verify_path(&log);
+    let verified = strata::verify::verify_path(&log);
     assert!(
         verified.ok,
         "strata-verify: {}",
@@ -385,7 +385,7 @@ fn imported_graph_chain_over_stdio() {
     drop(server);
     assert_eq!(sha256_file(&fixture()), FIXTURE_SHA256);
     assert_eq!(sha256_file(&source), source_sha);
-    let again = strata_verify::verify_path(&log);
+    let again = strata::verify::verify_path(&log);
     assert!(
         again.ok,
         "strata-verify after stdio: {}",

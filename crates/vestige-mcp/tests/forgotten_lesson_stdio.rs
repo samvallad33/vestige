@@ -153,8 +153,8 @@ impl Drop for Server {
     }
 }
 
-fn edge(source: &str, target: &str, link_type: &str) -> strata_store::ConnectionRecord {
-    strata_store::ConnectionRecord {
+fn edge(source: &str, target: &str, link_type: &str) -> strata::store::ConnectionRecord {
+    strata::store::ConnectionRecord {
         source_id: source.to_string(),
         target_id: target.to_string(),
         strength_milli: 1000,
@@ -180,7 +180,7 @@ fn forgotten_lesson_completes_over_stdio_from_recorded_causal_edges() {
     };
 
     {
-        let mut store = strata_store::StrataStore::open(dir.path()).expect("reopen log");
+        let mut store = strata::store::StrataStore::open(dir.path()).expect("reopen log");
         store
             .save_connection(&edge(&failure, &cause, "derived_from"))
             .expect("cause edge");

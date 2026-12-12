@@ -147,6 +147,24 @@ function quotePowerShell(text) {
   if (/[\r\n]/.test(text)) throw new Error('Windows PowerShell hook paths must not contain newlines');
   return `'${String(text).replace(/'/g, "''")}'`;
 }
+function defaultPlatformDataDir(home, platform, env = process.env) {
+  if (env && env.VESTIGE_DATA_DIR && String(env.VESTIGE_DATA_DIR).trim()) {
+    return String(env.VESTIGE_DATA_DIR).trim().replace(/^~(?=$|[\\/])/, home);
+  }
+  let primary;
+  if (platform === 'win32') {
+    const roaming = (env && env.APPDATA) || path.join(home, 'AppData', 'Roaming');
+    primary = path.join(roaming, 'vestige', 'core', 'data');
+  } else if (platform === 'darwin') {
+    primary = path.join(home, 'Library', 'Application Support', 'com.vestige.core');
+  } else {
+    const xdg = (env && env.XDG_DATA_HOME) || path.join(home, '.local', 'share');
+    primary = path.join(xdg, 'vestige');
+  }
+  const legacy = path.join(home, '.vestige', 'store');
+  if (!fs.existsSync(primary) && fs.existsSync(legacy)) return legacy;
+  return primary;
+}
 function catalog(home, platform, env = process.env) {
   const roaming = env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const support = platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : platform === 'win32' ? roaming : path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'));
@@ -457,7 +475,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
     requireGate: Boolean(guard || prevBridgeCfg.requireGate),
     vestigeBin: resolvedVestigeBin,
     ...(resolvedHookBin ? { hookBin: resolvedHookBin } : {}),
-    dataDir: (env && env.VESTIGE_DATA_DIR) || prevBridgeCfg.dataDir || path.join(home, '.vestige', 'store'),
+    dataDir: (env && env.VESTIGE_DATA_DIR) || prevBridgeCfg.dataDir || defaultPlatformDataDir(home, platform, env),
     memoryConfig: config.file,
     hooksDir: path.join(base, 'hooks'),
     memoryDeadlineMs: prevBridgeCfg.memoryDeadlineMs || 12000,
@@ -492,7 +510,7 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
   if (agyDetected) {
     const agyRoot = path.join(home, '.gemini', 'config', 'plugins', 'vestige');
     const agyBridge = path.join(agyRoot, 'bridge');
-    const agyDataDir = (env && env.VESTIGE_DATA_DIR) || path.join(home, '.vestige', 'store');
+    const agyDataDir = (env && env.VESTIGE_DATA_DIR) || defaultPlatformDataDir(home, platform, env);
     const agyTriggers = path.join(home, '.vestige', 'antigravity', 'triggers.json');
     const gatePath = guard ? 'native' : '';
     const setRaw = (filePath, contents, description) => {
@@ -795,7 +813,7 @@ async function inspect(home = os.homedir(), timeout = 2000) {
         if (Array.isArray(parsed.binaryArgs) && parsed.binaryArgs.length) return parsed.binaryArgs;
       } catch {}
     }
-    const defaultStore = path.join(home, '.vestige', 'store');
+    const defaultStore = defaultPlatformDataDir(home, os.platform(), process.env);
     if (fs.existsSync(defaultStore)) return ['--data-dir', defaultStore];
     return [];
   })();

@@ -347,7 +347,7 @@ fn assert_acked_frames_survive(data: &Path, acked: &[(u64, String)]) {
     for (index, byte) in key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
     }
-    let store = strata_store::StrataStore::open(data).expect("reopen after kill");
+    let store = strata::store::StrataStore::open(data).expect("reopen after kill");
     let head = store
         .replica_head(key)
         .expect("replica verifies")

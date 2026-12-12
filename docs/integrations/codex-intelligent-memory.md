@@ -55,7 +55,7 @@ If a record does not change the action, do not mention it. If it does, make the 
 
 ## 5. Know the limit
 
-Claude Code's Cognitive Sandwich uses `UserPromptSubmit` and `Stop` hooks, and most of its layers call v3 tools. See [COGNITIVE_SANDWICH.md](../COGNITIVE_SANDWICH.md). `npx @vestige/init` wires Codex too: it writes `~/.codex/hooks.json` with the memory hooks and the Reflex command shim on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStart`, `PreCompact` and `Stop`, so the Stop invariants block in Codex as well. Codex skips project hooks it has not trusted: review and trust them with `/hooks`. `vestige init --git-hooks` adds the git backstop for runs with no hooks at all.
+Claude Code's Cognitive Sandwich uses `UserPromptSubmit` and `Stop` hooks, and most of its layers call v3 tools. See [COGNITIVE_SANDWICH.md](../COGNITIVE_SANDWICH.md). `vestige init` wires Codex too: it writes `~/.codex/hooks.json` with the memory hooks and the Reflex command shim on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStart`, `PreCompact` and `Stop`, so the Stop invariants block in Codex as well. Codex skips project hooks it has not trusted: review and trust them with `/hooks`. `vestige init --git-hooks` adds the git backstop for runs with no hooks at all.
 
 For Codex, the portable layer is:
 
@@ -63,4 +63,4 @@ For Codex, the portable layer is:
 2. `AGENTS.md` instruction trigger.
 3. Explicit agent discipline: call Vestige at the start of a task and save what the task established.
 
-To stop destructive commands before they run, Vestige ships the [Operator Lite](../../operator-lite/README.md) gate, a separate layer from this protocol. Codex is not one of its ports yet: its execution-hook wiring has not been verified, so the gate's [host list](../../operator-lite/ports/README.md) does not include it.
+To stop destructive commands before they run, Vestige ships the `vestige-hook` (`vestige init --guard`) gate, a separate layer from this protocol. Codex is not one of its ports yet: its execution-hook wiring has not been verified, so the gate's [24 runtime bundles](../../hooks/runtimes/README.md) does not include it.

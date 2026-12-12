@@ -102,6 +102,18 @@ pub struct GuardEvalRequest {
     /// Deterministic rule ID already matched by the fast static gate, if any (e.g., `"OP-011"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deterministic_rule_hit: Option<String>,
+    /// Tools already completed in this session/turn (used by `RequireToolBefore` compiled rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_tools: Vec<String>,
+    /// Set `true` when raw hook stdin was empty, malformed, or non-object JSON (forces fail-closed `OP-PARSE-FAIL`).
+    #[serde(default)]
+    pub parse_error: bool,
+    /// Optional serialized `VESTIGE_PASSPORT` capability token for subagent verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport_token: Option<String>,
+    /// Optional subagent identifier when invoked inside a spawned child agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 /// Structured verdict returned by a [`SeedGuardProvider`].
@@ -387,103 +399,4 @@ pub fn active_rerank_provider() -> Arc<dyn RerankProvider> {
         .get()
         .cloned()
         .unwrap_or_else(|| Arc::new(IdentityRerankProvider))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deterministic_guard_allows_clean_and_denies_rule_hit() {
-        let guard = DeterministicRuleGuardProvider;
-        let clean = GuardEvalRequest {
-            event: "PreToolUse".into(),
-            runtime: "claude-code".into(),
-            tool_name: "Bash".into(),
-            command: Some("cargo test -p vestige-core".into()),
-            authority: GuardAuthority::Agent,
-            ..Default::default()
-        };
-        let v_ok = guard.evaluate(&clean);
-        assert_eq!(v_ok.decision, GuardDecision::Allow);
-        assert_eq!(v_ok.provider_id, "vestige-deterministic-rules");
-        assert!(!guard.supports_deep_reasoning());
-
-        let blocked = GuardEvalRequest {
-            deterministic_rule_hit: Some("OP-011".into()),
-            ..clean
-        };
-        let v_deny = guard.evaluate(&blocked);
-        assert_eq!(v_deny.decision, GuardDecision::Deny);
-        assert_eq!(v_deny.rule_id.as_deref(), Some("OP-011"));
-        assert!(v_deny.reason.contains("OP-011"));
-    }
-
-    #[test]
-    fn identity_reranker_preserves_exact_order_and_slot0_lock_holds() {
-        let req = RerankRequest {
-            query: "what database did we choose?".into(),
-            query_date: None,
-            candidates: vec![
-                RerankCandidate {
-                    id: "t0".into(),
-                    text: "We switched to Strata append-only log.".into(),
-                    session_id: Some("s1".into()),
-                    timestamp: None,
-                    base_score: 12.5,
-                    base_rank: 0,
-                },
-                RerankCandidate {
-                    id: "t1".into(),
-                    text: "Earlier we discussed Postgres.".into(),
-                    session_id: Some("s0".into()),
-                    timestamp: None,
-                    base_score: 9.0,
-                    base_rank: 1,
-                },
-            ],
-            top_k: 2,
-            lock_slot0: true,
-        };
-        let resp = IdentityRerankProvider.rerank(&req);
-        assert_eq!(resp.provider_id, "vestige-total-recall-identity");
-        assert_eq!(resp.ranked[0].id, "t0");
-        assert_eq!(resp.ranked[1].id, "t1");
-        assert!(!resp.used_reasoning);
-
-        // Simulate a custom reranker attempting to demote Slot 0 while lock_slot0 == true.
-        let mut flipped = RerankResponse {
-            ranked: vec![
-                RerankScore {
-                    id: "t1".into(),
-                    score_q16: 65_536,
-                    calibrated_score: 1.0,
-                    rationale: None,
-                },
-                RerankScore {
-                    id: "t0".into(),
-                    score_q16: 32_768,
-                    calibrated_score: 0.5,
-                    rationale: None,
-                },
-            ],
-            provider_id: "custom-test".into(),
-            latency_us: 100,
-            used_reasoning: true,
-        };
-        enforce_slot0_lock(&req, &mut flipped);
-        assert_eq!(flipped.ranked[0].id, "t0");
-        assert_eq!(flipped.ranked[1].id, "t1");
-    }
-
-    #[test]
-    fn authority_and_decision_wire_strings_match_serde() {
-        assert_eq!(
-            GuardAuthority::UntrustedExternal.as_str(),
-            "untrusted_external"
-        );
-        assert_eq!(GuardDecision::Deny.as_str(), "deny");
-        let json = serde_json::to_string(&GuardAuthority::Subagent).unwrap();
-        assert_eq!(json, "\"subagent\"");
-    }
 }

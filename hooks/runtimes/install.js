@@ -212,7 +212,7 @@ const RUNTIMES = [
         hooks[ev] = [{
           type: 'command',
           bash: `${quoteCmd([node, posixBridge, '--runtime', 'copilot', '--event', ev], 'linux')}`,
-          powershell: `${quoteCmd([node, winBridge, '--runtime', 'copilot', '--event', ev], 'win32')}`,
+          powershell: `& ${quoteCmd([node, winBridge, '--runtime', 'copilot', '--event', ev], 'win32')}`,
           timeoutSec: 15,
         }];
       }
@@ -610,6 +610,56 @@ function deepMergeHooks(target, incoming) {
   return out;
 }
 
+function defaultPlatformDataDir(home = os.homedir(), platform = process.platform, env = process.env) {
+  if (env && env.VESTIGE_DATA_DIR && String(env.VESTIGE_DATA_DIR).trim()) {
+    return String(env.VESTIGE_DATA_DIR).trim().replace(/^~(?=$|[\\/])/, home);
+  }
+  let primary;
+  if (platform === 'win32') {
+    const roaming = (env && env.APPDATA) || path.join(home, 'AppData', 'Roaming');
+    primary = path.join(roaming, 'vestige', 'core', 'data');
+  } else if (platform === 'darwin') {
+    primary = path.join(home, 'Library', 'Application Support', 'com.vestige.core');
+  } else {
+    const xdg = (env && env.XDG_DATA_HOME) || path.join(home, '.local', 'share');
+    primary = path.join(xdg, 'vestige');
+  }
+  const legacy = path.join(home, '.vestige', 'store');
+  if (!fs.existsSync(primary) && fs.existsSync(legacy)) return legacy;
+  return primary;
+}
+
+function stripJsoncComments(text) {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    const n = text[i + 1];
+    if (inString) {
+      out += c;
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') { inString = true; out += c; continue; }
+    if (c === '/' && n === '/') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      out += '\n';
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
+    }
+    out += c;
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
 function installSharedRuntime(home, { guard = false, dryRun = false } = {}) {
   const baseHooksDir = path.join(home, '.vestige', 'memory', 'hooks');
   const libDir = path.join(home, '.vestige', 'memory', 'lib');
@@ -628,7 +678,7 @@ function installSharedRuntime(home, { guard = false, dryRun = false } = {}) {
       ...prev,
       requireGate: Boolean(guard || prev.requireGate),
       hooksDir: baseHooksDir,
-      dataDir: prev.dataDir || path.join(home, '.vestige', 'store'),
+      dataDir: prev.dataDir || defaultPlatformDataDir(home),
     };
     fs.writeFileSync(cfgPath, JSON.stringify(nextCfg, null, 2) + '\n', 'utf8');
   }
@@ -676,7 +726,7 @@ function installRuntime(rtId, { home = os.homedir(), projectDir = '', guard = fa
   if (fs.existsSync(targetFile)) {
     const raw = fs.readFileSync(targetFile, 'utf8');
     if (raw.trim()) {
-      const existing = JSON.parse(raw);
+      const existing = JSON.parse(stripJsoncComments(raw));
       next = deepMergeHooks(existing, incoming);
       if (!dryRun && JSON.stringify(existing) !== JSON.stringify(next)) {
         backup = `${targetFile}.vestige-backup-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -693,10 +743,21 @@ function installRuntime(rtId, { home = os.homedir(), projectDir = '', guard = fa
 }
 
 function detectInstalledRuntimes(home = os.homedir()) {
+  const genericRoots = new Set([
+    path.resolve(home),
+    path.resolve(home, '.config'),
+    path.resolve(home, '.gemini'),
+    path.resolve(home, '.aws'),
+  ]);
   return RUNTIMES.filter((rt) => {
     if (!rt.globalHookFile) return false;
-    const p = rt.globalHookFile(home);
-    return fs.existsSync(p) || fs.existsSync(path.dirname(p)) || fs.existsSync(path.dirname(path.dirname(p)));
+    const p = path.resolve(rt.globalHookFile(home));
+    if (fs.existsSync(p)) return true;
+    const dir1 = path.dirname(p);
+    if (!genericRoots.has(dir1) && fs.existsSync(dir1)) return true;
+    const dir2 = path.dirname(dir1);
+    if (!genericRoots.has(dir2) && fs.existsSync(dir2)) return true;
+    return false;
   });
 }
 

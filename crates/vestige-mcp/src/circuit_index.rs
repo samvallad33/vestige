@@ -5,7 +5,7 @@
 //! per-query `O(N)` full-store rebuilds.
 //!
 //! Pure deterministic math, zero vectors, zero LLMs:
-//! - Incremental `ZSet` view deltas (`strata_causal_math::wave16_algebra::ZSet`)
+//! - Incremental `ZSet` view deltas (`strata::causal_math::wave16_algebra::ZSet`)
 //! - Hardware-accelerated integer posting scoring & sorted intersection (`strata_simd`)
 //! - Absorbing Kirchhoff GhostCurrent conductance solver with GhostLink hub damping
 //! - AC Temporal Phase & Belnap Polarity interference (`#853`, `strata_episodic`)
@@ -22,10 +22,10 @@ use rapidhash::HashMapExt;
 use rapidhash::fast::RapidHashMap as HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strata_causal_math::wave15_ceiling::prove_premise_coverage;
-use strata_causal_math::wave16_algebra::{ZSet, mdl_setup_turn_bits};
-use strata_episodic::wave8_physics::{PacketAdmission, destructive_interference_admit};
-use strata_simd::{active_simd_isa, dot_i32_postings, intersect_sorted_u32};
+use strata::causal_math::wave15_ceiling::prove_premise_coverage;
+use strata::causal_math::wave16_algebra::{ZSet, mdl_setup_turn_bits};
+use strata::episodic::wave8_physics::{PacketAdmission, destructive_interference_admit};
+use strata::simd::{active_simd_isa, dot_i32_postings, intersect_sorted_u32};
 use vestige_core::{KnowledgeNode, Storage};
 
 const Q16_ONE: i64 = 65_536;
@@ -708,7 +708,7 @@ pub fn query_circuit(storage: &Storage, req: &CircuitQuery<'_>) -> CircuitRespon
         }
     }
 
-    // Step 2: Hardware-accelerated SIMD posting scoring (`strata_simd::dot_i32_postings`
+    // Step 2: Hardware-accelerated SIMD posting scoring (`strata::simd::dot_i32_postings`
     // + `intersect_sorted_u32`) to inject current sources J_src into matching nodes.
     let mut idf_weights: Vec<i32> = Vec::with_capacity(terms.len());
     let mut term_postings: Vec<&[u32]> = Vec::with_capacity(terms.len());

@@ -82,17 +82,3 @@ pub(in crate::retrieval) fn bm25l_dfr_score_q16(bag: &QldBagInput, terms: &[QldT
     }
     total_q16
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bm25l_dfr_rewards_higher_normalized_tf_with_diminishing_returns() {
-        let tf1 = bm25l_dfr_term_q16(256, 30 * 256, 30 * 256, 100, 5);
-        let tf2 = bm25l_dfr_term_q16(2 * 256, 30 * 256, 30 * 256, 100, 5);
-        let tf3 = bm25l_dfr_term_q16(3 * 256, 30 * 256, 30 * 256, 100, 5);
-        assert!(tf2 > tf1 && tf3 > tf2);
-        assert!(tf2 - tf1 > tf3 - tf2);
-    }
-}

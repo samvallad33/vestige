@@ -7,7 +7,7 @@ Vestige plugs into Block Goose as a native local MCP extension that remembers ex
 Run `goose configure`, select **Add Extension**, choose **Command-line Extension**, and enter:
 
 - **Name:** `vestige`
-- **Command:** `npx -y vestige-mcp-server`
+- **Command:** `vestige-mcp`
 
 ## Setup via `~/.config/goose/config.yaml`
 

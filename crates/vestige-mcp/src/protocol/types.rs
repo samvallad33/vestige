@@ -91,7 +91,7 @@ impl JsonRpcResponse {
     pub fn error(id: Option<Value>, error: JsonRpcError) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_string(),
-            id,
+            id: Some(id.unwrap_or(Value::Null)),
             result: None,
             error: Some(error),
         }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use strata_store::StrataStore;
+use strata::store::StrataStore;
 
 fn bin(env_var: &str, cargo_exe: Option<&str>, name: &str) -> PathBuf {
     if let Some(path) = std::env::var_os(env_var) {

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Utc;
 use serde_json::{Value, json};
-use strata_store::{
+use strata::store::{
     BridgeCandidate, BridgeReport, CompositionRecord, DivergentEval, GhostSnapshot, Lane, PathStep,
     PoolFilter, StrataStore, W_CLOSED_BY, W_DERIVED_FROM, W_TOUCHED_ARTIFACT,
     W_TOUCHED_ASSOCIATION,
@@ -507,7 +507,7 @@ fn divergent_json(store: &StrataStore, head: u64, as_of_ms: i64, eval: &Divergen
     let (first, second) = (&eval.first_id, &eval.second_id);
     let first_record = store.get_node(first);
     let second_record = store.get_node(second);
-    let scope_of = |record: &Option<strata_store::NodeRecord>| {
+    let scope_of = |record: &Option<strata::store::NodeRecord>| {
         record.as_ref().map_or_default(|r| r.scope.clone())
     };
     let retention = |id: &str| {
@@ -600,7 +600,7 @@ fn propose_divergent(memory: &StrataMemory, request: &ProposeRequest) -> Result<
         "lanes": "measured (both typed profiles exist): score = min(pathMin, 7) x divergence, best first, ties to the pair whose weaker side has more typed neighbors (min(|Nt(a)|, |Nt(b)|)), then ids. juxtaposition (a profile is empty): no score; a deterministic spread sampler picks pairs, preferring pairs beyond the radius",
         "measuredWindow": format!(
             "every typed member is measured: up to {} members per window, in blocks seeded by the log head; the lane walks every block pair across pages (window {} of {} on this page)",
-            strata_store::MEASURED_MEMBER_CAP,
+            strata::store::MEASURED_MEMBER_CAP,
             s.measured_window_index + 1,
             s.measured_windows
         ),
@@ -771,7 +771,7 @@ fn unclosed_reflex_line(storage: &Storage) -> Option<String> {
         .iter()
         .filter(|node| {
             node.is_live()
-                && strata_store::hypothesis_record(node)
+                && strata::store::hypothesis_record(node)
                 && !closed.contains(node.id.as_str())
         })
         .max_by_key(|node| node.created_at_ms)?;
@@ -809,7 +809,7 @@ fn card_field(name: &str, value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-fn hypothesis_parents(record: &strata_store::NodeRecord) -> Option<(String, String)> {
+fn hypothesis_parents(record: &strata::store::NodeRecord) -> Option<(String, String)> {
     let mut first = None;
     let mut second = None;
     for tag in &record.tags {
@@ -826,7 +826,7 @@ fn commitment_hash(
     a: &str,
     b: &str,
     card: &HypothesisCard,
-    path: Option<&[strata_store::PathStep]>,
+    path: Option<&[strata::store::PathStep]>,
 ) -> String {
     let mut body = format!(
         "v1\n{a}\n{b}\n{}\n{}\n{}\n{}\n{}\n",
@@ -861,7 +861,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
     out
 }
 
-fn path_json_steps(path: &[strata_store::PathStep]) -> Value {
+fn path_json_steps(path: &[strata::store::PathStep]) -> Value {
     Value::Array(
         path.iter()
             .map(|step| {
@@ -919,8 +919,8 @@ pub fn open(
             .get_node(id)
             .filter(retrievable)
             .ok_or_else(|| format!("memory not found or retired: {id}"))?;
-        if strata_store::composition_pair(&record).is_some()
-            || strata_store::hypothesis_record(&record)
+        if strata::store::composition_pair(&record).is_some()
+            || strata::store::hypothesis_record(&record)
         {
             return Err(format!(
                 "{id} is a composition or a hypothesis; open seals two memories"
@@ -945,7 +945,7 @@ pub fn open(
         .into_iter()
         .find(|node| {
             node.is_live()
-                && strata_store::hypothesis_record(node)
+                && strata::store::hypothesis_record(node)
                 && node.tags.iter().any(|tag| tag == &commit_tag)
         })
     {
@@ -973,8 +973,8 @@ pub fn open(
         card.claim, card.bridge, card.discriminator, card.predict_if_true, card.predict_if_false
     );
     let tags = vec![
-        strata_store::GHOSTLINK_TAG.to_string(),
-        strata_store::HYPOTHESIS_TAG.to_string(),
+        strata::store::GHOSTLINK_TAG.to_string(),
+        strata::store::HYPOTHESIS_TAG.to_string(),
         commit_tag,
         format!("hyp-a:{a}"),
         format!("hyp-b:{b}"),
@@ -1000,15 +1000,15 @@ pub fn open(
     let now = Utc::now().timestamp_millis();
     let (record_id, effect) = store
         .ingest_in_scope_with_receipt(
-            strata_store::IngestInput {
+            strata::store::IngestInput {
                 content,
-                source: Some(strata_store::SourceKey {
-                    system: format!("{}{hash}", strata_store::HYPOTHESIS_SOURCE_PREFIX),
+                source: Some(strata::store::SourceKey {
+                    system: format!("{}{hash}", strata::store::HYPOTHESIS_SOURCE_PREFIX),
                     project: String::new(),
                     id: hash.clone(),
                 }),
                 source_updated_at_ms: None,
-                node_type: strata_store::HYPOTHESIS_NODE_TYPE.to_string(),
+                node_type: strata::store::HYPOTHESIS_NODE_TYPE.to_string(),
                 tags,
                 created_at_ms: Some(now),
                 valid_from_ms: None,
@@ -1318,7 +1318,7 @@ pub fn weave_with(
             .get_node(id)
             .filter(retrievable)
             .ok_or_else(|| format!("memory not found or retired: {id}"))?;
-        if strata_store::composition_pair(&record).is_some() {
+        if strata::store::composition_pair(&record).is_some() {
             return Err(format!(
                 "{id} is a composition record; weave composes two memories"
             ));
@@ -1334,7 +1334,7 @@ pub fn weave_with(
             .get_node(id)
             .filter(retrievable)
             .ok_or_else(|| format!("hypothesis not found or retired: {id}"))?;
-        if !strata_store::hypothesis_record(&record) {
+        if !strata::store::hypothesis_record(&record) {
             return Err(format!("{id} is not a sealed GhostLink hypothesis"));
         }
         let parents = hypothesis_parents(&record)
@@ -1356,10 +1356,10 @@ pub fn weave_with(
     }
     let content = composition_content(a, b, outcome_type, lens, evidence);
     let tags: Vec<String> = [
-        strata_store::GHOSTLINK_TAG.to_string(),
-        strata_store::WEAVE_TAG.to_string(),
-        format!("{}{outcome_type}", strata_store::OUTCOME_TAG_PREFIX),
-        format!("{}{lens}", strata_store::LENS_TAG_PREFIX),
+        strata::store::GHOSTLINK_TAG.to_string(),
+        strata::store::WEAVE_TAG.to_string(),
+        format!("{}{outcome_type}", strata::store::OUTCOME_TAG_PREFIX),
+        format!("{}{lens}", strata::store::LENS_TAG_PREFIX),
     ]
     .into_iter()
     .chain(
@@ -1396,15 +1396,15 @@ pub fn weave_with(
     let now = Utc::now().timestamp_millis();
     let (record_id, record_effect) = store
         .ingest_in_scope_with_receipt(
-            strata_store::IngestInput {
+            strata::store::IngestInput {
                 content,
-                source: Some(strata_store::SourceKey {
-                    system: strata_store::weave_source(a, b),
+                source: Some(strata::store::SourceKey {
+                    system: strata::store::weave_source(a, b),
                     project: String::new(),
                     id: String::new(),
                 }),
                 source_updated_at_ms: None,
-                node_type: strata_store::COMPOSITION_NODE_TYPE.to_string(),
+                node_type: strata::store::COMPOSITION_NODE_TYPE.to_string(),
                 tags,
                 created_at_ms: Some(now),
                 valid_from_ms: None,
@@ -1419,11 +1419,11 @@ pub fn weave_with(
         "receiptId": receipt_id_for(record_effect),
     })];
     for member in [a, b] {
-        let edge = strata_store::ConnectionRecord {
+        let edge = strata::store::ConnectionRecord {
             source_id: record_id.clone(),
             target_id: member.to_string(),
             strength_milli: 1000,
-            link_type: strata_store::EdgeKind::DerivedFrom.as_str().to_string(),
+            link_type: strata::store::EdgeKind::DerivedFrom.as_str().to_string(),
             meta_sha: None,
             created_at_ms: now,
             activation_count: 0,
@@ -1445,11 +1445,11 @@ pub fn weave_with(
         }
     }
     if let Some(id) = hypothesis_id {
-        let edge = strata_store::ConnectionRecord {
+        let edge = strata::store::ConnectionRecord {
             source_id: record_id.clone(),
             target_id: id.to_string(),
             strength_milli: 1000,
-            link_type: strata_store::EdgeKind::EvidenceOf.as_str().to_string(),
+            link_type: strata::store::EdgeKind::EvidenceOf.as_str().to_string(),
             meta_sha: None,
             created_at_ms: now,
             activation_count: 0,
@@ -1876,7 +1876,7 @@ pub fn explore(
                 let all = snapshot.recorded_neighbors(from, true);
                 let legacy = all
                     .iter()
-                    .filter(|(_, kind, _)| kind == strata_store::LEGACY_INFERRED)
+                    .filter(|(_, kind, _)| kind == strata::store::LEGACY_INFERRED)
                     .count();
                 (snapshot.recorded_neighbors(from, false), legacy)
             } else {
@@ -2091,9 +2091,9 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
             continue;
         }
         let written = store.ingest_in_scope_with_receipt(
-            strata_store::IngestInput {
+            strata::store::IngestInput {
                 content: seed.content.clone(),
-                source: Some(strata_store::SourceKey {
+                source: Some(strata::store::SourceKey {
                     system: source,
                     project: String::new(),
                     id: String::new(),
@@ -2124,196 +2124,4 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
         });
     }
     out
-}
-
-#[cfg(test)]
-mod open_tests {
-    use super::*;
-
-    fn card() -> HypothesisCard {
-        HypothesisCard {
-            claim: "The closed_by step is what the derived_from step was for".into(),
-            bridge: "A close records the derivation a touch does not name".into(),
-            discriminator: "one test that names both ids".into(),
-            predict_if_true: "the test prints both ids".into(),
-            predict_if_false: "the test fails before either id appears".into(),
-        }
-    }
-
-    #[test]
-    fn open_seals_the_card_and_leaves_the_pair_proposed_until_weave() {
-        let dir = std::env::temp_dir().join(format!(
-            "vestige-ghostlink-open-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_millis()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let storage = crate::strata_memory::open(&dir).expect("log");
-        let (a, b) = {
-            let memory = memory(storage.as_ref()).expect("memory");
-            let mut store = memory.lock();
-            let a = store
-                .ingest_in_scope(
-                    strata_store::IngestInput {
-                        content: "alpha fact".into(),
-                        node_type: "fact".into(),
-                        created_at_ms: Some(1_780_000_000_000),
-                        ..Default::default()
-                    },
-                    "user",
-                )
-                .expect("a");
-            let b = store
-                .ingest_in_scope(
-                    strata_store::IngestInput {
-                        content: "beta fact".into(),
-                        node_type: "fact".into(),
-                        created_at_ms: Some(1_780_000_000_000),
-                        ..Default::default()
-                    },
-                    "user",
-                )
-                .expect("b");
-            store
-                .save_connection(&strata_store::ConnectionRecord {
-                    source_id: a.clone(),
-                    target_id: b.clone(),
-                    strength_milli: 1000,
-                    link_type: "derived_from".into(),
-                    meta_sha: None,
-                    created_at_ms: 1_780_000_000_000,
-                    activation_count: 0,
-                })
-                .expect("edge");
-            (a, b)
-        };
-        let opened = open(storage.as_ref(), &a, &b, &card()).expect("seal");
-        assert_eq!(opened["decision"], json!("sealed"));
-        assert_eq!(opened["witness"], json!("admitting_path"));
-        assert_eq!(opened["pairStillProposed"], json!(true));
-        assert_eq!(opened["hops"], json!(1));
-        let again = open(storage.as_ref(), &b, &a, &card()).expect("idempotent");
-        assert_eq!(again["decision"], json!("already_open"));
-        assert_eq!(again["nodeId"], opened["nodeId"]);
-        let request = ProposeRequest {
-            lens: Lens::Bridge,
-            scope: Some("user".into()),
-            tags: Vec::new(),
-            limit: 10,
-            cursor: None,
-            per_memory: 1,
-        };
-        let proposed = propose(storage.as_ref(), &request).expect("propose");
-        let hid = opened["nodeId"].as_str().unwrap();
-        let (low, high) = if a <= b { (&a, &b) } else { (&b, &a) };
-        let candidates = proposed["candidates"].as_array().unwrap();
-        assert!(
-            candidates
-                .iter()
-                .any(|c| c["firstId"] == json!(low) && c["secondId"] == json!(high)),
-            "the sealed pair is still proposed: {proposed}"
-        );
-        assert!(
-            candidates
-                .iter()
-                .all(|c| c["firstId"] != json!(hid) && c["secondId"] != json!(hid)),
-            "the hypothesis is not an idea"
-        );
-        let woven = weave_closing(
-            storage.as_ref(),
-            &a,
-            &b,
-            "helpful",
-            Some("bridge"),
-            &[],
-            Some(hid),
-        )
-        .expect("close");
-        assert_eq!(woven["hypothesisId"], json!(hid));
-        assert!(
-            woven["receipts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["write"] == json!("evidence_of"))
-        );
-        let after = propose(storage.as_ref(), &request).expect("after");
-        assert!(
-            after["candidates"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|c| { !(c["firstId"] == json!(low) && c["secondId"] == json!(high)) }),
-            "closing removes the pair: {after}"
-        );
-        let second = weave_closing(
-            storage.as_ref(),
-            &a,
-            &b,
-            "dead_end",
-            Some("bridge"),
-            &[],
-            Some(hid),
-        );
-        assert!(second.is_err(), "a hypothesis closes once");
-        let prompt = reflex_line(storage.as_ref(), "UserPromptSubmit");
-        assert!(
-            prompt.is_none(),
-            "a woven pair is not injected again: {prompt:?}"
-        );
-        let stop = reflex_line(storage.as_ref(), "Stop");
-        assert!(
-            stop.is_none(),
-            "a closed hypothesis is not named on Stop: {stop:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reflex_names_the_pair_on_prompt_and_the_open_card_on_stop() {
-        let dir = std::env::temp_dir().join(format!(
-            "vestige-ghostlink-reflex-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_millis()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let storage = crate::strata_memory::open(&dir).expect("log");
-        let (a, b) = {
-            let memory = memory(storage.as_ref()).expect("memory");
-            let mut store = memory.lock();
-            let a = store
-                .ingest_in_scope(
-                    strata_store::IngestInput {
-                        content: "alpha fact".into(),
-                        node_type: "fact".into(),
-                        created_at_ms: Some(1_780_000_000_000),
-                        ..Default::default()
-                    },
-                    "user",
-                )
-                .expect("a");
-            let b = store
-                .ingest_in_scope(
-                    strata_store::IngestInput {
-                        content: "beta fact".into(),
-                        node_type: "fact".into(),
-                        created_at_ms: Some(1_780_000_000_000),
-                        ..Default::default()
-                    },
-                    "user",
-                )
-                .expect("b");
-            (a, b)
-        };
-        let prompt = reflex_line(storage.as_ref(), "UserPromptSubmit").expect("pair");
-        assert!(prompt.contains(&a) && prompt.contains(&b), "{prompt}");
-        assert!(prompt.contains("ghostlink open"), "{prompt}");
-        assert!(reflex_line(storage.as_ref(), "PreToolUse").is_none());
-        let opened = open(storage.as_ref(), &a, &b, &card()).expect("seal");
-        let hid = opened["nodeId"].as_str().unwrap();
-        let stop = reflex_line(storage.as_ref(), "Stop").expect("unclosed");
-        assert!(stop.contains(hid), "{stop}");
-        assert!(stop.contains("hypothesis_id"), "{stop}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

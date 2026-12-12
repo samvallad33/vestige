@@ -10,7 +10,7 @@ on:
         required: false
         default: '1000'
       run_mutants:
-        description: 'Run full-crate cargo-mutants on vestige-hook and vestige-rules'
+        description: 'Run full-crate cargo-mutants on vestige-hook'
         required: false
         type: boolean
         default: true
@@ -40,7 +40,7 @@ jobs:
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '1000' }}
         run: |
-          cargo nextest run --profile ci -p vestige-hook -p vestige-rules
+          cargo nextest run --profile ci -p vestige-hook
           python3 scripts/check-nextest-junit.py target/nextest/ci/junit.xml
       - name: Run 100-sample release hook latency budget
         run: |
@@ -61,7 +61,7 @@ jobs:
             packages/vestige-init/test/active-memory-rules-e2e.test.js
 
   full-crate-mutants:
-    name: Full-Crate Mutation Sweep (vestige-hook, vestige-rules & vestige-mcp gates)
+    name: Full-Crate Mutation Sweep (vestige-hook & vestige-mcp gates)
     if: ${{ github.event_name == 'schedule' || inputs.run_mutants == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -74,8 +74,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-mutants
-      - name: Run full mutation sweep on vestige-rules
-        run: cargo mutants --no-shuffle -vV --test-tool nextest -p vestige-rules
       - name: Run targeted mutation sweep on vestige-hook parsers & dispatch
         run: |
           cargo mutants \

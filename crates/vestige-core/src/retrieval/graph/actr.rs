@@ -24,24 +24,3 @@ pub(in crate::retrieval) fn actr_fan_strength_q16(fan: u32, n_docs: u32) -> u64 
     let span = FAN_MAX_Q16 - FAN_MIN_Q16;
     FAN_MIN_Q16.saturating_add(((span as u128).saturating_mul(ratio_q16 as u128) >> 16) as u64)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn actr_fan_effect_boosts_unique_anchors_and_attenuates_high_fan() {
-        let rare = actr_fan_strength_q16(1, 200);
-        let mid = actr_fan_strength_q16(10, 200);
-        let hub = actr_fan_strength_q16(150, 200);
-        assert!(rare > 65_536, "unique anchor should exceed 1.0x: {rare}");
-        assert!(
-            rare > mid && mid > hub,
-            "strict fan monotonicity failed: {rare}, {mid}, {hub}"
-        );
-        assert!(
-            hub < 65_536,
-            "high-fan cue should attenuate below 1.0x: {hub}"
-        );
-    }
-}

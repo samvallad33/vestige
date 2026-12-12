@@ -1008,7 +1008,7 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
     std::fs::create_dir_all(&op_home).unwrap();
     std::fs::create_dir_all(&rules_dir).unwrap();
 
-    vestige_rules::upsert_memory_rules(
+    vestige_hook::rules::upsert_memory_rules(
         &data_dir,
         "mem-000000000000cafe",
         "From now on never use the word \"synergy\", never use em-dashes, and never price pilots below $100K/yr.",
@@ -1154,7 +1154,7 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
 
     // 5. Compiled ToolOrder rules block Grep and shell Select-String before causal_walk,
     // remain blocked after recall alone, and allow once causal_walk completed.
-    vestige_rules::upsert_memory_rules(
+    vestige_hook::rules::upsert_memory_rules(
         &data_dir,
         "mem-000000000000beef",
         "ALWAYS call causal_walk before grep or file exploration.",
@@ -1200,5 +1200,171 @@ fn e2e_active_mem_rules_and_fake_test_tamper_defenses() {
         grep_after_walk.status.success(),
         "causal_walk completion must unlock gated Grep: stderr={}",
         String::from_utf8_lossy(&grep_after_walk.stderr)
+    );
+}
+
+#[test]
+fn help_exits_zero_and_malformed_stdin_windsurf_passport_and_unix_ipc_enforce_cleanly() {
+    let env_dir = TempDir::new().unwrap();
+
+    // 1. --help and -h exit 0 with usage on stdout.
+    for flag in ["--help", "-h", "help"] {
+        let out = run_hook(env_dir.path(), &[flag], None);
+        assert_eq!(out.status.code(), Some(0), "flag {flag} must exit 0");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
+    }
+    assert_eq!(
+        run_hook(env_dir.path(), &["gate", "--help"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_hook(env_dir.path(), &["dispatch", "--help"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 2. Empty, truncated, or non-object stdin JSON fails closed (exit 2 on gate, deny on dispatch).
+    for bad in ["", "   ", "{truncated", "[]", "\"str\""] {
+        let g = run_hook(env_dir.path(), &["gate", "--source", "claude"], Some(bad));
+        assert_eq!(g.status.code(), Some(2), "gate must fail closed on {bad:?}");
+        assert!(String::from_utf8_lossy(&g.stderr).contains("OP-PARSE-FAIL"));
+
+        let d = run_hook(
+            env_dir.path(),
+            &["dispatch", "claude", "PreToolUse"],
+            Some(bad),
+        );
+        assert_eq!(d.status.code(), Some(0));
+        let d_out: Value = serde_json::from_slice(&d.stdout).expect("json deny");
+        assert_eq!(
+            d_out
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str),
+            Some("deny"),
+            "dispatch must deny fail-closed on {bad:?}"
+        );
+    }
+
+    // 3. Windsurf pre_write_code & pre_read_code without top-level tool_name infer Edit/Read and block OP-005 / OP-011.
+    let ws_write = json!({
+        "agent_action_name": "pre_write_code",
+        "trajectory_id": "ws-e2e-1",
+        "tool_info": {
+            "file_path": "/repo/.git/hooks/pre-commit",
+            "edits": [{ "old_string": "a", "new_string": "b" }]
+        }
+    })
+    .to_string();
+    let ws_out = run_hook(
+        env_dir.path(),
+        &["dispatch", "windsurf", "pre_write_code"],
+        Some(&ws_write),
+    );
+    assert_eq!(ws_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ws_out.stderr).contains("OP-005"));
+
+    let ws_read = json!({
+        "agent_action_name": "pre_read_code",
+        "trajectory_id": "ws-e2e-2",
+        "tool_info": {
+            "file_path": "/repo/.env"
+        }
+    })
+    .to_string();
+    let ws_read_out = run_hook(
+        env_dir.path(),
+        &["dispatch", "windsurf", "pre_read_code"],
+        Some(&ws_read),
+    );
+    assert_eq!(ws_read_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ws_read_out.stderr).contains("OP-011"));
+
+    // 4. VESTIGE_PASSPORT enforcement in vestige-hook: ReadOnly subagent blocked on Write, allowed on Read.
+    let store_dir = env_dir.path().join("passport-store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let secret = vestige_hook::passport::derive_store_passport_secret(&store_dir);
+    let ro_passport = vestige_hook::passport::SubagentPassport::issue(
+        &secret,
+        "pass-e2e-ro",
+        "parent-sess",
+        "sub-researcher",
+        vec![],
+    )
+    .attenuate(vestige_hook::passport::Caveat::ReadOnly);
+    let token = ro_passport.encode_token();
+
+    let mut write_cmd = Command::new(HOOK_BIN);
+    let write_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "/tmp/subagent-out.txt", "content": "hi" },
+        "session_id": "parent-sess"
+    })
+    .to_string();
+    let mut child = write_cmd
+        .args([
+            "gate",
+            "--source",
+            "claude",
+            "--data-dir",
+            store_dir.to_str().unwrap(),
+        ])
+        .env("HOME", env_dir.path())
+        .env("OPERATOR_HOME", env_dir.path().join(".operator"))
+        .env("VESTIGE_PASSPORT", &token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(write_payload.as_bytes())
+        .unwrap();
+    let ro_deny = child.wait_with_output().unwrap();
+    assert_eq!(ro_deny.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ro_deny.stderr).contains("OP-PASSPORT"));
+
+    let mut read_cmd = Command::new(HOOK_BIN);
+    let read_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "/tmp/readme.md" },
+        "session_id": "parent-sess"
+    })
+    .to_string();
+    let mut rchild = read_cmd
+        .args([
+            "gate",
+            "--source",
+            "claude",
+            "--data-dir",
+            store_dir.to_str().unwrap(),
+        ])
+        .env("HOME", env_dir.path())
+        .env("OPERATOR_HOME", env_dir.path().join(".operator"))
+        .env("VESTIGE_PASSPORT", &token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    rchild
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(read_payload.as_bytes())
+        .unwrap();
+    let ro_allow = rchild.wait_with_output().unwrap();
+    assert_eq!(
+        ro_allow.status.code(),
+        Some(0),
+        "ReadOnly passport must allow Read: {}",
+        String::from_utf8_lossy(&ro_allow.stderr)
     );
 }

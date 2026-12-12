@@ -22,7 +22,7 @@ Asking another LLM to police an AI coding agent adds latency, API spend, and pro
 ## Quick install
 
 ```bash
-npx @vestige/init
+vestige init --guard
 ```
 
 For CI verification of AI-authored pull requests:

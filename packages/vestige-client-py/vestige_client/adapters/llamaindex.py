@@ -40,7 +40,7 @@ class VestigeRetriever:
             else str(query_str_or_bundle)
         )
         res = self.client.recall(query=query, limit=self.similarity_top_k, scope=self.scope)
-        rows = res.get("results") or res.get("memories") or []
+        rows = res.get("nodes") or res.get("results") or res.get("memories") or []
         out: list[RetrievedNode] = []
         for idx, row in enumerate(rows):
             nid = str(row.get("id") or row.get("nodeId") or f"mem-{idx}")

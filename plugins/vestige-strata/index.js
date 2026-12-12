@@ -17,9 +17,11 @@ import { homedir, platform } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 
+const EXE = platform() === "win32" ? ".exe" : "";
 const FALLBACKS = [
-  join(homedir(), ".local", "bin", "vestige"),
-  join(homedir(), ".cargo", "bin", "vestige"),
+  join(homedir(), ".vestige", "bin", `vestige${EXE}`),
+  join(homedir(), ".local", "bin", `vestige${EXE}`),
+  join(homedir(), ".cargo", "bin", `vestige${EXE}`),
   "/opt/homebrew/bin/vestige",
 ];
 
@@ -36,10 +38,15 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 
 function defaultDataDir() {
   if (process.env.VESTIGE_DATA_DIR) return process.env.VESTIGE_DATA_DIR;
+  if (platform() === "win32") {
+    const roaming = process.env.APPDATA || join(homedir(), "AppData", "Roaming");
+    return join(roaming, "vestige", "core", "data");
+  }
   if (platform() === "darwin") {
     return join(homedir(), "Library", "Application Support", "com.vestige.core");
   }
-  return join(homedir(), ".local", "share", "vestige");
+  const xdg = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+  return join(xdg, "vestige");
 }
 
 function run(args, { timeoutMs = DEFAULT_TIMEOUT_MS, stdin = null } = {}) {
@@ -56,7 +63,7 @@ function run(args, { timeoutMs = DEFAULT_TIMEOUT_MS, stdin = null } = {}) {
     child.stderr?.on("data", (d) => (stderr += d.toString()));
     const timer = setTimeout(() => {
       try {
-        child.kill("SIGKILL");
+        child.kill(platform() === "win32" ? undefined : "SIGKILL");
       } catch {}
       resolve({ ok: false, error: `vestige ${args[0]} timed out after ${timeoutMs}ms` });
     }, timeoutMs);

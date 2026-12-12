@@ -187,7 +187,7 @@ jobs:
         run: |
           cargo build --locked --package vestige-mcp --release --target ${{ matrix.target }} ${{ matrix.cargo_flags }}
           cargo build --locked --package vestige-hook --release --target ${{ matrix.target }}
-          cargo build --locked --package vestige-upgrade --release --target ${{ matrix.target }}
+          cargo build --locked --package vestige-mcp --features migrate-to-strata --bin vestige-upgrade --release --target ${{ matrix.target }}
 
       - name: Package (Unix)
         if: matrix.os != 'windows-latest'
@@ -354,7 +354,7 @@ jobs:
         run: |
           cargo build --locked --package vestige-mcp --release --target x86_64-unknown-linux-gnu
           cargo build --locked --package vestige-hook --release --target x86_64-unknown-linux-gnu
-          cargo build --locked --package vestige-upgrade --release --target x86_64-unknown-linux-gnu
+          cargo build --locked --package vestige-mcp --features migrate-to-strata --bin vestige-upgrade --release --target x86_64-unknown-linux-gnu
 
       - name: Package
         run: |
@@ -555,7 +555,7 @@ jobs:
         run: |
           cargo build --locked --package vestige-mcp --release --target aarch64-unknown-linux-gnu
           cargo build --locked --package vestige-hook --release --target aarch64-unknown-linux-gnu
-          cargo build --locked --package vestige-upgrade --release --target aarch64-unknown-linux-gnu
+          cargo build --locked --package vestige-mcp --features migrate-to-strata --bin vestige-upgrade --release --target aarch64-unknown-linux-gnu
 
       - name: Package
         run: |
@@ -810,7 +810,7 @@ jobs:
           # to cargo as --package, and "unknown package: 24" is what you get.
           cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --release -p vestige-mcp \
             --no-default-features
-          cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --release -p vestige-upgrade
+          cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Only bionic may be a runtime dependency
         run: |
@@ -826,7 +826,7 @@ jobs:
       - name: Package
         run: |
           cd target/aarch64-linux-android/release
-          tar czf ../../../vestige-mcp-aarch64-linux-android.tar.gz vestige-mcp vestige-upgrade
+          tar czf ../../../vestige-mcp-aarch64-linux-android.tar.gz vestige-mcp vestige-hook vestige-upgrade
 
       - name: Require vestige-upgrade in the archive
         run: bash scripts/check-release-archive.sh vestige-mcp-aarch64-linux-android.tar.gz

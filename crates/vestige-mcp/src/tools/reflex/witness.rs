@@ -15,10 +15,10 @@
 use super::*;
 use std::time::SystemTime;
 
+use strata::proof::config::WitnessConfig;
+use strata::proof::witness::{WITNESS_TYPE, WitnessRecord, exit_code_in, output_digest};
+use strata::proof::{git as proof_git, tests_count};
 use vestige_core::actor::ProcessActor;
-use vestige_proof::config::WitnessConfig;
-use vestige_proof::witness::{WITNESS_TYPE, WitnessRecord, exit_code_in, output_digest};
-use vestige_proof::{git as proof_git, tests_count};
 
 /// Witness runs a session started and has not finished.
 const PENDING_KEEP: usize = 32;
@@ -50,7 +50,7 @@ fn read_config(path: &Path) -> WitnessConfig {
 pub(crate) fn config_for(data_dir: &Path, root: Option<&Path>) -> WitnessConfig {
     let owner = read_config(&data_dir.join(vestige_core::config::CONFIG_FILE));
     match root {
-        Some(r) => owner.merge(read_config(&r.join(vestige_proof::REPO_CONFIG))),
+        Some(r) => owner.merge(read_config(&r.join(strata::proof::REPO_CONFIG))),
         None => owner,
     }
 }
@@ -147,9 +147,9 @@ fn count_tests(
 }
 
 fn status_word(r: &WitnessRecord) -> &'static str {
-    match vestige_proof::claims::status_of(r) {
-        vestige_proof::claims::Status::ZeroTests => "with zero tests run",
-        vestige_proof::claims::Status::Green => "green",
+    match strata::proof::claims::status_of(r) {
+        strata::proof::claims::Status::ZeroTests => "with zero tests run",
+        strata::proof::claims::Status::Green => "green",
         _ => "red",
     }
 }

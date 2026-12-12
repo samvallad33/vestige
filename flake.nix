@@ -15,6 +15,8 @@
           version = "7.2.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
+          buildInputs = [ pkgs.openssl ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.libiconv ];
           cargoBuildFlags = [ "-p" "vestige-mcp" "-p" "vestige-hook" "-p" "vestige-upgrade" "-p" "vestige-proof" ];
           doCheck = false;
           meta = with pkgs.lib; {
@@ -46,7 +48,7 @@
             enable = lib.mkEnableOption "Vestige deterministic causal proof engine";
           };
           config = lib.mkIf cfg.enable {
-            home.packages = [ self.packages.${pkgs.system}.default ];
+            home.packages = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
           };
         };
     };

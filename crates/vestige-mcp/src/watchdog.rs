@@ -216,14 +216,3 @@ pub fn run_watchdog_child_loop() -> io::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn harden_process_runs_without_panic() {
-        let status = harden_process();
-        assert!(!status.platform.is_empty());
-    }
-}

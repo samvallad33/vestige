@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+exec bash "$ROOT_DIR/scripts/verify-full-wiring.sh"

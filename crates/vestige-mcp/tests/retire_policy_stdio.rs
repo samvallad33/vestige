@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use strata_store::{AdmissionContext, RULE_SUPPRESS, StrataStore};
+use strata::store::{AdmissionContext, RULE_SUPPRESS, StrataStore};
 
 struct McpSession {
     child: Child,
@@ -263,7 +263,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
         let edit_seq = u64::from_str_radix(edit_receipt.strip_prefix("eff-").expect("prefix"), 16)
             .expect("receipt seq");
         let edit_again = store.retire_receipt(edit_seq).expect("edit receipt");
-        assert_eq!(edit_again.rule_id, Some(strata_store::RULE_EDIT));
+        assert_eq!(edit_again.rule_id, Some(strata::store::RULE_EDIT));
         assert_eq!(edit_again.receipt_id, edit_receipt);
         assert_eq!(
             store
@@ -302,7 +302,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
         assert_eq!(receipt.rule_id, Some(RULE_SUPPRESS));
         assert_eq!(
             receipt.receipt_id,
-            strata_store::effect_receipt_id(receipt.effect_seq)
+            strata::store::effect_receipt_id(receipt.effect_seq)
         );
         assert!(receipt.receipt_id.starts_with("eff-"));
         assert_eq!(
@@ -317,7 +317,7 @@ fn stdio_allows_one_retire_and_holds_another_then_strata_verify() {
             .retire(&held_id, &successor_id, &AdmissionContext::default())
             .expect_err("RETIRE with no rule id is held");
         assert!(
-            matches!(err, strata_store::StoreError::Held { .. }),
+            matches!(err, strata::store::StoreError::Held { .. }),
             "{err}"
         );
         assert!(

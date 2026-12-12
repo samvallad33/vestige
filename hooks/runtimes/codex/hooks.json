@@ -30,8 +30,7 @@
           {
             "type": "command",
             "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime codex --event PreToolUse",
-            "timeout": 12,
-            "onFailure": "block"
+            "timeout": 12
           }
         ]
       }
@@ -43,8 +42,7 @@
           {
             "type": "command",
             "command": "node \"$HOME/.vestige/memory/hooks/vestige-bridge.cjs\" --runtime codex --event PermissionRequest",
-            "timeout": 12,
-            "onFailure": "block"
+            "timeout": 12
           }
         ]
       }

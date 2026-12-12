@@ -201,7 +201,7 @@ is intact, and the receipt reader's own counters.
 
 ## Installing
 
-`npx @vestige/init` registers Reflex when the installed `vestige-mcp` is 6.0.0 or newer.
+`vestige init` registers Reflex when the installed `vestige-mcp` is 6.0.0 or newer.
 
 - **Claude Code** calls Reflex from `mcp_tool` hooks on `PreToolUse`, `PostToolUse`,
   `PostToolUseFailure`, `UserPromptSubmit`, `SubagentStart`, `SubagentStop` and `Stop`, each passing

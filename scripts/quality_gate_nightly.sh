@@ -14,10 +14,10 @@ DIFF_BASE="${MUTANTS_DIFF_BASE:-main}"
 
 echo "==> 1/4 Miri undefined-behavior & aliasing check"
 if rustup run nightly miri --version >/dev/null 2>&1; then
-  cargo +nightly miri test -p strata-simd --locked
-  cargo +nightly miri test -p strata-passport --locked
-  cargo +nightly miri test --manifest-path crates/strata-kernel/Cargo.toml --locked
-  cargo +nightly miri test --manifest-path crates/strata-gate/Cargo.toml --locked
+  cargo +nightly miri test -p strata --lib simd --locked
+  cargo +nightly miri test -p vestige-hook --lib passport --locked
+  cargo +nightly miri test -p strata --lib kernel --locked
+  cargo +nightly miri test -p strata --lib gate --locked
 else
   echo "WARN: nightly + miri component not installed (install: rustup toolchain install nightly --component miri)"
 fi
@@ -46,8 +46,8 @@ else
   cargo check -p vestige-core --all-features --locked
   cargo check -p vestige-mcp --no-default-features --locked
   cargo check -p vestige-mcp --all-features --locked
-  cargo check --manifest-path crates/strata-migrate/Cargo.toml --no-default-features --locked
-  cargo check --manifest-path crates/strata-migrate/Cargo.toml --all-features --locked
+  cargo check -p strata --no-default-features --locked
+  cargo check -p strata --all-features --locked
 fi
 
 echo "NIGHTLY_QUALITY_GATES_COMPLETE"

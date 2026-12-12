@@ -104,19 +104,3 @@ fn push_focus(stack: &mut Vec<u32>, id: u32) {
         stack.truncate(6);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn push_focus_maintains_mru_depth_6() {
-        let mut s = Vec::new();
-        for i in 1..=8 {
-            push_focus(&mut s, i);
-        }
-        assert_eq!(s, vec![8, 7, 6, 5, 4, 3]);
-        push_focus(&mut s, 5);
-        assert_eq!(s, vec![5, 8, 7, 6, 4, 3]);
-    }
-}

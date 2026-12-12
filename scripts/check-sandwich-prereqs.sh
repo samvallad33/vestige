@@ -113,7 +113,7 @@ fi
 command -v jq            >/dev/null && ok "jq"            || miss "jq missing — brew install jq"
 if [ "$CHECK_PREFLIGHT" -eq 1 ]; then
   command -v claude        >/dev/null && ok "claude CLI"    || miss "claude CLI — install Claude Code"
-  command -v vestige-mcp   >/dev/null && ok "vestige-mcp"   || miss "vestige-mcp — cargo install vestige-mcp"
+  command -v vestige-mcp   >/dev/null && ok "vestige-mcp"   || miss "vestige-mcp — curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh"
 
   # Vestige MCP HTTP API
   if curl -fsS -m 2 "http://127.0.0.1:${DASHBOARD_PORT}/api/health" >/dev/null 2>&1; then

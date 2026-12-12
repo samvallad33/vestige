@@ -78,9 +78,9 @@ Every write is scanned before it is admitted, in every stored field (content, ty
 
 Dependencies are pinned in `Cargo.lock`. To see the current advisory status, run `cargo audit` against that lockfile. `strata-store`, `strata-kernel` and `strata-verify` set `#![forbid(unsafe_code)]`. Other crates use `unsafe` for a few operating-system calls: fsync on macOS, a disk-space check in the upgrader, and glibc shims in the server.
 
-### Operator Lite
+### Vestige Native Gate (`vestige-hook`)
 
-Operator Lite is a separate layer: a stdlib-only Python hook that applies pattern rules to commands before they run, and writes its own hash-chained receipts. It blocks what its closed rule set recognizes and that is routed through hooked tools. It cannot see around hooks. Receipts are hash-chained digests, not signatures. See [operator-lite/README.md](operator-lite/README.md).
+Vestige Native Gate (`vestige-hook`) is a separate layer: a stdlib-only Python hook that applies pattern rules to commands before they run, and writes its own hash-chained receipts. It blocks what its closed rule set recognizes and that is routed through hooked tools. It cannot see around hooks. Receipts are hash-chained digests, not signatures. See `crates/vestige-hook` (`vestige gate`).
 
 ## Security Checklist
 

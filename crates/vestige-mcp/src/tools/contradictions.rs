@@ -53,22 +53,10 @@ pub fn schema() -> Value {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContradictionArgs {
-    #[allow(
-        dead_code,
-        reason = "deserialized schema field validated for unknown-field checks"
-    )]
     topic: Option<String>,
     since: Option<String>,
     #[serde(alias = "min_trust")]
-    #[allow(
-        dead_code,
-        reason = "deserialized schema field preserved for wire compatibility"
-    )]
     min_trust: Option<f64>,
-    #[allow(
-        dead_code,
-        reason = "deserialized schema field preserved for wire compatibility"
-    )]
     limit: Option<i32>,
     scope: Option<String>,
     #[serde(alias = "include_cross_scope")]

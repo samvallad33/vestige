@@ -814,8 +814,8 @@ fn scan_secrets_reaches_retired_memories_scopes_and_intentions() {
     // Records written before the gate covered every field still sit in the
     // log. Seed them below the gate, as an older binary would have.
     let (retired, scoped) = {
-        let mut raw = strata_store::StrataStore::open(dir.path()).expect("open raw");
-        let node = |tags: Vec<String>| strata_store::IngestInput {
+        let mut raw = strata::store::StrataStore::open(dir.path()).expect("open raw");
+        let node = |tags: Vec<String>| strata::store::IngestInput {
             content: "CLI_STRATA_AUDIT plain note".into(),
             source: None,
             source_updated_at_ms: None,
@@ -831,7 +831,7 @@ fn scan_secrets_reaches_retired_memories_scopes_and_intentions() {
         let scoped = raw
             .ingest_in_scope(node(Vec::new()), &secret)
             .expect("seed scoped");
-        raw.upsert_intentions(vec![strata_store::IntentionRecord {
+        raw.upsert_intentions(vec![strata::store::IntentionRecord {
             id: "int-audit".into(),
             content: format!("rotate {secret}"),
             trigger_type: "manual".into(),

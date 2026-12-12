@@ -69,7 +69,7 @@ and revisit their exact Backfill triggers; every admitted save already runs
 Backfill. Queueing does not promise that a crashed client emitted its end hook.
 The optional guard has a separate fail-closed adapter and keeps the existing
 Operator decision/permit logic. `--guard` writes `operator-gate.py` (102 STOP
-rules) and the pinned `lite_core.py` only when `~/.operator/gate/operator-gate.py`
+rules) and the pinned `vestige-hook` only when `vestige-hook`
 is absent. An existing gate, including a paid or newer one, is preserved.
 Existing native gate registrations are kept single, so one permit is consumed
 once. The adapter and its routing config live under the gate-protected

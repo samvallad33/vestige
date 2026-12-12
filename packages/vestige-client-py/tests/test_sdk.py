@@ -54,7 +54,7 @@ class FakeKernel:
                     matched.append(r)
                 elif query and query in r["content"].lower():
                     matched.append(r)
-            return {"results": matched[: args.get("limit", 10)]}
+            return {"nodes": matched[: args.get("limit", 10)]}
         if tool == "curate" and args.get("action") == "suppress":
             self.suppressed.add(args["handle"])
             return {"suppressed": args["handle"]}
@@ -102,10 +102,62 @@ class TestVestigePythonSDK(unittest.TestCase):
             ac = AsyncVestigeClient(transport=self.kernel)
             rec = await ac.remember("async decision", tags=["async"])
             found = await ac.recall(handle="async")
-            self.assertEqual(found["results"][0]["id"], rec.node_id)
+            self.assertEqual(found["nodes"][0]["id"], rec.node_id)
             await ac.close()
 
         asyncio.run(run())
+
+    def test_direct_attach_endpoint_handshake_and_passport(self) -> None:
+        import json
+        import os
+        import socket
+        import tempfile
+        import threading
+
+        token = "ab" * 32
+        pid = os.getpid()
+        captured_meta: dict[str, Any] = {}
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve_once() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                r = conn.makefile("r", encoding="utf-8", newline="\n")
+                hello = r.readline().rstrip("\r\n")
+                if hello != f"vestige-attach/1 {token}":
+                    return
+                conn.sendall(f"vestige-attached/1 {pid}\n".encode("utf-8"))
+                while True:
+                    line = r.readline()
+                    if not line:
+                        break
+                    msg = json.loads(line)
+                    if msg.get("method") == "initialize":
+                        conn.sendall((json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}) + "\n").encode("utf-8"))
+                    elif msg.get("method") == "tools/call":
+                        captured_meta.update(msg.get("params", {}).get("_meta", {}))
+                        conn.sendall((json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {"nodes": [{"id": "mem-0000000000000099", "content": "{\"ok\": true}", "receiptId": "eff-99"}]}}}) + "\n").encode("utf-8"))
+                        break
+
+        t = threading.Thread(target=serve_once, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / ".serve.endpoint").write_text(f"{port} {token} {pid}\n", encoding="utf-8")
+                c = VestigeClient(data_dir=Path(tmp), passport_token="vp1:pytoken", mcp_bin="/nonexistent/vestige-mcp")
+                st = VestigeStore(c)
+                got = st.get(("ns",), "k")
+                self.assertIsNotNone(got)
+                assert got is not None
+                self.assertEqual(got.value, {"ok": True})
+                self.assertEqual(captured_meta.get("passportToken"), "vp1:pytoken")
+        finally:
+            srv.close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Install the latest Vestige release binaries without npm.
-# For the whole system (clients, the rules hook and Operator Lite), run: npx @vestige/init
+# For the whole system (clients, the rules hook and Native Rust Gate), run: vestige init --guard
 # Usage: curl -fsSL https://raw.githubusercontent.com/samvallad33/vestige/main/scripts/install.sh | sh
 set -eu
 
@@ -63,4 +63,4 @@ done
 printf '%s\n' "Installed Vestige in $INSTALL_DIR"
 printf '%s\n' "Connect Claude Code: claude mcp add vestige $INSTALL_DIR/vestige-mcp -s user"
 printf '%s\n' "Connect Codex:       codex mcp add vestige -- $INSTALL_DIR/vestige-mcp"
-printf '%s\n' "Or set up everything at once (clients, rules hook, Operator Lite): npx @vestige/init"
+printf '%s\n' "Or set up everything at once (clients, rules hook, Native Rust Gate): vestige init --guard"

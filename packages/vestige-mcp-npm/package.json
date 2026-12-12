@@ -7,6 +7,7 @@
     "vestige-mcp-server": "bin/vestige-mcp.js",
     "vestige-mcp": "bin/vestige-mcp.js",
     "vestige": "bin/vestige.js",
+    "vestige-hook": "bin/vestige-hook.js",
     "vestige-restore": "bin/vestige-restore.js",
     "vestige-upgrade": "bin/vestige-upgrade.js"
   },

@@ -116,6 +116,9 @@ pub mod provenance;
 /// Pluggable public provider boundaries (`SeedGuardProvider`, `RerankProvider`).
 pub mod providers;
 
+/// Bundled sha256-pinned lexical graphs re-exported from the isolated `vestige-lexicons` leaf crate.
+pub mod conceptnet;
+pub mod geonames;
 /// Neuroscience-inspired memory mechanisms
 ///
 /// Implements cutting-edge neuroscience findings including:
@@ -125,9 +128,10 @@ pub mod providers;
 pub mod neuroscience;
 /// Zero-LLM, zero-vector, deterministic lexical retrieval engine (Total-Recall).
 pub mod retrieval;
+pub mod roget;
+pub mod wikidata;
+pub mod wordnet;
 pub(crate) mod zero_overlap;
-/// Bundled sha256-pinned lexical graphs re-exported from the isolated `vestige-lexicons` leaf crate.
-pub use vestige_lexicons::{conceptnet, geonames, roget, wikidata, wordnet};
 
 /// Eugene Gendlin Focusing & Philosophy of the Implicit process engine.
 pub mod focusing;
@@ -366,8 +370,8 @@ pub use focusing::{
 /// Crate version
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// FSRS algorithm version (6 = 21 parameters)
-pub const FSRS_VERSION: u8 = 6;
+/// FSRS algorithm version (7 = 34 parameters, dual-stability)
+pub const FSRS_VERSION: u8 = 7;
 
 // ============================================================================
 // PRELUDE
