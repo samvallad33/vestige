@@ -5035,6 +5035,8 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
         );
         // VCG-Slate Q16.16 (Clarke-Pivot Combinatorial Slate Solver & 1SG Taxonomic Instance Cover):
         crate::retrieval::fusion::vcg_slate_q16::apply_vcg_clarke_slate_q16(ctx);
+        // MDL-Pregroup Q16.16 (Rissanen Two-Part Session-Background MDL & Lambek WH-Hole Turn Pinpointer):
+        crate::retrieval::seating::mdl_pregroup_q16::apply_mdl_pregroup_pinpoint_q16(ctx);
         // Post-Submodular Causal Source-Attribution Snap: ensure Mode B / C distinct-session
         // cover never leaves assistant echo turns (`2k+1`) seated ahead of their substantive
         // originating user turns (`2k`) on user-attributed temporal/counting/update queries.
