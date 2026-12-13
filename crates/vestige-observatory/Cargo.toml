@@ -1,0 +1,35 @@
+[package]
+name = "vestige-observatory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Rust wgpu + CubeCL (wasm32) GPU host with Slang shaders, 3D PTY quad, and KEMAR HRTF audio trigger bridge"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck = { workspace = true }
+cubecl = { version = "0.9", default-features = false, features = ["wgpu", "std"] }
+cubecl-common = { version = "0.9", features = ["serde"] }
+vestige-telemetry = { workspace = true, default-features = false }
+wgpu = { version = "26", features = ["wgsl"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "HtmlCanvasElement",
+    "Window",
+    "Document",
+    "Performance",
+] }
+js-sys = "0.3"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+serde_json = { version = "1", features = ["alloc"] }
+
+[lints]
+workspace = true

@@ -943,3 +943,246 @@ async fn a_dashboard_this_process_asked_for_outlives_leases() {
         "VESTIGE_DASHBOARD_ENABLED's dashboard stopped"
     );
 }
+
+
+// ---------------------------------------------------------------------------
+// Gate 6: End-to-End UDP -> /ws binary TelemetryFrame burst + latency check.
+// ---------------------------------------------------------------------------
+
+async fn read_ws_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await.unwrap();
+    let opcode = hdr[0] & 0x0f;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_byte = hdr[1] & 0x7f;
+    let payload_len: usize = match len_byte {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.unwrap();
+            u64::from_be_bytes(ext) as usize
+        }
+        n => n as usize,
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        stream.read_exact(&mut m).await.unwrap();
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    stream.read_exact(&mut payload).await.unwrap();
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    (opcode, payload)
+}
+
+#[tokio::test]
+async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use vestige_telemetry::{
+        BlockReason, EventKind, GateVerdict, OperatorPostToolUsePayload, OperatorPreToolUsePayload,
+        PassportEventKind, PassportLifecyclePayload, RsbHydrationPayload, RuntimeKind,
+        StrataCommitPayload, TELEMETRY_FRAME_BYTES, TelemetryFrame, fnv1a_64, q16_from_int,
+    };
+
+    let (_dir, storage) = strata();
+    let port = free_port();
+    let (app, state) = super::build_router(Arc::clone(&storage), None, port);
+    let udp_addr = super::bind_test_udp_listener(state.clone()).await;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let stop_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { stop_state.stopped().await })
+            .await;
+    });
+
+    // Perform RFC 6455 WebSocket upgrade on /ws with matching localhost Host/Origin.
+    let mut ws = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /ws HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Origin: http://127.0.0.1:{port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(req.as_bytes()).await.unwrap();
+
+    // Read HTTP 101 response headers.
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).await.unwrap();
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8_lossy(&header_buf);
+    assert!(
+        header_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {header_str}"
+    );
+
+    // Build the 6-frame burst covering every Observatory telemetry event type.
+    let mut tool_label = [0u8; 32];
+    tool_label[..4].copy_from_slice(b"Bash");
+    let mut stdout_slice = [0u8; 128];
+    let pty_msg = b"\x1b]133;A\x07$ cargo test\n\x1b]133;C\x07ok\n\x1b]133;D;0\x07";
+    stdout_slice[..pty_msg.len()].copy_from_slice(pty_msg);
+
+    let burst = [
+        TelemetryFrame::from_rsb_hydration(
+            1,
+            1_000,
+            &RsbHydrationPayload {
+                query_anchor: [q16_from_int(1), q16_from_int(2), 0, 0],
+                candidate_count: 24,
+                winning_count: 3,
+                winning_node_ids: [101, 102, 103, 0],
+                fsrs_stability_deltas: [q16_from_int(4), q16_from_int(2), q16_from_int(1), 0],
+                retroactive_salience_boost: q16_from_int(3),
+                _pad: 0,
+                query_hash: fnv1a_64(b"observatory"),
+            },
+        ),
+        TelemetryFrame::from_pre_tool_use(
+            2,
+            2_000,
+            &OperatorPreToolUsePayload {
+                runtime_id: RuntimeKind::ClaudeCode as u8,
+                verdict: GateVerdict::Pass as u8,
+                block_reason: BlockReason::None as u8,
+                tool_label_len: 4,
+                latency_us: 320,
+                tool_name_hash: fnv1a_64(b"Bash"),
+                target_resource_id: fnv1a_64(b"crates/vestige-observatory"),
+                tool_label,
+            },
+        ),
+        TelemetryFrame::from_pre_tool_use(
+            3,
+            3_000,
+            &OperatorPreToolUsePayload {
+                runtime_id: RuntimeKind::Codex as u8,
+                verdict: GateVerdict::Block as u8,
+                block_reason: BlockReason::VestigeRules as u8,
+                tool_label_len: 4,
+                latency_us: 410,
+                tool_name_hash: fnv1a_64(b"Bash"),
+                target_resource_id: fnv1a_64(b"rm -rf /"),
+                tool_label,
+            },
+        ),
+        TelemetryFrame::from_post_tool_use(
+            4,
+            4_000,
+            &OperatorPostToolUsePayload {
+                runtime_id: RuntimeKind::ClaudeCode as u8,
+                touched_count: 2,
+                slice_len: pty_msg.len() as u16,
+                exit_code: 0,
+                tool_name_hash: fnv1a_64(b"Bash"),
+                target_resource_id: fnv1a_64(b"crates/vestige-observatory"),
+                touched_node_ids: [101, 102, 0, 0],
+                stdout_diff_slice: stdout_slice,
+            },
+        ),
+        TelemetryFrame::from_strata_commit(
+            5,
+            5_000,
+            &StrataCommitPayload {
+                merkle_tip: [0xAB; 32],
+                receipt_id: [0xCD; 32],
+                parent_edge_ids: [101, 102, 0, 0],
+                parent_count: 2,
+                crypto_suite: 1,
+            },
+        ),
+        TelemetryFrame::from_passport_lifecycle(
+            6,
+            6_000,
+            &PassportLifecyclePayload {
+                lifecycle_kind: PassportEventKind::Fork as u8,
+                _pad: [0; 3],
+                status_code: 0,
+                branch_id: 77,
+                parent_branch_id: 1,
+                itc_pair_bytes: [0x55; 32],
+            },
+        ),
+    ];
+
+    // Emit over non-blocking local UDP socket and measure per-frame latency.
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.set_nonblocking(true).unwrap();
+    // Warm up socket send path once.
+    let _ = sender.send_to(b"warm", udp_addr);
+
+    let t0 = std::time::Instant::now();
+    for frame in &burst {
+        let sent = sender.send_to(frame.as_bytes(), udp_addr).unwrap();
+        assert_eq!(sent, TELEMETRY_FRAME_BYTES);
+    }
+    let avg_udp_us = t0.elapsed().as_micros() / burst.len() as u128;
+    assert!(
+        avg_udp_us < 50,
+        "non-blocking UDP emission exceeded 50 us budget: avg {avg_udp_us} us"
+    );
+
+    // Receive all 6 binary frames from /ws (ignoring any text/ping control frames).
+    let mut received = Vec::with_capacity(burst.len());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while received.len() < burst.len() {
+        let (opcode, payload) = tokio::time::timeout_at(deadline, read_ws_frame(&mut ws))
+            .await
+            .expect("timed out waiting for binary TelemetryFrame on /ws");
+        if opcode == 0x2 && payload.len() == TELEMETRY_FRAME_BYTES {
+            let frame = *TelemetryFrame::from_bytes(&payload).expect("valid TelemetryFrame");
+            assert_ne!(
+                frame.kind(),
+                EventKind::EventsDropped,
+                "unexpected EventsDropped backpressure marker"
+            );
+            received.push(frame);
+        }
+    }
+
+    let kinds: Vec<EventKind> = received.iter().map(TelemetryFrame::kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventKind::RsbHydration,
+            EventKind::OperatorPreToolUse,
+            EventKind::OperatorPreToolUse,
+            EventKind::OperatorPostToolUse,
+            EventKind::StrataCommit,
+            EventKind::PassportLifecycle,
+        ]
+    );
+    assert_eq!(
+        received[1].as_pre_tool_use().unwrap().verdict,
+        GateVerdict::Pass as u8
+    );
+    assert_eq!(
+        received[2].as_pre_tool_use().unwrap().verdict,
+        GateVerdict::Block as u8
+    );
+
+    state.stop();
+    let _ = server.await;
+}

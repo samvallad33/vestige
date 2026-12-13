@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/vestige-lexicons",
+    "crates/vestige-telemetry",
+    "crates/vestige-observatory",
+    "crates/vestige-audio",
     "crates/vestige-core",
     "crates/vestige-hook",
     "crates/vestige-rules",
@@ -47,6 +50,8 @@ base64 = "0.23"
 rapidhash = "4.5"
 mimalloc = "0.1.52"
 daachorse = "5.1"
+bytemuck = { version = "1.22", features = ["derive", "min_const_generics"] }
+vestige-telemetry = { path = "crates/vestige-telemetry" }
 
 [profile.release]
 lto = "thin"

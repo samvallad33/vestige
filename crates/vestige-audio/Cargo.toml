@@ -1,0 +1,18 @@
+[package]
+name = "vestige-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-allocation no_std AudioWorklet WASM DSP engine: 5-mode modal Guard synthesis, Karplus-Strong Strata waveguides, MIT KEMAR HRIR simd128 spatializer, and Order-2 Ambisonics"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libm = "0.2"
+
+[lints.rust]
+unsafe_code = "allow"

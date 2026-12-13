@@ -112,6 +112,14 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
         axum::http::HeaderName::from_static("referrer-policy"),
         axum::http::HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
+    let coop = SetResponseHeaderLayer::overriding(
+        axum::http::HeaderName::from_static("cross-origin-opener-policy"),
+        axum::http::HeaderValue::from_static("same-origin"),
+    );
+    let coep = SetResponseHeaderLayer::overriding(
+        axum::http::HeaderName::from_static("cross-origin-embedder-policy"),
+        axum::http::HeaderValue::from_static("require-corp"),
+    );
     let permissions_policy = SetResponseHeaderLayer::overriding(
         axum::http::HeaderName::from_static("permissions-policy"),
         axum::http::HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
@@ -245,6 +253,8 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
                 .layer(x_content_type_options)
                 .layer(referrer_policy)
                 .layer(permissions_policy)
+                .layer(coop)
+                .layer(coep)
                 // Before CORS and every handler: CORS only decides whether a
                 // page may read a response, never whether the request runs.
                 .layer(axum::middleware::from_fn_with_state(guard, guard_access))
@@ -461,6 +471,84 @@ async fn guard_access(State(guard): State<AccessGuard>, request: Request, next: 
 pub static SERVING_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
 /// Start the dashboard HTTP server (blocking — use in CLI mode)
+
+/// Bind a non-blocking local UDP telemetry receiver (`127.0.0.1:0` or `VESTIGE_TELEMETRY_UDP`)
+/// and write the bound address to `~/.vestige/store/.telemetry.udp` (and `VESTIGE_DATA_DIR/.telemetry.udp`)
+/// so `vestige-hook` can emit 256-byte `TelemetryFrame` datagrams in < 50 microseconds.
+fn spawn_telemetry_udp_listener(state: AppState) {
+    tokio::spawn(async move {
+        let bind_addr = std::env::var("VESTIGE_TELEMETRY_UDP")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1:0".to_string());
+        let Ok(sock) = tokio::net::UdpSocket::bind(&bind_addr).await else {
+            return;
+        };
+        let Ok(local_addr) = sock.local_addr() else {
+            return;
+        };
+        let addr_str = local_addr.to_string();
+        if let Ok(dir) = std::env::var("VESTIGE_DATA_DIR")
+            && !dir.trim().is_empty()
+        {
+            let _ = std::fs::write(std::path::Path::new(&dir).join(".telemetry.udp"), &addr_str);
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from) {
+            let store_dir = home.join(".vestige").join("store");
+            let _ = std::fs::create_dir_all(&store_dir);
+            let _ = std::fs::write(store_dir.join(".telemetry.udp"), &addr_str);
+        }
+        let mut buf = [0u8; 512];
+        let stopped = state.stopped();
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                () = &mut stopped => break,
+                res = sock.recv_from(&mut buf) => {
+                    match res {
+                        Ok((n, _)) => {
+                            if let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n]) {
+                                state.emit_telemetry(*frame);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+}
+
+
+#[cfg(test)]
+pub(super) async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind test telemetry udp socket");
+    let local_addr = sock.local_addr().expect("udp local_addr");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let stopped = state.stopped();
+        tokio::pin!(stopped);
+        loop {
+            tokio::select! {
+                () = &mut stopped => break,
+                res = sock.recv_from(&mut buf) => {
+                    match res {
+                        Ok((n, _)) => {
+                            if let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n]) {
+                                state.emit_telemetry(*frame);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    local_addr
+}
+
 pub async fn start_dashboard(
     storage: Arc<Storage>,
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
@@ -468,6 +556,7 @@ pub async fn start_dashboard(
     open_browser: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (app, _state) = build_router(storage, cognitive, port);
+    spawn_telemetry_udp_listener(_state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
     info!("Dashboard starting at http://127.0.0.1:{}", port);
@@ -729,6 +818,7 @@ async fn serve_until_stopped(
     );
 
     let (closed_tx, closed_rx) = oneshot::channel();
+    spawn_telemetry_udp_listener(state.clone());
     let listener = ClosingListener {
         inner: Some(listener),
         closed: Some(closed_tx),

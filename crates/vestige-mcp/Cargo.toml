@@ -52,6 +52,7 @@ name = "memory_arena"
 path = "src/bin/memory_arena.rs"
 
 [dependencies]
+vestige-telemetry = { workspace = true }
 # ============================================================================
 # VESTIGE CORE - The cognitive science engine
 # ============================================================================

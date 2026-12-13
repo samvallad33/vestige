@@ -3971,6 +3971,32 @@ fn parse_eval_req(source: &str, raw_stdin: &str) -> EvalReq {
     }
 }
 
+
+/// Fire-and-forget 256-byte binary telemetry frame over local UDP (< 50 us).
+/// Never blocks, never panics, and never affects `< 5ms` PreToolUse latency.
+fn emit_telemetry_udp_nonblocking(data_dir: &Path, frame: &vestige_telemetry::TelemetryFrame) {
+    let addr_str = std::env::var("VESTIGE_TELEMETRY_ADDR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| fs::read_to_string(data_dir.join(".telemetry.udp")).ok())
+        .or_else(|| fs::read_to_string(home_dir().join(".vestige").join("store").join(".telemetry.udp")).ok());
+    let Some(addr_raw) = addr_str else {
+        return;
+    };
+    let addr = addr_raw.trim();
+    if addr.is_empty() {
+        return;
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("127.0.0.1:0") {
+        let _ = sock.set_nonblocking(true);
+        let _ = sock.send_to(frame.as_bytes(), addr);
+    }
+}
+
+fn now_telemetry_us() -> u64 {
+    u64::try_from(Utc::now().timestamp_micros()).unwrap_or(0)
+}
+
 fn exchange_rpc<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
@@ -4576,14 +4602,59 @@ fn main() {
 
             if matches!(
                 ev_lower.as_str(),
-                "sessionstart"
-                    | "posttooluse"
+                "posttooluse"
                     | "posttoolusefailure"
                     | "postinvocation"
-                    | "precompact"
-                    | "sessionend"
                     | "aftertool"
                     | "tool.execute.after"
+            ) {
+                let exit_code = parsed
+                    .get("exit_code")
+                    .or_else(|| parsed.get("exitCode"))
+                    .or_else(|| parsed.pointer("/tool_response/exit_code"))
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(if ev_lower == "posttoolusefailure" { 1 } else { 0 });
+                let slice_text = parsed
+                    .pointer("/tool_response/stdout")
+                    .or_else(|| parsed.pointer("/tool_response/output"))
+                    .or_else(|| parsed.get("stdout"))
+                    .or_else(|| parsed.get("output"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut post = vestige_telemetry::OperatorPostToolUsePayload {
+                    runtime_id: vestige_telemetry::RuntimeKind::from_label(runtime) as u8,
+                    touched_count: u8::from(base_req.file_path.is_some()),
+                    slice_len: 0,
+                    exit_code,
+                    tool_name_hash: vestige_telemetry::fnv1a_64(base_req.tool_name.as_bytes()),
+                    target_resource_id: base_req
+                        .file_path
+                        .as_deref()
+                        .map_or(0, |p| vestige_telemetry::fnv1a_64(p.as_bytes())),
+                    touched_node_ids: [0; 4],
+                    stdout_diff_slice: [0; 128],
+                };
+                if let Some(fp) = base_req.file_path.as_deref() {
+                    post.touched_node_ids[0] = vestige_telemetry::fnv1a_64(fp.as_bytes());
+                }
+                let n = vestige_telemetry::copy_truncated_utf8(
+                    slice_text.as_bytes(),
+                    &mut post.stdout_diff_slice,
+                );
+                post.slice_len = u16::try_from(n).unwrap_or(128);
+                let frame = vestige_telemetry::TelemetryFrame::from_post_tool_use(
+                    0,
+                    now_telemetry_us(),
+                    &post,
+                );
+                emit_telemetry_udp_nonblocking(&data_dir, &frame);
+                return;
+            }
+
+            if matches!(
+                ev_lower.as_str(),
+                "sessionstart" | "precompact" | "sessionend"
             ) {
                 return;
             }
@@ -4594,7 +4665,9 @@ fn main() {
             if req.data_dir.is_none() {
                 req.data_dir = Some(data_dir.clone());
             }
+            let hook_t0 = Instant::now();
             let mut verdict = evaluate_gate(&req);
+            let gate_latency_us = u32::try_from(hook_t0.elapsed().as_micros()).unwrap_or(u32::MAX);
             let mut decision_override = None;
             if verdict.deny {
                 let op_home = operator_home_dir();
@@ -4612,6 +4685,49 @@ fn main() {
                     &verdict,
                     decision_override,
                 );
+            }
+            {
+                let mut tool_label = [0u8; 32];
+                let tlen = vestige_telemetry::copy_truncated_utf8(
+                    req.tool_name.as_bytes(),
+                    &mut tool_label,
+                );
+                let block_reason = if verdict.deny {
+                    let rl = verdict.rule_id.as_deref().unwrap_or("").to_ascii_lowercase();
+                    if rl.contains("loop") || rl.contains("beta") {
+                        vestige_telemetry::BlockReason::LophatBeta1Loop as u8
+                    } else if rl.contains("info") || rl.contains("delta") {
+                        vestige_telemetry::BlockReason::InfotheoryDeltaKSpike as u8
+                    } else {
+                        vestige_telemetry::BlockReason::VestigeRules as u8
+                    }
+                } else {
+                    vestige_telemetry::BlockReason::None as u8
+                };
+                let pre_payload = vestige_telemetry::OperatorPreToolUsePayload {
+                    runtime_id: vestige_telemetry::RuntimeKind::from_label(runtime) as u8,
+                    verdict: if verdict.deny {
+                        vestige_telemetry::GateVerdict::Block as u8
+                    } else {
+                        vestige_telemetry::GateVerdict::Pass as u8
+                    },
+                    block_reason,
+                    tool_label_len: u8::try_from(tlen).unwrap_or(32),
+                    latency_us: gate_latency_us,
+                    tool_name_hash: vestige_telemetry::fnv1a_64(req.tool_name.as_bytes()),
+                    target_resource_id: req
+                        .file_path
+                        .as_deref()
+                        .or(req.command.as_deref())
+                        .map_or(0, |p| vestige_telemetry::fnv1a_64(p.as_bytes())),
+                    tool_label,
+                };
+                let frame = vestige_telemetry::TelemetryFrame::from_pre_tool_use(
+                    0,
+                    now_telemetry_us(),
+                    &pre_payload,
+                );
+                emit_telemetry_udp_nonblocking(&data_dir, &frame);
             }
             if verdict.deny {
                 let rule = verdict.rule_id.as_deref().unwrap_or("GATE");

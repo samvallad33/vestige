@@ -1,0 +1,1 @@
+import"./B7g-5VMH.js";import{r as e}from"./V7jmnvLQ.js";var t=()=>{let t=e;return{page:{subscribe:t.page.subscribe},navigating:{subscribe:t.navigating.subscribe},updated:t.updated}},n={subscribe(e){return t().page.subscribe(e)}};export{n as t};
