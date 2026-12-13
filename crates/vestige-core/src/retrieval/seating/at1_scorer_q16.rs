@@ -14012,6 +14012,13 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 }
                 continue;
             }
+            let has_state_revision_ev = turn_is_superseded(ix, t0)
+                || turn_has_revision_cue(&trc.body_for_headers)
+                || ix
+                    .session_supersedes_back
+                    .get(trc.session)
+                    .is_some_and(|v| v.contains(&s0))
+                || ownc >= own0_c;
             if ctx.eff_it.current_state
                 && !spec.past_override
                 && !is_history_or_agg
@@ -14021,6 +14028,7 @@ fn apply_anonymous_dialogue_at1_condorcet_q16(
                 && trc.session > s0
                 && ex0_c >= 1
                 && exc >= ex0_c
+                && has_state_revision_ev
                 && ownc.saturating_mul(100) >= own0_c.saturating_mul(88)
             {
                 let key = (1u8, trc.session as u64, exc, slot);

@@ -115,8 +115,19 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
             let digit_shift =
                 !later_digits.is_empty() && !prev_digits.is_empty() && later_digits != prev_digits;
             let lat_low = lat_prose.to_ascii_lowercase();
+            // hardcode-scan: closed-class (quantitative transition operators gated on digit_shift)
+            let quant_revision = digit_shift
+                && (lat_low.contains("updated to ")
+                    || lat_low.contains("upgraded to ")
+                    || lat_low.contains("changed to ")
+                    || lat_low.contains("increased to ")
+                    || lat_low.contains("reduced to ")
+                    || lat_low.contains("raised to ")
+                    || lat_low.contains("dropped to ")
+                    || lat_low.contains("bumped to "));
             // hardcode-scan: closed-class (explicit state-replacement adverbs)
             let explicit_replacement = !typed_slot_tokens(lat_prose).is_empty()
+                || quant_revision
                 || lat_low.contains("instead of ")
                 || lat_low.contains("no longer ")
                 || lat_low.contains("rather than ")
@@ -125,7 +136,7 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 || lat_low.contains("moved from ")
                 || lat_low.contains("changed from ")
                 || lat_low.contains("anymore");
-            let has_rev_cue = explicit_replacement || digit_shift;
+            let has_rev_cue = explicit_replacement;
             let contradicts = torrens_pair_key_match == Some(true)
                 || (lat_prose.len() <= 420
                     && prev_prose.len() <= 420
@@ -140,6 +151,14 @@ pub(in crate::retrieval) fn build_rsb_and_supersession_edges(
                 }
                 if !session_supersedes_back[s_lat].contains(&s_prev) {
                     session_supersedes_back[s_lat].push(s_prev);
+                }
+            } else if digit_shift {
+                let deg = (list.len() as u32).max(2);
+                if !turns[later].exact_edges.iter().any(|&(_, t)| t == prev) {
+                    turns[later].exact_edges.push((deg, prev));
+                }
+                if !session_rsb_back[s_lat].iter().any(|&(_, s)| s == s_prev) {
+                    session_rsb_back[s_lat].push((deg, s_prev));
                 }
             }
         }

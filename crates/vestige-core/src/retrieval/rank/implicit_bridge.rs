@@ -618,6 +618,9 @@ fn is_request_or_gratitude_wrapper(text: &str) -> bool {
                 | "hey"
                 | "hi"
                 | "hello"
+                | "hmm"
+                | "hm"
+                | "fine"
         )
     {
         return true;
@@ -661,6 +664,9 @@ fn is_request_or_gratitude_wrapper(text: &str) -> bool {
         "give it a try",
         "give them a try",
         "i'll check out",
+        "i'll have to ",
+        "can't wait to try",
+        "incorporating these ",
         "i'll look into",
         "i will check out",
         "that makes sense",
@@ -715,6 +721,8 @@ fn is_assistant_task_or_closing_reply(text: &str) -> bool {
         " here's an ",
         " here's the ",
         "glad i could help",
+        "glad i could chat",
+        "i am not capable of knowing",
         "happy to help",
         "pleased to help",
         "here to provide helpful insights",
@@ -1476,8 +1484,10 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
         || raw_tokens(&ql_sp)
             .iter()
             .any(|w| matches!(w.as_str(), "first" | "last" | "ago" | "yesterday"));
+    let has_any_ack = pairs.iter().any(|&(_, _, ack)| ack);
     let advice_q = is_implicit_advice_frame(&ctx.q.text)
         || (is_sparse_haystack
+            && has_any_ack
             && ql_sp.ends_with('?')
             && !has_past_recall_sp
             && !is_wh_fact_sp
@@ -1490,7 +1500,6 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     // On sparse haystacks (`is_sparse_haystack == true`), 1st-person profile recall queries
     // ("Have I told you ... before?", "Have I told you about any recent changes...?") remain
     // eligible when an explicit memory-ack pair exists in the haystack (still excluding "when did").
-    let has_any_ack = pairs.iter().any(|&(_, _, ack)| ack);
     let profile_q = !advice_q
         && ((is_sparse_haystack && has_any_ack) || !ctx.eff_it.temporal)
         && !ctx.eff_it.sniper_when
@@ -1516,7 +1525,8 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     let galois_scores =
         score_signed_galois_candidates_q16(ctx.ix, &ctx.q.text, &pair_turns, &BTreeSet::new());
 
-    let mut scored_pairs: Vec<(usize, usize, f32, bool, bool)> = Vec::with_capacity(pairs.len());
+    let mut scored_pairs: Vec<(usize, usize, f32, bool, bool, f32, bool)> =
+        Vec::with_capacity(pairs.len());
     for &(u_idx, a_idx, mem_ack) in &pairs {
         let (ud, uf, _, _) = score_turn_concepts(&ctx.ix.turns[u_idx], &maps);
         let (ad, af, _, _) = score_turn_concepts(&ctx.ix.turns[a_idx], &maps);
@@ -1590,6 +1600,11 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
                 || (pair_in_top5_sess && ((ud + ad) >= 1.1 || g_meet >= 1.4))
         };
         let ack_bonus = if mem_ack { 18.0 } else { 1.5 };
+        let has_any_bridge = (ud + ad) > 0.0
+            || (uf + af) > 0.0
+            || haz > 0.0
+            || g_meet > 0.0
+            || tax_sub_score > 0.0;
         let sc = (ud + ad) * 2.0
             + (uf + af) * 1.15
             + haz
@@ -1597,7 +1612,15 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             + tax_sub_score * 2.5
             + ack_bonus
             + 0.10 * ctx.t_scene[u_idx].max(0.0);
-        scored_pairs.push((u_idx, a_idx, sc, mem_ack, has_strong_concept_link));
+        scored_pairs.push((
+            u_idx,
+            a_idx,
+            sc,
+            mem_ack,
+            has_strong_concept_link,
+            ud + ad,
+            has_any_bridge,
+        ));
     }
     scored_pairs.sort_by(|a, b| {
         b.2.partial_cmp(&a.2)
@@ -1605,17 +1628,20 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    // On dense real chats (`!is_sparse_haystack`) for open-ended advice queries (`advice_q`),
-    // require genuine direct concept/hazard/Galois alignment on the winning `ack_only` pair so
-    // unrelated scheduling `"make a note"` distractors never hijack Slots 0..1 or lock out
-    // Regime C / Revealed-Preference / Gricean rescue. Direct `profile_q` ("What did I tell you...")
-    // remains untouched so explicit memory-ack recall works at 100%.
     if !is_sparse_haystack && advice_q && !scored_pairs[0].4 {
         return false;
     }
 
     if profile_q {
-        let (_, _, _, best_ack, best_link) = scored_pairs[0];
+        let (_, _, _, best_ack, best_link, best_direct, _) = scored_pairs[0];
+        let t0_user_multi_exact = ctx.final_turn_indices.first().is_some_and(|&t0| {
+            let tr0 = &ctx.ix.turns[t0];
+            tr0.field == 0
+                && !tr0.is_pure_info_question
+                && !tr0.is_backchannel
+                && (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask).count_ones()
+                    >= 2
+        });
         let t0_has_user_exact = ctx.final_turn_indices.first().is_some_and(|&t0| {
             let tr0 = &ctx.ix.turns[t0];
             tr0.field == 0
@@ -1625,6 +1651,9 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
                 && !is_request_or_gratitude_wrapper(&tr0.body_for_headers)
                 && (ctx.t_exact_mask.get(t0).copied().unwrap_or(0) & ctx.q_group_mask) != 0
         });
+        if !best_ack && t0_user_multi_exact && best_direct == 0.0 {
+            return false;
+        }
         if !best_ack && !(is_sparse_haystack && best_link && !t0_has_user_exact) {
             return false;
         }
@@ -1643,7 +1672,7 @@ fn apply_sparse_personal_disclosure_regime(ctx: &mut RankCtx<'_>) -> bool {
     // Seat winning disclosure pair(s) cleanly at the front of `final_turn_indices`
     // while demoting questions/wrappers within Top-10 and syncing `final_session_indices[0]`.
     let mut front: Vec<usize> = Vec::with_capacity(pairs.len() * 2);
-    for &(u_idx, a_idx, _, _, _) in &scored_pairs {
+    for &(u_idx, a_idx, _, _, _, _, _) in &scored_pairs {
         front.push(u_idx);
         front.push(a_idx);
     }

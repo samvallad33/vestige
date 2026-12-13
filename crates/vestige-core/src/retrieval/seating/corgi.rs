@@ -2032,6 +2032,9 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
             && !ctx.eff_it.sniper_how_many
             && !ctx.eff_it.sniper_when
             && !ctx.eff_it.current_state
+            && !ctx.eff_it.task_under_rules
+            && ctx.cond_rule_turns.is_empty()
+            && !ctx.implicit_disclosure_locked
             && ix.session_turns.len() >= 16;
     if !run_pref_qcl {
         return;
@@ -2120,7 +2123,10 @@ pub(in crate::retrieval) fn apply_corgi_deontic_seating(ctx: &mut RankCtx<'_>) {
             return true;
         }
         let tr0 = &ix.turns[t0];
-        tr0.field == 1 || tr0.is_question || tr0.is_backchannel || tr0.is_standing_policy
+        (tr0.field == 1
+            || (tr0.is_pure_info_question && !tr0.has_prose_disclosure)
+            || tr0.is_backchannel)
+            && !tr0.is_standing_policy
     });
 
     if slot0_yields {

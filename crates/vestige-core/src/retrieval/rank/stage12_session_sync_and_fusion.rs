@@ -3238,19 +3238,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                     || lex_ic > 0
                     || ((is_pure_pref_stmt || is_coexist_advice_q) && prf_ic >= (Q16_ONE >> 1));
                 let compact_pref_reg = ix.preference_directive_turns.len() <= 6;
-                if is_stance_pref && is_compound_pref && (has_topic_ev || compact_pref_reg) {
-                    total_sc = total_sc.saturating_mul(3).saturating_add(if has_topic_ev {
-                        Q16_ONE >> 2
-                    } else {
-                        Q16_ONE >> 4
-                    });
+                if is_stance_pref && is_compound_pref && has_topic_ev {
+                    total_sc = total_sc.saturating_mul(3).saturating_add(Q16_ONE >> 2);
                 } else if is_comparative_pref && total_sc > 0 {
                     total_sc = total_sc.saturating_add(total_sc >> 1);
                 } else if is_compound_pref && direct_ic > 0 {
                     total_sc = total_sc.saturating_add(total_sc >> 2);
                 }
+                let broad_pref_ask = eff_it.preference || is_coexist_advice_q || is_rec_ask;
+                if is_stance_pref && compact_pref_reg && broad_pref_ask && total_sc == 0 {
+                    total_sc = Q16_ONE >> 4;
+                }
                 let qualifies = if is_stance_pref {
-                    has_topic_ev || compact_pref_reg
+                    has_topic_ev || (compact_pref_reg && total_sc > 0)
                 } else {
                     direct_ic > 0 || lex_ic > 0
                 };
@@ -3297,14 +3297,19 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 [1, 2, 0]
             };
             let mut placed_p = 0usize;
-            for (_, direct_ic, pref_sess, pref_ti, is_stance_pref) in scored_prefs {
+            for (tot_sc, direct_ic, pref_sess, pref_ti, is_stance_pref) in scored_prefs {
                 if placed_p >= max_pref_seats {
                     break;
                 }
                 if protected_pref_sessions.contains(&pref_sess) {
                     continue;
                 }
-                let desired_slot = pref_slot_order[placed_p.min(2)];
+                let base_slot = pref_slot_order[placed_p.min(2)];
+                let desired_slot = if direct_ic == 0 && tot_sc <= (Q16_ONE >> 4) {
+                    base_slot.max(3)
+                } else {
+                    base_slot
+                };
                 let slot0_protected_rule = is_rule_only_sess(final_session_indices[0])
                     && cond_rule_sessions.contains(&final_session_indices[0]);
                 if desired_slot == 0 && slot0_protected_rule {
@@ -3313,7 +3318,9 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                 let existing_top5 = final_session_indices[..5]
                     .iter()
                     .position(|&s| s == pref_sess);
-                if desired_slot < final_session_indices.len() && !is_stance_pref {
+                if desired_slot < final_session_indices.len()
+                    && (!is_stance_pref || desired_slot == 0)
+                {
                     let inc_s = final_session_indices[desired_slot];
                     if inc_s != pref_sess && (existing_top5.is_none() || desired_slot == 0) {
                         let mut inc_ents: BTreeSet<u32> =
@@ -3328,7 +3335,13 @@ pub(in crate::retrieval) fn run(ctx: &mut RankCtx<'_>) {
                             &q_pref_ic,
                             Q16_ONE >> 5,
                         );
-                        if inc_dir_ic > direct_ic {
+                        let inc_wins = if is_stance_pref {
+                            (direct_ic == 0 && inc_dir_ic >= (Q16_ONE >> 2))
+                                || inc_dir_ic > direct_ic.saturating_mul(2)
+                        } else {
+                            inc_dir_ic > direct_ic
+                        };
+                        if inc_wins {
                             continue;
                         }
                     }

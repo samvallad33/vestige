@@ -1840,7 +1840,12 @@ pub(in crate::retrieval) fn apply_revdict_harmonic_bridge(ctx: &mut RankCtx<'_>)
     // solved factual / temporal / multi-session queries keep 100% latency & Top-5 integrity.
     let has_deficit = if ctx.has_named_speakers_eff {
         !top5_has_any_exact || is_inferential
-    } else if ctx.eff_it.temporal || ctx.eff_it.sniper_when || ctx.eff_it.current_state {
+    } else if ctx.eff_it.temporal
+        || ctx.eff_it.sniper_when
+        || ctx.eff_it.current_state
+        || ctx.eff_it.preference
+        || ctx.pref_on
+    {
         !top5_has_any_exact
     } else {
         ctx.deficit_a

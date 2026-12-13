@@ -420,3 +420,70 @@ fn step9_typo_and_ingest_shapes() {
     );
     assert_eq!(step9_first_move_num("1. Buy milk"), 0);
 }
+
+#[test]
+fn compatible_numeric_episodes_do_not_falsely_supersede_without_revision_cue() {
+    let sessions = vec![
+        Session {
+            id: "s0".into(),
+            date: "2024-02-01".into(),
+            timestamp: 1_706_745_600,
+            turns: vec![Turn {
+                id: "t0".into(),
+                role: "user".into(),
+                content: "I bought 3 bags of Arabica beans from BlueBottle Roasters.".into(),
+                ..Turn::default()
+            }],
+        },
+        Session {
+            id: "s1".into(),
+            date: "2024-03-10".into(),
+            timestamp: 1_710_028_800,
+            turns: vec![Turn {
+                id: "t1".into(),
+                role: "user".into(),
+                content: "I brewed 2 cups with my BlueBottle Roasters ceramic dripper today.".into(),
+                ..Turn::default()
+            }],
+        },
+        Session {
+            id: "s2".into(),
+            date: "2024-04-05".into(),
+            timestamp: 1_712_275_200,
+            turns: vec![Turn {
+                id: "t2".into(),
+                role: "user".into(),
+                content: "I switched to Stumptown instead of BlueBottle Roasters for morning coffee.".into(),
+                ..Turn::default()
+            }],
+        },
+    ];
+    let ix = build_index(&sessions, &Params::default());
+    assert!(
+        !ix.turns[1].supersedes_turns.contains(&0),
+        "compatible numeric fact should not supersede earlier episode on bare digit difference"
+    );
+    assert!(
+        ix.turns[2].supersedes_turns.contains(&1),
+        "explicit replacement cue must still record backward supersession"
+    );
+}
+
+#[test]
+fn epistemic_inquiry_and_pasted_prompts_do_not_masquerade_as_personal_preferences() {
+    assert!(!has_compound_preference_frame(
+        "I'd like to explore more about object detection in autonomous vehicles."
+    ));
+    assert!(!has_compound_preference_frame(
+        "I'd like to know more about how asynchronous runtimes schedule tasks."
+    ));
+    assert!(!has_compound_preference_frame(
+        "Rewrite the below Statement of purpose so that I prefer active voice."
+    ));
+    assert!(has_compound_preference_frame(
+        "I'd like to keep my morning commute under twenty minutes."
+    ));
+    assert!(has_compound_preference_frame(
+        "I prefer dark roast espresso over cold brew."
+    ));
+}
