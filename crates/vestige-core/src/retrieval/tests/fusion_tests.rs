@@ -235,3 +235,13 @@ fn vcg_slate_promotes_1sg_taxonomic_episodes_over_impersonal_encyclopedic_distra
     assert!(top5.contains(&"g2"), "1SG direct episode g2 missing from Top-5: {top5:?}");
     assert!(top5.contains(&"g3"), "1SG taxonomic hyponym g3 missing from Top-5: {top5:?}");
 }
+
+#[test]
+fn morse_barcode_elder_rule_separates_macro_peaks_across_burst_plateaus() {
+    let heights = vec![0, 95_000, 91_000, 12_000, 0, 0, 88_000, 84_000, 0, 0, 79_000];
+    let pers = crate::retrieval::rank::morse_barcode_q16::compute_elder_persistence_q16(&heights, 2);
+    assert_eq!(pers[1], 95_000, "global elder peak must retain full birth height");
+    assert!(pers[1] > pers[2], "adjacent burst follower must yield to elder peak");
+    assert_eq!(pers[6], 88_000, "separated second macro-episode elder peak must survive");
+    assert_eq!(pers[10], 79_000, "separated third macro-episode elder peak must survive");
+}
