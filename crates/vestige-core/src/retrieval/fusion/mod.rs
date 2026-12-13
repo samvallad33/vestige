@@ -13,5 +13,6 @@ pub(in crate::retrieval) mod qpp_hodgerank_q16;
 pub(in crate::retrieval) mod quantifier_restriction_q16;
 pub(in crate::retrieval) mod submodular_residual_cover_q16;
 pub(in crate::retrieval) mod summary_silhouette_q16;
+pub(in crate::retrieval) mod vcg_slate_q16;
 
 pub(in crate::retrieval) use self::kemeny::*;

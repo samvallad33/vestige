@@ -145,3 +145,93 @@ fn step10_florilegium_relaxes_floors_for_multi_session() {
     assert_eq!(step10_florilegium_floors(2), (0.38, 0.20, false));
     assert_eq!(step10_florilegium_floors(1), (0.45, 0.25, true));
 }
+
+#[test]
+fn vcg_slate_promotes_1sg_taxonomic_episodes_over_impersonal_encyclopedic_distractors() {
+    let mut sessions = vec![
+        s(
+            "g1",
+            vec![t(
+                "g1_t0",
+                "user",
+                "I repotted my peace lily from the corner nursery this morning.",
+            )],
+        ),
+        s(
+            "g2",
+            vec![t(
+                "g2_t0",
+                "user",
+                "My basil plant on the balcony needed extra watering yesterday.",
+            )],
+        ),
+        s(
+            "g3",
+            vec![t(
+                "g3_t0",
+                "user",
+                "I picked up a new fern for my living room windowsill last week.",
+            )],
+        ),
+        s(
+            "dist_enc1",
+            vec![t(
+                "de1_t0",
+                "user",
+                "How do desert plants conserve moisture during long droughts?",
+            )],
+        ),
+        s(
+            "dist_enc2",
+            vec![t(
+                "de2_t0",
+                "user",
+                "Can you explain how tropical plants adapt to canopy shade?",
+            )],
+        ),
+        s(
+            "dist_asst",
+            vec![
+                t(
+                    "da_t0",
+                    "user",
+                    "I am building a marketplace scene in 3D. Give me a list of props.",
+                ),
+                t(
+                    "da_t1",
+                    "assistant",
+                    "You could acquire potted plants, lanterns, crates, and awnings.",
+                ),
+            ],
+        ),
+    ];
+    for idx in 0..10 {
+        sessions.push(s(
+            &format!("pad_{idx}"),
+            vec![t(
+                &format!("pad_{idx}_t0"),
+                "user",
+                &format!("General discussion about weekend schedules and errands batch {idx}."),
+            )],
+        ));
+    }
+    let req = RankRequest {
+        sessions,
+        queries: vec![Query {
+            text: "How many plants did I acquire in the last month?".into(),
+            date: String::new(),
+        }],
+        top_k: 5,
+        params: Params::default(),
+    };
+    let ranked = rank(&req);
+    let top5: Vec<&str> = ranked.results[0]
+        .sessions
+        .iter()
+        .take(5)
+        .map(|x| x.id.as_str())
+        .collect();
+    assert!(top5.contains(&"g1"), "1SG taxonomic hyponym g1 missing from Top-5: {top5:?}");
+    assert!(top5.contains(&"g2"), "1SG direct episode g2 missing from Top-5: {top5:?}");
+    assert!(top5.contains(&"g3"), "1SG taxonomic hyponym g3 missing from Top-5: {top5:?}");
+}
