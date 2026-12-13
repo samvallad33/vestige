@@ -3878,6 +3878,225 @@ fn audit_action_for(reason_type: &str, from_state: &str, to_state: &str) -> Opti
     }
 }
 
+// ============================================================================
+// OBSERVATORY BOOTSTRAP & STRATA LOG VERIFICATION
+// ============================================================================
+
+/// Single-request live Strata bootstrap payload for the WebGPU Observatory:
+/// up to 200 live memories with deterministic 64-bit FNV-1a split UIDs,
+/// recorded graph edges among those memories, real Strata log head + mesh
+/// digest metadata, recent Operator gate stops, and active governance mode.
+///
+/// Always answers `200 OK` with `nodes: []` and `edges: []` on an empty Strata
+/// store — never `404`.
+pub async fn get_observatory_bootstrap(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let nodes = state.storage.get_all_nodes(200, 0).map_err(storage_error)?;
+    let total_memories = memory_count(&state.storage).unwrap_or_else(|_| {
+        i64::try_from(nodes.len()).unwrap_or(0)
+    });
+
+    let strata_meta = crate::strata_memory::read_store(state.storage.as_ref(), |store| {
+        let head = store.log().head();
+        (
+            head.last_acked_seq,
+            crate::capsule::hex(&head.last_frame_hash),
+            crate::capsule::hex(&head.prev_segment_hash),
+            crate::capsule::hex(&store.mesh_digest()),
+            store.head_clock_ms(),
+            store.checkpoints().len(),
+        )
+    });
+    let is_open_strata = strata_meta.is_some();
+    let is_strata =
+        is_open_strata || crate::strata_memory::is_strata_backend(state.storage.as_ref());
+    let proof_header = crate::resources::proof_header::line(state.storage.as_ref());
+    let (
+        head_seq,
+        head_frame_hash,
+        prev_segment_hash,
+        mesh_digest,
+        clock_ms,
+        checkpoint_count,
+    ) = strata_meta.unwrap_or_else(|| {
+        let zeros = "0".repeat(64);
+        (0, zeros.clone(), zeros.clone(), zeros, 0, 0)
+    });
+
+    let mut loaded_ids: HashSet<&str> = HashSet::with_capacity(nodes.len());
+    let mut nodes_json: Vec<Value> = Vec::with_capacity(nodes.len());
+    for n in &nodes {
+        loaded_ids.insert(n.id.as_str());
+        let uid = vestige_telemetry::fnv1a_64(n.id.as_bytes());
+        let uid_lo = u32::try_from(uid & 0xFFFF_FFFF).unwrap_or(0);
+        let uid_hi = u32::try_from(uid >> 32).unwrap_or(0);
+        let label = if n.content.chars().count() > 80 {
+            format!("{}...", n.content.chars().take(77).collect::<String>())
+        } else {
+            n.content.clone()
+        };
+        nodes_json.push(serde_json::json!({
+            "id": n.id,
+            "uidLo": uid_lo,
+            "uidHi": uid_hi,
+            "label": label,
+            "content": n.content,
+            "nodeType": n.node_type,
+            "retention": n.retention_strength,
+            "storageStrength": n.storage_strength,
+            "retrievalStrength": n.retrieval_strength,
+            "tags": n.tags,
+            "source": n.source,
+            "createdAt": n.created_at.to_rfc3339(),
+            "updatedAt": n.updated_at.to_rfc3339(),
+            "sealed": is_open_strata,
+        }));
+    }
+
+    let mut edges_json: Vec<Value> = Vec::new();
+    if !loaded_ids.is_empty() {
+        let all_edges = state.storage.get_all_connections().unwrap_or_default();
+        let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
+        for e in all_edges {
+            if !loaded_ids.contains(e.source_id.as_str())
+                || !loaded_ids.contains(e.target_id.as_str())
+            {
+                continue;
+            }
+            if !seen_edges.insert((
+                e.source_id.clone(),
+                e.target_id.clone(),
+                e.link_type.clone(),
+            )) {
+                continue;
+            }
+            let src_uid = vestige_telemetry::fnv1a_64(e.source_id.as_bytes());
+            let dst_uid = vestige_telemetry::fnv1a_64(e.target_id.as_bytes());
+            edges_json.push(serde_json::json!({
+                "source": e.source_id,
+                "target": e.target_id,
+                "sourceUidLo": u32::try_from(src_uid & 0xFFFF_FFFF).unwrap_or(0),
+                "sourceUidHi": u32::try_from(src_uid >> 32).unwrap_or(0),
+                "targetUidLo": u32::try_from(dst_uid & 0xFFFF_FFFF).unwrap_or(0),
+                "targetUidHi": u32::try_from(dst_uid >> 32).unwrap_or(0),
+                "weight": e.strength,
+                "edgeType": e.link_type,
+            }));
+        }
+    }
+
+    let stops_raw = tokio::task::spawn_blocking(|| {
+        crate::tools::precedent::execute_wide(Some(serde_json::json!({ "limit": 60 })), 60)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
+
+    let (stop_items, stops_envelope) = if let Some(mut body) = stops_raw {
+        attach_cinema_proof_frames(&mut body);
+        let items = body
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        (items, body)
+    } else {
+        (Vec::new(), serde_json::json!({ "items": [], "total": 0 }))
+    };
+
+    let review_mode = read_review_mode(&state);
+    let pending_count = state.storage.count_pending_memory_prs().unwrap_or(0);
+
+    Ok(Json(serde_json::json!({
+        "nodes": nodes_json,
+        "edges": edges_json,
+        "nodeCount": nodes_json.len(),
+        "edgeCount": edges_json.len(),
+        "totalMemories": total_memories,
+        "isStrata": is_strata,
+        "headSeq": head_seq,
+        "headFrameHash": head_frame_hash,
+        "prevSegmentHash": prev_segment_hash,
+        "meshDigest": mesh_digest,
+        "clockMs": clock_ms,
+        "checkpointCount": checkpoint_count,
+        "proofHeader": proof_header,
+        "strata": {
+            "isStrata": is_strata,
+            "headSeq": head_seq,
+            "headFrameHash": head_frame_hash,
+            "prevSegmentHash": prev_segment_hash,
+            "meshDigest": mesh_digest,
+            "clockMs": clock_ms,
+            "checkpointCount": checkpoint_count,
+            "proofHeader": proof_header,
+        },
+        "stops": stop_items,
+        "operator": stops_envelope,
+        "mode": review_mode.as_str(),
+        "pendingCount": pending_count,
+        "governance": {
+            "mode": review_mode.as_str(),
+            "pendingCount": pending_count,
+        },
+    })))
+}
+
+/// Cryptographically verify every frame, segment chain, and signed sealed-segment
+/// trailer of the active Strata log and return head digests + proof header.
+pub async fn verify_strata_log(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let storage = std::sync::Arc::clone(&state.storage);
+    let payload = tokio::task::spawn_blocking(move || {
+        let check = crate::strata_memory::verify_log(storage.as_ref());
+        let proof_header = crate::resources::proof_header::line(storage.as_ref());
+        let head_meta = crate::strata_memory::read_store(storage.as_ref(), |store| {
+            let head = store.log().head();
+            (
+                head.last_acked_seq,
+                crate::capsule::hex(&head.last_frame_hash),
+                crate::capsule::hex(&head.prev_segment_hash),
+                crate::capsule::hex(&store.mesh_digest()),
+            )
+        });
+        let (head_seq, head_frame_hash, prev_segment_hash, mesh_digest) =
+            head_meta.unwrap_or_else(|| {
+                let zeros = "0".repeat(64);
+                (0, zeros.clone(), zeros.clone(), zeros)
+            });
+        match check {
+            Ok(report) => serde_json::json!({
+                "verified": true,
+                "error": Value::Null,
+                "segments": report.segments,
+                "sealedSegments": report.sealed_segments,
+                "frames": report.frames,
+                "headSeq": head_seq,
+                "headFrameHash": head_frame_hash,
+                "prevSegmentHash": prev_segment_hash,
+                "meshDigest": mesh_digest,
+                "proofHeader": proof_header,
+            }),
+            Err(err) => serde_json::json!({
+                "verified": false,
+                "error": err,
+                "segments": 0,
+                "sealedSegments": 0,
+                "frames": 0,
+                "headSeq": head_seq,
+                "headFrameHash": head_frame_hash,
+                "prevSegmentHash": prev_segment_hash,
+                "meshDigest": mesh_digest,
+                "proofHeader": proof_header,
+            }),
+        }
+    })
+    .await
+    .map_err(|err| ApiError::internal(&err))?;
+
+    Ok(Json(payload))
+}
+
 #[cfg(test)]
 mod cinema_frame_tests {
     use super::cinema_proof_frame;

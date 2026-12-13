@@ -3,7 +3,7 @@ import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
-const dashboardApiTarget = process.env.VESTIGE_API_TARGET ?? 'http://127.0.0.1:3931';
+const dashboardApiTarget = process.env.VESTIGE_API_TARGET ?? 'http://127.0.0.1:3927';
 
 const presentBackendOrigin = {
 	headers: { origin: dashboardApiTarget }

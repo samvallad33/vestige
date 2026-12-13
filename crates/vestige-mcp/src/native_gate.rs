@@ -623,7 +623,86 @@ fn append_receipt_with_decision_and_action(
 
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", serde_json::to_string(&receipt).unwrap_or_default())?;
+    emit_pre_tool_telemetry(req, verdict, Some(&receipt));
     Ok(receipt)
+}
+
+fn resolve_telemetry_data_dir() -> PathBuf {
+    std::env::var("VESTIGE_DATA_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(vestige_core::data_dir::default_data_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Emit a non-blocking 256-byte `OperatorPreToolUse` binary telemetry frame over local UDP
+/// for native pre-tool gate evaluations, preserving real measured microseconds, runtime ID,
+/// session hash, rule ID, OWASP ASI tag, receipt SHA-256 digest, and target preview.
+pub fn emit_pre_tool_telemetry(
+    req: &GuardEvalRequest,
+    verdict: &GuardEvalVerdict,
+    receipt: Option<&GateReceipt>,
+) {
+    let data_dir = resolve_telemetry_data_dir();
+    emit_pre_tool_telemetry_to_dir(&data_dir, req, verdict, receipt);
+}
+
+/// Emit a non-blocking 256-byte `OperatorPreToolUse` binary telemetry frame over local UDP
+/// discovering `.telemetry.udp` under `data_dir` (or global fallbacks).
+pub fn emit_pre_tool_telemetry_to_dir(
+    data_dir: &Path,
+    req: &GuardEvalRequest,
+    verdict: &GuardEvalVerdict,
+    receipt: Option<&GateReceipt>,
+) {
+    if req.runtime == "self-test" || req.event == "Approve" {
+        return;
+    }
+    let mut pre = crate::dashboard::state::zeroed_pre_tool_use_payload();
+    pre.runtime_id = vestige_telemetry::RuntimeKind::from_label(&req.runtime) as u8;
+    pre.verdict = match verdict.decision {
+        GuardDecision::Deny => vestige_telemetry::GateVerdict::Block as u8,
+        GuardDecision::Ask => vestige_telemetry::GateVerdict::Warn as u8,
+        GuardDecision::Allow => vestige_telemetry::GateVerdict::Pass as u8,
+    };
+    pre.block_reason = if verdict.decision == GuardDecision::Deny {
+        vestige_telemetry::BlockReason::VestigeRules as u8
+    } else {
+        vestige_telemetry::BlockReason::None as u8
+    };
+    let tool_len =
+        vestige_telemetry::copy_truncated_utf8(req.tool_name.as_bytes(), &mut pre.tool_label);
+    pre.tool_label_len = u8::try_from(tool_len).unwrap_or(32);
+    pre.latency_us = u32::try_from(verdict.latency_us).unwrap_or(u32::MAX);
+    pre.tool_name_hash = vestige_telemetry::fnv1a_64(req.tool_name.as_bytes());
+    let target_str = req
+        .command
+        .as_deref()
+        .or(req.file_path.as_deref())
+        .unwrap_or("");
+    pre.target_resource_id = if target_str.is_empty() {
+        0
+    } else {
+        vestige_telemetry::fnv1a_64(target_str.as_bytes())
+    };
+    pre.session_hash = if req.session_id.is_empty() {
+        0
+    } else {
+        vestige_telemetry::fnv1a_64(req.session_id.as_bytes())
+    };
+    if let Some(rec) = receipt {
+        pre.receipt_digest = vestige_telemetry::decode_hex_32(&rec.digest);
+    }
+    pre.set_rule_id(verdict.rule_id.as_deref().unwrap_or(""));
+    pre.set_owasp_asi(verdict.owasp_asi.as_deref().unwrap_or(""));
+    pre.set_target_preview(target_str.as_bytes());
+    let frame = vestige_telemetry::TelemetryFrame::from_pre_tool_use(
+        0,
+        crate::dashboard::state::AppState::now_us(),
+        &pre,
+    );
+    crate::dashboard::state::emit_udp_telemetry_nonblocking(data_dir, &frame);
 }
 
 /// Format the canonical 3-line STOP stderr block consumed by `guard.cjs`, `agy-bridge.cjs`,
@@ -3100,7 +3179,7 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                 rule_id,
                 Some(owasp_asi.to_string()),
                 reason,
-                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX),
             );
         } else {
             if verdict.rule_id.is_none() {
@@ -3112,7 +3191,7 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
             if verdict.reason.is_empty() {
                 verdict.reason = reason;
             }
-            verdict.latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            verdict.latency_us = u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
         }
         return verdict;
     }
@@ -3172,7 +3251,7 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                             "{} [rule={}, source={}]",
                             hit.summary, hit.rule_id, hit.source_memory_id
                         ),
-                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                        u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX),
                     );
                 }
             }
@@ -3293,7 +3372,7 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                                             "Edit to `{clean}` re-introduces rejected mechanism `{tok}` forbidden by active Decision-Why `{}` (Invariant: {} | Why rejected: {}). Obey the invariant or supersede `{}` via `curate`.",
                                             node.id, dw.invariant, why, node.id
                                         ),
-                                        u64::try_from(started.elapsed().as_micros())
+                                        u64::try_from(started.elapsed().as_nanos().div_ceil(1_000))
                                             .unwrap_or(u64::MAX),
                                     );
                                 }
@@ -3308,7 +3387,8 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
     let provider = active_seed_guard_provider();
     let mut verdict = provider.evaluate(&req);
     if verdict.latency_us == 0 {
-        verdict.latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        verdict.latency_us =
+            u64::try_from(started.elapsed().as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
     }
     verdict
 }

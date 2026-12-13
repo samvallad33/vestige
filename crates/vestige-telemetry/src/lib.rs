@@ -16,7 +16,6 @@
     clippy::pub_underscore_fields,
     reason = "fixed-size wire/GPU ring buffers and numeric math kernels; P0 panic/unwrap/unsafe denies remain active"
 )]
-
 #![deny(clippy::float_arithmetic)]
 
 use bytemuck::{Pod, Zeroable};
@@ -32,6 +31,9 @@ pub const TELEMETRY_VERSION: u8 = 1;
 
 /// Fixed frame size in bytes (24-byte header + 232-byte payload).
 pub const TELEMETRY_FRAME_BYTES: usize = 256;
+
+/// Maximum target preview bytes stored inline in `OperatorPreToolUsePayload`.
+pub const PRE_TARGET_PREVIEW_BYTES: usize = 96;
 
 /// Convert an integer value to `Q16.16` fixed-point.
 #[inline]
@@ -89,7 +91,7 @@ impl EventKind {
     }
 }
 
-/// Runtime identifier for `OperatorPreToolUse` / `OperatorPostToolUse`.
+/// Runtime identifier across all 24 supported coding-agent hosts.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
@@ -102,28 +104,146 @@ pub enum RuntimeKind {
     Windsurf = 5,
     GeminiCli = 6,
     Cline = 7,
+    Copilot = 8,
+    RooCode = 9,
+    KiloCode = 10,
+    Continue = 11,
+    Zed = 12,
+    Amp = 13,
+    Kiro = 14,
+    AmazonQ = 15,
+    Goose = 16,
+    Crush = 17,
+    Aider = 18,
+    OpenCode = 19,
+    Junie = 20,
+    Trae = 21,
+    Devin = 22,
+    Droid = 23,
+    McpClient = 24,
 }
 
 impl RuntimeKind {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ClaudeCode,
+            2 => Self::Codex,
+            3 => Self::Antigravity,
+            4 => Self::Cursor,
+            5 => Self::Windsurf,
+            6 => Self::GeminiCli,
+            7 => Self::Cline,
+            8 => Self::Copilot,
+            9 => Self::RooCode,
+            10 => Self::KiloCode,
+            11 => Self::Continue,
+            12 => Self::Zed,
+            13 => Self::Amp,
+            14 => Self::Kiro,
+            15 => Self::AmazonQ,
+            16 => Self::Goose,
+            17 => Self::Crush,
+            18 => Self::Aider,
+            19 => Self::OpenCode,
+            20 => Self::Junie,
+            21 => Self::Trae,
+            22 => Self::Devin,
+            23 => Self::Droid,
+            24 => Self::McpClient,
+            _ => Self::Unknown,
+        }
+    }
+
     #[must_use]
     pub fn from_label(label: &str) -> Self {
-        let lower = label.to_ascii_lowercase();
+        let lower = label.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return Self::Unknown;
+        }
         if lower.contains("claude") {
             Self::ClaudeCode
         } else if lower.contains("codex") {
             Self::Codex
-        } else if lower.contains("antigravity") {
+        } else if lower.contains("antigravity") || lower == "agy" {
             Self::Antigravity
         } else if lower.contains("cursor") {
             Self::Cursor
-        } else if lower.contains("windsurf") {
+        } else if lower.contains("windsurf") || lower.contains("codeium") {
             Self::Windsurf
         } else if lower.contains("gemini") {
             Self::GeminiCli
         } else if lower.contains("cline") {
             Self::Cline
+        } else if lower.contains("copilot") {
+            Self::Copilot
+        } else if lower.contains("roo") {
+            Self::RooCode
+        } else if lower.contains("kilo") {
+            Self::KiloCode
+        } else if lower.contains("continue") {
+            Self::Continue
+        } else if lower.contains("zed") {
+            Self::Zed
+        } else if lower == "amp" || lower.contains("ampcode") {
+            Self::Amp
+        } else if lower.contains("kiro") {
+            Self::Kiro
+        } else if lower.contains("amazon") || lower == "q" || lower.contains("q-cli") {
+            Self::AmazonQ
+        } else if lower.contains("goose") {
+            Self::Goose
+        } else if lower.contains("crush") {
+            Self::Crush
+        } else if lower.contains("aider") {
+            Self::Aider
+        } else if lower.contains("opencode") {
+            Self::OpenCode
+        } else if lower.contains("junie") {
+            Self::Junie
+        } else if lower.contains("trae") {
+            Self::Trae
+        } else if lower.contains("devin") {
+            Self::Devin
+        } else if lower.contains("droid") || lower.contains("factory") {
+            Self::Droid
+        } else if lower.contains("mcp") {
+            Self::McpClient
         } else {
             Self::Unknown
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::GeminiCli => "Gemini CLI",
+            Self::Cline => "Cline",
+            Self::Copilot => "GitHub Copilot",
+            Self::RooCode => "Roo Code",
+            Self::KiloCode => "Kilo Code",
+            Self::Continue => "Continue",
+            Self::Zed => "Zed",
+            Self::Amp => "Amp",
+            Self::Kiro => "Kiro",
+            Self::AmazonQ => "Amazon Q",
+            Self::Goose => "Goose",
+            Self::Crush => "Crush",
+            Self::Aider => "Aider",
+            Self::OpenCode => "OpenCode",
+            Self::Junie => "Junie",
+            Self::Trae => "Trae",
+            Self::Devin => "Devin",
+            Self::Droid => "Factory Droid",
+            Self::McpClient => "MCP Client",
         }
     }
 }
@@ -159,7 +279,7 @@ pub enum PassportEventKind {
     Quarantine = 2,
 }
 
-/// Deterministic 64-bit FNV-1a hash for tool/node identifiers (no heap allocation).
+/// Deterministic 64-bit FNV-1a hash for tool/node/session identifiers (no heap allocation).
 #[inline]
 #[must_use]
 pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -171,6 +291,37 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
         i += 1;
     }
     hash
+}
+
+/// Decode up to 64 hex ASCII chars into a 32-byte digest buffer without allocation.
+#[inline]
+#[must_use]
+pub fn decode_hex_32(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let bytes = hex.trim().as_bytes();
+    let pairs = (bytes.len() / 2).min(32);
+    let mut i = 0;
+    while i < pairs {
+        let hi = hex_nibble(bytes[i * 2]);
+        let lo = hex_nibble(bytes[i * 2 + 1]);
+        if let (Some(h), Some(l)) = (hi, lo) {
+            out[i] = (h << 4) | l;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// 24-byte `#[repr(C)]` frame header.
@@ -204,7 +355,10 @@ pub struct RsbHydrationPayload {
     pub query_hash: u64,
 }
 
-/// Operator `PreToolUse` telemetry payload (56 bytes).
+/// Operator `PreToolUse` telemetry payload (232 bytes, 8-byte aligned).
+/// Preserves exact initial 56-byte prefix and packs full correlation metadata
+/// (`session_hash`, `rule_id`, `owasp_asi`, `receipt_digest`, `target_preview`)
+/// into the remaining 176 payload bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 #[cfg_attr(feature = "json", derive(Serialize, Deserialize))]
@@ -217,9 +371,55 @@ pub struct OperatorPreToolUsePayload {
     pub tool_name_hash: u64,
     pub target_resource_id: u64,
     pub tool_label: [u8; 32],
+    pub session_hash: u64,
+    pub rule_id: [u8; 24],
+    pub owasp_asi: [u8; 8],
+    pub receipt_digest: [u8; 32],
+    pub target_preview_len: u8,
+    pub rule_id_len: u8,
+    pub owasp_asi_len: u8,
+    pub _pad0: [u8; 5],
+    pub target_preview: [[u8; 32]; 3],
 }
 
-/// Operator `PostToolUse` telemetry payload (184 bytes).
+impl OperatorPreToolUsePayload {
+    /// Pack a UTF-8 command, file path, or MCP target preview into the 96-byte inline buffer.
+    pub fn set_target_preview(&mut self, src: &[u8]) {
+        let mut flat = [0u8; PRE_TARGET_PREVIEW_BYTES];
+        let written = copy_truncated_utf8(src, &mut flat);
+        self.target_preview[0].copy_from_slice(&flat[0..32]);
+        self.target_preview[1].copy_from_slice(&flat[32..64]);
+        self.target_preview[2].copy_from_slice(&flat[64..96]);
+        self.target_preview_len = written as u8;
+    }
+
+    /// Unpack the inline target preview bytes (`<= 96` valid UTF-8 bytes).
+    #[must_use]
+    pub fn target_preview_flat(&self) -> ([u8; PRE_TARGET_PREVIEW_BYTES], usize) {
+        let mut flat = [0u8; PRE_TARGET_PREVIEW_BYTES];
+        flat[0..32].copy_from_slice(&self.target_preview[0]);
+        flat[32..64].copy_from_slice(&self.target_preview[1]);
+        flat[64..96].copy_from_slice(&self.target_preview[2]);
+        let len = usize::from(self.target_preview_len).min(PRE_TARGET_PREVIEW_BYTES);
+        (flat, len)
+    }
+
+    /// Pack exact blocking/matching rule ID (`OP-001`, `MEM-RULE`, etc.).
+    pub fn set_rule_id(&mut self, rule: &str) {
+        self.rule_id = [0u8; 24];
+        let n = copy_truncated_utf8(rule.as_bytes(), &mut self.rule_id);
+        self.rule_id_len = n as u8;
+    }
+
+    /// Pack OWASP ASI classification tag (`ASI01`, `ASI08`, etc.).
+    pub fn set_owasp_asi(&mut self, asi: &str) {
+        self.owasp_asi = [0u8; 8];
+        let n = copy_truncated_utf8(asi.as_bytes(), &mut self.owasp_asi);
+        self.owasp_asi_len = n as u8;
+    }
+}
+
+/// Operator `PostToolUse` telemetry payload (232 bytes, 8-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct OperatorPostToolUsePayload {
@@ -231,6 +431,10 @@ pub struct OperatorPostToolUsePayload {
     pub target_resource_id: u64,
     pub touched_node_ids: [u64; 4],
     pub stdout_diff_slice: [u8; 128],
+    pub session_hash: u64,
+    pub tool_label: [u8; 32],
+    pub tool_label_len: u8,
+    pub _pad0: [u8; 7],
 }
 
 /// Strata Merkle commit telemetry payload (104 bytes).
@@ -423,33 +627,90 @@ impl TelemetryFrame {
     pub fn to_json_fallback(&self) -> String {
         let kind = self.kind();
         let val = match kind {
-            EventKind::RsbHydration => self
-                .as_rsb_hydration()
-                .map(|p| serde_json::json!({ "kind": "RsbHydration", "seq": self.header.seq, "timestamp_us": self.header.timestamp_us, "payload": p })),
-            EventKind::OperatorPreToolUse => self
-                .as_pre_tool_use()
-                .map(|p| serde_json::json!({ "kind": "OperatorPreToolUse", "seq": self.header.seq, "timestamp_us": self.header.timestamp_us, "verdict": p.verdict, "latency_us": p.latency_us, "block_reason": p.block_reason, "runtime_id": p.runtime_id, "tool_label": String::from_utf8_lossy(&p.tool_label[..usize::from(p.tool_label_len).min(32)]) })),
-            EventKind::OperatorPostToolUse => self
-                .as_post_tool_use()
-                .map(|p| serde_json::json!({ "kind": "OperatorPostToolUse", "seq": self.header.seq, "timestamp_us": self.header.timestamp_us, "exit_code": p.exit_code, "runtime_id": p.runtime_id, "touched_count": p.touched_count })),
-            EventKind::StrataCommit => self
-                .as_strata_commit()
-                .map(|p| serde_json::json!({ "kind": "StrataCommit", "seq": self.header.seq, "timestamp_us": self.header.timestamp_us, "parent_count": p.parent_count, "crypto_suite": p.crypto_suite })),
-            EventKind::PassportLifecycle => self
-                .as_passport_lifecycle()
-                .map(|p| serde_json::json!({ "kind": "PassportLifecycle", "seq": self.header.seq, "timestamp_us": self.header.timestamp_us, "lifecycle_kind": p.lifecycle_kind, "branch_id": p.branch_id })),
-            EventKind::EventsDropped => self
-                .as_events_dropped()
-                .map(|p| serde_json::json!({ "kind": "EventsDropped", "seq": self.header.seq, "timestamp_us": self.header.timestamp_us, "missed_count": p.missed_count })),
+            EventKind::RsbHydration => self.as_rsb_hydration().map(|p| {
+                serde_json::json!({
+                    "kind": "RsbHydration",
+                    "seq": self.header.seq,
+                    "timestamp_us": self.header.timestamp_us,
+                    "payload": p
+                })
+            }),
+            EventKind::OperatorPreToolUse => self.as_pre_tool_use().map(|p| {
+                let (flat, tplen) = p.target_preview_flat();
+                let rlen = usize::from(p.rule_id_len).min(24);
+                let alen = usize::from(p.owasp_asi_len).min(8);
+                serde_json::json!({
+                    "kind": "OperatorPreToolUse",
+                    "seq": self.header.seq,
+                    "timestamp_us": self.header.timestamp_us,
+                    "verdict": p.verdict,
+                    "latency_us": p.latency_us,
+                    "block_reason": p.block_reason,
+                    "runtime_id": p.runtime_id,
+                    "runtime_name": RuntimeKind::from_u8(p.runtime_id).display_name(),
+                    "session_hash": p.session_hash,
+                    "tool_label": String::from_utf8_lossy(&p.tool_label[..usize::from(p.tool_label_len).min(32)]),
+                    "rule_id": String::from_utf8_lossy(&p.rule_id[..rlen]),
+                    "owasp_asi": String::from_utf8_lossy(&p.owasp_asi[..alen]),
+                    "target_preview": String::from_utf8_lossy(&flat[..tplen]),
+                })
+            }),
+            EventKind::OperatorPostToolUse => self.as_post_tool_use().map(|p| {
+                serde_json::json!({
+                    "kind": "OperatorPostToolUse",
+                    "seq": self.header.seq,
+                    "timestamp_us": self.header.timestamp_us,
+                    "exit_code": p.exit_code,
+                    "runtime_id": p.runtime_id,
+                    "session_hash": p.session_hash,
+                    "touched_count": p.touched_count,
+                    "tool_label": String::from_utf8_lossy(&p.tool_label[..usize::from(p.tool_label_len).min(32)]),
+                })
+            }),
+            EventKind::StrataCommit => self.as_strata_commit().map(|p| {
+                serde_json::json!({
+                    "kind": "StrataCommit",
+                    "seq": self.header.seq,
+                    "timestamp_us": self.header.timestamp_us,
+                    "parent_count": p.parent_count,
+                    "crypto_suite": p.crypto_suite
+                })
+            }),
+            EventKind::PassportLifecycle => self.as_passport_lifecycle().map(|p| {
+                serde_json::json!({
+                    "kind": "PassportLifecycle",
+                    "seq": self.header.seq,
+                    "timestamp_us": self.header.timestamp_us,
+                    "lifecycle_kind": p.lifecycle_kind,
+                    "branch_id": p.branch_id
+                })
+            }),
+            EventKind::EventsDropped => self.as_events_dropped().map(|p| {
+                serde_json::json!({
+                    "kind": "EventsDropped",
+                    "seq": self.header.seq,
+                    "timestamp_us": self.header.timestamp_us,
+                    "missed_count": p.missed_count
+                })
+            }),
             _ => None,
         };
         val.map_or_else(|| "{}".to_string(), |v| v.to_string())
     }
 }
 
-/// Helper to pack a UTF-8 slice into a fixed-size byte buffer without panicking.
+/// Pack a UTF-8 byte slice into a fixed-size byte buffer, backing off cleanly
+/// at UTF-8 codepoint boundaries so multi-byte characters are never split.
 pub fn copy_truncated_utf8(src: &[u8], dst: &mut [u8]) -> usize {
-    let n = src.len().min(dst.len());
+    if dst.is_empty() || src.is_empty() {
+        return 0;
+    }
+    let mut n = src.len().min(dst.len());
+    if n < src.len() {
+        while n > 0 && (src[n] & 0b1100_0000) == 0b1000_0000 {
+            n -= 1;
+        }
+    }
     dst[..n].copy_from_slice(&src[..n]);
     n
 }
@@ -463,18 +724,24 @@ mod tests {
         assert_eq!(size_of::<TelemetryHeader>(), 24);
         assert_eq!(size_of::<TelemetryFrame>(), TELEMETRY_FRAME_BYTES);
         assert!(size_of::<RsbHydrationPayload>() <= 232);
-        assert!(size_of::<OperatorPreToolUsePayload>() <= 232);
-        assert!(size_of::<OperatorPostToolUsePayload>() <= 232);
+        assert_eq!(size_of::<OperatorPreToolUsePayload>(), 232);
+        assert_eq!(size_of::<OperatorPostToolUsePayload>(), 232);
         assert!(size_of::<StrataCommitPayload>() <= 232);
         assert!(size_of::<PassportLifecyclePayload>() <= 232);
         assert!(size_of::<EventsDroppedPayload>() <= 232);
 
         let mut pre = OperatorPreToolUsePayload::zeroed();
-        pre.runtime_id = RuntimeKind::ClaudeCode as u8;
+        pre.runtime_id = RuntimeKind::from_label("cursor-ide") as u8;
         pre.verdict = GateVerdict::Block as u8;
         pre.block_reason = BlockReason::VestigeRules as u8;
         pre.latency_us = 1_240;
+        pre.session_hash = fnv1a_64(b"sess-live-01");
         pre.tool_label_len = copy_truncated_utf8(b"Bash", &mut pre.tool_label) as u8;
+        pre.set_rule_id("OP-004");
+        pre.set_owasp_asi("ASI01");
+        pre.set_target_preview(b"git push --force origin main");
+        pre.receipt_digest =
+            decode_hex_32("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 
         let frame = TelemetryFrame::from_pre_tool_use(42, 1_700_000_000_000_000, &pre);
         let bytes = frame.as_bytes();
@@ -483,6 +750,30 @@ mod tests {
         assert_eq!(decoded.kind(), EventKind::OperatorPreToolUse);
         let p = decoded.as_pre_tool_use().expect("pre tool use payload");
         assert_eq!(p.verdict, GateVerdict::Block as u8);
+        assert_eq!(p.runtime_id, RuntimeKind::Cursor as u8);
         assert_eq!(p.latency_us, 1_240);
+        assert_eq!(&p.rule_id[..usize::from(p.rule_id_len)], b"OP-004");
+        assert_eq!(&p.owasp_asi[..usize::from(p.owasp_asi_len)], b"ASI01");
+        assert_eq!(p.receipt_digest[0], 0xe3);
+        let (preview, plen) = p.target_preview_flat();
+        assert_eq!(&preview[..plen], b"git push --force origin main");
+    }
+
+    #[test]
+    fn utf8_truncation_respects_codepoint_boundary() {
+        let s = "αβγδεζηθ"; // 2 bytes per Greek char
+        let mut dst = [0u8; 5];
+        let n = copy_truncated_utf8(s.as_bytes(), &mut dst);
+        assert_eq!(n, 4);
+        assert_eq!(core::str::from_utf8(&dst[..n]).ok(), Some("αβ"));
+    }
+
+    #[test]
+    fn all_24_runtimes_roundtrip() {
+        for id in 1..=24u8 {
+            let rt = RuntimeKind::from_u8(id);
+            assert_ne!(rt, RuntimeKind::Unknown);
+            assert_ne!(rt.display_name(), "Unknown");
+        }
     }
 }

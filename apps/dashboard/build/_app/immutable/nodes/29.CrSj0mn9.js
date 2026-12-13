@@ -1,1 +1,0 @@
-import{t as e}from"../chunks/P3Pd_6ND.js";var t=e({ssr:()=>!1});export{t as universal};

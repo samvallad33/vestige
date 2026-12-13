@@ -1,1 +1,0 @@
-import"../chunks/B_MnLgpH.js";import"../chunks/CLDNJh3J.js";import"../chunks/B7g-5VMH.js";import{t as e}from"../chunks/22COPGi2.js";function t(t){e(t,{mode:`Healing`})}export{t as component};

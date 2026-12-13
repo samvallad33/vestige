@@ -1,0 +1,1 @@
+import"../chunks/D-gRBJxW.js";import"../chunks/Slahdkcf.js";import{st as e}from"../chunks/D-mlfkfT.js";import{t}from"../chunks/CKvRf1yh.js";var n=e({prerender:()=>!1,ssr:()=>!1});function r(e){t(e,{mode:`Trace`})}export{r as component,n as universal};

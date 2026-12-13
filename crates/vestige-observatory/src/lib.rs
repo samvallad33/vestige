@@ -1,8 +1,8 @@
-//! `vestige-observatory`: Rust `wgpu` + `CubeCL` (`wasm32`) GPU host.
+//! `vestige-observatory`: Rust `wgpu` + `CubeCL` (`wasm32`) precision 3D `Strata` observatory.
 //!
-//! Zero Three.js, zero TS WebGPU pipelines, zero per-frame heap allocations in
-//! `live_bridge`, 100% Slang-compiled WGSL shaders (render, compute, and HDR post-chain),
-//! and CubeCL compute physics (`strata_layout`, `causal_physarum`, `field_reaction_diffusion`).
+//! Zero Three.js, zero TS WebGPU pipelines, zero fake seeded nodes or screensaver shaders,
+//! 100% Slang-compiled WGSL shaders (`environment_sky`, `strata_chladni`, `causal_edges`, `tonemap`),
+//! and deterministic 3D causal layout + kinetic crystal springs (`cubecl_kernels`).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -18,51 +18,29 @@
 pub mod cubecl_kernels;
 pub mod gpu_types;
 pub mod live_bridge;
-pub mod pty_quad;
 pub mod renderer;
 
 /// Compiled WGSL sources generated from `shaders/*.slang` by `build.rs` via `slangc -target wgsl`.
 pub mod shaders {
     pub const ENVIRONMENT_SKY_WGSL: &str =
         include_str!(concat!(env!("OUT_DIR"), "/environment_sky.wgsl"));
-    pub const SIM_GRAY_SCOTT_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/sim_gray_scott.wgsl"));
-    pub const SIM_PHYSARUM_DECAY_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/sim_physarum_decay.wgsl"));
-    pub const SIM_PHYSARUM_AGENTS_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/sim_physarum_agents.wgsl"));
-    pub const PHYSARUM_FLOW_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/physarum_flow.wgsl"));
-    pub const GUARD_KERR_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/guard_kerr.wgsl"));
-    pub const FIELD_FERROFLUID_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/field_ferrofluid.wgsl"));
     pub const STRATA_CHLADNI_WGSL: &str =
         include_str!(concat!(env!("OUT_DIR"), "/strata_chladni.wgsl"));
     pub const CAUSAL_EDGES_WGSL: &str =
         include_str!(concat!(env!("OUT_DIR"), "/causal_edges.wgsl"));
-    pub const LEDGER_HELIX_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/ledger_helix.wgsl"));
-    pub const PTY_QUAD_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/pty_quad.wgsl"));
-    pub const PERSISTENCE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/persistence.wgsl"));
-    pub const BLOOM_DOWNSAMPLE_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/bloom_downsample.wgsl"));
-    pub const BLOOM_UPSAMPLE_WGSL: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/bloom_upsample.wgsl"));
     pub const TONEMAP_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/tonemap.wgsl"));
 }
 
 #[cfg(target_arch = "wasm32")]
-mod wasm_api {
+pub(crate) mod wasm_api {
     use std::cell::RefCell;
     use wasm_bindgen::prelude::*;
 
     use crate::live_bridge::LiveBridge;
-    use crate::pty_quad::PtyQuadBuffer;
     use crate::renderer::{ObservatoryOffscreenRenderer, ObservatoryRenderer};
 
     thread_local! {
         static BRIDGE: RefCell<LiveBridge> = RefCell::new(LiveBridge::new());
-        static PTY: RefCell<PtyQuadBuffer> = RefCell::new(PtyQuadBuffer::new());
         static RENDERER: RefCell<Option<ObservatoryRenderer>> = const { RefCell::new(None) };
         static OFFSCREEN: RefCell<Option<ObservatoryOffscreenRenderer>> = const { RefCell::new(None) };
     }
@@ -80,7 +58,6 @@ mod wasm_api {
 
     #[wasm_bindgen]
     pub async fn mount_observatory_offscreen(width: u32, height: u32) -> Result<(), JsValue> {
-        // Reuse existing headless WebGPU device across SPA sector navigations if already initialized!
         let already_mounted = OFFSCREEN.with(|o| o.borrow().is_some());
         if already_mounted {
             return Ok(());
@@ -96,16 +73,85 @@ mod wasm_api {
 
     #[wasm_bindgen]
     pub fn push_telemetry_frame(bytes: &[u8]) -> bool {
+        BRIDGE.with(|b| b.borrow_mut().ingest_bytes(bytes))
+    }
+
+    #[wasm_bindgen]
+    pub fn clear_strata_graph() {
+        BRIDGE.with(|b| b.borrow_mut().clear_strata_graph());
+    }
+
+    #[wasm_bindgen]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches flat #[wasm_bindgen] FFI signature"
+    )]
+    pub fn upsert_strata_node(
+        uid_lo: u32,
+        uid_hi: u32,
+        stability: f32,
+        retention: f32,
+        node_kind: u32,
+        sealed: u32,
+        is_live_birth: bool,
+    ) -> i32 {
         BRIDGE.with(|b| {
-            let mut bridge = b.borrow_mut();
-            let ok = bridge.ingest_bytes(bytes);
-            if ok {
-                PTY.with(|p| {
-                    bridge.feed_pty(&mut p.borrow_mut());
-                });
-            }
-            ok
+            b.borrow_mut().upsert_strata_node(
+                uid_lo,
+                uid_hi,
+                stability,
+                retention,
+                node_kind,
+                sealed,
+                is_live_birth,
+            )
         })
+    }
+
+    #[wasm_bindgen]
+    pub fn set_strata_edges(flat_quads: &[u32]) {
+        BRIDGE.with(|b| b.borrow_mut().set_strata_edges(flat_quads));
+    }
+
+    #[wasm_bindgen]
+    pub fn solve_strata_layout(iterations: u32) {
+        BRIDGE.with(|b| b.borrow_mut().solve_strata_layout(iterations));
+    }
+
+    #[wasm_bindgen]
+    pub fn pick_node_at_ndc(ndc_x: f32, ndc_y: f32) -> i32 {
+        BRIDGE.with(|b| b.borrow().pick_node_at_ndc(ndc_x, ndc_y))
+    }
+
+    #[wasm_bindgen]
+    pub fn node_uid_lo(idx: u32) -> u32 {
+        BRIDGE.with(|b| b.borrow().node_uid_lo(idx))
+    }
+
+    #[wasm_bindgen]
+    pub fn node_uid_hi(idx: u32) -> u32 {
+        BRIDGE.with(|b| b.borrow().node_uid_hi(idx))
+    }
+
+    #[wasm_bindgen]
+    pub fn project_node_to_ndc(idx: u32) -> Box<[f32]> {
+        let coords = BRIDGE.with(|b| b.borrow().project_node_to_ndc(idx));
+        Box::new(coords)
+    }
+
+    #[wasm_bindgen]
+    pub fn set_hovered_node(idx: i32) {
+        BRIDGE.with(|b| b.borrow_mut().set_hovered_node(idx));
+    }
+
+    #[wasm_bindgen]
+    pub fn set_selected_node(idx: i32) {
+        BRIDGE.with(|b| b.borrow_mut().set_selected_node(idx));
+    }
+
+    #[wasm_bindgen]
+    pub fn focus_on_node(idx: i32) {
+        BRIDGE.with(|b| b.borrow_mut().focus_on_node(idx));
     }
 
     #[wasm_bindgen]
@@ -137,9 +183,7 @@ mod wasm_api {
             bridge.update_viewport(width, height, dt_sec);
             RENDERER.with(|r| {
                 if let Some(renderer) = r.borrow_mut().as_mut() {
-                    PTY.with(|p| {
-                        renderer.render_frame(&bridge, &mut p.borrow_mut(), width, height);
-                    });
+                    renderer.render_frame(&bridge, width, height);
                 }
             });
         });
@@ -160,7 +204,7 @@ mod wasm_api {
                 let off = off_ref
                     .as_mut()
                     .ok_or_else(|| JsValue::from_str("offscreen renderer not mounted"))?;
-                PTY.with(|p| Ok::<_, JsValue>(off.submit_frame(&bridge, &mut p.borrow_mut(), width, height)))
+                Ok::<_, JsValue>(off.submit_frame(&bridge, width, height))
             })
         })?;
         let Some(map_fut) = maybe_fut else {

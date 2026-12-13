@@ -138,6 +138,12 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
         .route("/graph", get(handlers::serve_graph))
         // WebSocket for real-time events
         .route("/ws", get(websocket::ws_handler))
+        // Observatory live Strata bootstrap + cryptographic log verification
+        .route(
+            "/api/observatory/bootstrap",
+            get(handlers::get_observatory_bootstrap),
+        )
+        .route("/api/strata/verify", get(handlers::verify_strata_log))
         // Memory CRUD
         .route("/api/memories", get(handlers::list_memories))
         .route("/api/memories/{id}", get(handlers::get_memory))
@@ -470,13 +476,21 @@ async fn guard_access(State(guard): State<AccessGuard>, request: Request, next: 
 /// links handed to agents point at the dashboard that is actually running.
 pub static SERVING_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
-/// Start the dashboard HTTP server (blocking — use in CLI mode)
-
 /// Bind a non-blocking local UDP telemetry receiver (`127.0.0.1:0` or `VESTIGE_TELEMETRY_UDP`)
-/// and write the bound address to `~/.vestige/store/.telemetry.udp` (and `VESTIGE_DATA_DIR/.telemetry.udp`)
-/// so `vestige-hook` can emit 256-byte `TelemetryFrame` datagrams in < 50 microseconds.
+/// and write the bound address to the active Strata data directory, `VESTIGE_DATA_DIR/.telemetry.udp`,
+/// and `~/.vestige/store/.telemetry.udp` so `vestige-hook` and `vestige-mcp` subsystems can emit
+/// 256-byte `TelemetryFrame` datagrams in < 50 microseconds.
+///
+/// Idempotent per shared telemetry ring (`claim_udp_listener`): early startup binding in
+/// [`DashboardOnDemand::new`] will never spawn a duplicate UDP listener when HTTP starts later.
 fn spawn_telemetry_udp_listener(state: AppState) {
-    tokio::spawn(async move {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if !state.claim_udp_listener() {
+        return;
+    }
+    handle.spawn(async move {
         let bind_addr = std::env::var("VESTIGE_TELEMETRY_UDP")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -488,12 +502,19 @@ fn spawn_telemetry_udp_listener(state: AppState) {
             return;
         };
         let addr_str = local_addr.to_string();
+        let store_data_dir = state.storage.data_dir();
+        if store_data_dir.is_dir() {
+            let _ = std::fs::write(store_data_dir.join(".telemetry.udp"), &addr_str);
+        }
         if let Ok(dir) = std::env::var("VESTIGE_DATA_DIR")
             && !dir.trim().is_empty()
         {
             let _ = std::fs::write(std::path::Path::new(&dir).join(".telemetry.udp"), &addr_str);
         }
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from) {
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+        {
             let store_dir = home.join(".vestige").join("store");
             let _ = std::fs::create_dir_all(&store_dir);
             let _ = std::fs::write(store_dir.join(".telemetry.udp"), &addr_str);
@@ -507,7 +528,9 @@ fn spawn_telemetry_udp_listener(state: AppState) {
                 res = sock.recv_from(&mut buf) => {
                     match res {
                         Ok((n, _)) => {
-                            if let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n]) {
+                            if let Some(slice) = buf.get(..n)
+                                && let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(slice)
+                            {
                                 state.emit_telemetry(*frame);
                             }
                         }
@@ -518,7 +541,6 @@ fn spawn_telemetry_udp_listener(state: AppState) {
         }
     });
 }
-
 
 #[cfg(test)]
 pub(super) async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
@@ -536,7 +558,9 @@ pub(super) async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
                 res = sock.recv_from(&mut buf) => {
                     match res {
                         Ok((n, _)) => {
-                            if let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(&buf[..n]) {
+                            if let Some(slice) = buf.get(..n)
+                                && let Some(frame) = vestige_telemetry::TelemetryFrame::from_bytes(slice)
+                            {
                                 state.emit_telemetry(*frame);
                             }
                         }
@@ -549,14 +573,15 @@ pub(super) async fn bind_test_udp_listener(state: AppState) -> SocketAddr {
     local_addr
 }
 
+/// Start the dashboard HTTP server (blocking — use in CLI mode)
 pub async fn start_dashboard(
     storage: Arc<Storage>,
     cognitive: Option<Arc<Mutex<CognitiveEngine>>>,
     port: u16,
     open_browser: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (app, _state) = build_router(storage, cognitive, port);
-    spawn_telemetry_udp_listener(_state);
+    let (app, state) = build_router(storage, cognitive, port);
+    spawn_telemetry_udp_listener(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
     info!("Dashboard starting at http://127.0.0.1:{}", port);
@@ -590,6 +615,10 @@ pub async fn start_background(
 /// process, or by a `vestige dashboard` run elsewhere that asks through the
 /// attach endpoint.
 ///
+/// Even before the HTTP server starts, `telemetry_state` binds `.telemetry.udp`
+/// and subscribes to `event_tx` immediately so live session telemetry frames
+/// accumulate in the bounded replay ring buffer from boot.
+///
 /// A dashboard this process asked for itself ([`DashboardOnDemand::ensure`])
 /// serves until the process exits. One that only `vestige dashboard` runs
 /// asked for ([`DashboardOnDemand::lease`]) serves while one of them still
@@ -600,9 +629,7 @@ pub async fn start_background(
 pub struct DashboardOnDemand {
     running: Arc<Mutex<Option<Serving>>>,
     generations: Arc<AtomicU64>,
-    storage: Arc<Storage>,
-    cognitive: Arc<Mutex<CognitiveEngine>>,
-    event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
+    telemetry_state: AppState,
 }
 
 /// The dashboard this process serves right now.
@@ -625,13 +652,18 @@ impl DashboardOnDemand {
         cognitive: Arc<Mutex<CognitiveEngine>>,
         event_tx: tokio::sync::broadcast::Sender<events::VestigeEvent>,
     ) -> Self {
+        let telemetry_state = AppState::with_event_tx(storage, Some(cognitive), event_tx);
+        spawn_telemetry_udp_listener(telemetry_state.clone());
         Self {
             running: Arc::new(Mutex::new(None)),
             generations: Arc::new(AtomicU64::new(0)),
-            storage,
-            cognitive,
-            event_tx,
+            telemetry_state,
         }
+    }
+
+    /// Snapshot buffered binary telemetry frames captured since startup.
+    pub fn replay_telemetry(&self) -> Vec<vestige_telemetry::TelemetryFrame> {
+        self.telemetry_state.replay_telemetry()
     }
 
     /// Serve the dashboard on `port` until this process exits. When it
@@ -700,12 +732,8 @@ impl DashboardOnDemand {
     }
 
     async fn start(&self, port: u16, pinned: bool) -> Result<Serving, String> {
-        let (app, state) = build_router_with_event_tx(
-            Arc::clone(&self.storage),
-            Some(Arc::clone(&self.cognitive)),
-            self.event_tx.clone(),
-            port,
-        );
+        let serving_state = self.telemetry_state.fork_serving_generation();
+        let (app, state) = build_router_inner(serving_state, port);
         let closed = serve_until_stopped(app, state.clone(), port)
             .await
             .map_err(|err| format!("the dashboard could not bind 127.0.0.1:{port}: {err}"))?;

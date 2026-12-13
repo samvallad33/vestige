@@ -1,1 +1,0 @@
-import{t as e}from"../chunks/P3Pd_6ND.js";import"../chunks/B_MnLgpH.js";import"../chunks/CLDNJh3J.js";import"../chunks/B7g-5VMH.js";import{t}from"../chunks/22COPGi2.js";var n=e({prerender:()=>!1,ssr:()=>!1});function r(e){t(e,{mode:`Observatory`})}export{r as component,n as universal};

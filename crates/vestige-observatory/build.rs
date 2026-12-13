@@ -1,5 +1,6 @@
-//! Compile all `.slang` shaders under `shaders/` to `.wgsl` via `slangc -target wgsl`
-//! into `$OUT_DIR/*.wgsl` so `wgpu::ShaderSource::Wgsl` loads 100% Slang-authored shaders.
+//! Compile the bespoke data-bound `.slang` shaders under `shaders/` to `.wgsl`
+//! via `slangc -target wgsl` into `$OUT_DIR/*.wgsl` so `wgpu::ShaderSource::Wgsl`
+//! loads 100% Slang-authored shaders.
 
 #![allow(clippy::print_stdout, reason = "cargo build script directives")]
 
@@ -10,19 +11,8 @@ use std::process::Command;
 
 const ENTRY_SHADERS: &[&str] = &[
     "environment_sky",
-    "sim_gray_scott",
-    "sim_physarum_decay",
-    "sim_physarum_agents",
-    "physarum_flow",
-    "guard_kerr",
-    "field_ferrofluid",
     "strata_chladni",
     "causal_edges",
-    "ledger_helix",
-    "pty_quad",
-    "persistence",
-    "bloom_downsample",
-    "bloom_upsample",
     "tonemap",
 ];
 

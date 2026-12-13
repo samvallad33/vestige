@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # hardcode_scan.sh — fail if engine code under crates/ carries a hand-typed
-# open-class word list, a benchmark/dataset-specific condition, or a
-# hardcoded user path.
+# open-class word list, a benchmark/dataset-specific condition, a hardcoded
+# user path, or synthetic/generic UI artifacts in the Observatory control plane.
 #
 # Allowed (closed-class grammar and protocol, see SKEPTIC_AUDIT.md):
 #   stopwords, pronouns, question words, negation, modals, determiners,
@@ -24,7 +24,7 @@ if ! "$PY_BIN" -c 'import sys' >/dev/null 2>&1; then
     PY_BIN=py
 fi
 "$PY_BIN" - <<'PY'
-import os, re, sys
+import hashlib, os, re, sys
 
 # HARDCODE_SCAN_ROOT lets the self-test point the scan at a fixture tree.
 ROOT = os.environ.get("HARDCODE_SCAN_ROOT", "crates")
@@ -121,15 +121,133 @@ for root, _, files in os.walk(ROOT):
                 add(p, i + 1, f"array of {len(words)} word literals ({name or 'inline'}): {', '.join(words[:6])} ...")
             i = max(j, i) + 1
 
+# 6. Observatory, Dashboard API/WASM, and WebGPU/Slang zero-hardcoding & geometry guard.
+CHECK6_EXTS = (".rs", ".slang", ".ts", ".js", ".svelte")
+DEFAULT_CHECK6_DIRS = [
+    "crates/vestige-observatory",
+    "crates/vestige-mcp/src/dashboard",
+    "apps/dashboard/src/lib/observatory",
+    "apps/dashboard/src/lib/wasm",
+    "apps/dashboard/src/lib/api",
+    "apps/dashboard/src/routes/(app)",
+]
+check6_override = os.environ.get("HARDCODE_SCAN_CHECK6_ROOT")
+if check6_override:
+    CHECK6_DIRS = [check6_override]
+elif ROOT == "crates":
+    CHECK6_DIRS = DEFAULT_CHECK6_DIRS
+else:
+    CHECK6_DIRS = [ROOT]
+
+def is_check6_excluded(p_norm, fname):
+    padded = "/" + p_norm
+    if "/tests/" in padded or "/__tests__/" in padded or "/target/" in padded or "/benches/" in padded:
+        return True
+    if (
+        fname.endswith("_tests.rs")
+        or fname == "tests.rs"
+        or fname == "http_tests.rs"
+        or fname.endswith(".test.ts")
+    ):
+        return True
+    return False
+
+C6_SIM_RE = re.compile(r"(\bsimulateBurst\b|\bsynthSeq\b|Press \[B\] or BURST|SIM ARMED)")
+C6_HEX_SEED_RE = re.compile(r"\b0xa4f9_?1c2e\b", re.IGNORECASE)
+C6_HEX_LIT_RE = re.compile(r"""(['"])([0-9a-f]{16,64})\1""")
+C6_LAT_HIST_RE = re.compile(
+    r"\blatencyHistory\b[^;=\n]*=\s*(?:\$state(?:<[^>]*>)?\s*\(\s*)?\[\s*(?:210|[1-9]\d*)",
+    re.MULTILINE,
+)
+C6_LAST_LAT_RE = re.compile(
+    r"\blastLatencyUs\b[^;=\n]*=\s*(?:\$state(?:<[^>]*>)?\s*\(\s*)?[1-9]\d*"
+)
+C6_LAST_RT_RE = re.compile(
+    r"""\blastRuntime\b[^;=\n]*=\s*(?:\$state(?:<[^>]*>)?\s*\(\s*)?['"]Claude Code['"]"""
+)
+C6_PTY_RE = re.compile(
+    r"(vestige-hook --ready|OPERATOR PTY READY|cargo test -p vestige-observatory)"
+)
+C6_NODE_SEED_RE = re.compile(r"(\bnode_count\s*:\s*48\b|nodes\.iter_mut\(\)\.take\()")
+C6_PROC_RE = re.compile(
+    r"(\bbuild_initial_gray_scott\b|\bbuild_initial_physarum_agents\b|pcg_hash\(rung|\(a_idx \+ stride\) % node_count|receipt_id\[0\] \^=|latency_us\s*:\s*1_?000\b)"
+)
+C6_BORDER_RADIUS_RE = re.compile(
+    r"""border-radius\s*:\s*(?=\S)(?!0(?:px|rem|em|%)?\s*(?:[;!}"'\n]|$))"""
+)
+C6_ROUNDED_TW_RE = re.compile(r"\brounded-(?:xs|sm|md|lg|xl|2xl|3xl|full)\b")
+C6_CIRCLE_SVG_RE = re.compile(r"<(?:circle|ellipse)\b", re.IGNORECASE)
+C6_SELECT_TAG_RE = re.compile(r"<select\b", re.IGNORECASE)
+
+for c6_dir in CHECK6_DIRS:
+    if not os.path.isdir(c6_dir):
+        continue
+    for root, _, files in os.walk(c6_dir):
+        for f in sorted(files):
+            if not f.endswith(CHECK6_EXTS):
+                continue
+            p = os.path.join(root, f).replace("\\", "/")
+            if is_check6_excluded(p, f):
+                continue
+            if f.endswith(".rs") and os.path.getsize(p) == 0:
+                add(p, 1, "empty 0-byte .rs file")
+                continue
+            raw_text = open(p, encoding="utf-8", errors="replace").read()
+            lines = raw_text.split("\n")
+            if f.endswith(".rs"):
+                for idx, l in enumerate(lines):
+                    if (
+                        re.match(r"\s*#\[cfg\(test\)\]\s*$", l)
+                        and idx + 1 < len(lines)
+                        and re.match(r"\s*mod ", lines[idx + 1])
+                    ):
+                        lines = lines[:idx]
+                        raw_text = "\n".join(lines)
+                        break
+            for m in C6_LAT_HIST_RE.finditer(raw_text):
+                ln = raw_text.count("\n", 0, m.start()) + 1
+                add(p, ln, "pre-filled fake latencyHistory array")
+            is_obs_ui = (
+                "apps/dashboard/src/lib/observatory/" in p
+                or "apps/dashboard/src/routes/(app)/" in p
+            )
+            for idx, l in enumerate(lines, 1):
+                stripped = l.strip()
+                is_line_comment = stripped.startswith("//")
+                if not is_line_comment:
+                    for rx, label in (
+                        (C6_SIM_RE, "synthetic demo/burst token"),
+                        (C6_HEX_SEED_RE, "hardcoded fake Merkle/hex seed"),
+                        (C6_LAST_LAT_RE, "non-zero initial lastLatencyUs"),
+                        (C6_LAST_RT_RE, "hardcoded startup lastRuntime"),
+                        (C6_PTY_RE, "canned PTY banner"),
+                        (C6_NODE_SEED_RE, "pre-seeded non-zero node_count/nodes"),
+                        (C6_PROC_RE, "procedural fake shader/server artifact"),
+                    ):
+                        m = rx.search(l)
+                        if m:
+                            add(p, idx, f"{label}: {m.group(0).strip()}")
+                    for hm in C6_HEX_LIT_RE.finditer(l):
+                        if hm.group(2).strip("0") != "":
+                            add(p, idx, f"hardcoded lowercase hex literal: {hm.group(0)}")
+                if is_obs_ui:
+                    if C6_BORDER_RADIUS_RE.search(l):
+                        add(p, idx, "banned non-zero border-radius in observatory UI")
+                    if C6_ROUNDED_TW_RE.search(l):
+                        add(p, idx, "banned Tailwind rounded-* box/pill class in observatory UI")
+                    if C6_CIRCLE_SVG_RE.search(l):
+                        add(p, idx, "banned <circle>/<ellipse> SVG primitive in observatory UI")
+                    if C6_SELECT_TAG_RE.search(l):
+                        add(p, idx, "banned <select> menu in observatory UI")
+
 if findings:
-    print("hardcode_scan: FAIL")
+    print(f"hardcode_scan: FAIL ({len(findings)} findings)")
     for x in findings:
         print("  " + x)
     sys.exit(1)
 
 # 5. Cryptographic SHA-256 verification of every bundled human-curated lexical resource
 #    (whole, unedited published releases only; LF-normalized for cross-platform git checkouts).
-import hashlib
 PINNED_RESOURCES = [
     ("crates/vestige-core/data/wordnet-3.1/data.noun", "Princeton WordNet 3.1 nouns", "2cad22fe43461ee7ae61a564ae6a518c57445c8597e53542caddb5c26a6a5d94"),
     ("crates/vestige-core/data/wordnet-3.1/data.verb", "Princeton WordNet 3.1 verbs", "eb1cf196dab6e1b815a1c86fa20c909fb7413b2f34250d7fe60a0fb35ef59e03"),
@@ -158,7 +276,7 @@ if ROOT == "crates":
             print("  " + b)
         sys.exit(1)
 
-print("hardcode_scan: OK (0 hand-typed open-class lists, 0 benchmark conditions, 0 user paths)")
+print("hardcode_scan: OK (0 hand-typed open-class lists, 0 benchmark conditions, 0 user paths, 0 UI/shader hardcodes, 0 boxes/circles)")
 print("  verified pinned human-curated resources (all sha256 match):")
 for rel_p, label, expected in PINNED_RESOURCES:
     print(f"    - {rel_p} ({label}, sha256 {expected[:12]}...)")

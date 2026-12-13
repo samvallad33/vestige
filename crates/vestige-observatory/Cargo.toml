@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Rust wgpu + CubeCL (wasm32) GPU host with Slang shaders, 3D PTY quad, and KEMAR HRTF audio trigger bridge"
+description = "Rust wgpu + CubeCL (wasm32) precision 3D Strata causal observatory with Slang shaders and KEMAR HRTF audio trigger bridge"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -990,7 +990,7 @@ async fn read_ws_frame(stream: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
 async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use vestige_telemetry::{
-        BlockReason, EventKind, GateVerdict, OperatorPostToolUsePayload, OperatorPreToolUsePayload,
+        BlockReason, EventKind, GateVerdict,
         PassportEventKind, PassportLifecyclePayload, RsbHydrationPayload, RuntimeKind,
         StrataCommitPayload, TELEMETRY_FRAME_BYTES, TelemetryFrame, fnv1a_64, q16_from_int,
     };
@@ -1045,6 +1045,45 @@ async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
     let pty_msg = b"\x1b]133;A\x07$ cargo test\n\x1b]133;C\x07ok\n\x1b]133;D;0\x07";
     stdout_slice[..pty_msg.len()].copy_from_slice(pty_msg);
 
+    let mut pre_pass = super::state::zeroed_pre_tool_use_payload();
+    pre_pass.runtime_id = RuntimeKind::ClaudeCode as u8;
+    pre_pass.verdict = GateVerdict::Pass as u8;
+    pre_pass.block_reason = BlockReason::None as u8;
+    pre_pass.tool_label_len = 4;
+    pre_pass.latency_us = 320;
+    pre_pass.tool_name_hash = fnv1a_64(b"Bash");
+    pre_pass.target_resource_id = fnv1a_64(b"crates/vestige-observatory");
+    pre_pass.tool_label = tool_label;
+    pre_pass.session_hash = fnv1a_64(b"sess-e2e-1");
+    pre_pass.set_target_preview(b"crates/vestige-observatory");
+
+    let mut pre_block = super::state::zeroed_pre_tool_use_payload();
+    pre_block.runtime_id = RuntimeKind::Codex as u8;
+    pre_block.verdict = GateVerdict::Block as u8;
+    pre_block.block_reason = BlockReason::VestigeRules as u8;
+    pre_block.tool_label_len = 4;
+    pre_block.latency_us = 410;
+    pre_block.tool_name_hash = fnv1a_64(b"Bash");
+    pre_block.target_resource_id = fnv1a_64(b"rm -rf /");
+    pre_block.tool_label = tool_label;
+    pre_block.session_hash = fnv1a_64(b"sess-e2e-1");
+    pre_block.set_rule_id("OP-001");
+    pre_block.set_owasp_asi("ASI01");
+    pre_block.set_target_preview(b"rm -rf /");
+
+    let mut post_ok = super::state::zeroed_post_tool_use_payload();
+    post_ok.runtime_id = RuntimeKind::ClaudeCode as u8;
+    post_ok.touched_count = 2;
+    post_ok.slice_len = u16::try_from(pty_msg.len()).unwrap_or(128);
+    post_ok.exit_code = 0;
+    post_ok.tool_name_hash = fnv1a_64(b"Bash");
+    post_ok.target_resource_id = fnv1a_64(b"crates/vestige-observatory");
+    post_ok.touched_node_ids = [101, 102, 0, 0];
+    post_ok.stdout_diff_slice = stdout_slice;
+    post_ok.session_hash = fnv1a_64(b"sess-e2e-1");
+    post_ok.tool_label = tool_label;
+    post_ok.tool_label_len = 4;
+
     let burst = [
         TelemetryFrame::from_rsb_hydration(
             1,
@@ -1060,48 +1099,9 @@ async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
                 query_hash: fnv1a_64(b"observatory"),
             },
         ),
-        TelemetryFrame::from_pre_tool_use(
-            2,
-            2_000,
-            &OperatorPreToolUsePayload {
-                runtime_id: RuntimeKind::ClaudeCode as u8,
-                verdict: GateVerdict::Pass as u8,
-                block_reason: BlockReason::None as u8,
-                tool_label_len: 4,
-                latency_us: 320,
-                tool_name_hash: fnv1a_64(b"Bash"),
-                target_resource_id: fnv1a_64(b"crates/vestige-observatory"),
-                tool_label,
-            },
-        ),
-        TelemetryFrame::from_pre_tool_use(
-            3,
-            3_000,
-            &OperatorPreToolUsePayload {
-                runtime_id: RuntimeKind::Codex as u8,
-                verdict: GateVerdict::Block as u8,
-                block_reason: BlockReason::VestigeRules as u8,
-                tool_label_len: 4,
-                latency_us: 410,
-                tool_name_hash: fnv1a_64(b"Bash"),
-                target_resource_id: fnv1a_64(b"rm -rf /"),
-                tool_label,
-            },
-        ),
-        TelemetryFrame::from_post_tool_use(
-            4,
-            4_000,
-            &OperatorPostToolUsePayload {
-                runtime_id: RuntimeKind::ClaudeCode as u8,
-                touched_count: 2,
-                slice_len: pty_msg.len() as u16,
-                exit_code: 0,
-                tool_name_hash: fnv1a_64(b"Bash"),
-                target_resource_id: fnv1a_64(b"crates/vestige-observatory"),
-                touched_node_ids: [101, 102, 0, 0],
-                stdout_diff_slice: stdout_slice,
-            },
-        ),
+        TelemetryFrame::from_pre_tool_use(2, 2_000, &pre_pass),
+        TelemetryFrame::from_pre_tool_use(3, 3_000, &pre_block),
+        TelemetryFrame::from_post_tool_use(4, 4_000, &post_ok),
         TelemetryFrame::from_strata_commit(
             5,
             5_000,
@@ -1185,4 +1185,277 @@ async fn telemetry_spine_udp_to_ws_e2e_burst_and_latency() {
 
     state.stop();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn observatory_bootstrap_and_strata_verify_serve_real_empty_and_live_strata_state() {
+    use vestige_telemetry::fnv1a_64;
+
+    let (_dir, storage) = strata();
+    let app = router(&storage);
+
+    // 1. Empty Strata store MUST answer 200 OK with nodes: [], edges: [], never 404.
+    let empty_reply = own(&app, "GET", "/api/observatory/bootstrap", None).await;
+    assert_eq!(empty_reply.status, StatusCode::OK, "{}", empty_reply.body);
+    let empty_json = empty_reply.json();
+    assert_eq!(empty_json["isStrata"], true, "{empty_json}");
+    assert_eq!(empty_json["nodes"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_json["edges"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_json["mode"], "fast");
+
+    // 2. Populate two linked memories and re-fetch bootstrap + verify endpoints.
+    let first = remember(&storage, "Strata causal anchor alpha", &["observatory"]);
+    let second = remember(&storage, "Strata derived invariant beta", &["observatory"]);
+    link(&storage, &second, &first);
+
+    let live_reply = own(&app, "GET", "/api/observatory/bootstrap", None).await;
+    assert_eq!(live_reply.status, StatusCode::OK, "{}", live_reply.body);
+    let live = live_reply.json();
+    assert_eq!(live["nodes"].as_array().unwrap().len(), 2, "{live}");
+    assert_eq!(live["edges"].as_array().unwrap().len(), 1, "{live}");
+    assert!(live["headSeq"].as_u64().unwrap() > 0, "{live}");
+    assert_eq!(live["headFrameHash"].as_str().unwrap().len(), 64);
+    assert_eq!(live["meshDigest"].as_str().unwrap().len(), 64);
+    assert_ne!(live["headFrameHash"].as_str().unwrap(), "0".repeat(64));
+
+    let node0 = &live["nodes"][0];
+    let id0 = node0["id"].as_str().unwrap();
+    let expected_uid = fnv1a_64(id0.as_bytes());
+    assert_eq!(
+        node0["uidLo"].as_u64().unwrap(),
+        expected_uid & 0xFFFF_FFFF
+    );
+    assert_eq!(node0["uidHi"].as_u64().unwrap(), expected_uid >> 32);
+    assert_eq!(node0["sealed"], true);
+
+    let edge0 = &live["edges"][0];
+    assert_eq!(edge0["source"], second);
+    assert_eq!(edge0["target"], first);
+    assert_eq!(edge0["edgeType"], "derived_from");
+
+    // 3. Cryptographic log verification endpoint.
+    let verify_reply = own(&app, "GET", "/api/strata/verify", None).await;
+    assert_eq!(verify_reply.status, StatusCode::OK, "{}", verify_reply.body);
+    let verified = verify_reply.json();
+    assert_eq!(verified["verified"], true, "{verified}");
+    assert!(verified["error"].is_null(), "{verified}");
+    assert!(verified["segments"].as_u64().unwrap() >= 1, "{verified}");
+    assert!(verified["frames"].as_u64().unwrap() > 0, "{verified}");
+    assert_eq!(
+        verified["headFrameHash"], live["headFrameHash"],
+        "{verified}"
+    );
+    assert_eq!(verified["meshDigest"], live["meshDigest"], "{verified}");
+    assert!(
+        verified["proofHeader"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("PROOF "),
+        "{verified}"
+    );
+}
+
+#[tokio::test]
+async fn event_tx_bridges_real_strata_commits_and_early_udp_without_duplicates() {
+    use vestige_telemetry::{EventKind, RuntimeKind, fnv1a_64};
+
+    let (dir, storage) = strata();
+    let mem_id = remember(&storage, "real strata commit frame", &["strata"]);
+    let (expected_tip, expected_mesh, expected_seq) =
+        crate::strata_memory::read_store(storage.as_ref(), |store| {
+            let h = store.log().head();
+            (h.last_frame_hash, store.mesh_digest(), h.last_acked_seq)
+        })
+        .expect("open strata store");
+
+    let cognitive = Arc::new(tokio::sync::Mutex::new(
+        crate::cognitive::CognitiveEngine::new(),
+    ));
+    let (event_tx, _) = tokio::sync::broadcast::channel(32);
+    let on_demand =
+        super::DashboardOnDemand::new(Arc::clone(&storage), cognitive, event_tx.clone());
+
+    // Wait briefly for early `.telemetry.udp` socket binding in `DashboardOnDemand::new`.
+    let udp_file = dir.path().join(".telemetry.udp");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !udp_file.is_file() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        udp_file.is_file(),
+        "DashboardOnDemand::new must bind .telemetry.udp before HTTP starts"
+    );
+
+    // Emit live McpServer-style events over `event_tx` BEFORE HTTP server starts.
+    let _ = event_tx.send(super::events::VestigeEvent::MemoryCreated {
+        id: mem_id.clone(),
+        content_preview: "real strata commit frame".into(),
+        node_type: "fact".into(),
+        tags: vec!["strata".into()],
+        timestamp: chrono::Utc::now(),
+    });
+    let _ = event_tx.send(super::events::VestigeEvent::HookVerdictRecorded {
+        hook: "cursor-pre-tool".into(),
+        verdict: "deny".into(),
+        phase: "PreToolUse".into(),
+        reason: "git push --force origin main".into(),
+        receipt_id: None,
+        timestamp: chrono::Utc::now(),
+    });
+
+    // Emit a native UDP frame using the early-bound `.telemetry.udp` file.
+    let mut pre = super::state::zeroed_pre_tool_use_payload();
+    pre.runtime_id = RuntimeKind::Antigravity as u8;
+    pre.latency_us = 17;
+    pre.set_rule_id("OP-004");
+    pre.set_target_preview(b"git reset --hard");
+    let udp_frame = vestige_telemetry::TelemetryFrame::from_pre_tool_use(0, 0, &pre);
+    super::state::emit_udp_telemetry_nonblocking(dir.path(), &udp_frame);
+
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while on_demand.replay_telemetry().len() < 3 && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let frames = on_demand.replay_telemetry();
+    assert_eq!(
+        frames.len(),
+        3,
+        "each event must be converted once with zero duplicate loops"
+    );
+
+    let commit_frame = frames
+        .iter()
+        .find(|f| f.kind() == EventKind::StrataCommit)
+        .expect("StrataCommit frame");
+    let commit = commit_frame.as_strata_commit().unwrap();
+    assert_eq!(commit.merkle_tip, expected_tip);
+    assert_eq!(commit.receipt_id, expected_mesh);
+    assert_eq!(
+        commit.parent_edge_ids,
+        [fnv1a_64(mem_id.as_bytes()), expected_seq, 0, 0]
+    );
+    assert_eq!(commit.crypto_suite, 1);
+
+    let hook_frame = frames
+        .iter()
+        .filter_map(|f| f.as_pre_tool_use())
+        .find(|p| p.runtime_id == RuntimeKind::Cursor as u8)
+        .expect("Cursor HookVerdictRecorded frame");
+    assert_eq!(hook_frame.latency_us, 0, "must never fake 1_000 us");
+    assert_eq!(
+        &hook_frame.rule_id[..usize::from(hook_frame.rule_id_len)],
+        b"cursor-pre-tool"
+    );
+    let (preview, plen) = hook_frame.target_preview_flat();
+    assert_eq!(&preview[..plen], b"git push --force origin main");
+}
+
+#[tokio::test]
+async fn native_gate_and_reflex_post_tool_use_emit_real_udp_telemetry_frames() {
+    use vestige_telemetry::{EventKind, GateVerdict, RuntimeKind, decode_hex_32, fnv1a_64};
+
+    let (dir, storage) = strata();
+    let (_app, state) = super::build_router(Arc::clone(&storage), None, PORT);
+    let udp_addr = super::bind_test_udp_listener(state.clone()).await;
+    std::fs::write(dir.path().join(".telemetry.udp"), udp_addr.to_string()).unwrap();
+
+    // 1. Native pre-tool gate evaluation -> receipt + UDP OperatorPreToolUse frame.
+    let req = vestige_core::GuardEvalRequest {
+        event: "PreToolUse".into(),
+        runtime: "codex".into(),
+        tool_name: "Bash".into(),
+        command: Some("git push --force origin main".into()),
+        cwd: Some("/workspace".into()),
+        authority: vestige_core::GuardAuthority::Agent,
+        session_id: "sess-gate-live-9".into(),
+        deterministic_rule_hit: None,
+        file_path: None,
+        payload_json: String::new(),
+    };
+    let verdict = crate::native_gate::evaluate_gate_request(req.clone());
+    assert!(
+        verdict.latency_us >= 1,
+        "expected real measured latency >= 1 us"
+    );
+    let op_home = tempfile::tempdir().unwrap();
+    let receipt_path = crate::native_gate::today_receipts_path(op_home.path());
+    let receipt = crate::native_gate::append_receipt_o1(&receipt_path, &req, &verdict).unwrap();
+    crate::native_gate::emit_pre_tool_telemetry_to_dir(
+        dir.path(),
+        &req,
+        &verdict,
+        Some(&receipt),
+    );
+
+    // 2. Reflex PostToolUse -> UDP OperatorPostToolUse frame.
+    let conn = crate::tools::reflex::new_connection();
+    let cog = Arc::new(tokio::sync::Mutex::new(
+        crate::cognitive::CognitiveEngine::new(),
+    ));
+    let out_cfg = Arc::new(vestige_core::OutputConfig::default());
+    let _ = crate::tools::reflex::execute_with(
+        &storage,
+        &cog,
+        &out_cfg,
+        &conn,
+        Some(serde_json::json!({
+            "action": "hook",
+            "event": "PostToolUse",
+            "host": "cursor",
+            "session": "sess-reflex-77",
+            "tool": "Bash",
+            "command": "cargo test -p vestige-mcp",
+            "file": "crates/vestige-mcp/src/dashboard/state.rs",
+            "stdout": "test result: ok. 29 passed; 0 failed",
+            "tool_response": { "exitCode": 0 }
+        })),
+        op_home.path(),
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while state.replay_telemetry().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let frames = state.replay_telemetry();
+
+    let pre_frame = frames
+        .iter()
+        .find(|f| {
+            f.kind() == EventKind::OperatorPreToolUse
+                && f.as_pre_tool_use()
+                    .is_some_and(|p| p.session_hash == fnv1a_64(b"sess-gate-live-9"))
+        })
+        .expect("native_gate PreToolUse UDP frame");
+    let pre = pre_frame.as_pre_tool_use().unwrap();
+    assert_eq!(pre.runtime_id, RuntimeKind::Codex as u8);
+    assert_eq!(pre.verdict, GateVerdict::Block as u8);
+    assert!(pre.latency_us >= 1);
+    assert_eq!(&pre.rule_id[..usize::from(pre.rule_id_len)], b"OP-004");
+    assert_eq!(&pre.owasp_asi[..usize::from(pre.owasp_asi_len)], b"ASI04");
+    assert_eq!(pre.receipt_digest, decode_hex_32(&receipt.digest));
+    let (tprev, tlen) = pre.target_preview_flat();
+    assert_eq!(&tprev[..tlen], b"git push --force origin main");
+
+    let post_frame = frames
+        .iter()
+        .find(|f| f.kind() == EventKind::OperatorPostToolUse)
+        .expect("reflex PostToolUse UDP frame");
+    let post = post_frame.as_post_tool_use().unwrap();
+    assert_eq!(post.runtime_id, RuntimeKind::Cursor as u8);
+    assert_eq!(post.exit_code, 0);
+    assert_eq!(post.session_hash, fnv1a_64(b"sess-reflex-77"));
+    assert_eq!(
+        &post.tool_label[..usize::from(post.tool_label_len)],
+        b"Bash"
+    );
+    assert_eq!(
+        &post.stdout_diff_slice[..usize::from(post.slice_len)],
+        b"test result: ok. 29 passed; 0 failed"
+    );
+    assert!(post.touched_count >= 1);
+
+    state.stop();
 }
