@@ -47,7 +47,7 @@
 	<meta property="og:image" content={ogImageUrl} />
 	<meta property="og:image:width" content="1200" />
 	<meta property="og:image:height" content="630" />
-	<meta property="og:image:alt" content="Vestige v7.2.1 local Rust safety guardrails, BLAKE3 audit logs, and deterministic agent memory benchmarks" />
+	<meta property="og:image:alt" content="Vestige v7.2.1 local Rust pre-execution authority, BLAKE3 audit logs, and deterministic agent memory benchmarks" />
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:title" content={title} />
 	<meta name="twitter:description" content={description} />
@@ -61,7 +61,7 @@
 	<header class="sticky top-0 z-40 border-b border-[#243836] bg-[#020307]/95 backdrop-blur">
 		<div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-4">
 			<a href="{base}/" class="flex items-center gap-2.5 text-sm font-semibold tracking-wide text-white">
-				<span class="inline-block h-2.5 w-2.5 rounded-full bg-[#29F2A9]"></span>
+				<span class="inline-block h-2.5 w-2.5  bg-[#29F2A9]"></span>
 				<span>VESTIGE v7.2.1</span>
 			</a>
 
@@ -69,7 +69,7 @@
 				{#each navLinks as link}
 					<a
 						href="{base}{link.href}"
-						class="rounded-md px-2.5 py-1.5 transition-colors {isCurrent(link.href)
+						class=" px-2.5 py-1.5 transition-colors {isCurrent(link.href)
 							? 'bg-[#162422] text-[#29F2A9] border border-[#243836]'
 							: 'text-[#8aa9a5] hover:text-white'}"
 					>
@@ -77,14 +77,14 @@
 					</a>
 				{/each}
 				<a
-					href="https://stara-companion.pages.dev/?v=pro-reset"
-					class="rounded-md border border-[#22C7DE]/40 bg-[#0B171B] px-2.5 py-1.5 text-[#7ff3e6] hover:border-[#22C7DE]"
+					href="{base}/observatory"
+					class=" border border-[#22C7DE]/40 bg-[#0B171B] px-2.5 py-1.5 text-[#7ff3e6] hover:border-[#22C7DE]"
 				>
-					Live 3D Demo
+					Live Control Plane
 				</a>
 				<a
 					href={REPO_URL}
-					class="rounded-md border border-[#243836] bg-[#162422] px-2.5 py-1.5 text-white hover:border-[#29F2A9]"
+					class=" border border-[#243836] bg-[#162422] px-2.5 py-1.5 text-white hover:border-[#29F2A9]"
 				>
 					GitHub
 				</a>

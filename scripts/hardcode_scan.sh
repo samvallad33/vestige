@@ -178,6 +178,25 @@ C6_BORDER_RADIUS_RE = re.compile(
 C6_ROUNDED_TW_RE = re.compile(r"\brounded-(?:xs|sm|md|lg|xl|2xl|3xl|full)\b")
 C6_CIRCLE_SVG_RE = re.compile(r"<(?:circle|ellipse)\b", re.IGNORECASE)
 C6_SELECT_TAG_RE = re.compile(r"<select\b", re.IGNORECASE)
+C6_JSON_STRINGIFY_RE = re.compile(r"\bJSON\.stringify\s*\(")
+C6_OBS_SCIFI_RE = re.compile(
+    r"(ASTROLABE|KEMAR ON|DROP 0|vestige-verify-proof\s+--digest|vestige-verify-proof\s+--store|ROUTE PALACE|PROBE STRATA LATTICE)"
+)
+
+def svelte_template_lines(raw):
+    no_blocks = re.sub(
+        r"<(script|style)\b[^>]*>.*?</\1>",
+        lambda m: "\n" * m.group(0).count("\n"),
+        raw,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    no_comments = re.sub(
+        r"<!--.*?-->",
+        lambda m: "\n" * m.group(0).count("\n"),
+        no_blocks,
+        flags=re.DOTALL,
+    )
+    return no_comments.split("\n")
 
 for c6_dir in CHECK6_DIRS:
     if not os.path.isdir(c6_dir):
@@ -207,10 +226,30 @@ for c6_dir in CHECK6_DIRS:
             for m in C6_LAT_HIST_RE.finditer(raw_text):
                 ln = raw_text.count("\n", 0, m.start()) + 1
                 add(p, ln, "pre-filled fake latencyHistory array")
+            is_obs_lib = "apps/dashboard/src/lib/observatory/" in p
             is_obs_ui = (
-                "apps/dashboard/src/lib/observatory/" in p
+                is_obs_lib
                 or "apps/dashboard/src/routes/(app)/" in p
             )
+            if is_obs_lib and f.endswith(".svelte"):
+                for t_idx, t_line in enumerate(svelte_template_lines(raw_text), 1):
+                    if C6_JSON_STRINGIFY_RE.search(t_line):
+                        add(
+                            p,
+                            t_idx,
+                            "banned raw JSON.stringify( rendered in observatory .svelte template",
+                        )
+            clean_obs_text = (
+                re.sub(
+                    r"<!--.*?-->",
+                    lambda m: "\n" * m.group(0).count("\n"),
+                    raw_text,
+                    flags=re.DOTALL,
+                )
+                if f.endswith(".svelte")
+                else raw_text
+            )
+            obs_lines = clean_obs_text.split("\n")
             for idx, l in enumerate(lines, 1):
                 stripped = l.strip()
                 is_line_comment = stripped.startswith("//")
@@ -230,6 +269,15 @@ for c6_dir in CHECK6_DIRS:
                     for hm in C6_HEX_LIT_RE.finditer(l):
                         if hm.group(2).strip("0") != "":
                             add(p, idx, f"hardcoded lowercase hex literal: {hm.group(0)}")
+                    if is_obs_lib:
+                        obs_l = obs_lines[idx - 1] if idx - 1 < len(obs_lines) else l
+                        sm = C6_OBS_SCIFI_RE.search(obs_l)
+                        if sm:
+                            add(
+                                p,
+                                idx,
+                                f"banned sci-fi/hallucinated token in observatory: {sm.group(0).strip()}",
+                            )
                 if is_obs_ui:
                     if C6_BORDER_RADIUS_RE.search(l):
                         add(p, idx, "banned non-zero border-radius in observatory UI")

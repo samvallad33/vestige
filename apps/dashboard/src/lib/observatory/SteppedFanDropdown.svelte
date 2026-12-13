@@ -2,13 +2,12 @@
 	export interface FanOption {
 		value: string;
 		label: string;
-		code?: string;
 		count?: number;
-		tone?: 'volt' | 'cyan' | 'mint' | 'amber' | 'danger';
+		tone?: 'cyan' | 'emerald' | 'amber' | 'crimson';
 	}
 
 	interface Props {
-		eyebrow: string;
+		eyebrow?: string;
 		value: string;
 		options: FanOption[];
 		onSelect: (value: string) => void;
@@ -17,12 +16,12 @@
 	}
 
 	let {
-		eyebrow,
+		eyebrow = '',
 		value,
 		options,
 		onSelect,
 		align = 'left',
-		minWidthPx = 196
+		minWidthPx = 156
 	}: Props = $props();
 
 	let open = $state(false);
@@ -32,11 +31,10 @@
 	const activeOption = $derived(options.find((o) => o.value === value) ?? options[0]);
 
 	function toneColor(tone?: FanOption['tone']): string {
-		if (tone === 'danger') return '#FF3B38';
-		if (tone === 'mint') return '#47FFB2';
-		if (tone === 'amber') return '#FFD166';
-		if (tone === 'cyan') return '#66EAFF';
-		return '#DFF140';
+		if (tone === 'crimson') return '#F04438';
+		if (tone === 'emerald') return '#28C780';
+		if (tone === 'amber') return '#F79009';
+		return '#36BFFA';
 	}
 
 	function toggleOpen(): void {
@@ -94,49 +92,31 @@
 
 <div
 	bind:this={rootEl}
-	class="v-fan-root"
+	class="v-menu-root"
 	data-open={open ? 'true' : 'false'}
 	data-align={align}
-	style="--fan-min-w: {minWidthPx}px;"
+	style="--menu-min-w: {minWidthPx}px;"
 >
-	<div class="v-fan-hull">
-		<button
-			type="button"
-			class="v-fan-trigger"
-			aria-haspopup="listbox"
-			aria-expanded={open}
-			onclick={toggleOpen}
-			onkeydown={onKeydown}
-		>
-			<span class="v-fan-meta">
-				<span class="v-fan-diamond" style="background: {toneColor(activeOption?.tone)};"></span>
-				<span class="v-fan-eyebrow">{eyebrow}</span>
-			</span>
-			<span class="v-fan-current">
-				<span class="v-fan-label">{activeOption?.label ?? value}</span>
-				<span class="v-fan-wedge" aria-hidden="true"></span>
-			</span>
-		</button>
-	</div>
+	<button
+		type="button"
+		class="v-menu-trigger"
+		aria-haspopup="listbox"
+		aria-expanded={open}
+		onclick={toggleOpen}
+		onkeydown={onKeydown}
+	>
+		<span class="v-menu-left">
+			<span class="v-diamond" style="background: {toneColor(activeOption?.tone)};"></span>
+			{#if eyebrow}
+				<span class="v-menu-eyebrow">{eyebrow}</span>
+			{/if}
+			<span class="v-menu-label">{activeOption?.label ?? value}</span>
+		</span>
+		<span class="v-menu-caret" aria-hidden="true"></span>
+	</button>
 
 	{#if open}
-		<div class="v-fan-stack" role="listbox" aria-label={eyebrow}>
-			<!-- Etched 45-degree diagonal guide rail linking stepped blades -->
-			<svg
-				class="v-fan-guide-svg"
-				width={minWidthPx + options.length * 10 + 24}
-				height={options.length * 31 + 12}
-				aria-hidden="true"
-			>
-				<polyline
-					points="6,0 {6 + options.length * 8},{options.length * 31}"
-					fill="none"
-					stroke="#DFF140"
-					stroke-opacity="0.45"
-					stroke-width="1"
-				/>
-			</svg>
-
+		<div class="v-menu-list" role="listbox" aria-label={eyebrow || 'Workspace menu'}>
 			{#each options as opt, i (opt.value)}
 				{@const selected = opt.value === value}
 				{@const focused = i === highlightIdx}
@@ -144,22 +124,19 @@
 					type="button"
 					role="option"
 					aria-selected={selected}
-					class="v-fan-blade"
+					class="v-menu-item"
 					data-selected={selected ? 'true' : 'false'}
 					data-focused={focused ? 'true' : 'false'}
-					style="--step: {align === 'right' ? -i : i}; --delay: {i * 18}ms; --blade-accent: {toneColor(opt.tone)};"
+					style="--item-accent: {toneColor(opt.tone)};"
 					onmouseenter={() => (highlightIdx = i)}
 					onclick={() => choose(opt)}
 				>
-					<span class="v-fan-blade-left">
-						<span class="v-fan-code">
-							{opt.code ?? `0x${(i + 1).toString(16).padStart(2, '0').toUpperCase()}`}
-						</span>
-						<span class="v-fan-diamond-sm" style="background: {toneColor(opt.tone)};"></span>
-						<span class="v-fan-opt-label">{opt.label}</span>
+					<span class="v-menu-item-left">
+						<span class="v-diamond-sm" style="background: {toneColor(opt.tone)};"></span>
+						<span class="v-menu-opt-label">{opt.label}</span>
 					</span>
 					{#if typeof opt.count === 'number'}
-						<span class="v-fan-count">{opt.count}</span>
+						<span class="v-menu-count">{opt.count}</span>
 					{/if}
 				</button>
 			{/each}
@@ -168,180 +145,148 @@
 </div>
 
 <style>
-	.v-fan-root {
+	.v-menu-root {
 		position: relative;
-		display: inline-block;
+		display: inline-flex;
 		border-radius: 0;
 	}
 
-	.v-fan-hull {
-		padding: 1px;
-		background: #223042;
-		clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
-		transition: background 90ms cubic-bezier(0.4, 1, 0.75, 0.9);
-	}
-
-	.v-fan-root[data-open='true'] .v-fan-hull,
-	.v-fan-hull:hover {
-		background: #dff140;
-	}
-
-	.v-fan-trigger {
-		display: flex;
+	.v-menu-trigger {
+		display: inline-flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
-		min-width: var(--fan-min-w);
-		height: 30px;
-		padding: 0 16px;
-		border: 0;
+		gap: 10px;
+		min-width: var(--menu-min-w);
+		height: 26px;
+		padding: 0 9px;
+		background: #141A21;
+		border: 1px solid #232C38;
 		border-radius: 0;
-		background: #0a0f16;
-		color: #f2f5f8;
+		color: #EDF2F7;
+		font-family: inherit;
+		font-size: 11px;
 		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
 	}
 
-	.v-fan-meta {
+	.v-menu-trigger:hover,
+	.v-menu-root[data-open='true'] .v-menu-trigger {
+		background: #1A222D;
+		border-color: #36BFFA;
+	}
+
+	.v-menu-left {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		white-space: nowrap;
 	}
 
-	.v-fan-diamond {
-		width: 7px;
-		height: 7px;
-		flex-shrink: 0;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
-	}
-
-	.v-fan-diamond-sm {
+	.v-diamond {
 		width: 6px;
 		height: 6px;
 		flex-shrink: 0;
 		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
 	}
 
-	.v-fan-eyebrow {
-		font-size: 9px;
-		letter-spacing: 0.14em;
-		text-transform: uppercase;
-		color: #cfd8e3;
-	}
-
-	.v-fan-current {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-	}
-
-	.v-fan-label {
-		font-size: 11px;
-		font-weight: 600;
-		letter-spacing: 0.06em;
-		color: #dff140;
-		text-transform: uppercase;
-	}
-
-	.v-fan-wedge {
-		width: 8px;
+	.v-diamond-sm {
+		width: 5px;
 		height: 5px;
-		background: #dff140;
+		flex-shrink: 0;
+		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+	}
+
+	.v-menu-eyebrow {
+		font-size: 10px;
+		color: #6E7E91;
+	}
+
+	.v-menu-label {
+		font-size: 11px;
+		font-weight: 500;
+		color: #EDF2F7;
+	}
+
+	.v-menu-caret {
+		width: 7px;
+		height: 4px;
+		background: #A3B1C2;
 		clip-path: polygon(0 0, 100% 0, 50% 100%);
-		transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+		transition: transform 120ms ease;
 	}
 
-	.v-fan-root[data-open='true'] .v-fan-wedge {
+	.v-menu-root[data-open='true'] .v-menu-caret {
 		transform: rotate(180deg);
+		background: #36BFFA;
 	}
 
-	.v-fan-stack {
+	.v-menu-list {
 		position: absolute;
-		top: calc(100% + 5px);
+		top: calc(100% + 2px);
 		left: 0;
-		z-index: 80;
+		z-index: 90;
 		display: flex;
 		flex-direction: column;
-		gap: 3px;
+		min-width: max(var(--menu-min-w), 184px);
+		background: #0E1217;
+		border: 1px solid #232C38;
+		border-radius: 0;
 	}
 
-	.v-fan-root[data-align='right'] .v-fan-stack {
+	.v-menu-root[data-align='right'] .v-menu-list {
 		left: auto;
 		right: 0;
 	}
 
-	.v-fan-guide-svg {
-		position: absolute;
-		top: -4px;
-		left: 0;
-		pointer-events: none;
-	}
-
-	.v-fan-blade {
-		position: relative;
+	.v-menu-item {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
-		min-width: var(--fan-min-w);
 		height: 28px;
-		padding: 0 16px 0 13px;
+		padding: 0 10px;
+		background: #0E1217;
 		border: 0;
-		border-left: 2px solid var(--blade-accent);
+		border-bottom: 1px solid #19202A;
+		border-left: 2px solid transparent;
 		border-radius: 0;
-		background: #0e151f;
-		color: #dde4ed;
-		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+		color: #A3B1C2;
+		font-family: inherit;
 		font-size: 11px;
-		clip-path: polygon(8px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
-		transform: translate3d(calc(var(--step) * 8px), 0, 0);
-		animation: fanBladeDeploy 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
-		animation-delay: var(--delay);
+		cursor: pointer;
+		text-align: left;
 	}
 
-	.v-fan-blade:hover,
-	.v-fan-blade[data-focused='true'],
-	.v-fan-blade[data-selected='true'] {
-		background: #172334;
-		color: #dff140;
-		border-left-color: #dff140;
-		transform: translate3d(calc(var(--step) * 8px + 5px), 0, 0);
+	.v-menu-item:last-child {
+		border-bottom: 0;
 	}
 
-	.v-fan-blade-left {
+	.v-menu-item:hover,
+	.v-menu-item[data-focused='true'] {
+		background: #141A21;
+		color: #EDF2F7;
+		border-left-color: var(--item-accent);
+	}
+
+	.v-menu-item[data-selected='true'] {
+		background: #141A21;
+		color: #36BFFA;
+		border-left-color: #36BFFA;
+	}
+
+	.v-menu-item-left {
 		display: inline-flex;
 		align-items: center;
 		gap: 7px;
-	}
-
-	.v-fan-code {
-		font-size: 9px;
-		color: #cfd8e3;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.v-fan-opt-label {
-		letter-spacing: 0.05em;
-		text-transform: uppercase;
 		white-space: nowrap;
 	}
 
-	.v-fan-count {
-		font-size: 10px;
-		color: #66eaff;
-		font-variant-numeric: tabular-nums;
+	.v-menu-opt-label {
+		white-space: nowrap;
 	}
 
-	@keyframes fanBladeDeploy {
-		from {
-			opacity: 0;
-			transform: translate3d(0, -7px, 0);
-		}
-		to {
-			opacity: 1;
-			transform: translate3d(calc(var(--step) * 8px), 0, 0);
-		}
+	.v-menu-count {
+		font-size: 10px;
+		color: #6E7E91;
+		font-variant-numeric: tabular-nums;
 	}
 </style>

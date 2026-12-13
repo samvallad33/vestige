@@ -2,4 +2,4 @@
 	import ObservatoryShell from '$lib/observatory/ObservatoryShell.svelte';
 </script>
 
-<ObservatoryShell mode="Ledger" />
+<ObservatoryShell mode="ExecutionStops" />

@@ -441,6 +441,7 @@ pub async fn delete_memory(
     let deleted = state.storage.delete_node(&id).map_err(storage_error)?;
 
     if deleted {
+        let _ = vestige_rules::remove_memory_rules(state.storage.data_dir(), &id);
         state.emit(VestigeEvent::MemoryDeleted {
             id: id.clone(),
             timestamp: chrono::Utc::now(),
@@ -500,7 +501,7 @@ pub async fn demote_memory(
 /// the violet implosion animation.
 ///
 /// Reversible within the 24-hour labile window via `unsuppress_memory` on a
-/// v3 SQLite store. On a 4.0 Strata log a suppression retires the memory and
+/// legacy v3 store. On a 4.0 Strata log a suppression retires the memory and
 /// cannot be undone: the answer says `reversible: false` and carries no
 /// reversal deadline.
 ///
@@ -531,6 +532,10 @@ pub async fn suppress_memory(
         .map_or(0, |n| n.suppression_count);
 
     let node = state.storage.suppress_memory(&id).map_err(storage_error)?;
+    let _ = vestige_rules::remove_memory_rules(state.storage.data_dir(), &node.id);
+    if node.id != id {
+        let _ = vestige_rules::remove_memory_rules(state.storage.data_dir(), &id);
+    }
 
     // Estimate cascade size for the UX; capped at 100 so the number is
     // stable even on highly-connected nodes.
@@ -3049,11 +3054,19 @@ pub async fn act_on_memory_pr(
         use vestige_core::PendingMemoryMutationEffect::{Kept, Purged, Suppressed};
         match effect {
             Kept => {}
-            Purged => state.emit(VestigeEvent::MemoryDeleted {
-                id: decided.subject_id.clone().unwrap_or_default(),
-                timestamp: Utc::now(),
-            }),
+            Purged => {
+                if let Some(subject_id) = decided.subject_id.as_deref() {
+                    let _ = vestige_rules::remove_memory_rules(state.storage.data_dir(), subject_id);
+                }
+                state.emit(VestigeEvent::MemoryDeleted {
+                    id: decided.subject_id.clone().unwrap_or_default(),
+                    timestamp: Utc::now(),
+                });
+            }
             Suppressed => {
+                if let Some(subject_id) = decided.subject_id.as_deref() {
+                    let _ = vestige_rules::remove_memory_rules(state.storage.data_dir(), subject_id);
+                }
                 if let Some(subject_id) = decided.subject_id.as_deref()
                     && let Ok(Some(node)) = state.storage.get_node(subject_id)
                 {
@@ -3879,13 +3892,389 @@ fn audit_action_for(reason_type: &str, from_state: &str, to_state: &str) -> Opti
 }
 
 // ============================================================================
-// OBSERVATORY BOOTSTRAP & STRATA LOG VERIFICATION
+// OBSERVATORY BOOTSTRAP, CAUSAL WHY-INSPECTOR & STRATA LOG VERIFICATION
 // ============================================================================
+
+fn split_uid64(id: &str) -> (u32, u32) {
+    let uid = vestige_telemetry::fnv1a_64(id.as_bytes());
+    let lo = u32::try_from(uid & 0xFFFF_FFFF).unwrap_or(0);
+    let hi = u32::try_from(uid >> 32).unwrap_or(0);
+    (lo, hi)
+}
+
+fn clean_headline(content: &str) -> String {
+    content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map_or_default(|line| {
+            line.chars()
+                .take(120)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+}
+
+fn extract_prefixed_tag(tags: &[String], prefix: &str) -> Option<String> {
+    tags.iter().find_map(|tag| {
+        tag.strip_prefix(prefix)
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+fn strip_trailing_line_col(raw: &str) -> &str {
+    let mut cur = raw;
+    for _ in 0..2 {
+        if let Some((before, after)) = cur.rsplit_once(':')
+            && !before.is_empty()
+            && !before.ends_with(':')
+            && !after.is_empty()
+            && after.bytes().all(|b| b.is_ascii_digit())
+        {
+            cur = before;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn normalize_file_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '\"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+            )
+        })
+        .trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("://")
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'$' | b'|' | b'&' | b'='))
+    {
+        return None;
+    }
+    let without_line = strip_trailing_line_col(trimmed);
+    let norm = without_line.replace('\\', "/");
+    let clean = norm.strip_prefix("./").unwrap_or(&norm);
+    if !clean.contains('/') || clean.contains("..") || clean.contains("::") {
+        return None;
+    }
+    let file_name = clean.rsplit('/').next()?;
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if stem.is_empty()
+        || ext.is_empty()
+        || ext.len() > 10
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !ext.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn extract_backtick_file_path(content: &str) -> Option<String> {
+    let mut rest = content;
+    while let Some(start) = rest.find('`') {
+        let after_open = rest.get(start + 1..)?;
+        let Some(end) = after_open.find('`') else {
+            break;
+        };
+        let span = after_open.get(..end).unwrap_or("");
+        if let Some(path) = normalize_file_candidate(span) {
+            return Some(path);
+        }
+        rest = after_open.get(end + 1..).unwrap_or("");
+    }
+    None
+}
+
+fn extract_file_paths_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: String| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(bt) = extract_backtick_file_path(text) {
+        push_unique(bt);
+    }
+    for token in text.split_whitespace() {
+        if let Some(path) = normalize_file_candidate(token) {
+            push_unique(path);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct NodeEnrichment {
+    headline: String,
+    file_anchor: Option<String>,
+    symbol_anchor: Option<String>,
+    commit_anchor: Option<String>,
+    project_anchor: Option<String>,
+    is_suppressed: bool,
+}
+
+fn collect_strata_anchors(
+    storage: &vestige_core::Storage,
+    nodes: &[KnowledgeNode],
+) -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
+    if let Some(map) = crate::strata_memory::read_store(storage, |store| {
+        let mut out = std::collections::HashMap::with_capacity(nodes.len());
+        for n in nodes {
+            let anchors = store.anchors_for(&n.id);
+            if let Some(first) = anchors.iter().find(|a| !a.file_path.trim().is_empty()) {
+                out.insert(
+                    n.id.clone(),
+                    (
+                        Some(first.file_path.trim().replace('\\', "/")),
+                        first
+                            .symbol
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                    ),
+                );
+            }
+        }
+        out
+    }) {
+        return map;
+    }
+    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    storage
+        .code_anchors_for_nodes(&ids)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, anchors)| {
+            let first = anchors
+                .into_iter()
+                .find(|a| !a.file_path.trim().is_empty())?;
+            Some((
+                id,
+                (
+                    Some(first.file_path.trim().replace('\\', "/")),
+                    first
+                        .symbol
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn enrich_node(
+    node: &KnowledgeNode,
+    strata_anchors: &std::collections::HashMap<String, (Option<String>, Option<String>)>,
+) -> NodeEnrichment {
+    let (strata_file, strata_symbol) = strata_anchors
+        .get(&node.id)
+        .cloned()
+        .unwrap_or((None, None));
+    let file_anchor = strata_file
+        .or_else(|| {
+            extract_prefixed_tag(&node.tags, "file:").map(|p| p.replace('\\', "/"))
+        })
+        .or_else(|| extract_backtick_file_path(&node.content));
+    let symbol_anchor = extract_prefixed_tag(&node.tags, "symbol:").or(strata_symbol);
+    let commit_anchor = extract_prefixed_tag(&node.tags, "commit:");
+    let project_anchor = extract_prefixed_tag(&node.tags, "project:");
+    let is_suppressed = node.retention_strength <= 0.001;
+    NodeEnrichment {
+        headline: clean_headline(&node.content),
+        file_anchor,
+        symbol_anchor,
+        commit_anchor,
+        project_anchor,
+        is_suppressed,
+    }
+}
+
+fn normalize_epoch_ms(raw: i64) -> i64 {
+    if raw > 0 && raw < 100_000_000_000 {
+        raw.saturating_mul(1_000)
+    } else {
+        raw.max(0)
+    }
+}
+
+fn parse_session_entry(session_id: &str, entry: &Value) -> Option<(i64, Value)> {
+    fn push_id(injected: &mut Vec<String>, id: &str) {
+        let clean = id.trim();
+        if !clean.is_empty() && !injected.iter().any(|existing| existing == clean) {
+            injected.push(clean.to_string());
+        }
+    }
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let mut injected: Vec<String> = Vec::new();
+
+    for key in ["injectedMemoryIds", "injected_memory_ids", "memoryIds"] {
+        if let Some(arr) = entry.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str() {
+                    push_id(&mut injected, id);
+                }
+            }
+        }
+    }
+
+    let mut max_ctx_touched: i64 = 0;
+    if let Some(contexts) = entry.get("contexts").and_then(Value::as_object) {
+        for ctx in contexts.values() {
+            if let Some(t) = ctx.get("touched").and_then(Value::as_i64) {
+                max_ctx_touched = max_ctx_touched.max(t);
+            }
+            if let Some(held) = ctx.get("held").and_then(Value::as_array) {
+                for item in held {
+                    if let Some(id) = item.as_str() {
+                        push_id(&mut injected, id);
+                    } else if let Some(pair) = item.as_array()
+                        && let Some(id) = pair.first().and_then(Value::as_str)
+                    {
+                        push_id(&mut injected, id);
+                    } else if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        push_id(&mut injected, id);
+                    }
+                }
+            }
+        }
+    }
+
+    if injected.is_empty()
+        && let Some(manifest) = entry
+            .get("checkpoint")
+            .and_then(|c| c.get("manifest"))
+            .and_then(Value::as_array)
+    {
+        for item in manifest {
+            if let Some(id) = item.as_str() {
+                push_id(&mut injected, id);
+            }
+        }
+    }
+
+    let last_active_ms = entry
+        .get("lastActiveMs")
+        .or_else(|| entry.get("last_active_ms"))
+        .and_then(Value::as_i64)
+        .map_or_else(
+            || {
+                let touched = entry
+                    .get("touched")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(max_ctx_touched);
+                normalize_epoch_ms(touched)
+            },
+            normalize_epoch_ms,
+        );
+
+    Some((
+        last_active_ms,
+        serde_json::json!({
+            "sessionId": sid,
+            "injectedMemoryIds": injected,
+            "lastActiveMs": last_active_ms,
+        }),
+    ))
+}
+
+fn read_active_reflex_sessions(data_dir: &FsPath) -> Vec<Value> {
+    let sessions_path = data_dir.join("reflex").join("sessions.json");
+    let Ok(raw) = fs::read_to_string(sessions_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+
+    let mut rows: Vec<(i64, String, Value)> = Vec::new();
+    match parsed {
+        Value::Object(map) => {
+            if let Some(arr) = map.get("sessions").and_then(Value::as_array) {
+                for item in arr {
+                    let sid = item
+                        .get("sessionId")
+                        .or_else(|| item.get("session_id"))
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some((ms, val)) = parse_session_entry(sid, item) {
+                        rows.push((ms, sid.to_string(), val));
+                    }
+                }
+            } else {
+                for (sid, entry) in &map {
+                    if let Some((ms, val)) = parse_session_entry(sid, entry) {
+                        rows.push((ms, sid.clone(), val));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let sid = item
+                    .get("sessionId")
+                    .or_else(|| item.get("session_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some((ms, val)) = parse_session_entry(sid, &item) {
+                    rows.push((ms, sid.to_string(), val));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, val)| val).collect()
+}
+
+async fn load_observatory_contradictions(state: &AppState) -> Vec<Value> {
+    let storage_clone = std::sync::Arc::clone(&state.storage);
+    if let Ok(val) = crate::tools::contradictions::execute(
+        &storage_clone,
+        Some(serde_json::json!({ "limit": 30 })),
+    )
+    .await
+        && let Some(arr) = val.get("contradictions").and_then(Value::as_array)
+    {
+        return arr.clone();
+    }
+    if crate::strata_memory::is_strata_backend(state.storage.as_ref())
+        && let Ok(Json(val)) = recorded_tension_pairs(state, 30)
+        && let Some(arr) = val.get("contradictions").and_then(Value::as_array)
+    {
+        return arr.clone();
+    }
+    Vec::new()
+}
 
 /// Single-request live Strata bootstrap payload for the WebGPU Observatory:
 /// up to 200 live memories with deterministic 64-bit FNV-1a split UIDs,
-/// recorded graph edges among those memories, real Strata log head + mesh
-/// digest metadata, recent Operator gate stops, and active governance mode.
+/// codebase/file/symbol/commit/project anchors, recorded graph edges among
+/// those memories, real Strata log head + mesh digest metadata, recent
+/// Operator gate executions (`STOP` + `ALLOW` + `PASS`), active sessions,
+/// recorded contradictions, verification commands, and active governance mode.
 ///
 /// Always answers `200 OK` with `nodes: []` and `edges: []` on an empty Strata
 /// store — never `404`.
@@ -3893,9 +4282,8 @@ pub async fn get_observatory_bootstrap(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     let nodes = state.storage.get_all_nodes(200, 0).map_err(storage_error)?;
-    let total_memories = memory_count(&state.storage).unwrap_or_else(|_| {
-        i64::try_from(nodes.len()).unwrap_or(0)
-    });
+    let total_memories = memory_count(&state.storage)
+        .unwrap_or_else(|_| i64::try_from(nodes.len()).unwrap_or(0));
 
     let strata_meta = crate::strata_memory::read_store(state.storage.as_ref(), |store| {
         let head = store.log().head();
@@ -3924,23 +4312,24 @@ pub async fn get_observatory_bootstrap(
         (0, zeros.clone(), zeros.clone(), zeros, 0, 0)
     });
 
+    let strata_anchors = collect_strata_anchors(state.storage.as_ref(), &nodes);
     let mut loaded_ids: HashSet<&str> = HashSet::with_capacity(nodes.len());
     let mut nodes_json: Vec<Value> = Vec::with_capacity(nodes.len());
     for n in &nodes {
         loaded_ids.insert(n.id.as_str());
-        let uid = vestige_telemetry::fnv1a_64(n.id.as_bytes());
-        let uid_lo = u32::try_from(uid & 0xFFFF_FFFF).unwrap_or(0);
-        let uid_hi = u32::try_from(uid >> 32).unwrap_or(0);
+        let (uid_lo, uid_hi) = split_uid64(&n.id);
         let label = if n.content.chars().count() > 80 {
             format!("{}...", n.content.chars().take(77).collect::<String>())
         } else {
             n.content.clone()
         };
+        let enriched = enrich_node(n, &strata_anchors);
         nodes_json.push(serde_json::json!({
             "id": n.id,
             "uidLo": uid_lo,
             "uidHi": uid_hi,
             "label": label,
+            "headline": enriched.headline,
             "content": n.content,
             "nodeType": n.node_type,
             "retention": n.retention_strength,
@@ -3951,6 +4340,11 @@ pub async fn get_observatory_bootstrap(
             "createdAt": n.created_at.to_rfc3339(),
             "updatedAt": n.updated_at.to_rfc3339(),
             "sealed": is_open_strata,
+            "fileAnchor": enriched.file_anchor,
+            "symbolAnchor": enriched.symbol_anchor,
+            "commitAnchor": enriched.commit_anchor,
+            "projectAnchor": enriched.project_anchor,
+            "isSuppressed": enriched.is_suppressed,
         }));
     }
 
@@ -3971,15 +4365,15 @@ pub async fn get_observatory_bootstrap(
             )) {
                 continue;
             }
-            let src_uid = vestige_telemetry::fnv1a_64(e.source_id.as_bytes());
-            let dst_uid = vestige_telemetry::fnv1a_64(e.target_id.as_bytes());
+            let (src_lo, src_hi) = split_uid64(&e.source_id);
+            let (dst_lo, dst_hi) = split_uid64(&e.target_id);
             edges_json.push(serde_json::json!({
                 "source": e.source_id,
                 "target": e.target_id,
-                "sourceUidLo": u32::try_from(src_uid & 0xFFFF_FFFF).unwrap_or(0),
-                "sourceUidHi": u32::try_from(src_uid >> 32).unwrap_or(0),
-                "targetUidLo": u32::try_from(dst_uid & 0xFFFF_FFFF).unwrap_or(0),
-                "targetUidHi": u32::try_from(dst_uid >> 32).unwrap_or(0),
+                "sourceUidLo": src_lo,
+                "sourceUidHi": src_hi,
+                "targetUidLo": dst_lo,
+                "targetUidHi": dst_hi,
                 "weight": e.strength,
                 "edgeType": e.link_type,
             }));
@@ -3987,7 +4381,10 @@ pub async fn get_observatory_bootstrap(
     }
 
     let stops_raw = tokio::task::spawn_blocking(|| {
-        crate::tools::precedent::execute_wide(Some(serde_json::json!({ "limit": 60 })), 60)
+        crate::tools::precedent::execute_wide(
+            Some(serde_json::json!({ "decision": "all", "limit": 100 })),
+            100,
+        )
     })
     .await
     .ok()
@@ -4005,6 +4402,8 @@ pub async fn get_observatory_bootstrap(
         (Vec::new(), serde_json::json!({ "items": [], "total": 0 }))
     };
 
+    let active_sessions = read_active_reflex_sessions(state.storage.data_dir());
+    let contradictions = load_observatory_contradictions(&state).await;
     let review_mode = read_review_mode(&state);
     let pending_count = state.storage.count_pending_memory_prs().unwrap_or(0);
 
@@ -4034,11 +4433,731 @@ pub async fn get_observatory_bootstrap(
         },
         "stops": stop_items,
         "operator": stops_envelope,
+        "activeSessions": active_sessions,
+        "contradictions": contradictions,
+        "verifyCommands": {
+            "commitProofCli": "vestige verify-proof --repo . --commit HEAD",
+            "strataVerifyEndpoint": "/api/strata/verify",
+        },
         "mode": review_mode.as_str(),
         "pendingCount": pending_count,
         "governance": {
             "mode": review_mode.as_str(),
             "pendingCount": pending_count,
+        },
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ObservatoryWhyParams {
+    #[serde(alias = "memoryId")]
+    pub memory_id: Option<String>,
+    #[serde(alias = "stopDigest")]
+    pub stop_digest: Option<String>,
+    pub session: Option<String>,
+    pub file: Option<String>,
+    pub rule: Option<String>,
+    pub target: Option<String>,
+}
+
+fn trimmed_opt(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let na = a.trim().replace('\\', "/");
+    let nb = b.trim().replace('\\', "/");
+    let ca = na.strip_prefix("./").unwrap_or(&na);
+    let cb = nb.strip_prefix("./").unwrap_or(&nb);
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca == cb {
+        return true;
+    }
+    ca.ends_with(&format!("/{cb}")) || cb.ends_with(&format!("/{ca}"))
+}
+
+fn tokenize_for_context_match(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+        .map(|tok| tok.trim_matches('.').to_ascii_lowercase())
+        .filter(|tok| tok.len() >= 3)
+        .collect()
+}
+
+fn format_why_memory_entry(
+    node: &KnowledgeNode,
+    enriched: &NodeEnrichment,
+    relation: &str,
+) -> Value {
+    let (uid_lo, uid_hi) = split_uid64(&node.id);
+    serde_json::json!({
+        "kind": "memory",
+        "id": node.id,
+        "uidLo": uid_lo,
+        "uidHi": uid_hi,
+        "headline": enriched.headline,
+        "content": node.content,
+        "nodeType": node.node_type,
+        "fileAnchor": enriched.file_anchor,
+        "symbolAnchor": enriched.symbol_anchor,
+        "commitAnchor": enriched.commit_anchor,
+        "projectAnchor": enriched.project_anchor,
+        "retention": node.retention_strength,
+        "storageStrength": node.storage_strength,
+        "isSuppressed": enriched.is_suppressed,
+        "relation": relation,
+    })
+}
+
+fn resolve_why_anchor_node(
+    storage: &vestige_core::Storage,
+    loaded_nodes: &[KnowledgeNode],
+    strata_anchors: &std::collections::HashMap<String, (Option<String>, Option<String>)>,
+    memory_id: Option<&str>,
+    file: Option<&str>,
+) -> Option<KnowledgeNode> {
+    if let Some(mid) = memory_id {
+        if let Ok(Some(node)) = storage.get_node(mid) {
+            return Some(node);
+        }
+        let resolution = storage.resolve_handle(mid);
+        if let Some(first_id) = resolution.ids.first()
+            && let Ok(Some(node)) = storage.get_node(first_id)
+        {
+            return Some(node);
+        }
+        if let Some((cand_id, _)) = resolution.candidates.first()
+            && let Ok(Some(node)) = storage.get_node(cand_id)
+        {
+            return Some(node);
+        }
+        if let Some(found) = loaded_nodes.iter().find(|n| n.id.starts_with(mid)) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(target_file) = file {
+        for n in loaded_nodes {
+            let enriched = enrich_node(n, strata_anchors);
+            if enriched
+                .file_anchor
+                .as_deref()
+                .is_some_and(|fa| paths_overlap(fa, target_file))
+            {
+                return Some(n.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Causal lineage & execution inspector (`GET /api/observatory/why`).
+///
+/// Explains *why* an agent tool call was stopped or allowed (Case A: `stop_digest` /
+/// `rule` / `target`) or *what* upstream causes and downstream blast radius a
+/// `Strata` memory or file carries (Case B: `memory_id` / `file`).
+/// Always answers `200 OK` with `{ focusKind, inputs, intent, verdict, blastRadius }`.
+pub async fn get_observatory_why(
+    State(state): State<AppState>,
+    Query(params): Query<ObservatoryWhyParams>,
+) -> Result<Json<Value>, ApiError> {
+    let mem_param = trimmed_opt(params.memory_id.as_deref());
+    let digest_param = trimmed_opt(params.stop_digest.as_deref())
+        .map(|d| d.strip_prefix("op-receipt-").unwrap_or(d));
+    let session_param = trimmed_opt(params.session.as_deref());
+    let file_param = trimmed_opt(params.file.as_deref());
+    let rule_param = trimmed_opt(params.rule.as_deref());
+    let target_param = trimmed_opt(params.target.as_deref());
+
+    let loaded_nodes = state.storage.get_all_nodes(200, 0).unwrap_or_default();
+    let strata_anchors = collect_strata_anchors(state.storage.as_ref(), &loaded_nodes);
+    let contradictions_all = load_observatory_contradictions(&state).await;
+
+    let is_stop_case = digest_param.is_some()
+        || (mem_param.is_none() && (rule_param.is_some() || target_param.is_some()));
+
+    if is_stop_case {
+        let digest_owned = digest_param.map(str::to_ascii_lowercase);
+        let rule_owned = rule_param.map(str::to_ascii_lowercase);
+        let target_owned = target_param.map(ToString::to_string);
+        let session_owned = session_param.map(ToString::to_string);
+
+        let matched_receipt = tokio::task::spawn_blocking(move || {
+            let body = crate::tools::precedent::execute_wide(
+                Some(serde_json::json!({ "decision": "all", "limit": 200 })),
+                200,
+            )
+            .ok()?;
+            let items = body.get("items")?.as_array()?;
+            if let Some(ref want_digest) = digest_owned
+                && let Some(hit) = items.iter().find(|it| {
+                    it.get("digest")
+                        .and_then(Value::as_str)
+                        .map(str::to_ascii_lowercase)
+                        .is_some_and(|d| d == *want_digest || d.starts_with(want_digest))
+                })
+            {
+                return Some(hit.clone());
+            }
+            if (rule_owned.is_some() || target_owned.is_some())
+                && let Some(hit) = items.iter().find(|it| {
+                    let rule_ok = rule_owned.as_ref().is_none_or(|want_r| {
+                        let r1 = it
+                            .get("commitment")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let r2 = it
+                            .get("rule")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        r1 == *want_r || r2 == *want_r || r1.contains(want_r) || r2.contains(want_r)
+                    });
+                    let target_ok = target_owned.as_ref().is_none_or(|want_t| {
+                        [
+                            it.get("action_preview").and_then(Value::as_str),
+                            it.get("target").and_then(Value::as_str),
+                            it.get("command").and_then(Value::as_str),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.contains(want_t.as_str()))
+                    });
+                    let sess_ok = session_owned.as_ref().is_none_or(|want_s| {
+                        it.get("session").and_then(Value::as_str) == Some(want_s.as_str())
+                    });
+                    rule_ok && target_ok && sess_ok
+                })
+            {
+                return Some(hit.clone());
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let decision = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("decision"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if rule_param.is_some() { "STOP" } else { "PASS" })
+            .to_string();
+
+        let rule_code = matched_receipt
+            .as_ref()
+            .and_then(|r| {
+                r.get("commitment")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        r.get("rule")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+            })
+            .or(rule_param)
+            .map(ToString::to_string);
+
+        let compiled_rule = rule_code.as_deref().and_then(|code| {
+            let snap = vestige_rules::load_snapshot(state.storage.data_dir());
+            snap.rules
+                .into_iter()
+                .find(|r| r.rule_id.eq_ignore_ascii_case(code))
+        });
+
+        let detail = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("detail"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| compiled_rule.as_ref().map(|r| r.summary.clone()))
+            .or_else(|| {
+                rule_code
+                    .as_ref()
+                    .map(|code| format!("Evaluated deterministic enforcement rule {code}"))
+            })
+            .unwrap_or_default();
+
+        let action_preview = matched_receipt
+            .as_ref()
+            .and_then(|r| {
+                r.get("action_preview")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        r.get("command")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        r.get("target")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+            .or(target_param)
+            .or(file_param)
+            .unwrap_or("")
+            .to_string();
+
+        let runtime_val = matched_receipt
+            .as_ref()
+            .and_then(|r| {
+                r.get("runtime")
+                    .or_else(|| r.get("source"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map_or(Value::Null, |s| Value::String(s.to_string()));
+
+        let effective_session = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("session"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(session_param)
+            .map(ToString::to_string);
+
+        let tool_val = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("tool"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |s| Value::String(s.to_string()));
+
+        let cwd_str = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let timestamp_str = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("ts_utc"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| Utc::now().to_rfc3339(), ToString::to_string);
+
+        let latency_us = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("latency_us"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        let owasp_asi = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("owasp_asi"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |s| Value::String(s.to_string()));
+
+        let digest_val = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("digest"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(digest_param)
+            .map_or(Value::Null, |s| Value::String(s.to_string()));
+
+        let mut affected_files = extract_file_paths_from_text(&action_preview);
+        if let Some(explicit_target) = matched_receipt
+            .as_ref()
+            .and_then(|r| r.get("target"))
+            .and_then(Value::as_str)
+            .or(target_param)
+        {
+            for p in extract_file_paths_from_text(explicit_target) {
+                if !affected_files.contains(&p) {
+                    affected_files.push(p);
+                }
+            }
+        }
+        if let Some(f) = file_param {
+            let clean_f = f.replace('\\', "/");
+            if !affected_files.contains(&clean_f) {
+                affected_files.push(clean_f);
+            }
+        }
+
+        let primary_file_anchor = affected_files.first().cloned().or_else(|| {
+            cwd_str
+                .as_deref()
+                .and_then(normalize_file_candidate)
+        });
+
+        let mut inputs: Vec<Value> = Vec::new();
+        if let Some(ref code) = rule_code {
+            let (uid_lo, uid_hi) = split_uid64(code);
+            let rule_headline = if detail.is_empty() {
+                code.clone()
+            } else {
+                clean_headline(&detail)
+            };
+            inputs.push(serde_json::json!({
+                "kind": "rule",
+                "id": code,
+                "uidLo": uid_lo,
+                "uidHi": uid_hi,
+                "headline": rule_headline,
+                "content": detail,
+                "nodeType": "rule",
+                "fileAnchor": primary_file_anchor,
+                "retention": 1.0,
+                "storageStrength": 5.0,
+                "isSuppressed": false,
+                "relation": "firing_rule",
+            }));
+        }
+
+        let active_sessions = read_active_reflex_sessions(state.storage.data_dir());
+        let mut session_injected_ids: HashSet<String> = HashSet::new();
+        if let Some(ref sid) = effective_session {
+            for s in &active_sessions {
+                if s.get("sessionId").and_then(Value::as_str) == Some(sid.as_str())
+                    && let Some(arr) = s.get("injectedMemoryIds").and_then(Value::as_array)
+                {
+                    for id_val in arr {
+                        if let Some(id_str) = id_val.as_str() {
+                            session_injected_ids.insert(id_str.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref rule) = compiled_rule {
+            session_injected_ids.insert(rule.source_memory_id.clone());
+        }
+
+        let action_tokens = tokenize_for_context_match(&action_preview);
+        let mut candidate_memories: Vec<(u8, Value, String)> = Vec::new();
+        for n in &loaded_nodes {
+            let enriched = enrich_node(n, &strata_anchors);
+            if session_injected_ids.contains(&n.id) {
+                candidate_memories.push((
+                    0,
+                    format_why_memory_entry(n, &enriched, "hydrated_in_session"),
+                    n.id.clone(),
+                ));
+                continue;
+            }
+            let shares_file = enriched.file_anchor.as_deref().is_some_and(|fa| {
+                affected_files.iter().any(|af| paths_overlap(fa, af))
+                    || fa
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|base| action_tokens.contains(&base.to_ascii_lowercase()))
+            });
+            if shares_file {
+                candidate_memories.push((
+                    1,
+                    format_why_memory_entry(n, &enriched, "file_context"),
+                    n.id.clone(),
+                ));
+                continue;
+            }
+            if matches!(n.node_type.as_str(), "rule" | "decision") && !action_tokens.is_empty() {
+                let mem_tokens = tokenize_for_context_match(&n.content);
+                if mem_tokens.intersection(&action_tokens).next().is_some() {
+                    candidate_memories.push((
+                        2,
+                        format_why_memory_entry(n, &enriched, "file_context"),
+                        n.id.clone(),
+                    ));
+                }
+            }
+        }
+        candidate_memories.sort_by_key(|(prio, _, _)| *prio);
+        let mut involved_ids: HashSet<String> = HashSet::new();
+        for (_, val, id) in candidate_memories.into_iter().take(6) {
+            involved_ids.insert(id);
+            inputs.push(val);
+        }
+
+        let mut dependent_memories: Vec<Value> = Vec::new();
+        if !affected_files.is_empty() {
+            for n in &loaded_nodes {
+                let enriched = enrich_node(n, &strata_anchors);
+                if enriched
+                    .file_anchor
+                    .as_deref()
+                    .is_some_and(|fa| affected_files.iter().any(|af| paths_overlap(fa, af)))
+                {
+                    involved_ids.insert(n.id.clone());
+                    dependent_memories.push(format_why_memory_entry(
+                        n,
+                        &enriched,
+                        "anchored_to_file",
+                    ));
+                }
+            }
+        }
+
+        let matching_contradictions: Vec<Value> = contradictions_all
+            .into_iter()
+            .filter(|c| {
+                let a = c.get("memory_a_id").and_then(Value::as_str).unwrap_or("");
+                let b = c.get("memory_b_id").and_then(Value::as_str).unwrap_or("");
+                involved_ids.contains(a) || involved_ids.contains(b)
+            })
+            .collect();
+
+        return Ok(Json(serde_json::json!({
+            "focusKind": "stop",
+            "inputs": inputs,
+            "intent": {
+                "runtime": runtime_val,
+                "session": effective_session,
+                "tool": tool_val,
+                "action": action_preview,
+                "cwd": cwd_str,
+                "timestamp": timestamp_str,
+            },
+            "verdict": {
+                "decision": decision,
+                "latencyUs": latency_us,
+                "processSpawned": decision != "STOP",
+                "ruleId": rule_code,
+                "owaspAsi": owasp_asi,
+                "detail": detail,
+                "digest": digest_val,
+            },
+            "blastRadius": {
+                "affectedFiles": affected_files,
+                "dependentMemories": dependent_memories,
+                "contradictions": matching_contradictions,
+                "traceEvents": [],
+            },
+        })));
+    }
+
+    // Case B: `memory_id` or `file` provided (Strata memory slab or file filter).
+    let focus_kind = if mem_param.is_some() {
+        "memory"
+    } else if file_param.is_some() {
+        "file"
+    } else {
+        "memory"
+    };
+
+    let Some(anchor) = resolve_why_anchor_node(
+        state.storage.as_ref(),
+        &loaded_nodes,
+        &strata_anchors,
+        mem_param,
+        file_param,
+    ) else {
+        let fallback_files: Vec<String> = file_param
+            .map_or_default(|f| vec![f.replace('\\', "/")]);
+        return Ok(Json(serde_json::json!({
+            "focusKind": focus_kind,
+            "inputs": [],
+            "intent": {
+                "source": Value::Null,
+                "createdAt": Value::Null,
+                "nodeType": Value::Null,
+                "headline": file_param.or(mem_param).unwrap_or_default(),
+            },
+            "verdict": {
+                "decision": "UNANCHORED",
+                "processSpawned": false,
+                "detail": "No matching Strata memory found for requested handle",
+            },
+            "blastRadius": {
+                "affectedFiles": fallback_files,
+                "dependentMemories": [],
+                "contradictions": [],
+                "traceEvents": [],
+            },
+        })));
+    };
+
+    let mut all_anchors = strata_anchors;
+    if !all_anchors.contains_key(&anchor.id) {
+        for (k, v) in collect_strata_anchors(state.storage.as_ref(), std::slice::from_ref(&anchor))
+        {
+            all_anchors.insert(k, v);
+        }
+    }
+    let anchor_enriched = enrich_node(&anchor, &all_anchors);
+    let all_edges = state.storage.get_all_connections().unwrap_or_default();
+
+    // 1. Walk real causal connections 2 hops upstream (`target_id == current` -> `source_id`).
+    let mut upstream_ids: Vec<String> = Vec::new();
+    let mut visited_up: HashSet<String> = HashSet::from([anchor.id.clone()]);
+    let mut up_queue = std::collections::VecDeque::from([(anchor.id.clone(), 0u8)]);
+    while let Some((curr, depth)) = up_queue.pop_front() {
+        if depth >= 2 {
+            continue;
+        }
+        for edge in &all_edges {
+            if edge.target_id == curr
+                && edge.source_id != curr
+                && visited_up.insert(edge.source_id.clone())
+            {
+                upstream_ids.push(edge.source_id.clone());
+                up_queue.push_back((edge.source_id.clone(), depth + 1));
+            }
+        }
+    }
+
+    let mut inputs: Vec<Value> = Vec::new();
+    for uid in &upstream_ids {
+        if let Ok(Some(up_node)) = state.storage.get_node(uid) {
+            if !all_anchors.contains_key(&up_node.id) {
+                for (k, v) in
+                    collect_strata_anchors(state.storage.as_ref(), std::slice::from_ref(&up_node))
+                {
+                    all_anchors.insert(k, v);
+                }
+            }
+            let up_enriched = enrich_node(&up_node, &all_anchors);
+            inputs.push(format_why_memory_entry(
+                &up_node,
+                &up_enriched,
+                "upstream_cause",
+            ));
+        }
+    }
+
+    // 2. Downstream blast radius via `storage.blast_radius` (depth <= 4) + 3-hop forward edge walk.
+    let mut downstream_ids: Vec<(String, String)> = Vec::new();
+    let mut seen_down: HashSet<String> = HashSet::from([anchor.id.clone()]);
+    if let Ok(report) = state.storage.blast_radius(&anchor.id, false) {
+        for item in report.affected {
+            if item.id != anchor.id && item.depth <= 4 && seen_down.insert(item.id.clone()) {
+                downstream_ids.push((item.id, item.via));
+            }
+        }
+    }
+    let mut down_queue = std::collections::VecDeque::from([(anchor.id.clone(), 0u8)]);
+    let mut bfs_visited: HashSet<String> = HashSet::from([anchor.id.clone()]);
+    while let Some((curr, depth)) = down_queue.pop_front() {
+        if depth >= 3 {
+            continue;
+        }
+        for edge in &all_edges {
+            if edge.source_id == curr
+                && edge.target_id != curr
+                && bfs_visited.insert(edge.target_id.clone())
+            {
+                if seen_down.insert(edge.target_id.clone()) {
+                    downstream_ids.push((edge.target_id.clone(), edge.link_type.clone()));
+                }
+                down_queue.push_back((edge.target_id.clone(), depth + 1));
+            }
+        }
+    }
+
+    if let Some(target_file) = file_param {
+        for n in &loaded_nodes {
+            if n.id == anchor.id || upstream_ids.contains(&n.id) {
+                continue;
+            }
+            let en = enrich_node(n, &all_anchors);
+            if en
+                .file_anchor
+                .as_deref()
+                .is_some_and(|fa| paths_overlap(fa, target_file))
+                && seen_down.insert(n.id.clone())
+            {
+                downstream_ids.push((n.id.clone(), "same_file".to_string()));
+            }
+        }
+    }
+
+    let mut affected_files: Vec<String> = Vec::new();
+    let mut push_file = |f: Option<&str>| {
+        if let Some(path) = f.map(str::trim).filter(|p| !p.is_empty()) {
+            let norm = path.replace('\\', "/");
+            if !affected_files.contains(&norm) {
+                affected_files.push(norm);
+            }
+        }
+    };
+    push_file(file_param);
+    push_file(anchor_enriched.file_anchor.as_deref());
+
+    let mut dependent_memories: Vec<Value> = Vec::new();
+    for (did, via_rel) in &downstream_ids {
+        if let Ok(Some(down_node)) = state.storage.get_node(did) {
+            if !all_anchors.contains_key(&down_node.id) {
+                for (k, v) in collect_strata_anchors(
+                    state.storage.as_ref(),
+                    std::slice::from_ref(&down_node),
+                ) {
+                    all_anchors.insert(k, v);
+                }
+            }
+            let down_enriched = enrich_node(&down_node, &all_anchors);
+            push_file(down_enriched.file_anchor.as_deref());
+            dependent_memories.push(format_why_memory_entry(
+                &down_node,
+                &down_enriched,
+                via_rel,
+            ));
+        }
+    }
+
+    let mut involved_ids: HashSet<&str> = HashSet::from([anchor.id.as_str()]);
+    for id in &upstream_ids {
+        involved_ids.insert(id.as_str());
+    }
+    for (id, _) in &downstream_ids {
+        involved_ids.insert(id.as_str());
+    }
+    let matching_contradictions: Vec<Value> = contradictions_all
+        .into_iter()
+        .filter(|c| {
+            let a = c.get("memory_a_id").and_then(Value::as_str).unwrap_or("");
+            let b = c.get("memory_b_id").and_then(Value::as_str).unwrap_or("");
+            involved_ids.contains(a) || involved_ids.contains(b)
+        })
+        .collect();
+
+    let trace_events: Vec<Value> = state
+        .storage
+        .get_trace(&anchor.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|ev| serde_json::to_value(ev).ok())
+        .collect();
+
+    let verdict_decision = if anchor_enriched.is_suppressed {
+        "SUPPRESSED"
+    } else {
+        "COMMITTED"
+    };
+
+    Ok(Json(serde_json::json!({
+        "focusKind": focus_kind,
+        "inputs": inputs,
+        "intent": {
+            "id": anchor.id,
+            "source": anchor.source,
+            "createdAt": anchor.created_at.to_rfc3339(),
+            "nodeType": anchor.node_type,
+            "headline": anchor_enriched.headline,
+            "fileAnchor": anchor_enriched.file_anchor,
+        },
+        "verdict": {
+            "decision": verdict_decision,
+            "processSpawned": false,
+            "detail": "Persisted in Strata append-only causal log",
+            "latencyUs": 0,
+            "ruleId": Value::Null,
+            "owaspAsi": Value::Null,
+            "digest": Value::Null,
+        },
+        "blastRadius": {
+            "affectedFiles": affected_files,
+            "dependentMemories": dependent_memories,
+            "contradictions": matching_contradictions,
+            "traceEvents": trace_events,
         },
     })))
 }

@@ -138,11 +138,12 @@ fn build_guarded_router(state: AppState, guard: AccessGuard) -> (Router, AppStat
         .route("/graph", get(handlers::serve_graph))
         // WebSocket for real-time events
         .route("/ws", get(websocket::ws_handler))
-        // Observatory live Strata bootstrap + cryptographic log verification
+        // Observatory live Strata bootstrap, causal why-inspector + cryptographic log verification
         .route(
             "/api/observatory/bootstrap",
             get(handlers::get_observatory_bootstrap),
         )
+        .route("/api/observatory/why", get(handlers::get_observatory_why))
         .route("/api/strata/verify", get(handlers::verify_strata_log))
         // Memory CRUD
         .route("/api/memories", get(handlers::list_memories))

@@ -138,14 +138,14 @@
 				datePublished: RELEASE_DATE,
 				url: `${SITE_URL}/playground/`,
 				description:
-					'Try to bypass Vestige local Rust PreToolUse guardrails live in your browser across git destruction, cloud teardown, secret exfiltration, Unicode smuggling, and test exit-code masking.'
+					'Try to bypass Vestige local Rust PreToolUse deterministic execution gates live in your browser across git destruction, cloud teardown, secret exfiltration, Unicode smuggling, and test exit-code masking.'
 			},
 			{
 				'@type': 'FAQPage',
 				mainEntity: [
 					{
 						'@type': 'Question',
-						name: 'Can I test Vestige coding-agent guardrails without installing anything?',
+						name: 'Can I test Vestige coding-agent deterministic execution gates without installing anything?',
 						acceptedAnswer: {
 							'@type': 'Answer',
 							text: 'Yes. The Vestige Interactive Firewall Playground lets you test destructive git commands, cloud teardown, secret exfiltration, Unicode smuggling, and fake-green test commands directly in your browser with shareable URLs.'
@@ -158,7 +158,7 @@
 </script>
 
 <HubShell
-	title="Vestige Interactive Firewall Playground | Try to Bypass 102 Rust Guardrail Rules"
+	title="Vestige Interactive Firewall Playground | Try to Bypass 102 Rust Deterministic Execution Gates"
 	description="Test Vestige's deterministic PreToolUse coding-agent firewall live in your browser. Try git reset --hard, terraform destroy, .env exfiltration, Unicode Bidi Trojans, and fake-green test commands."
 	path="/playground/"
 	{jsonLd}

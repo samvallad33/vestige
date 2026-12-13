@@ -21,6 +21,14 @@ export class ObservatoryOffscreenRenderer {
         wasm.observatoryoffscreenrenderer_focus_on_node(this.__wbg_ptr, idx);
     }
     /**
+     * @param {number} uid_lo
+     * @param {number} uid_hi
+     * @param {boolean} suppressed
+     */
+    mark_node_suppressed(uid_lo, uid_hi, suppressed) {
+        wasm.observatoryoffscreenrenderer_mark_node_suppressed(this.__wbg_ptr, uid_lo, uid_hi, suppressed);
+    }
+    /**
      * @param {number} idx
      * @returns {number}
      */
@@ -62,11 +70,31 @@ export class ObservatoryOffscreenRenderer {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
     }
+    reset_replay_state() {
+        wasm.observatoryoffscreenrenderer_reset_replay_state(this.__wbg_ptr);
+    }
+    /**
+     * @param {Uint32Array} flat_uid_pairs
+     */
+    set_causal_focus_uids(flat_uid_pairs) {
+        const ptr0 = passArray32ToWasm0(flat_uid_pairs, wasm.__wbindgen_export);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.observatoryoffscreenrenderer_set_causal_focus_uids(this.__wbg_ptr, ptr0, len0);
+    }
     /**
      * @param {number} idx
      */
     set_hovered_node(idx) {
         wasm.observatoryoffscreenrenderer_set_hovered_node(this.__wbg_ptr, idx);
+    }
+    /**
+     * @param {number} idx
+     * @param {number} column
+     * @param {number} group_hash
+     * @param {boolean} suppressed
+     */
+    set_node_column_and_group(idx, column, group_hash, suppressed) {
+        wasm.observatoryoffscreenrenderer_set_node_column_and_group(this.__wbg_ptr, idx, column, group_hash, suppressed);
     }
     /**
      * @param {number} idx
@@ -81,6 +109,12 @@ export class ObservatoryOffscreenRenderer {
         const ptr0 = passArray32ToWasm0(flat_quads, wasm.__wbindgen_export);
         const len0 = WASM_VECTOR_LEN;
         wasm.observatoryoffscreenrenderer_set_strata_edges(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {boolean} plan_2d
+     */
+    set_top_down_plan(plan_2d) {
+        wasm.observatoryoffscreenrenderer_set_top_down_plan(this.__wbg_ptr, plan_2d);
     }
     /**
      * @param {number} iterations
@@ -126,6 +160,14 @@ export class ObservatoryRenderer {
         wasm.observatoryrenderer_focus_on_node(this.__wbg_ptr, idx);
     }
     /**
+     * @param {number} uid_lo
+     * @param {number} uid_hi
+     * @param {boolean} suppressed
+     */
+    mark_node_suppressed(uid_lo, uid_hi, suppressed) {
+        wasm.observatoryrenderer_mark_node_suppressed(this.__wbg_ptr, uid_lo, uid_hi, suppressed);
+    }
+    /**
      * @param {number} idx
      * @returns {number}
      */
@@ -167,11 +209,31 @@ export class ObservatoryRenderer {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
     }
+    reset_replay_state() {
+        wasm.observatoryrenderer_reset_replay_state(this.__wbg_ptr);
+    }
+    /**
+     * @param {Uint32Array} flat_uid_pairs
+     */
+    set_causal_focus_uids(flat_uid_pairs) {
+        const ptr0 = passArray32ToWasm0(flat_uid_pairs, wasm.__wbindgen_export);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.observatoryrenderer_set_causal_focus_uids(this.__wbg_ptr, ptr0, len0);
+    }
     /**
      * @param {number} idx
      */
     set_hovered_node(idx) {
         wasm.observatoryrenderer_set_hovered_node(this.__wbg_ptr, idx);
+    }
+    /**
+     * @param {number} idx
+     * @param {number} column
+     * @param {number} group_hash
+     * @param {boolean} suppressed
+     */
+    set_node_column_and_group(idx, column, group_hash, suppressed) {
+        wasm.observatoryrenderer_set_node_column_and_group(this.__wbg_ptr, idx, column, group_hash, suppressed);
     }
     /**
      * @param {number} idx
@@ -186,6 +248,12 @@ export class ObservatoryRenderer {
         const ptr0 = passArray32ToWasm0(flat_quads, wasm.__wbindgen_export);
         const len0 = WASM_VECTOR_LEN;
         wasm.observatoryrenderer_set_strata_edges(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {boolean} plan_2d
+     */
+    set_top_down_plan(plan_2d) {
+        wasm.observatoryrenderer_set_top_down_plan(this.__wbg_ptr, plan_2d);
     }
     /**
      * @param {number} iterations
@@ -238,6 +306,15 @@ export function events_dropped_count() {
  */
 export function focus_on_node(idx) {
     wasm.focus_on_node(idx);
+}
+
+/**
+ * @param {number} uid_lo
+ * @param {number} uid_hi
+ * @param {boolean} suppressed
+ */
+export function mark_node_suppressed(uid_lo, uid_hi, suppressed) {
+    wasm.mark_node_suppressed(uid_lo, uid_hi, suppressed);
 }
 
 /**
@@ -320,6 +397,10 @@ export function reset_camera() {
     wasm.reset_camera();
 }
 
+export function reset_replay_state() {
+    wasm.reset_replay_state();
+}
+
 /**
  * @param {number} sector_id
  */
@@ -337,10 +418,29 @@ export function set_camera_orbit(yaw, pitch, distance) {
 }
 
 /**
+ * @param {Uint32Array} flat_uid_pairs
+ */
+export function set_causal_focus_uids(flat_uid_pairs) {
+    const ptr0 = passArray32ToWasm0(flat_uid_pairs, wasm.__wbindgen_export);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.set_causal_focus_uids(ptr0, len0);
+}
+
+/**
  * @param {number} idx
  */
 export function set_hovered_node(idx) {
     wasm.set_hovered_node(idx);
+}
+
+/**
+ * @param {number} idx
+ * @param {number} column
+ * @param {number} group_hash
+ * @param {boolean} suppressed
+ */
+export function set_node_column_and_group(idx, column, group_hash, suppressed) {
+    wasm.set_node_column_and_group(idx, column, group_hash, suppressed);
 }
 
 /**
@@ -357,6 +457,13 @@ export function set_strata_edges(flat_quads) {
     const ptr0 = passArray32ToWasm0(flat_quads, wasm.__wbindgen_export);
     const len0 = WASM_VECTOR_LEN;
     wasm.set_strata_edges(ptr0, len0);
+}
+
+/**
+ * @param {boolean} plan_2d
+ */
+export function set_top_down_plan(plan_2d) {
+    wasm.set_top_down_plan(plan_2d);
 }
 
 /**
@@ -735,7 +842,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return __wasm_bindgen_func_elem_1364(a, state0.b, arg0, arg1);
+                        return __wasm_bindgen_func_elem_1391(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -1276,12 +1383,12 @@ function __wbg_get_imports() {
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 27, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_407);
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_434);
             return addHeapObject(ret);
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 68, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1349);
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1376);
             return addHeapObject(ret);
         },
         __wbindgen_generic_0000000000000003: function(arg0) {
@@ -1313,18 +1420,18 @@ function __wbg_get_imports() {
     };
 }
 
-function __wasm_bindgen_func_elem_407(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_407(arg0, arg1, addHeapObject(arg2));
+function __wasm_bindgen_func_elem_434(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_434(arg0, arg1, addHeapObject(arg2));
 }
 
-function __wasm_bindgen_func_elem_1364(arg0, arg1, arg2, arg3) {
-    wasm.__wasm_bindgen_func_elem_1364(arg0, arg1, addHeapObject(arg2), addHeapObject(arg3));
+function __wasm_bindgen_func_elem_1391(arg0, arg1, arg2, arg3) {
+    wasm.__wasm_bindgen_func_elem_1391(arg0, arg1, addHeapObject(arg2), addHeapObject(arg3));
 }
 
-function __wasm_bindgen_func_elem_1349(arg0, arg1, arg2) {
+function __wasm_bindgen_func_elem_1376(arg0, arg1, arg2) {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
-        wasm.__wasm_bindgen_func_elem_1349(retptr, arg0, arg1, addHeapObject(arg2));
+        wasm.__wasm_bindgen_func_elem_1376(retptr, arg0, arg1, addHeapObject(arg2));
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         if (r1) {

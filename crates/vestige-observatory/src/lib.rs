@@ -1,8 +1,9 @@
-//! `vestige-observatory`: Rust `wgpu` + `CubeCL` (`wasm32`) precision 3D `Strata` observatory.
+//! `vestige-observatory`: Rust `wgpu` + `CubeCL` (`wasm32`) 2.5D Architectural Causal DAG
+//! & PCB Execution Bus Engine.
 //!
 //! Zero Three.js, zero TS WebGPU pipelines, zero fake seeded nodes or screensaver shaders,
 //! 100% Slang-compiled WGSL shaders (`environment_sky`, `strata_chladni`, `causal_edges`, `tonemap`),
-//! and deterministic 3D causal layout + kinetic crystal springs (`cubecl_kernels`).
+//! and deterministic 4-column Sugiyama + Barycenter causal bus layout (`cubecl_kernels`).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -106,6 +107,48 @@ pub(crate) mod wasm_api {
                 is_live_birth,
             )
         })
+    }
+
+    #[wasm_bindgen]
+    pub fn set_node_column_and_group(
+        idx: u32,
+        column: u32,
+        group_hash: u32,
+        suppressed: bool,
+    ) {
+        BRIDGE.with(|b| {
+            b.borrow_mut()
+                .set_node_column_and_group(idx, column, group_hash, suppressed);
+        });
+    }
+
+    #[wasm_bindgen]
+    pub fn set_causal_focus_uids(flat_uid_pairs: &[u32]) {
+        BRIDGE.with(|b| {
+            b.borrow_mut().set_causal_focus_uids(flat_uid_pairs);
+        });
+    }
+
+    #[wasm_bindgen]
+    pub fn mark_node_suppressed(uid_lo: u32, uid_hi: u32, suppressed: bool) {
+        BRIDGE.with(|b| {
+            b.borrow_mut()
+                .mark_node_suppressed(uid_lo, uid_hi, suppressed);
+        });
+    }
+
+    #[wasm_bindgen]
+    pub fn reset_replay_state() {
+        BRIDGE.with(|b| {
+            b.borrow_mut().reset_replay_state();
+        });
+    }
+
+    #[wasm_bindgen]
+    pub fn set_top_down_plan(plan_2d: bool) {
+        BRIDGE.with(|b| {
+            b.borrow_mut().set_top_down_plan(plan_2d);
+        });
     }
 
     #[wasm_bindgen]

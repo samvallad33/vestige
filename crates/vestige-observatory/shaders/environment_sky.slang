@@ -1,8 +1,13 @@
-// environment_sky.slang — Precision machined titanium-obsidian architectural astrolabe stage
-// (#03060c zenith -> #060d18 horizon) with fwidth-anti-aliased axonometric coordinate datum
-// lines on floor y = -1.65, 5 engraved concentric FSRS-7 retention horizon rings
-// (r = 1.2, 2.1, 3.0, 3.9, 4.8) with 24-degree Vernier tick marks, and real-event-only
-// expanding radial shockwave prism rings originating from focus_impulse_pos.xyz.
+// environment_sky.slang — Bare-Metal Oxide / CAD Architectural Lithography Workplane:
+// - Flat deep carbon #090B0E background (zero glowing horizon fog, zero concentric bullseye rings,
+//   zero radial Vernier rays)
+// - #0D1117 ground workplane at y = 0.0
+// - Crisp 1px screen-space anti-aliased rectilinear engineering grid (0.6 world-unit major
+//   divisions in #1A222D hairlines)
+// - 4 Distinct Vertical Causal Bus Stage Tracks at x = -3.6, -1.2, +1.2, +3.6 separated by
+//   crisp dashed/ticked lane dividers at x = -2.4, 0.0, +2.4
+// - Raised steel gate threshold spine along x = +1.2 (Column 3 Execution Gate)
+// - Decaying perimeter pulse strictly ONLY when a real energy_flux event arrives (0.0 motion idle).
 
 import common;
 
@@ -15,9 +20,9 @@ struct VertOut
 [[vk::binding(0, 0)]]
 ConstantBuffer<ObservatoryUniforms> u_frame;
 
-static const float FLOOR_Y = -1.65;
-static const float DEG24_RAD = 24.0 * (PI / 180.0); // 15 major Vernier sectors around 360 deg
-static const float DEG6_RAD  = 6.0 * (PI / 180.0);  // 60 minor Vernier sub-ticks around 360 deg
+static const float WORKPLANE_Y = 0.0;
+static const float BOARD_HALF_X = 4.80;
+static const float BOARD_HALF_Z = 3.12;
 
 [shader("vertex")]
 VertOut vs_main(uint vid : SV_VertexID)
@@ -29,9 +34,11 @@ VertOut vs_main(uint vid : SV_VertexID)
     return o;
 }
 
-float aa_line(float dist_world, float half_width, float fw)
+// True 1px screen-space anti-aliased hairline from world-space distance and fwidth derivative.
+float hairline_1px(float dist_world, float fw)
 {
-    return 1.0 - smoothstep(0.0, max(fw * 1.25, 1e-4), dist_world - half_width);
+    float px = max(fw, 1e-4);
+    return 1.0 - smoothstep(0.0, px * 1.15, dist_world - px * 0.35);
 }
 
 [shader("fragment")]
@@ -40,151 +47,133 @@ float4 fs_main(VertOut inp) : SV_Target
     float3 cam = u_frame.camera_pos.xyz;
     float3 rd = unproject_ray(inp.ndc, u_frame.inv_view_proj, cam);
 
-    // 1. Machined Titanium-Obsidian Architectural Dome (#03060c zenith -> #060d18 horizon)
-    float3 zenith_lin  = srgb_to_linear_exact(float3(3.0 / 255.0, 6.0 / 255.0, 12.0 / 255.0));
-    float3 horizon_lin = srgb_to_linear_exact(float3(6.0 / 255.0, 13.0 / 255.0, 24.0 / 255.0));
-    float3 nadir_lin   = srgb_to_linear_exact(float3(4.0 / 255.0, 8.0 / 255.0, 16.0 / 255.0));
+    // 1. Flat deep carbon #090B0E background (zero glowing fog, zero animated sky)
+    float3 bg_col = cad_bg_carbon();
 
-    float elev = clamp(rd.y, -1.0, 1.0);
-    float h_factor = exp(-abs(elev) * 2.6);
-    float3 base_sky = lerp((elev >= 0.0) ? zenith_lin : nadir_lin, horizon_lin, h_factor);
-
-    // Subtle overhead precision architectural rim light reflection gradient (static, zero screensaver motion)
-    float dome_band = exp(-abs(elev - 0.02) * 14.0);
-    base_sky += float3(0.0020, 0.0052, 0.0105) * dome_band;
-
-    // Compute floor plane intersection & derivatives strictly in uniform control flow for WebGPU fwidth compliance!
-    float safe_rdy = (rd.y < -1e-4) ? rd.y : -1e-4;
-    float raw_t = (FLOOR_Y - cam.y) / safe_rdy;
+    // Compute y = 0.0 workplane intersection and ALL derivatives in uniform control flow!
+    float safe_rdy = (abs(rd.y) > 1e-4) ? rd.y : -1e-4;
+    float raw_t = (WORKPLANE_Y - cam.y) / safe_rdy;
     float clamped_t = clamp(raw_t, 0.0, 64.0);
     float2 xz = cam.xz + rd.xz * clamped_t;
-    float r = length(xz);
 
-    float2 fw_xz = fwidth(xz);
-    float fw_r = fwidth(r);
-    float fw_world = max(max(fw_xz.x, fw_xz.y), 1e-4);
+    float2 fw_xz = max(fwidth(xz), float2(1e-4, 1e-4));
+    float fw_world = max(fw_xz.x, fw_xz.y);
 
-    float floor_valid = (rd.y < -0.003 && raw_t > 0.0 && raw_t < 60.0) ? 1.0 : 0.0;
-    float dist_fade = floor_valid * smoothstep(54.0, 7.0, raw_t) * exp(-r * 0.055);
+    float hit_plane = (rd.y < -0.002 && raw_t > 0.0 && raw_t < 60.0) ? 1.0 : 0.0;
 
-    // 2. Brushed Titanium-Obsidian Datum Stage Surface at y = -1.65
-    float stage_disc = 1.0 - smoothstep(4.85, 7.2, r);
-    float3 titanium_plate = float3(0.0022, 0.0046, 0.0088) * stage_disc;
+    // Drafting board rectangular workplane envelope (crisp board deck + clean margin into #090B0E)
+    float dx_board = abs(xz.x) - BOARD_HALF_X;
+    float dz_board = abs(xz.y) - BOARD_HALF_Z;
+    float rect_dist = max(dx_board, dz_board);
+    float inside_board = 1.0 - smoothstep(-fw_world, fw_world * 1.5, rect_dist);
+    float outer_sheet = 1.0 - smoothstep(0.0, 2.2, max(abs(xz.x) - 5.4, abs(xz.y) - 3.6));
 
-    // Axonometric coordinate datum lines (major 0.90m grid, fine 0.30m sub-datum, cardinal X=0 / Z=0 axes)
-    float2 major_cell = abs(frac(xz / 0.90 + 0.5) - 0.5) * 0.90;
-    float2 minor_cell = abs(frac(xz / 0.30 + 0.5) - 0.5) * 0.30;
+    // Base #0D1117 workplane
+    float3 plane_col = lerp(bg_col, cad_workplane(), outer_sheet);
 
-    float major_gx = aa_line(major_cell.x, 0.0025, fw_xz.x);
-    float major_gz = aa_line(major_cell.y, 0.0025, fw_xz.y);
-    float major_grid = max(major_gx, major_gz);
+    // 2. 4 Distinct Vertical Causal Bus Stage Tracks along X = -3.6, -1.2, +1.2, +3.6
+    static const float TRACK_X[4] = { -3.6, -1.2, 1.2, 3.6 };
+    float track_bed = 0.0;
+    float track_spine = 0.0;
+    [unroll]
+    for (int c = 0; c < 4; ++c)
+    {
+        float d_track = abs(xz.x - TRACK_X[c]);
+        float in_lane = (1.0 - smoothstep(0.86, 0.90, d_track)) * inside_board;
+        track_bed = max(track_bed, in_lane);
 
-    float minor_gx = aa_line(minor_cell.x, 0.0012, fw_xz.x);
-    float minor_gz = aa_line(minor_cell.y, 0.0012, fw_xz.y);
-    float minor_grid = max(minor_gx, minor_gz) * smoothstep(14.0, 4.5, raw_t);
+        // Subtle interrupted center-datum ticks along each track spine
+        float spine_dash = step(0.55, frac(xz.y / 0.30 + 0.5));
+        track_spine = max(track_spine, hairline_1px(d_track, fw_xz.x) * spine_dash * inside_board);
+    }
 
-    float axis_x = aa_line(abs(xz.y), 0.0045, fw_xz.y);
-    float axis_z = aa_line(abs(xz.x), 0.0045, fw_xz.x);
-    float cardinal_axes = max(axis_x, axis_z) * smoothstep(11.0, 4.0, r);
+    // Recessed lithography stage track tint
+    float3 track_tint = srgb_u8(15.0, 21.0, 28.0);
+    plane_col = lerp(plane_col, track_tint, track_bed * 0.65);
 
-    // Diagonal 45-degree axonometric astrolabe cross-hairs inside r < 5.1
-    float diag_a = abs(xz.x - xz.y) * 0.70710678;
-    float diag_b = abs(xz.x + xz.y) * 0.70710678;
-    float diag_axes = max(aa_line(diag_a, 0.0018, fw_world), aa_line(diag_b, 0.0018, fw_world))
-                    * smoothstep(5.4, 4.6, r);
+    // 3. Crisp 1px Rectilinear Engineering Grid (0.6 world-unit major divisions, #1A222D hairlines)
+    float2 major_cell = abs(frac(xz / 0.60 + 0.5) - 0.5) * 0.60;
+    float2 sub_cell   = abs(frac(xz / 0.20 + 0.5) - 0.5) * 0.20;
 
-    // 3. Five Engraved Concentric FSRS-7 Retention Horizon Rings (r = 1.2, 2.1, 3.0, 3.9, 4.8) + 24-deg Vernier Ticks
-    float angle = atan2(xz.y, xz.x);
+    float gx_major = hairline_1px(major_cell.x, fw_xz.x);
+    float gz_major = hairline_1px(major_cell.y, fw_xz.y);
+    float grid_major = max(gx_major, gz_major) * outer_sheet;
 
-    // Seam-free perpendicular world distance to nearest 24-degree major tick ray and 6-degree minor tick ray
-    float a24 = round(angle / DEG24_RAD) * DEG24_RAD;
-    float2 dir24 = float2(cos(a24), sin(a24));
-    float ortho24 = abs(-xz.x * dir24.y + xz.y * dir24.x);
-    float tick24_ray = aa_line(ortho24, 0.0040, fw_world);
+    float gx_sub = hairline_1px(sub_cell.x, fw_xz.x);
+    float gz_sub = hairline_1px(sub_cell.y, fw_xz.y);
+    float grid_sub = max(gx_sub, gz_sub) * smoothstep(14.0, 5.0, raw_t) * inside_board;
 
-    float a6 = round(angle / DEG6_RAD) * DEG6_RAD;
-    float2 dir6 = float2(cos(a6), sin(a6));
-    float ortho6 = abs(-xz.x * dir6.y + xz.y * dir6.x);
-    float tick6_ray = aa_line(ortho6, 0.0020, fw_world);
+    float3 grid_col = cad_grid_hairline();
+    plane_col = lerp(plane_col, grid_col, clamp(grid_sub * 0.26 + grid_major * 0.88 + track_spine * 0.35, 0.0, 1.0));
 
-    static const float HORIZONS[5] = { 1.2, 2.1, 3.0, 3.9, 4.8 };
-    float rings_accum = 0.0;
-    float ticks_accum = 0.0;
-    float inner_core_weight = 0.0;
+    // 4. Crisp Dashed / Ticked Lane Dividers at x = -2.4, x = 0.0, and x = +2.4
+    static const float DIVIDER_X[3] = { -2.4, 0.0, 2.4 };
+    float divider_mask = 0.0;
+    float z_tick_cell = abs(frac(xz.y / 0.60 + 0.5) - 0.5) * 0.60;
+    float z_on_tick = hairline_1px(z_tick_cell, fw_xz.y);
+    float dash_pattern = smoothstep(0.26, 0.32, frac(xz.y / 0.24 + 0.5));
 
     [unroll]
-    for (int i = 0; i < 5; ++i)
+    for (int d = 0; d < 3; ++d)
     {
-        float hr = HORIZONS[i];
-        float dr = abs(r - hr);
-        float ring_stroke = aa_line(dr, 0.0055, fw_r);
-        rings_accum = max(rings_accum, ring_stroke);
-
-        // 24-degree major Vernier tick marks straddling each horizon ring (+-0.085m)
-        float in_major_band = 1.0 - smoothstep(0.065, 0.090, dr);
-        // 6-degree fine Vernier sub-ticks (+-0.042m)
-        float in_minor_band = 1.0 - smoothstep(0.028, 0.044, dr);
-
-        ticks_accum = max(ticks_accum, tick24_ray * in_major_band);
-        ticks_accum = max(ticks_accum, tick6_ray * in_minor_band * 0.55);
-
-        if (i == 0)
-        {
-            inner_core_weight = ring_stroke;
-        }
+        float dx_div = abs(xz.x - DIVIDER_X[d]);
+        float v_dashed = hairline_1px(dx_div, fw_xz.x) * dash_pattern;
+        // Precision cross-hair Vernier registration ticks at every 0.6 Z major grid intersection
+        float h_tick = z_on_tick * (1.0 - smoothstep(0.055, 0.068, dx_div));
+        divider_mask = max(divider_mask, max(v_dashed, h_tick) * inside_board);
     }
 
-    // Central constitutional spindle anchor reticle (r = 0.34)
-    float center_reticle = aa_line(abs(r - 0.34), 0.0040, fw_r)
-                         + aa_line(r, 0.014, fw_r) * 0.75;
+    float3 divider_steel = srgb_u8(46.0, 61.0, 82.0);
+    plane_col = lerp(plane_col, divider_steel, clamp(divider_mask * 0.92, 0.0, 1.0));
 
-    float3 slate_datum = float3(0.014, 0.032, 0.058);
-    float3 cyan_engraved = float3(0.032, 0.145, 0.275);
-    float3 amber_engraved = float3(0.180, 0.095, 0.018);
+    // 5. Subtle Raised Steel Gate Threshold Line along x = +1.2 (Column 3 Execution Gate)
+    float d_gate = abs(xz.x - 1.2);
+    float gate_center = hairline_1px(d_gate, fw_xz.x);
+    float gate_rails  = hairline_1px(abs(d_gate - 0.042), fw_xz.x) * 0.65;
+    float gate_notches = hairline_1px(abs(frac(xz.y / 0.30 + 0.5) - 0.5) * 0.30, fw_xz.y)
+                       * (1.0 - smoothstep(0.036, 0.046, d_gate)) * 0.55;
+    float gate_threshold = clamp(gate_center + gate_rails + gate_notches, 0.0, 1.0) * inside_board;
+    float3 gate_steel = lerp(cad_slab_bevel(), cad_slate_muted(), 0.55);
+    plane_col = lerp(plane_col, gate_steel, gate_threshold * 0.85);
 
-    float3 stage_col = titanium_plate;
-    stage_col += slate_datum * (minor_grid * 0.38 + major_grid * 0.85 + diag_axes * 0.55);
-    stage_col += lerp(slate_datum, cyan_engraved, 0.65) * cardinal_axes * 0.95;
-    stage_col += cyan_engraved * (rings_accum * 1.10 + ticks_accum * 0.95 + center_reticle * 0.85);
-    stage_col += amber_engraved * inner_core_weight * 0.55;
+    // Crisp 1px outer CAD lithography board perimeter frame
+    float perim_dist = abs(rect_dist);
+    float perim_line = hairline_1px(perim_dist, fw_world) * step(rect_dist, fw_world * 3.0);
+    plane_col = lerp(plane_col, cad_slab_bevel(), perim_line * 0.80);
 
-    // 4. Real-Event-Only Expanding Radial Shockwave Prism Rings from focus_impulse_pos.xyz
-    // Strictly active ONLY when energy_flux.x > 0.01 || energy_flux.y > 0.01 || energy_flux.w > 0.01!
+    // 6. Subtle Decaying Perimeter Pulse strictly ONLY when a real energy_flux event arrives
+    // (0.0 motion when idle!)
     float4 flux = u_frame.energy_flux;
-    if (flux.x > 0.01 || flux.y > 0.01 || flux.w > 0.01)
+    float max_flux = max(max(flux.x, flux.y), max(flux.z, flux.w));
+    if (max_flux > 0.004)
     {
-        float2 imp_xz = u_frame.focus_impulse_pos.xz;
-        float imp_kind = u_frame.focus_impulse_pos.w;
-        float imp_dist = length(xz - imp_xz);
-        float active_env = clamp(max(max(flux.x, flux.y), flux.w), 0.0, 1.0);
-
-        // Deterministic outward expansion driven directly by the real impulse decay envelope (1.0 -> 0.01)
-        float expand_t = 1.0 - active_env;
-        float wave_r1 = 0.18 + expand_t * 4.65;
-        float wave_r2 = max(0.10, wave_r1 - 0.42);
-
-        float ring1 = exp(-abs(imp_dist - wave_r1) * 14.0) + aa_line(abs(imp_dist - wave_r1), 0.012, fw_world) * 0.85;
-        float ring2 = exp(-abs(imp_dist - wave_r2) * 20.0) * 0.55;
-        float origin_beacon = exp(-imp_dist * 4.5) * active_env * 0.45;
-
-        float3 shock_col = COL_ICE_CYAN;
-        if (flux.y > 0.05 || imp_kind > 1.5 && imp_kind < 2.5)
+        float3 pulse_col = cad_cyan();
+        if (flux.y >= flux.x && flux.y > 0.02)
         {
-            shock_col = COL_CRIMSON_ROSE;
+            pulse_col = cad_crimson();
         }
-        else if (flux.w > 0.05 || imp_kind >= 2.5)
+        else if (flux.w > 0.05 && flux.w >= flux.x)
         {
-            shock_col = COL_AMBER_GOLD;
+            pulse_col = cad_amber();
         }
-        else if (imp_kind > 0.5)
+        else if (u_frame.focus_impulse_pos.w > 0.5 && u_frame.focus_impulse_pos.w < 1.5)
         {
-            shock_col = lerp(COL_EMERALD, COL_ICE_CYAN, 0.35);
+            pulse_col = cad_emerald();
         }
 
-        float envelope_fade = smoothstep(0.01, 0.12, active_env);
-        stage_col += shock_col * (ring1 + ring2 + origin_beacon) * (active_env * envelope_fade * 1.15);
+        float env = clamp(max_flux, 0.0, 1.0);
+        // Perimeter border illumination + tight gate-threshold bus response
+        float perim_glow = (perim_line + exp(-perim_dist * 18.0) * 0.35 * inside_board) * env;
+        float gate_bus_pulse = gate_center * inside_board * clamp(max(flux.x, flux.y), 0.0, 1.0) * 0.65;
+
+        // Localized lithography contact pad ring around focus_impulse_pos.xz
+        float2 imp_d = abs(xz - u_frame.focus_impulse_pos.xz);
+        float pad_rect = max(imp_d.x - (0.42 + (1.0 - env) * 0.35), imp_d.y - (0.22 + (1.0 - env) * 0.20));
+        float pad_trace = hairline_1px(abs(pad_rect), fw_world) * inside_board * env * 0.85;
+
+        plane_col += pulse_col * (perim_glow * 0.95 + gate_bus_pulse + pad_trace) * 1.25;
     }
 
-    float3 col = base_sky + stage_col * dist_fade;
-    return float4(col, 1.0);
+    float3 out_col = lerp(bg_col, plane_col, hit_plane);
+    return float4(out_col, 1.0);
 }

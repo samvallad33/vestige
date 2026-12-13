@@ -1,1 +1,0 @@
-import"../chunks/D-gRBJxW.js";import"../chunks/Slahdkcf.js";import"../chunks/D-mlfkfT.js";import{t as e}from"../chunks/CKvRf1yh.js";function t(t){e(t,{mode:`Palace`})}export{t as component};

@@ -1,20 +1,19 @@
 /**
  * Black-box telemetry frame recorder & millisecond-accurate scrubber.
  * Persists raw 256-byte `#[repr(C)]` `TelemetryFrame`s from `/ws` so any live
- * session can be scrubbed backward frame-by-frame to the exact millisecond
- * `Operator` blocked a command or `RSB` surfaced a memory.
+ * session can be scrubbed backward frame-by-frame with clean state resets.
  */
 
 export const TELEMETRY_FRAME_BYTES = 256;
 
 export const EVENT_KIND_NAMES: Record<number, string> = {
-	1: 'RsbHydration',
-	2: 'OperatorPreToolUse',
-	3: 'OperatorPostToolUse',
-	4: 'StrataCommit',
-	5: 'PassportLifecycle',
-	6: 'EventsDropped',
-	7: 'Heartbeat'
+	1: 'Memory Hydrated',
+	2: 'Pre-Execution Check',
+	3: 'Tool Completed',
+	4: 'Memory Committed',
+	5: 'Subagent Passport',
+	6: 'Telemetry Backpressure',
+	7: 'Daemon Heartbeat'
 };
 
 export interface RecordedTelemetryFrame {
@@ -57,7 +56,7 @@ export class ReceiptReplayBuffer {
 			seq,
 			timestampUs,
 			kind,
-			kindName: EVENT_KIND_NAMES[kind] ?? 'Unknown',
+			kindName: EVENT_KIND_NAMES[kind] ?? 'Unknown Event',
 			bytes: copy
 		};
 		if (this.frames.length >= this.capacity) {

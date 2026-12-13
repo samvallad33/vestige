@@ -41,7 +41,7 @@
 
 <HubShell
 	title="Vestige vs Mem0 | Local Rust Alternative With Zero Vector Databases"
-	description="Compare Vestige and Mem0 across Keep It InMind, LongMemEval-S, LoCoMo-10, local CPU execution, OpenAI embedding costs, and built-in coding-agent command guardrails."
+	description="Compare Vestige and Mem0 across Keep It InMind, LongMemEval-S, LoCoMo-10, local CPU execution, OpenAI embedding costs, and built-in coding-agent deterministic execution gates."
 	path="/vs/mem0/"
 	{jsonLd}
 >
@@ -54,7 +54,7 @@
 				What is the best local Mem0 alternative with zero vector databases?
 			</h1>
 			<p class="text-sm leading-relaxed text-[#c6deda]">
-				Vestige replaces Mem0's Python runtime, vector store, and LLM fact-extraction calls with a single local Rust binary that runs at zero API cost and combines deterministic cross-session memory with 102 pre-execution command guardrails.
+				Vestige replaces Mem0's Python runtime, vector store, and LLM fact-extraction calls with a single local Rust binary that runs at zero API cost and combines deterministic cross-session memory with 102 pre-execution deterministic execution gates.
 			</p>
 		</header>
 

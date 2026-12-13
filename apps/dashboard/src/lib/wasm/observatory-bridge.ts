@@ -1,8 +1,8 @@
 /**
  * Live WASM + Dual-Plane Telemetry Host Bridge connecting:
- *  - `vestige-observatory` (`wgpu` + `CubeCL` + 5 data-bound Slang->WGSL shaders WASM)
+ *  - `vestige-observatory` (`wgpu` + `CubeCL` + Slang->WGSL 4-column Causal Bus WASM)
  *  - `vestige-audio` (`#![no_std]` zero-alloc `AudioWorklet` WASM over SharedArrayBuffer)
- *  - `GET /api/observatory/bootstrap` (`Strata` causal graph, head hashes, precedent stops)
+ *  - `GET /api/observatory/bootstrap` (`Strata` causal graph, head hashes, precedent verdicts)
  *  - `/ws` binary 256-byte `TelemetryFrame` + JSON `VestigeEvent` streams
  *
  * Strictly zero synthetic startup seeds, zero fake hashes, zero simulated bursts.
@@ -10,14 +10,23 @@
 
 import { base } from '$app/paths';
 import {
+	DEFAULT_COMMIT_PROOF_CLI,
+	enrichBootstrapNode,
+	extractFileAnchor,
+	extractHeadline,
 	fetchObservatoryBootstrap,
+	fnv1a32,
+	fnv1a64Parts,
 	isNonZeroHexDigest,
-	type GovernanceMode,
+	normalizeAgentRuntime,
+	normalizeNodeTypeLabel,
+	smartMiddlePath,
+	type ContradictionRecord,
+	type EnrichedStrataNode,
 	type ObservatoryBootstrapResponse,
 	type OperatorChainStatus,
 	type OperatorStopItem,
 	type StrataBootstrapEdge,
-	type StrataBootstrapNode,
 	type StrataHeadSummary
 } from '$lib/api/vestige-client';
 import { ReceiptReplayBuffer, TELEMETRY_FRAME_BYTES } from '$lib/observatory/receipt-replay';
@@ -40,24 +49,43 @@ export interface ObservatoryWasmModule {
 		isLiveBirth: boolean
 	): number;
 	set_strata_edges(flatQuads: Uint32Array): void;
-	solve_strata_layout(iterations: number): void;
+	solve_strata_layout?(iterations: number): void;
+	solve_causal_layout?(iterations?: number): void;
 	pick_node_at_ndc(ndcX: number, ndcY: number): number;
 	project_node_to_ndc(idx: number): Float32Array;
+	node_count?(): number;
+	edge_count?(): number;
 	node_uid_lo(idx: number): number;
 	node_uid_hi(idx: number): number;
+	node_kind_at?(idx: number): number;
 	set_hovered_node(idx: number): void;
 	set_selected_node(idx: number): void;
 	focus_on_node(idx: number): void;
 	set_active_sector?(sectorId: number): void;
 	set_camera_orbit?(yaw: number, pitch: number, distance: number): void;
+	orbit_camera?(deltaYaw: number, deltaPitch: number): void;
+	zoom_camera?(delta: number): void;
 	reset_camera?(): void;
+	// Wave 2B Causal Bus & Replay State Methods (wrapped defensively via typeof === 'function')
+	set_node_column_and_group?(
+		idx: number,
+		column: number,
+		groupHash: number,
+		suppressed: boolean
+	): void;
+	set_causal_focus_uids?(flatUidPairs: Uint32Array): void;
+	mark_node_suppressed?(uidLo: number, uidHi: number, suppressed: boolean): void;
+	reset_replay_state?(): void;
+	set_top_down_plan?(plan2d: boolean): void;
 	step_and_render(dtSec: number, width: number, height: number): void;
 	step_and_render_offscreen?(dtSec: number, width: number, height: number): Promise<Uint8Array>;
 	drain_audio_triggers(outFloats: Float32Array): number;
 	events_dropped_count(): bigint;
 }
 
-export type TelemetryTone = 'cyan' | 'emerald' | 'amber' | 'rose' | 'violet';
+export type SignalTone = 'cyan' | 'emerald' | 'amber' | 'crimson';
+export type HumanVerdict = 'STOPPED' | 'ALLOWED' | 'RECALLED' | 'SAVED';
+export type CausalColumn = 0 | 1 | 2 | 3;
 
 export interface DecodedTelemetrySummary {
 	uid: string;
@@ -65,25 +93,35 @@ export interface DecodedTelemetrySummary {
 	timestampMs: number;
 	kind: number;
 	kindName: string;
-	badge: string;
-	tone: TelemetryTone;
+	verdict: HumanVerdict;
+	actorKind: 'agent' | 'strata' | 'passport';
+	source: string;
 	runtime: string;
 	sessionKey: string;
+	cwd: string;
 	tool: string;
 	target: string;
+	headline: string;
+	fileAnchor: string | null;
 	ruleId: string;
 	owaspAsi: string;
 	receiptDigest: string;
 	detail: string;
+	tone: SignalTone;
 	stdoutSlice?: string;
 	latencyUs?: number;
 	relatedNodeId?: string;
+	uidLo?: number;
+	uidHi?: number;
+	agentUidLo?: number;
+	agentUidHi?: number;
 }
 
 export interface LiveAgentSession {
 	key: string;
 	runtime: string;
 	sessionHex: string;
+	cwd: string;
 	passCount: number;
 	blockCount: number;
 	lastTool: string;
@@ -92,26 +130,74 @@ export interface LiveAgentSession {
 	lastSeenMs: number;
 }
 
-export interface LivePassportBranch {
-	branchId: string;
-	parentBranchId: string;
-	status: 'FORK' | 'JOIN' | 'QUARANTINE';
-	label: string;
-	updatedAtMs: number;
+export interface CausalBusEntity {
+	key: string;
+	gpuIdx: number;
+	uidLo: number;
+	uidHi: number;
+	column: CausalColumn;
+	entityKind: 'memory' | 'agent' | 'gate' | 'outcome';
+	eyebrow: string;
+	headline: string;
+	tone: SignalTone;
+	isSuppressed: boolean;
+	timestampMs: number;
+	priorityBase: number;
+	memoryId?: string;
+	stopDigest?: string;
+	eventUid?: string;
+	ruleId?: string;
+	runtime?: string;
+	sessionKey?: string;
+	fileAnchor?: string | null;
+	searchText: string;
 }
 
 export interface ProjectedDiegeticCallout {
 	key: string;
-	nodeId: string;
+	entityKey: string;
 	gpuIdx: number;
+	column: CausalColumn;
+	entityKind: CausalBusEntity['entityKind'];
 	tx: number;
 	ty: number;
-	side: 1 | -1;
-	offsetY: number;
+	elbowX: number;
+	elbowY: number;
+	boxX: number;
+	boxY: number;
+	boxW: number;
+	boxH: number;
 	eyebrow: string;
 	primary: string;
-	ageLabel: string;
-	mode: 'commit' | 'block' | 'lock';
+	tone: SignalTone;
+	focused: boolean;
+	suppressed: boolean;
+	memoryId?: string;
+	stopDigest?: string;
+	eventUid?: string;
+	ruleId?: string;
+	fileAnchor?: string | null;
+}
+
+export interface CalloutPlacementCandidate {
+	key: string;
+	entityKey: string;
+	gpuIdx: number;
+	column: CausalColumn;
+	entityKind: CausalBusEntity['entityKind'];
+	tx: number;
+	ty: number;
+	eyebrow: string;
+	primary: string;
+	tone: SignalTone;
+	focused: boolean;
+	suppressed: boolean;
+	priority: number;
+	memoryId?: string;
+	stopDigest?: string;
+	eventUid?: string;
+	ruleId?: string;
+	fileAnchor?: string | null;
 }
 
 export interface ObservatoryStatus {
@@ -120,12 +206,13 @@ export interface ObservatoryStatus {
 	daemonUptimeSecs: number;
 	wasmReady: boolean;
 	audioReady: boolean;
-	sharedArrayBuffer: boolean;
+	audioMuted: boolean;
+	plan2d: boolean;
 	eventsDropped: number;
 	frameCount: number;
+	scrubIndex: number;
+	scrubbing: boolean;
 	lastKind: string;
-	pulseTone: TelemetryTone;
-	pulseEnergy: number;
 	railFlash: 'none' | 'block' | 'commit' | 'rsb';
 	rsbCount: number;
 	passCount: number;
@@ -137,29 +224,26 @@ export interface ObservatoryStatus {
 	p50LatencyUs: number;
 	p99LatencyUs: number;
 	latencyHistory: number[];
-	lastRuntime: string;
-	lastTool: string;
-	lastMerkleTip: string;
-	lastPtySlice: string;
 	totalMemories: number;
 	suppressedCount: number;
 	strata: StrataHeadSummary;
-	governanceMode: GovernanceMode;
-	pendingPrCount: number;
 	operatorChain: OperatorChainStatus | null;
-	nodes: StrataBootstrapNode[];
+	commitProofCli: string;
+	nodes: EnrichedStrataNode[];
 	edges: StrataBootstrapEdge[];
-	hoveredNodeId: string | null;
-	selectedNodeId: string | null;
+	stops: OperatorStopItem[];
+	contradictions: ContradictionRecord[];
+	hoveredEntityKey: string | null;
+	selectedEntityKey: string | null;
 	callouts: ProjectedDiegeticCallout[];
 	activeSessions: LiveAgentSession[];
-	activePassports: LivePassportBranch[];
+	codingAgents: string[];
 	recentEvents: DecodedTelemetrySummary[];
 }
 
 export interface ObservatoryHostCallbacks {
 	onStatus?: (status: ObservatoryStatus) => void;
-	onNodeSelected?: (node: StrataBootstrapNode | null) => void;
+	onEntitySelected?: (entity: CausalBusEntity | null) => void;
 }
 
 export const RUNTIME_NAMES: readonly string[] = [
@@ -257,7 +341,7 @@ async function loadObservatoryWasm(): Promise<ObservatoryWasmModule> {
 
 export function modeToSectorId(mode: string): number {
 	const m = mode.trim().toLowerCase();
-	if (m === 'guard') return 1;
+	if (m === 'guard' || m === 'executionstops' || m === 'stops') return 1;
 	if (m === 'graph' || m === 'explore' || m === 'patterns' || m === 'duplicates') return 2;
 	if (
 		m === 'field' ||
@@ -269,7 +353,16 @@ export function modeToSectorId(mode: string): number {
 		return 3;
 	}
 	if (m === 'trace' || m === 'causal' || m === 'reasoning' || m === 'contradictions') return 4;
-	if (m === 'ledger' || m === 'blackbox' || m === 'timeline' || m === 'memory-prs') return 5;
+	if (
+		m === 'ledger' ||
+		m === 'integrityproof' ||
+		m === 'proof' ||
+		m === 'blackbox' ||
+		m === 'timeline' ||
+		m === 'memory-prs'
+	) {
+		return 5;
+	}
 	if (
 		m === 'memories' ||
 		m === 'memory' ||
@@ -367,8 +460,21 @@ export function decodePreToolUseFrame(bytes: Uint8Array): {
 
 function nodeKindFromType(nodeType: string): number {
 	const t = nodeType.toLowerCase();
-	if (t.includes('rule') || t.includes('directive') || t.includes('policy') || t.includes('antibody')) {
+	if (t.includes('rule') || t.includes('directive') || t.includes('policy') || t === 'decision') {
 		return 1;
+	}
+	return 0;
+}
+
+function columnForStrataNode(node: EnrichedStrataNode): CausalColumn {
+	const t = node.nodeType.toLowerCase();
+	if (
+		t === 'event' ||
+		t === 'commit' ||
+		node.source === 'git-hook' ||
+		node.tags.some((tag) => tag.startsWith('commit-receipt') || tag === 'git-commit')
+	) {
+		return 3;
 	}
 	return 0;
 }
@@ -381,14 +487,29 @@ function edgeKindFromType(edgeType: string): number {
 	return 0;
 }
 
-function formatAgeSeconds(timestampMs: number, nowMs: number): string {
-	const sec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
-	if (sec < 60) return `00:${String(sec).padStart(2, '0')}s AGO`;
-	const min = Math.floor(sec / 60);
-	const rem = sec % 60;
-	if (min < 60) return `${String(min).padStart(2, '0')}m:${String(rem).padStart(2, '0')}s AGO`;
-	const hr = Math.floor(min / 60);
-	return `${hr}h AGO`;
+function truncateClean(text: string, maxChars: number): string {
+	const single = text.replace(/\s+/g, ' ').trim();
+	if (single.length <= maxChars) return single;
+	return `${single.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function describeGateReason(
+	isStop: boolean,
+	ruleId: string,
+	detail: string,
+	tool: string,
+	command: string
+): string {
+	const cleanDetail = detail.trim();
+	if (cleanDetail && !cleanDetail.includes('::')) {
+		return truncateClean(cleanDetail, 62);
+	}
+	if (isStop) {
+		return ruleId
+			? `${ruleId} blocked ${tool} before process spawn`
+			: `Pre-execution gate blocked ${truncateClean(command || tool, 38)}`;
+	}
+	return `Allowed ${tool} execution`;
 }
 
 function percentile(values: number[], q: number): number {
@@ -396,6 +517,124 @@ function percentile(values: number[], q: number): number {
 	const sorted = [...values].sort((a, b) => a - b);
 	const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * q)));
 	return sorted[idx];
+}
+
+interface Rect2D {
+	x0: number;
+	y0: number;
+	x1: number;
+	y1: number;
+}
+
+function rectsOverlap(a: Rect2D, b: Rect2D, pad = 14): boolean {
+	return !(
+		a.x1 + pad <= b.x0 ||
+		a.x0 - pad >= b.x1 ||
+		a.y1 + pad <= b.y0 ||
+		a.y0 - pad >= b.y1
+	);
+}
+
+/**
+ * Pure 2D bounding-box collision-culling solver for up to `maxCallouts` projected
+ * blueprint tags across the 4 Causal Bus columns. Two callouts NEVER overlap.
+ */
+export function cullCalloutOverlaps(
+	candidates: CalloutPlacementCandidate[],
+	viewportW: number,
+	viewportH: number,
+	maxCallouts = 10
+): ProjectedDiegeticCallout[] {
+	if (viewportW < 120 || viewportH < 90 || candidates.length === 0) return [];
+	const sorted = [...candidates].sort((a, b) => b.priority - a.priority);
+	const accepted: ProjectedDiegeticCallout[] = [];
+	const occupied: Rect2D[] = [];
+
+	// Reserve target diamond reticle footprints for top candidates
+	const boxH = 42;
+	const topHeaderMargin = 32;
+	const edgePad = 8;
+
+	for (const cand of sorted) {
+		if (accepted.length >= maxCallouts) break;
+		if (cand.tx < 16 || cand.tx > viewportW - 16 || cand.ty < topHeaderMargin || cand.ty > viewportH - 12) {
+			continue;
+		}
+
+		const estimatedChars = Math.max(cand.eyebrow.length * 6.1, cand.primary.length * 6.8);
+		const boxW = Math.round(Math.max(196, Math.min(292, estimatedChars + 26)));
+
+		const preferRight = cand.tx < viewportW * 0.68;
+		const sides: Array<1 | -1> = preferRight ? [1, -1] : [-1, 1];
+		const dyOffsets = [-38, 22, -74, 58, -108, 92];
+
+		let placed: ProjectedDiegeticCallout | null = null;
+
+		for (const dy of dyOffsets) {
+			if (placed) break;
+			for (const side of sides) {
+				const diag = 16;
+				const elbowX = Math.round(cand.tx + side * diag);
+				const elbowY = Math.round(cand.ty + (dy < 0 ? -12 : 12));
+				const rawBoxX = side === 1 ? elbowX + 4 : elbowX - boxW - 4;
+				const rawBoxY = Math.round(cand.ty + dy);
+
+				const boxX = Math.max(edgePad, Math.min(viewportW - boxW - edgePad, rawBoxX));
+				const boxY = Math.max(topHeaderMargin, Math.min(viewportH - boxH - edgePad, rawBoxY));
+				const rect: Rect2D = {
+					x0: boxX,
+					y0: boxY,
+					x1: boxX + boxW,
+					y1: boxY + boxH
+				};
+
+				// Prevent covering own target diamond reticle
+				const ownTarget: Rect2D = {
+					x0: cand.tx - 10,
+					y0: cand.ty - 10,
+					x1: cand.tx + 10,
+					y1: cand.ty + 10
+				};
+				if (rectsOverlap(rect, ownTarget, 2)) continue;
+				if (occupied.some((occ) => rectsOverlap(rect, occ, 6))) continue;
+
+				occupied.push(rect);
+				occupied.push(ownTarget);
+				placed = {
+					key: cand.key,
+					entityKey: cand.entityKey,
+					gpuIdx: cand.gpuIdx,
+					column: cand.column,
+					entityKind: cand.entityKind,
+					tx: Math.round(cand.tx),
+					ty: Math.round(cand.ty),
+					elbowX,
+					elbowY,
+					boxX,
+					boxY,
+					boxW,
+					boxH,
+					eyebrow: cand.eyebrow,
+					primary: cand.primary,
+					tone: cand.tone,
+					focused: cand.focused,
+					suppressed: cand.suppressed,
+					memoryId: cand.memoryId,
+					stopDigest: cand.stopDigest,
+					eventUid: cand.eventUid,
+					ruleId: cand.ruleId,
+					fileAnchor: cand.fileAnchor
+				};
+				break;
+			}
+		}
+
+		if (placed) {
+			accepted.push(placed);
+		}
+	}
+
+	return accepted;
 }
 
 export class ObservatoryHost {
@@ -417,22 +656,27 @@ export class ObservatoryHost {
 	private sabData: Float32Array | null = null;
 	private readonly triggerScratch = new Float32Array(32);
 
-	private mode = 'Palace';
+	private mode = 'CausalBus';
+	private plan2d = false;
 	private connected = false;
 	private daemonVersion = '';
 	private daemonUptimeSecs = 0;
 	private wasmReady = false;
 	private audioReady = false;
+	private audioMuted = false;
 	private eventsDropped = 0;
-	private lastKind = 'IDLE';
+	private lastKind = 'Idle';
 	private pausedForScrub = false;
-	private pulseEnergy = 0;
-	private pulseTone: TelemetryTone = 'cyan';
+	private scrubIndex = 0;
 	private railFlash: 'none' | 'block' | 'commit' | 'rsb' = 'none';
 	private railFlashTimer = 0;
 	private orbitYaw = 0;
 	private orbitPitch = 0.35;
 	private orbitDistance = 6.2;
+
+	private basePassCount = 0;
+	private baseBlockCount = 0;
+	private baseLatencySamples: number[] = [];
 
 	private rsbCount = 0;
 	private passCount = 0;
@@ -442,13 +686,10 @@ export class ObservatoryHost {
 	private passportCount = 0;
 	private lastLatencyUs = 0;
 	private latencyHistory: number[] = [];
-	private lastRuntime = '';
-	private lastTool = '';
-	private lastMerkleTip = '';
-	private lastPtySlice = '';
 
 	private totalMemories = 0;
 	private suppressedCount = 0;
+	private commitProofCli = DEFAULT_COMMIT_PROOF_CLI;
 	private strata: StrataHeadSummary = {
 		isStrata: false,
 		headSeq: 0,
@@ -459,29 +700,33 @@ export class ObservatoryHost {
 		checkpointCount: 0,
 		proofHeader: null
 	};
-	private governanceMode: GovernanceMode = 'risk_gated';
-	private pendingPrCount = 0;
 	private operatorChain: OperatorChainStatus | null = null;
 
-	private nodes: StrataBootstrapNode[] = [];
+	private nodes: EnrichedStrataNode[] = [];
 	private edges: StrataBootstrapEdge[] = [];
+	private stops: OperatorStopItem[] = [];
+	private contradictions: ContradictionRecord[] = [];
+
 	private knownNodeIds = new Set<string>();
+	private entitiesByKey = new Map<string, CausalBusEntity>();
+	private gpuIdxToEntity = new Map<number, CausalBusEntity>();
+	private uidKeyToEntity = new Map<string, CausalBusEntity>();
 	private idToGpuIdx = new Map<string, number>();
-	private gpuIdxToNode = new Map<number, StrataBootstrapNode>();
-	private uidKeyToNode = new Map<string, { idx: number; node: StrataBootstrapNode }>();
+
+	// 2D fallback layout coordinates in CSS pixels (`entityKey -> { x, y, w, h }`)
+	private fallback2dLayout = new Map<string, { x: number; y: number; w: number; h: number }>();
+	private fallback2dEdges: Array<{ fromKey: string; toKey: string; tone: SignalTone }> = [];
 
 	private hoveredGpuIdx = -1;
 	private selectedGpuIdx = -1;
-	private hoveredNodeId: string | null = null;
-	private selectedNodeId: string | null = null;
-	private liveHighlightPins = new Map<
-		number,
-		{ mode: 'commit' | 'block' | 'lock'; label: string; timestampMs: number }
-	>();
-	private callouts: ProjectedDiegeticCallout[] = [];
+	private hoveredEntityKey: string | null = null;
+	private selectedEntityKey: string | null = null;
+	private focusUidKeys = new Set<string>();
+	private activeFilterQuery = '';
+	private activeRuntimeFilter = 'ALL';
 
+	private callouts: ProjectedDiegeticCallout[] = [];
 	private sessionMap = new Map<string, LiveAgentSession>();
-	private passportMap = new Map<string, LivePassportBranch>();
 	private recentEvents: DecodedTelemetrySummary[] = [];
 	private seenDigests = new Set<string>();
 	private bootstrapInFlight = false;
@@ -494,14 +739,114 @@ export class ObservatoryHost {
 
 	setMode(mode: string): void {
 		this.mode = mode;
-		this.wasm?.set_active_sector?.(modeToSectorId(mode));
+		if (this.wasm && typeof this.wasm.set_active_sector === 'function') {
+			this.wasm.set_active_sector(modeToSectorId(mode));
+		}
 	}
 
-	setCameraOrbit(yaw: number, pitch: number, distance: number): void {
-		this.orbitYaw = yaw;
-		this.orbitPitch = Math.max(-1.15, Math.min(1.15, pitch));
-		this.orbitDistance = Math.max(2.0, Math.min(14.0, distance));
-		this.wasm?.set_camera_orbit?.(this.orbitYaw, this.orbitPitch, this.orbitDistance);
+	setFilterContext(query: string, runtimeFilter: string): void {
+		const nextQ = query.trim().toLowerCase();
+		const nextRt = runtimeFilter || 'ALL';
+		if (nextQ === this.activeFilterQuery && nextRt === this.activeRuntimeFilter) return;
+		this.activeFilterQuery = nextQ;
+		this.activeRuntimeFilter = nextRt;
+		this.updateProjectedCallouts();
+		this.notify();
+	}
+
+	setTopDownPlan(plan2d: boolean): void {
+		this.plan2d = plan2d;
+		if (this.wasm && typeof this.wasm.set_top_down_plan === 'function') {
+			this.wasm.set_top_down_plan(plan2d);
+		} else if (this.wasm && typeof this.wasm.set_camera_orbit === 'function') {
+			if (plan2d) {
+				this.wasm.set_camera_orbit(0, 1.12, 6.8);
+			} else {
+				this.wasm.set_camera_orbit(this.orbitYaw, this.orbitPitch, this.orbitDistance);
+			}
+		}
+		this.updateProjectedCallouts();
+		this.notify();
+	}
+
+	toggleTopDownPlan(): boolean {
+		this.setTopDownPlan(!this.plan2d);
+		return this.plan2d;
+	}
+
+	setCausalFocusUids(uids: Array<{ uidLo: number; uidHi: number }>): void {
+		this.focusUidKeys.clear();
+		const flat = new Uint32Array(uids.length * 2);
+		for (let i = 0; i < uids.length; i++) {
+			const lo = uids[i].uidLo >>> 0;
+			const hi = uids[i].uidHi >>> 0;
+			flat[i * 2] = lo;
+			flat[i * 2 + 1] = hi;
+			this.focusUidKeys.add(`${hi}:${lo}`);
+		}
+		if (this.wasm && typeof this.wasm.set_causal_focus_uids === 'function') {
+			this.wasm.set_causal_focus_uids(flat);
+		}
+		this.updateProjectedCallouts();
+		this.notify();
+	}
+
+	clearSelection(): void {
+		this.selectedGpuIdx = -1;
+		this.selectedEntityKey = null;
+		this.focusUidKeys.clear();
+		if (this.wasm) {
+			this.wasm.set_selected_node(-1);
+			if (typeof this.wasm.set_causal_focus_uids === 'function') {
+				this.wasm.set_causal_focus_uids(new Uint32Array(0));
+			}
+		}
+		this.updateProjectedCallouts();
+		this.callbacks.onEntitySelected?.(null);
+		this.notify();
+	}
+
+	markMemorySuppressedLocal(memoryId: string, suppressed = true): void {
+		this.nodes = this.nodes.map((n) =>
+			n.id === memoryId ? { ...n, isSuppressed: suppressed, retention: suppressed ? 0 : n.retention } : n
+		);
+		const target = this.nodes.find((n) => n.id === memoryId);
+		if (target) {
+			const ent = this.entitiesByKey.get(`mem:${memoryId}`);
+			if (ent) {
+				ent.isSuppressed = suppressed;
+			}
+			if (this.wasm && typeof this.wasm.mark_node_suppressed === 'function') {
+				this.wasm.mark_node_suppressed(target.uidLo >>> 0, target.uidHi >>> 0, suppressed);
+			}
+		}
+		this.suppressedCount = this.nodes.filter((n) => n.isSuppressed).length;
+		this.updateProjectedCallouts();
+		this.notify();
+	}
+
+	orbitBy(deltaYaw: number, deltaPitch: number): void {
+		this.orbitYaw += deltaYaw;
+		this.orbitPitch = Math.max(-1.15, Math.min(1.15, this.orbitPitch + deltaPitch));
+		if (this.wasm) {
+			if (typeof this.wasm.orbit_camera === 'function') {
+				this.wasm.orbit_camera(deltaYaw, deltaPitch);
+			} else if (typeof this.wasm.set_camera_orbit === 'function') {
+				this.wasm.set_camera_orbit(this.orbitYaw, this.orbitPitch, this.orbitDistance);
+			}
+		}
+		this.updateProjectedCallouts();
+	}
+
+	zoomBy(deltaDistance: number): void {
+		this.orbitDistance = Math.max(2.0, Math.min(14.0, this.orbitDistance + deltaDistance));
+		if (this.wasm) {
+			if (typeof this.wasm.zoom_camera === 'function') {
+				this.wasm.zoom_camera(deltaDistance);
+			} else if (typeof this.wasm.set_camera_orbit === 'function') {
+				this.wasm.set_camera_orbit(this.orbitYaw, this.orbitPitch, this.orbitDistance);
+			}
+		}
 		this.updateProjectedCallouts();
 	}
 
@@ -509,78 +854,139 @@ export class ObservatoryHost {
 		this.orbitYaw = 0;
 		this.orbitPitch = 0.35;
 		this.orbitDistance = 6.2;
-		this.wasm?.reset_camera?.();
+		if (this.plan2d) {
+			this.plan2d = false;
+			if (this.wasm && typeof this.wasm.set_top_down_plan === 'function') {
+				this.wasm.set_top_down_plan(false);
+			}
+		}
+		if (this.wasm && typeof this.wasm.reset_camera === 'function') {
+			this.wasm.reset_camera();
+		}
 		this.updateProjectedCallouts();
+		this.notify();
 	}
 
-	private clientToNdc(clientX: number, clientY: number): { ndcX: number; ndcY: number } | null {
+	private clientToCanvasLocal(clientX: number, clientY: number): {
+		localX: number;
+		localY: number;
+		ndcX: number;
+		ndcY: number;
+	} | null {
 		if (!this.canvas) return null;
 		const rect = this.canvas.getBoundingClientRect();
 		if (rect.width <= 1 || rect.height <= 1) return null;
-		const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
-		const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
-		return { ndcX, ndcY };
+		const localX = clientX - rect.left;
+		const localY = clientY - rect.top;
+		const ndcX = (localX / rect.width) * 2 - 1;
+		const ndcY = 1 - (localY / rect.height) * 2;
+		return { localX, localY, ndcX, ndcY };
 	}
 
-	hoverAtClient(clientX: number, clientY: number): StrataBootstrapNode | null {
-		if (!this.wasm) return null;
-		const ndc = this.clientToNdc(clientX, clientY);
-		if (!ndc) return null;
-		const idx = this.wasm.pick_node_at_ndc(ndc.ndcX, ndc.ndcY);
-		if (idx !== this.hoveredGpuIdx) {
-			this.hoveredGpuIdx = idx;
-			this.wasm.set_hovered_node(idx);
-			const hit = idx >= 0 ? (this.gpuIdxToNode.get(idx) ?? null) : null;
-			this.hoveredNodeId = hit?.id ?? null;
-			this.updateProjectedCallouts();
-			this.notify();
-		}
-		return idx >= 0 ? (this.gpuIdxToNode.get(idx) ?? null) : null;
-	}
-
-	selectAtClient(clientX: number, clientY: number): StrataBootstrapNode | null {
-		if (!this.wasm) return null;
-		const ndc = this.clientToNdc(clientX, clientY);
-		if (!ndc) return null;
-		const idx = this.wasm.pick_node_at_ndc(ndc.ndcX, ndc.ndcY);
-		if (idx >= 0) {
-			return this.selectNodeByGpuIdx(idx);
+	private pickFallback2DEntity(localX: number, localY: number): CausalBusEntity | null {
+		for (const [key, box] of this.fallback2dLayout.entries()) {
+			if (
+				localX >= box.x - box.w * 0.5 &&
+				localX <= box.x + box.w * 0.5 &&
+				localY >= box.y - box.h * 0.5 &&
+				localY <= box.y + box.h * 0.5
+			) {
+				return this.entitiesByKey.get(key) ?? null;
+			}
 		}
 		return null;
 	}
 
-	selectNodeById(memoryId: string | null): StrataBootstrapNode | null {
-		if (!memoryId) {
-			this.selectedGpuIdx = -1;
-			this.selectedNodeId = null;
-			this.wasm?.set_selected_node(-1);
+	hoverAtClient(clientX: number, clientY: number): CausalBusEntity | null {
+		const coords = this.clientToCanvasLocal(clientX, clientY);
+		if (!coords) return null;
+
+		if (this.wasm) {
+			const idx = this.wasm.pick_node_at_ndc(coords.ndcX, coords.ndcY);
+			if (idx !== this.hoveredGpuIdx) {
+				this.hoveredGpuIdx = idx;
+				this.wasm.set_hovered_node(idx);
+				const ent = idx >= 0 ? (this.gpuIdxToEntity.get(idx) ?? null) : null;
+				this.hoveredEntityKey = ent?.key ?? null;
+				this.updateProjectedCallouts();
+				this.notify();
+			}
+			return idx >= 0 ? (this.gpuIdxToEntity.get(idx) ?? null) : null;
+		}
+
+		const hit2d = this.pickFallback2DEntity(coords.localX, coords.localY);
+		const nextKey = hit2d?.key ?? null;
+		if (nextKey !== this.hoveredEntityKey) {
+			this.hoveredEntityKey = nextKey;
 			this.updateProjectedCallouts();
-			this.callbacks.onNodeSelected?.(null);
 			this.notify();
+		}
+		return hit2d;
+	}
+
+	selectAtClient(clientX: number, clientY: number): CausalBusEntity | null {
+		const coords = this.clientToCanvasLocal(clientX, clientY);
+		if (!coords) return null;
+
+		if (this.wasm) {
+			const idx = this.wasm.pick_node_at_ndc(coords.ndcX, coords.ndcY);
+			if (idx >= 0) {
+				const ent = this.resolveOrSynthesizeEntityForGpuIdx(idx);
+				if (ent) return this.selectEntity(ent.key);
+			}
 			return null;
 		}
-		const idx = this.idToGpuIdx.get(memoryId);
-		if (idx === undefined) return null;
-		return this.selectNodeByGpuIdx(idx);
+
+		const hit2d = this.pickFallback2DEntity(coords.localX, coords.localY);
+		if (hit2d) {
+			return this.selectEntity(hit2d.key);
+		}
+		return null;
 	}
 
-	private selectNodeByGpuIdx(idx: number): StrataBootstrapNode | null {
-		this.selectedGpuIdx = idx;
-		const node = this.gpuIdxToNode.get(idx) ?? null;
-		this.selectedNodeId = node?.id ?? null;
-		if (this.wasm) {
-			this.wasm.set_selected_node(idx);
-			this.wasm.focus_on_node(idx);
+	private resolveOrSynthesizeEntityForGpuIdx(idx: number): CausalBusEntity | null {
+		const known = this.gpuIdxToEntity.get(idx);
+		if (known) return known;
+		if (!this.wasm) return null;
+		const uidLo = this.wasm.node_uid_lo(idx) >>> 0;
+		const uidHi = this.wasm.node_uid_hi(idx) >>> 0;
+		const byUid = this.uidKeyToEntity.get(`${uidHi}:${uidLo}`);
+		if (byUid) {
+			byUid.gpuIdx = idx;
+			this.gpuIdxToEntity.set(idx, byUid);
+			return byUid;
+		}
+		return null;
+	}
+
+	selectEntity(entityKey: string | null): CausalBusEntity | null {
+		if (!entityKey) {
+			this.clearSelection();
+			return null;
+		}
+		const ent = this.entitiesByKey.get(entityKey) ?? null;
+		if (!ent) return null;
+		this.selectedEntityKey = ent.key;
+		this.selectedGpuIdx = ent.gpuIdx;
+		if (this.wasm && ent.gpuIdx >= 0) {
+			this.wasm.set_selected_node(ent.gpuIdx);
 		}
 		this.updateProjectedCallouts();
-		this.callbacks.onNodeSelected?.(node);
+		this.callbacks.onEntitySelected?.(ent);
 		this.notify();
-		return node;
+		return ent;
 	}
 
-	setGovernanceModeLocal(mode: GovernanceMode): void {
-		this.governanceMode = mode;
-		this.notify();
+	selectNodeById(memoryId: string | null): CausalBusEntity | null {
+		if (!memoryId) {
+			this.clearSelection();
+			return null;
+		}
+		return this.selectEntity(`mem:${memoryId}`);
+	}
+
+	getEntityByKey(entityKey: string): CausalBusEntity | null {
+		return this.entitiesByKey.get(entityKey) ?? null;
 	}
 
 	async syncBootstrap(animateNewNodes = false): Promise<void> {
@@ -590,100 +996,382 @@ export class ObservatoryHost {
 			const data: ObservatoryBootstrapResponse = await fetchObservatoryBootstrap();
 			if (this.destroyed) return;
 
-			this.totalMemories = data.totalMemories;
+			this.totalMemories = data.totalMemories ?? (data.nodes?.length ?? 0);
 			this.strata = {
 				isStrata: data.strata?.isStrata ?? data.isStrata,
 				headSeq: data.strata?.headSeq ?? data.headSeq,
-				headFrameHash: isNonZeroHexDigest(data.headFrameHash) ? data.headFrameHash : '',
-				prevSegmentHash: isNonZeroHexDigest(data.prevSegmentHash) ? data.prevSegmentHash : '',
-				meshDigest: isNonZeroHexDigest(data.meshDigest) ? data.meshDigest : '',
+				headFrameHash: isNonZeroHexDigest(data.strata?.headFrameHash ?? data.headFrameHash)
+					? (data.strata?.headFrameHash ?? data.headFrameHash)
+					: '',
+				prevSegmentHash: isNonZeroHexDigest(data.strata?.prevSegmentHash ?? data.prevSegmentHash)
+					? (data.strata?.prevSegmentHash ?? data.prevSegmentHash)
+					: '',
+				meshDigest: isNonZeroHexDigest(data.strata?.meshDigest ?? data.meshDigest)
+					? (data.strata?.meshDigest ?? data.meshDigest)
+					: '',
 				clockMs: data.strata?.clockMs ?? data.clockMs,
 				checkpointCount: data.strata?.checkpointCount ?? data.checkpointCount,
-				proofHeader: data.strata?.proofHeader ?? data.proofHeader
+				proofHeader: data.strata?.proofHeader ?? data.proofHeader,
+				verified: data.strata?.verified,
+				frames: data.strata?.frames,
+				segments: data.strata?.segments
 			};
-			if (this.strata.headFrameHash) {
-				this.lastMerkleTip = this.strata.headFrameHash;
-			}
-			this.governanceMode = data.governance?.mode ?? data.mode ?? 'risk_gated';
-			this.pendingPrCount = data.governance?.pendingCount ?? data.pendingCount ?? 0;
-			this.operatorChain = data.operator?.chain ?? null;
 
-			this.nodes = data.nodes ?? [];
+			const cliCandidate =
+				data.verifyCommands?.commitProofCli ?? data.verifyCommands?.commit_proof_cli;
+			if (cliCandidate && cliCandidate.trim()) {
+				this.commitProofCli = cliCandidate.trim();
+			}
+
+			this.operatorChain = data.operator?.chain ?? null;
+			this.nodes = (data.nodes ?? []).map(enrichBootstrapNode);
+			this.suppressedCount = this.nodes.filter((n) => n.isSuppressed).length;
 			this.edges = data.edges ?? [];
-			this.uploadGraphToWasm(animateNewNodes);
-			this.hydrateHistoricalStops(data.stops ?? []);
+			this.stops = data.stops ?? data.operator?.items ?? [];
+			if (Array.isArray(data.contradictions)) {
+				this.contradictions = data.contradictions;
+			}
+
+			if (Array.isArray(data.activeSessions)) {
+				for (const sess of data.activeSessions) {
+					const rt = normalizeAgentRuntime(sess.runtime);
+					if (!rt) continue;
+					const sessHex = (sess.session ?? 'local').slice(0, 8);
+					const key = sess.key || `${rt}::${sessHex}`;
+					this.sessionMap.set(key, {
+						key,
+						runtime: rt,
+						sessionHex: sessHex,
+						cwd: sess.cwd ?? '',
+						passCount: sess.passCount ?? 0,
+						blockCount: sess.stopCount ?? sess.blockCount ?? 0,
+						lastTool: sess.lastTool ?? 'Tool',
+						lastTarget: sess.lastTarget ?? '',
+						lastLatencyUs: sess.lastLatencyUs ?? 0,
+						lastSeenMs:
+							sess.lastSeenMs ?? (sess.lastSeenUtc ? Date.parse(sess.lastSeenUtc) || Date.now() : Date.now())
+					});
+				}
+			}
+
+			this.hydrateHistoricalStops(this.stops);
+			// Backfill any live `SAVED` ledger rows that arrived over UDP milliseconds before bootstrap hydrated `this.nodes`
+			const nonCommitNodes = [...this.nodes]
+				.filter((n) => !n.tags.some((t) => t.startsWith('commit-receipt')))
+				.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+			let fallbackSaveIdx = 0;
+			this.recentEvents = this.recentEvents.map((ev) => {
+				if (ev.verdict !== 'SAVED') return ev;
+				const byUid =
+					ev.uidLo !== undefined && ev.uidHi !== undefined
+						? this.nodes.find((n) => n.uidLo === ev.uidLo && n.uidHi === ev.uidHi)
+						: undefined;
+				const resolved =
+					byUid ??
+					(ev.headline === 'Memory sealed to append-only Strata log'
+						? nonCommitNodes[fallbackSaveIdx++]
+						: undefined);
+				if (!resolved) return ev;
+				return {
+					...ev,
+					target: resolved.headline,
+					headline: resolved.headline,
+					fileAnchor: resolved.fileAnchor,
+					relatedNodeId: resolved.id,
+					uidLo: resolved.uidLo,
+					uidHi: resolved.uidHi
+				};
+			});
+			this.uploadCausalBusToWasm(animateNewNodes);
 			this.updateProjectedCallouts();
 			this.notify();
 		} catch {
-			// Offline or daemon unreachable; UI stays in honest zero/offline state
+			// Daemon unreachable; UI stays in honest offline / zero state
 		} finally {
 			this.bootstrapInFlight = false;
 		}
 	}
 
-	private uploadGraphToWasm(animateNewNodes: boolean): void {
+	private buildMemoryEyebrow(node: EnrichedStrataNode): string {
+		const typeLabel = normalizeNodeTypeLabel(node.nodeType);
+		const retLabel = `${Math.round(Math.max(0, Math.min(1, node.retention)) * 100)}%`;
+		if (node.fileAnchor) {
+			return `${smartMiddlePath(node.fileAnchor, 34)} · ${typeLabel} · ${retLabel}`;
+		}
+		if (node.projectAnchor) {
+			return `${smartMiddlePath(node.projectAnchor, 22)} · ${typeLabel} · ${retLabel}`;
+		}
+		return `${typeLabel} · ${retLabel}`;
+	}
+
+	private uploadCausalBusToWasm(animateNewNodes: boolean): void {
 		const hadPreviousLoad = this.knownNodeIds.size > 0;
+		this.entitiesByKey.clear();
+		this.gpuIdxToEntity.clear();
+		this.uidKeyToEntity.clear();
 		this.idToGpuIdx.clear();
-		this.gpuIdxToNode.clear();
-		this.uidKeyToNode.clear();
 
-		if (!this.wasm) {
-			for (const n of this.nodes) {
-				this.knownNodeIds.add(n.id);
-			}
-			return;
-		}
-
-		if (this.nodes.length === 0) {
+		if (this.wasm) {
 			this.wasm.clear_strata_graph();
-			this.knownNodeIds.clear();
-			return;
 		}
 
-		const nowMs = Date.now();
+		// 1. Register real Strata memories & outcomes (Columns 0 and 3)
 		for (const n of this.nodes) {
 			const isBirth = animateNewNodes && hadPreviousLoad && !this.knownNodeIds.has(n.id);
-			const idx = this.wasm.upsert_strata_node(
-				n.uidLo >>> 0,
-				n.uidHi >>> 0,
-				Math.max(0.1, n.storageStrength || 1.0),
-				Math.max(0.05, Math.min(1.0, n.retention || 0.5)),
-				nodeKindFromType(n.nodeType),
-				n.sealed ? 1 : 0,
-				isBirth
-			);
+			const col = columnForStrataNode(n);
+			const groupSeed = n.fileAnchor || n.projectAnchor || n.id;
+			const groupHash = fnv1a32(groupSeed);
+
+			let idx = -1;
+			if (this.wasm) {
+				idx = this.wasm.upsert_strata_node(
+					n.uidLo >>> 0,
+					n.uidHi >>> 0,
+					Math.max(0.1, n.storageStrength || 1.0),
+					Math.max(0.05, Math.min(1.0, n.retention || 0.5)),
+					nodeKindFromType(n.nodeType),
+					n.sealed ? 1 : 0,
+					isBirth
+				);
+				if (idx >= 0 && typeof this.wasm.set_node_column_and_group === 'function') {
+					this.wasm.set_node_column_and_group(idx, col, groupHash, n.isSuppressed);
+				}
+				if (n.isSuppressed && typeof this.wasm.mark_node_suppressed === 'function') {
+					this.wasm.mark_node_suppressed(n.uidLo >>> 0, n.uidHi >>> 0, true);
+				}
+			}
+
 			this.knownNodeIds.add(n.id);
+			const tone: SignalTone = n.isSuppressed
+				? 'amber'
+				: n.retention < 0.35
+					? 'amber'
+					: col === 3
+						? 'emerald'
+						: 'cyan';
+
+			const entity: CausalBusEntity = {
+				key: `mem:${n.id}`,
+				gpuIdx: idx,
+				uidLo: n.uidLo >>> 0,
+				uidHi: n.uidHi >>> 0,
+				column: col,
+				entityKind: col === 3 ? 'outcome' : 'memory',
+				eyebrow: this.buildMemoryEyebrow(n),
+				headline: n.headline,
+				tone,
+				isSuppressed: n.isSuppressed,
+				timestampMs: Date.parse(n.updatedAt || n.createdAt) || 0,
+				priorityBase: n.fileAnchor ? 165 : 95,
+				memoryId: n.id,
+				fileAnchor: n.fileAnchor,
+				searchText: `${n.fileAnchor ?? ''} ${n.headline} ${n.content} ${n.nodeType} ${n.tags.join(' ')}`.toLowerCase()
+			};
+
+			this.entitiesByKey.set(entity.key, entity);
+			this.uidKeyToEntity.set(`${entity.uidHi}:${entity.uidLo}`, entity);
 			if (idx >= 0) {
 				this.idToGpuIdx.set(n.id, idx);
-				this.gpuIdxToNode.set(idx, n);
-				this.uidKeyToNode.set(`${n.uidHi >>> 0}:${n.uidLo >>> 0}`, { idx, node: n });
-				if (isBirth) {
-					this.liveHighlightPins.set(idx, {
-						mode: 'commit',
-						label: `SAVED // ${n.label.slice(0, 34)}`,
-						timestampMs: nowMs
-					});
-					this.triggerRailFlash('commit');
+				this.gpuIdxToEntity.set(idx, entity);
+			}
+			if (isBirth) {
+				this.triggerRailFlash('commit');
+			}
+		}
+
+		// 2. Register recent real Agent Action (Column 1) & Execution Gate (Column 2) slabs from live/historical events
+		const validEdgeQuads: number[] = [];
+		this.fallback2dEdges = [];
+
+		for (const e of this.edges) {
+			const srcKey = `mem:${e.source}`;
+			const dstKey = `mem:${e.target}`;
+			const srcEnt = this.entitiesByKey.get(srcKey);
+			const dstEnt = this.entitiesByKey.get(dstKey);
+			if (srcEnt && dstEnt) {
+				const isContra = edgeKindFromType(e.edgeType) === 2;
+				this.fallback2dEdges.push({
+					fromKey: srcKey,
+					toKey: dstKey,
+					tone: isContra ? 'amber' : 'cyan'
+				});
+				if (this.wasm && srcEnt.gpuIdx >= 0 && dstEnt.gpuIdx >= 0) {
+					const wQ16 = Math.max(1024, Math.round((e.weight || 0.5) * 65536));
+					validEdgeQuads.push(
+						srcEnt.gpuIdx,
+						dstEnt.gpuIdx,
+						edgeKindFromType(e.edgeType),
+						wQ16
+					);
 				}
 			}
 		}
 
-		const validEdgeQuads: number[] = [];
-		for (const e of this.edges) {
-			const srcIdx = this.idToGpuIdx.get(e.source);
-			const dstIdx = this.idToGpuIdx.get(e.target);
-			if (srcIdx === undefined || dstIdx === undefined) continue;
-			const wQ16 = Math.max(1024, Math.round((e.weight || 0.5) * 65536));
-			validEdgeQuads.push(srcIdx, dstIdx, edgeKindFromType(e.edgeType), wQ16);
-		}
-		this.wasm.set_strata_edges(new Uint32Array(validEdgeQuads));
-		this.wasm.solve_strata_layout(32);
+		const recentCheckEvents = this.recentEvents
+			.filter((ev) => ev.verdict === 'STOPPED' || ev.verdict === 'ALLOWED')
+			.slice(0, 14);
 
-		if (this.selectedNodeId) {
-			const nextSel = this.idToGpuIdx.get(this.selectedNodeId);
-			if (nextSel !== undefined) {
-				this.selectedGpuIdx = nextSel;
-				this.wasm.set_selected_node(nextSel);
+		for (const ev of recentCheckEvents) {
+			const isStop = ev.verdict === 'STOPPED';
+			const groupSeed = ev.fileAnchor || ev.ruleId || ev.runtime || ev.uid;
+			const groupHash = fnv1a32(groupSeed);
+
+			const agentUid =
+				ev.agentUidLo !== undefined && ev.agentUidHi !== undefined
+					? { uidLo: ev.agentUidLo, uidHi: ev.agentUidHi }
+					: fnv1a64Parts(`intent:${ev.uid}`);
+			const gateUid =
+				ev.uidLo !== undefined && ev.uidHi !== undefined
+					? { uidLo: ev.uidLo, uidHi: ev.uidHi }
+					: fnv1a64Parts(`gate:${ev.uid}`);
+
+			let agentIdx = -1;
+			let gateIdx = -1;
+			if (this.wasm) {
+				agentIdx = this.wasm.upsert_strata_node(
+					agentUid.uidLo,
+					agentUid.uidHi,
+					1.6,
+					0.95,
+					3, // NODE_KIND_PASSPORT -> Col 1 Agent Intent Carrier
+					0,
+					false
+				);
+				if (agentIdx >= 0 && typeof this.wasm.set_node_column_and_group === 'function') {
+					this.wasm.set_node_column_and_group(agentIdx, 1, groupHash, false);
+				}
+
+				gateIdx = this.wasm.upsert_strata_node(
+					gateUid.uidLo,
+					gateUid.uidHi,
+					isStop ? 2.6 : 1.3,
+					isStop ? 0.15 : 1.0,
+					2, // NODE_KIND_INTERCEPT -> Col 2 Execution Gate Monolith
+					ev.receiptDigest ? 1 : 0,
+					false
+				);
+				if (gateIdx >= 0 && typeof this.wasm.set_node_column_and_group === 'function') {
+					this.wasm.set_node_column_and_group(gateIdx, 2, groupHash, false);
+				}
+			}
+
+			const agentEntity: CausalBusEntity = {
+				key: `agent:${ev.uid}`,
+				gpuIdx: agentIdx,
+				uidLo: agentUid.uidLo,
+				uidHi: agentUid.uidHi,
+				column: 1,
+				entityKind: 'agent',
+				eyebrow: `${ev.source || 'Coding Agent'} · ${ev.tool}`,
+				headline: truncateClean(ev.target || ev.tool, 58),
+				tone: isStop ? 'amber' : 'cyan',
+				isSuppressed: false,
+				timestampMs: ev.timestampMs,
+				priorityBase: isStop ? 280 : 210,
+				stopDigest: ev.receiptDigest || undefined,
+				eventUid: ev.uid,
+				ruleId: ev.ruleId || undefined,
+				runtime: ev.runtime || undefined,
+				sessionKey: ev.sessionKey || undefined,
+				fileAnchor: ev.fileAnchor,
+				searchText: `${ev.source} ${ev.tool} ${ev.target} ${ev.fileAnchor ?? ''} ${ev.ruleId}`.toLowerCase()
+			};
+
+			const latSegment = ev.latencyUs && ev.latencyUs > 0 ? ` · ${ev.latencyUs} µs` : '';
+			const ruleSegment = ev.ruleId
+				? ` · ${ev.ruleId}${ev.owaspAsi ? ` (${ev.owaspAsi})` : ''}`
+				: '';
+			const gateEntity: CausalBusEntity = {
+				key: `gate:${ev.uid}`,
+				gpuIdx: gateIdx,
+				uidLo: gateUid.uidLo,
+				uidHi: gateUid.uidHi,
+				column: 2,
+				entityKind: 'gate',
+				eyebrow: `${ev.verdict}${latSegment}${ruleSegment}`,
+				headline: describeGateReason(isStop, ev.ruleId, ev.detail, ev.tool, ev.target),
+				tone: isStop ? 'crimson' : 'emerald',
+				isSuppressed: false,
+				timestampMs: ev.timestampMs,
+				priorityBase: isStop ? 360 : 225,
+				stopDigest: ev.receiptDigest || undefined,
+				eventUid: ev.uid,
+				ruleId: ev.ruleId || undefined,
+				runtime: ev.runtime || undefined,
+				sessionKey: ev.sessionKey || undefined,
+				fileAnchor: ev.fileAnchor,
+				searchText: `${ev.verdict} ${ev.ruleId} ${ev.owaspAsi} ${ev.detail} ${ev.source} ${ev.target}`.toLowerCase()
+			};
+
+			this.entitiesByKey.set(agentEntity.key, agentEntity);
+			this.entitiesByKey.set(gateEntity.key, gateEntity);
+			this.uidKeyToEntity.set(`${agentEntity.uidHi}:${agentEntity.uidLo}`, agentEntity);
+			this.uidKeyToEntity.set(`${gateEntity.uidHi}:${gateEntity.uidLo}`, gateEntity);
+			if (agentIdx >= 0) this.gpuIdxToEntity.set(agentIdx, agentEntity);
+			if (gateIdx >= 0) this.gpuIdxToEntity.set(gateIdx, gateEntity);
+
+			// Connect Agent Action (Col 1) -> Execution Gate (Col 2)
+			this.fallback2dEdges.push({
+				fromKey: agentEntity.key,
+				toKey: gateEntity.key,
+				tone: isStop ? 'crimson' : 'emerald'
+			});
+			if (this.wasm && agentIdx >= 0 && gateIdx >= 0) {
+				validEdgeQuads.push(agentIdx, gateIdx, isStop ? 2 : 0, 58982);
+			}
+
+			// Connect matching Column 0 Strata memories (by fileAnchor, tag, or command token) -> Col 1 Agent Action
+			const stopWords = new Set(['bash', 'cargo', 'test', 'psql', 'drop', 'table', 'from', 'curl', 'https', 'http', 'status']);
+			const evTokens = (ev.target || '')
+				.toLowerCase()
+				.split(/[^a-z0-9_.-]+/)
+				.filter((tok) => tok.length >= 4 && !stopWords.has(tok));
+			for (const n of this.nodes) {
+				const memEnt = this.entitiesByKey.get(`mem:${n.id}`);
+				if (!memEnt) continue;
+				if (memEnt.column === 0) {
+					const fileHit =
+						(ev.relatedNodeId && n.id === ev.relatedNodeId) ||
+						(ev.fileAnchor && n.fileAnchor === ev.fileAnchor) ||
+						(n.fileAnchor && ev.target.includes(n.fileAnchor));
+					const hay = `${n.fileAnchor ?? ''} ${n.tags.join(' ')} ${n.content}`.toLowerCase();
+					const tokHit = evTokens.some((tok) => hay.includes(tok));
+					if (fileHit || tokHit) {
+						this.fallback2dEdges.push({
+							fromKey: memEnt.key,
+							toKey: agentEntity.key,
+							tone: isStop ? 'amber' : 'cyan'
+						});
+						if (this.wasm && memEnt.gpuIdx >= 0 && agentIdx >= 0) {
+							validEdgeQuads.push(memEnt.gpuIdx, agentIdx, 0, 49152);
+						}
+					}
+				} else if (memEnt.column === 3 && !isStop) {
+					this.fallback2dEdges.push({
+						fromKey: gateEntity.key,
+						toKey: memEnt.key,
+						tone: 'emerald'
+					});
+					if (this.wasm && gateIdx >= 0 && memEnt.gpuIdx >= 0) {
+						validEdgeQuads.push(gateIdx, memEnt.gpuIdx, 0, 42598);
+					}
+				}
+			}
+		}
+
+		if (this.wasm) {
+			this.wasm.set_strata_edges(new Uint32Array(validEdgeQuads));
+			if (typeof this.wasm.solve_causal_layout === 'function') {
+				this.wasm.solve_causal_layout(32);
+			} else if (typeof this.wasm.solve_strata_layout === 'function') {
+				this.wasm.solve_strata_layout(32);
+			}
+			if (this.selectedEntityKey) {
+				const nextEnt = this.entitiesByKey.get(this.selectedEntityKey);
+				if (nextEnt && nextEnt.gpuIdx >= 0) {
+					this.selectedGpuIdx = nextEnt.gpuIdx;
+					this.wasm.set_selected_node(nextEnt.gpuIdx);
+				}
 			}
 		}
 	}
@@ -692,32 +1380,81 @@ export class ObservatoryHost {
 		for (let i = stops.length - 1; i >= 0; i--) {
 			const s = stops[i];
 			const digest = s.digest ?? '';
-			if (digest && this.seenDigests.has(digest)) continue;
-			if (digest) this.seenDigests.add(digest);
+			const dedupeKey = digest || `${s.ts_utc ?? ''}-${s.action_preview ?? ''}-${i}`;
+			if (this.seenDigests.has(dedupeKey)) continue;
+			this.seenDigests.add(dedupeKey);
 
-			const isStop = s.decision?.toUpperCase() === 'STOP' || s.decision?.toUpperCase() === 'BLOCK';
+			const decUpper = (s.decision ?? '').toUpperCase();
+			const isStop = decUpper === 'STOP' || decUpper === 'BLOCK' || decUpper === 'DENY';
 			const tsMs = s.ts_utc ? Date.parse(s.ts_utc) || Date.now() : Date.now();
-			const runtimeLabel = s.source ? s.source : 'Agent';
-			const tool = s.tool || 'Gate';
-			const target = s.action_preview || s.detail || '';
-			const ruleId = s.rule || '';
+			const rawSource = s.runtime || s.source || '';
+			const cleanRuntime = normalizeAgentRuntime(rawSource);
+			const sourceLabel = cleanRuntime || (rawSource.trim() || 'Coding Agent');
+			const tool = s.tool || 'Bash';
+			const target = s.action_preview || s.detail || tool;
+			const ruleId = s.rule || s.commitment || '';
+			const owaspAsi = s.owasp_asi || '';
+			const latencyUs = typeof s.latency_us === 'number' && s.latency_us > 0 ? s.latency_us : undefined;
+
+			if (isStop) {
+				this.baseBlockCount += 1;
+				this.blockCount += 1;
+			} else {
+				this.basePassCount += 1;
+				this.passCount += 1;
+			}
+
+			if (latencyUs && latencyUs > 0) {
+				this.lastLatencyUs = latencyUs;
+				this.baseLatencySamples = [...this.baseLatencySamples.slice(-31), latencyUs];
+				this.pushLatencySample(latencyUs);
+			}
+
+			let sessKey = s.session ?? '';
+			if (cleanRuntime) {
+				sessKey = this.recordAgentSession(
+					cleanRuntime,
+					s.session ?? '',
+					s.cwd ?? '',
+					tool,
+					target,
+					latencyUs ?? 0,
+					isStop,
+					tsMs
+				);
+			}
+
+			const uidStr = digest || `hist-${i}-${tsMs}`;
+			const agentUid = fnv1a64Parts(`intent:${uidStr}`);
+			const gateUid = fnv1a64Parts(`gate:${uidStr}`);
+			const fileAnchor = extractFileAnchor([], `${target} ${s.cwd ?? ''}`);
 
 			const summary: DecodedTelemetrySummary = {
-				uid: digest || `hist-${i}-${tsMs}`,
+				uid: uidStr,
 				seq: 0,
 				timestampMs: tsMs,
 				kind: 2,
-				kindName: 'OperatorPreToolUse',
-				badge: isStop ? 'BLOCK' : 'PASS',
-				tone: isStop ? 'rose' : 'emerald',
-				runtime: runtimeLabel,
-				sessionKey: s.session ?? '',
+				kindName: 'Pre-Execution Check',
+				verdict: isStop ? 'STOPPED' : 'ALLOWED',
+				actorKind: 'agent',
+				source: sourceLabel,
+				runtime: cleanRuntime,
+				sessionKey: sessKey,
+				cwd: s.cwd ?? '',
 				tool,
 				target,
+				headline: truncateClean(target, 76),
+				fileAnchor,
 				ruleId,
-				owaspAsi: '',
+				owaspAsi,
 				receiptDigest: digest,
-				detail: `${tool}${target ? ` :: ${target}` : ''}${ruleId ? ` [${ruleId}]` : ''}`
+				detail: s.detail || (isStop ? `Stopped by ${ruleId || 'execution gate'}` : `Allowed ${tool}`),
+				tone: isStop ? 'crimson' : 'emerald',
+				latencyUs,
+				uidLo: gateUid.uidLo,
+				uidHi: gateUid.uidHi,
+				agentUidLo: agentUid.uidLo,
+				agentUidHi: agentUid.uidHi
 			};
 			this.recentEvents = [summary, ...this.recentEvents].slice(0, 256);
 		}
@@ -729,7 +1466,7 @@ export class ObservatoryHost {
 	}
 
 	private updateProjectedCallouts(): void {
-		if (!this.wasm || !this.canvas) {
+		if (!this.canvas) {
 			this.callouts = [];
 			return;
 		}
@@ -740,86 +1477,92 @@ export class ObservatoryHost {
 			return;
 		}
 
-		const nowMs = Date.now();
-		for (const [idx, pin] of this.liveHighlightPins.entries()) {
-			if (nowMs - pin.timestampMs > 9500) {
-				this.liveHighlightPins.delete(idx);
+		if (!this.wasm) {
+			this.computeFallback2DLayout(cw, ch);
+		}
+
+		const candidates: CalloutPlacementCandidate[] = [];
+		const hasFocusSet = this.focusUidKeys.size > 0;
+
+		for (const ent of this.entitiesByKey.values()) {
+			if (
+				this.activeRuntimeFilter !== 'ALL' &&
+				ent.runtime &&
+				ent.runtime !== this.activeRuntimeFilter
+			) {
+				continue;
 			}
-		}
+			const matchesQuery =
+				!this.activeFilterQuery || ent.searchText.includes(this.activeFilterQuery);
+			if (this.activeFilterQuery && !matchesQuery && ent.key !== this.selectedEntityKey) {
+				continue;
+			}
 
-		const candidateIndices: Array<{
-			idx: number;
-			mode: 'commit' | 'block' | 'lock';
-			overridePrimary?: string;
-			tsMs: number;
-		}> = [];
+			let tx = 0;
+			let ty = 0;
+			if (this.wasm) {
+				if (ent.gpuIdx < 0) continue;
+				const proj = this.wasm.project_node_to_ndc(ent.gpuIdx);
+				if (!proj || proj.length < 4 || proj[3] < 0.5) continue;
+				tx = (proj[0] * 0.5 + 0.5) * cw;
+				ty = (0.5 - proj[1] * 0.5) * ch;
+			} else {
+				const box = this.fallback2dLayout.get(ent.key);
+				if (!box) continue;
+				tx = box.x;
+				ty = box.y;
+			}
 
-		if (this.selectedGpuIdx >= 0) {
-			candidateIndices.push({
-				idx: this.selectedGpuIdx,
-				mode: 'lock',
-				tsMs: nowMs
+			const uidKey = `${ent.uidHi}:${ent.uidLo}`;
+			const isSelected = ent.key === this.selectedEntityKey;
+			const isHovered = ent.key === this.hoveredEntityKey;
+			const isFocused = isSelected || (hasFocusSet && this.focusUidKeys.has(uidKey));
+
+			let priority = ent.priorityBase;
+			if (isSelected) priority += 1200;
+			else if (isFocused) priority += 950;
+			if (isHovered) priority += 800;
+			if (this.activeFilterQuery && matchesQuery) priority += 450;
+			if (ent.isSuppressed && !isSelected && !isFocused) priority -= 120;
+
+			candidates.push({
+				key: `${ent.key}-${isFocused ? 'f' : 'n'}`,
+				entityKey: ent.key,
+				gpuIdx: ent.gpuIdx,
+				column: ent.column,
+				entityKind: ent.entityKind,
+				tx,
+				ty,
+				eyebrow: ent.eyebrow,
+				primary: ent.headline,
+				tone: ent.tone,
+				focused: isFocused,
+				suppressed: ent.isSuppressed,
+				priority,
+				memoryId: ent.memoryId,
+				stopDigest: ent.stopDigest,
+				eventUid: ent.eventUid,
+				ruleId: ent.ruleId,
+				fileAnchor: ent.fileAnchor
 			});
 		}
-		if (this.hoveredGpuIdx >= 0 && this.hoveredGpuIdx !== this.selectedGpuIdx) {
-			candidateIndices.push({
-				idx: this.hoveredGpuIdx,
-				mode: 'lock',
-				tsMs: nowMs
-			});
-		}
-		for (const [idx, pin] of this.liveHighlightPins.entries()) {
-			if (candidateIndices.length >= 3) break;
-			if (candidateIndices.some((c) => c.idx === idx)) continue;
-			candidateIndices.push({
-				idx,
-				mode: pin.mode,
-				overridePrimary: pin.label,
-				tsMs: pin.timestampMs
-			});
-		}
 
-		const nextCallouts: ProjectedDiegeticCallout[] = [];
-		candidateIndices.forEach((cand, slot) => {
-			if (!this.wasm) return;
-			const proj = this.wasm.project_node_to_ndc(cand.idx);
-			if (!proj || proj.length < 4 || proj[3] < 0.5) return;
-			const tx = (proj[0] * 0.5 + 0.5) * cw;
-			const ty = (0.5 - proj[1] * 0.5) * ch;
-			if (tx < 24 || tx > cw - 24 || ty < 24 || ty > ch - 24) return;
-
-			const node = this.gpuIdxToNode.get(cand.idx);
-			const side: 1 | -1 = tx > cw * 0.58 ? -1 : 1;
-			const offsetY = slot === 1 ? 54 : -56;
-			const shortId = node ? node.id.slice(0, 14) : `NODE-${cand.idx}`;
-			const retentionPct = node ? `${Math.round(node.retention * 100)}% FSRS` : 'LIVE GATE';
-			const createdMs = node ? Date.parse(node.createdAt) || cand.tsMs : cand.tsMs;
-
-			nextCallouts.push({
-				key: `${cand.idx}-${cand.mode}`,
-				nodeId: node?.id ?? '',
-				gpuIdx: cand.idx,
-				tx: Math.round(tx),
-				ty: Math.round(ty),
-				side,
-				offsetY,
-				eyebrow: `STRATA // ${shortId} · ${retentionPct}`,
-				primary: cand.overridePrimary ?? (node ? node.label.slice(0, 38) : 'Intercept Prism'),
-				ageLabel: formatAgeSeconds(createdMs, nowMs),
-				mode: cand.mode
-			});
-		});
-
-		this.callouts = nextCallouts;
+		this.callouts = cullCalloutOverlaps(candidates, cw, ch, 10);
 	}
 
 	private notify(): void {
 		const activeSessions = [...this.sessionMap.values()].sort(
 			(a, b) => b.lastSeenMs - a.lastSeenMs
 		);
-		const activePassports = [...this.passportMap.values()].sort(
-			(a, b) => b.updatedAtMs - a.updatedAtMs
-		);
+		const codingAgentSet = new Set<string>();
+		for (const s of activeSessions) {
+			if (s.runtime) codingAgentSet.add(s.runtime);
+		}
+		for (const ev of this.recentEvents) {
+			if (ev.actorKind === 'agent' && ev.runtime) {
+				codingAgentSet.add(ev.runtime);
+			}
+		}
 
 		this.callbacks.onStatus?.({
 			connected: this.connected,
@@ -827,13 +1570,13 @@ export class ObservatoryHost {
 			daemonUptimeSecs: this.daemonUptimeSecs,
 			wasmReady: this.wasmReady,
 			audioReady: this.audioReady,
-			sharedArrayBuffer:
-				typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated === true,
+			audioMuted: this.audioMuted,
+			plan2d: this.plan2d,
 			eventsDropped: this.eventsDropped,
 			frameCount: this.replay.length,
+			scrubIndex: this.scrubIndex,
+			scrubbing: this.pausedForScrub,
 			lastKind: this.lastKind,
-			pulseTone: this.pulseTone,
-			pulseEnergy: this.pulseEnergy,
 			railFlash: this.railFlash,
 			rsbCount: this.rsbCount,
 			passCount: this.passCount,
@@ -845,28 +1588,25 @@ export class ObservatoryHost {
 			p50LatencyUs: percentile(this.latencyHistory, 0.5),
 			p99LatencyUs: percentile(this.latencyHistory, 0.99),
 			latencyHistory: this.latencyHistory,
-			lastRuntime: this.lastRuntime,
-			lastTool: this.lastTool,
-			lastMerkleTip: this.lastMerkleTip,
-			lastPtySlice: this.lastPtySlice,
 			totalMemories: this.totalMemories,
 			suppressedCount: this.suppressedCount,
 			strata: this.strata,
-			governanceMode: this.governanceMode,
-			pendingPrCount: this.pendingPrCount,
 			operatorChain: this.operatorChain,
+			commitProofCli: this.commitProofCli,
 			nodes: this.nodes,
 			edges: this.edges,
-			hoveredNodeId: this.hoveredNodeId,
-			selectedNodeId: this.selectedNodeId,
+			stops: this.stops,
+			contradictions: this.contradictions,
+			hoveredEntityKey: this.hoveredEntityKey,
+			selectedEntityKey: this.selectedEntityKey,
 			callouts: this.callouts,
 			activeSessions,
-			activePassports,
+			codingAgents: [...codingAgentSet],
 			recentEvents: this.recentEvents
 		});
 	}
 
-	async mount(canvas: HTMLCanvasElement, mode = 'Palace', wsUrl?: string): Promise<void> {
+	async mount(canvas: HTMLCanvasElement, mode = 'CausalBus', wsUrl?: string): Promise<void> {
 		this.canvas = canvas;
 		this.mode = mode;
 		const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -882,7 +1622,9 @@ export class ObservatoryHost {
 			try {
 				const mod = await loadObservatoryWasm();
 				await mod.mount_observatory(canvas);
-				mod.set_active_sector?.(modeToSectorId(mode));
+				if (typeof mod.set_active_sector === 'function') {
+					mod.set_active_sector(modeToSectorId(mode));
+				}
 				this.wasm = mod;
 				this.useOffscreenWgpu = false;
 				this.wasmReady = true;
@@ -899,7 +1641,9 @@ export class ObservatoryHost {
 				const rw = Math.max(64, Math.min(960, Math.floor(w * 0.72)));
 				const rh = Math.max(64, Math.min(600, Math.floor(h * 0.72)));
 				await mod.mount_observatory_offscreen(rw, rh);
-				mod.set_active_sector?.(modeToSectorId(mode));
+				if (typeof mod.set_active_sector === 'function') {
+					mod.set_active_sector(modeToSectorId(mode));
+				}
 				this.ctx2d = canvas.getContext('2d');
 				if (!sharedBlitCanvas) {
 					sharedBlitCanvas = document.createElement('canvas');
@@ -928,8 +1672,18 @@ export class ObservatoryHost {
 		this.notify();
 	}
 
-	async enableAudio(): Promise<boolean> {
-		if (this.audioReady || typeof window === 'undefined') return this.audioReady;
+	async toggleAudio(): Promise<boolean> {
+		if (typeof window === 'undefined') return false;
+		if (this.audioReady && this.audioCtx) {
+			this.audioMuted = !this.audioMuted;
+			if (this.audioMuted) {
+				await this.audioCtx.suspend().catch(() => undefined);
+			} else {
+				await this.audioCtx.resume().catch(() => undefined);
+			}
+			this.notify();
+			return !this.audioMuted;
+		}
 		try {
 			const ctx = new AudioContext({ sampleRate: 48_000 });
 			await ctx.audioWorklet.addModule(`${base}/wasm/vestige-audio-worklet.js`);
@@ -955,6 +1709,7 @@ export class ObservatoryHost {
 			this.audioCtx = ctx;
 			this.workletNode = node;
 			this.audioReady = true;
+			this.audioMuted = false;
 			this.notify();
 			return true;
 		} catch {
@@ -968,7 +1723,7 @@ export class ObservatoryHost {
 		elevation: number,
 		paramA: number
 	): void {
-		if (!this.audioReady) return;
+		if (!this.audioReady || this.audioMuted) return;
 		if (this.sabCtrl && this.sabData) {
 			const cap = 64;
 			const head = Atomics.load(this.sabCtrl, 0);
@@ -1004,18 +1759,23 @@ export class ObservatoryHost {
 	private recordAgentSession(
 		runtimeName: string,
 		sessionHex: string,
+		cwd: string,
 		tool: string,
 		target: string,
 		latencyUs: number,
 		isBlock: boolean,
 		timestampMs: number
 	): string {
-		const key = `${runtimeName}::${sessionHex || 'local'}`;
+		const cleanRt = normalizeAgentRuntime(runtimeName);
+		if (!cleanRt) return '';
+		const shortSess = sessionHex ? sessionHex.slice(0, 8) : 'local';
+		const key = `${cleanRt}::${shortSess}`;
 		const prev = this.sessionMap.get(key);
 		this.sessionMap.set(key, {
 			key,
-			runtime: runtimeName,
-			sessionHex: sessionHex ? sessionHex.slice(0, 8) : 'DIRECT',
+			runtime: cleanRt,
+			sessionHex: shortSess,
+			cwd: cwd || prev?.cwd || '',
 			passCount: (prev?.passCount ?? 0) + (isBlock ? 0 : 1),
 			blockCount: (prev?.blockCount ?? 0) + (isBlock ? 1 : 0),
 			lastTool: tool,
@@ -1033,56 +1793,66 @@ export class ObservatoryHost {
 		const seq = Number(view.getBigUint64(8, true));
 		const tsUs = Number(view.getBigUint64(16, true));
 		const timestampMs = tsUs > 0 ? Math.floor(tsUs / 1000) : Date.now();
-		const kindName = rec?.kindName ?? `Kind(${kind})`;
+		const kindName = rec?.kindName ?? 'Telemetry Frame';
 		this.lastKind = kindName;
 
-		if (!this.pausedForScrub && this.wasm) {
-			this.wasm.push_telemetry_frame(bytes);
+		if (!this.pausedForScrub) {
+			this.scrubIndex = Math.max(0, this.replay.length - 1);
+			if (this.wasm) {
+				this.wasm.push_telemetry_frame(bytes);
+			}
 		}
 
 		let entry: DecodedTelemetrySummary | null = null;
+		let needsBusRefresh = false;
 
 		if (kind === 1) {
+			// Memory Hydrated (NEVER registers a fake coding agent called 'Strata Kernel'!)
 			const candidates = view.getUint32(40, true);
 			const winners = Math.min(4, view.getUint32(44, true));
-			const rsbQ16 = view.getInt32(96, true);
 			this.rsbCount += 1;
-			this.pulseEnergy = 0.92;
-			this.pulseTone = 'cyan';
 			this.triggerRailFlash('rsb');
 
-			let matchedNodeId: string | undefined;
+			let matchedNode: EnrichedStrataNode | undefined;
 			for (let i = 0; i < winners; i++) {
-				const lo = view.getUint32(48 + i * 8, true);
-				const hi = view.getUint32(52 + i * 8, true);
-				const found = this.uidKeyToNode.get(`${hi >>> 0}:${lo >>> 0}`);
-				if (found) {
-					if (!matchedNodeId) matchedNodeId = found.node.id;
-					this.liveHighlightPins.set(found.idx, {
-						mode: 'lock',
-						label: `RSB RECALL // ${found.node.label.slice(0, 30)}`,
-						timestampMs
-					});
+				const lo = view.getUint32(48 + i * 8, true) >>> 0;
+				const hi = view.getUint32(52 + i * 8, true) >>> 0;
+				const found = this.nodes.find((n) => n.uidLo === lo && n.uidHi === hi);
+				if (found && !matchedNode) {
+					matchedNode = found;
 				}
 			}
 
+			const headline = matchedNode
+				? matchedNode.headline
+				: `${winners} of ${candidates} Strata memories recalled`;
+
 			entry = {
-				uid: `rsb-${seq}-${timestampMs}`,
+				uid: `recall-${seq}-${timestampMs}`,
 				seq,
 				timestampMs,
 				kind,
 				kindName,
-				badge: 'RSB',
-				tone: 'cyan',
-				runtime: 'Strata Kernel',
+				verdict: 'RECALLED',
+				actorKind: 'strata',
+				source: 'Strata',
+				runtime: '',
 				sessionKey: '',
+				cwd: '',
 				tool: 'recall',
-				target: `${winners}/${candidates} causal nodes hydrated`,
+				target: headline,
+				headline,
+				fileAnchor: matchedNode?.fileAnchor ?? null,
 				ruleId: '',
 				owaspAsi: '',
 				receiptDigest: '',
-				detail: `RSB hydrated ${winners}/${candidates} Strata nodes · Δ${(rsbQ16 / 65536).toFixed(2)}`,
-				relatedNodeId: matchedNodeId
+				detail: matchedNode
+					? `Recalled Strata memory (${Math.round(matchedNode.retention * 100)}% retention)`
+					: `Hydrated ${winners} causal memories from ${candidates} candidates`,
+				tone: 'cyan',
+				relatedNodeId: matchedNode?.id,
+				uidLo: matchedNode?.uidLo,
+				uidHi: matchedNode?.uidHi
 			};
 			this.pushAudioTrigger(3, 0.25, 0.1, 0.992);
 		} else if (kind === 2) {
@@ -1091,136 +1861,140 @@ export class ObservatoryHost {
 				if (pre.receiptDigest) {
 					this.seenDigests.add(pre.receiptDigest);
 				}
-				this.lastRuntime = pre.runtimeName;
-				this.lastTool = pre.toolLabel;
 				if (pre.latencyUs > 0) {
 					this.lastLatencyUs = pre.latencyUs;
 					this.pushLatencySample(pre.latencyUs);
 				}
 				const isBlock = pre.verdict === 2;
 				const isWarn = pre.verdict === 1;
-				const sessKey = this.recordAgentSession(
-					pre.runtimeName,
-					pre.sessionHashHex,
-					pre.toolLabel,
-					pre.targetPreview,
-					pre.latencyUs,
-					isBlock,
-					pre.timestampMs
-				);
+				const cleanRt = normalizeAgentRuntime(pre.runtimeName);
+				const sourceLabel = cleanRt || 'Coding Agent';
+				const sessKey = cleanRt
+					? this.recordAgentSession(
+							cleanRt,
+							pre.sessionHashHex,
+							'',
+							pre.toolLabel,
+							pre.targetPreview,
+							pre.latencyUs,
+							isBlock,
+							pre.timestampMs
+						)
+					: '';
 
 				if (isBlock) {
 					this.blockCount += 1;
-					this.pulseEnergy = 1.0;
-					this.pulseTone = 'rose';
 					this.triggerRailFlash('block');
 					this.pushAudioTrigger(2, 0.4, -0.1, 0.95);
 				} else if (isWarn) {
 					this.warnCount += 1;
-					this.pulseEnergy = 0.85;
-					this.pulseTone = 'amber';
 					this.pushAudioTrigger(1, 0.1, 0.1, 0.7);
 				} else {
 					this.passCount += 1;
-					this.pulseEnergy = 0.72;
-					this.pulseTone = 'emerald';
 					this.pushAudioTrigger(1, -0.35, 0.05, 0.45);
 				}
 
-				// Locate newly upserted or existing target shard in WASM for 3D callout tethering
-				let matchedNodeId: string | undefined;
-				const targetHit = this.uidKeyToNode.get(
-					`${pre.targetResourceHi >>> 0}:${pre.targetResourceLo >>> 0}`
+				const targetNode = this.nodes.find(
+					(n) =>
+						n.uidLo === (pre.targetResourceLo >>> 0) &&
+						n.uidHi === (pre.targetResourceHi >>> 0)
 				);
-				if (targetHit) {
-					matchedNodeId = targetHit.node.id;
-					if (isBlock) {
-						this.liveHighlightPins.set(targetHit.idx, {
-							mode: 'block',
-							label: `DENY ${pre.ruleId || pre.toolLabel} // ${(pre.targetPreview || pre.toolLabel).slice(0, 26)}`,
-							timestampMs: pre.timestampMs
-						});
-					}
-				}
+				const fileAnchor =
+					targetNode?.fileAnchor ?? extractFileAnchor([], pre.targetPreview);
 
-				const badge = isBlock ? 'BLOCK' : isWarn ? 'WARN' : 'PASS';
-				const tone: TelemetryTone = isBlock ? 'rose' : isWarn ? 'amber' : 'emerald';
+				const uidStr = pre.receiptDigest || `pre-${seq}-${pre.timestampMs}`;
+				const gateUid =
+					pre.targetResourceLo !== 0 || pre.targetResourceHi !== 0
+						? { uidLo: pre.targetResourceLo >>> 0, uidHi: pre.targetResourceHi >>> 0 }
+						: fnv1a64Parts(`gate:${uidStr}`);
+				const agentUid = fnv1a64Parts(`intent:${uidStr}`);
+
 				entry = {
-					uid: pre.receiptDigest || `pre-${seq}-${pre.timestampMs}`,
+					uid: uidStr,
 					seq,
 					timestampMs: pre.timestampMs,
 					kind,
 					kindName,
-					badge,
-					tone,
-					runtime: pre.runtimeName,
+					verdict: isBlock ? 'STOPPED' : 'ALLOWED',
+					actorKind: 'agent',
+					source: sourceLabel,
+					runtime: cleanRt,
 					sessionKey: sessKey,
+					cwd: '',
 					tool: pre.toolLabel,
 					target: pre.targetPreview || pre.toolLabel,
+					headline: truncateClean(pre.targetPreview || pre.toolLabel, 76),
+					fileAnchor,
 					ruleId: pre.ruleId,
 					owaspAsi: pre.owaspAsi,
 					receiptDigest: pre.receiptDigest,
-					detail: `${pre.runtimeName} · ${pre.toolLabel}${pre.targetPreview ? ` :: ${pre.targetPreview}` : ''}`,
+					detail: isBlock
+						? `Stopped by ${pre.ruleId || 'pre-execution gate'} before process creation`
+						: `Allowed ${pre.toolLabel} execution`,
+					tone: isBlock ? 'crimson' : isWarn ? 'amber' : 'emerald',
 					latencyUs: pre.latencyUs > 0 ? pre.latencyUs : undefined,
-					relatedNodeId: matchedNodeId
+					relatedNodeId: targetNode?.id,
+					uidLo: gateUid.uidLo,
+					uidHi: gateUid.uidHi,
+					agentUidLo: agentUid.uidLo,
+					agentUidHi: agentUid.uidHi
 				};
+				needsBusRefresh = true;
 			}
 		} else if (kind === 3) {
 			const runtimeId = bytes[24];
-			const runtimeName = RUNTIME_NAMES[runtimeId] ?? 'Unknown';
+			const rawRt = RUNTIME_NAMES[runtimeId] ?? 'Unknown';
+			const cleanRt = normalizeAgentRuntime(rawRt);
+			const sourceLabel = cleanRt || 'Coding Agent';
 			const exitCode = view.getInt32(28, true);
 			const sliceLen = Math.min(128, view.getUint16(26, true));
 			const slice = decodeUtf8Field(bytes, 80, sliceLen);
 			const sessionBig = view.getBigUint64(208, true);
 			const sessionHex = sessionBig === 0n ? '' : sessionBig.toString(16).padStart(16, '0');
 			const toolLabelLen = Math.min(32, bytes[248]);
-			const toolLabel =
-				toolLabelLen > 0 ? decodeUtf8Field(bytes, 216, toolLabelLen) : this.lastTool || 'Tool';
-			if (slice.length > 0) this.lastPtySlice = slice;
-			this.pulseEnergy = 0.58;
-			this.pulseTone = exitCode === 0 ? 'emerald' : 'amber';
+			const toolLabel = toolLabelLen > 0 ? decodeUtf8Field(bytes, 216, toolLabelLen) : 'Tool';
 
-			const sessKey = sessionHex ? `${runtimeName}::${sessionHex}` : '';
+			const sessKey = cleanRt && sessionHex ? `${cleanRt}::${sessionHex.slice(0, 8)}` : '';
+			const firstLine = slice.split('\n')[0]?.trim() || `${toolLabel} completed (exit ${exitCode})`;
 			entry = {
 				uid: `post-${seq}-${timestampMs}`,
 				seq,
 				timestampMs,
 				kind,
 				kindName,
-				badge: `EXIT ${exitCode}`,
-				tone: exitCode === 0 ? 'emerald' : 'amber',
-				runtime: runtimeName,
+				verdict: 'ALLOWED',
+				actorKind: 'agent',
+				source: sourceLabel,
+				runtime: cleanRt,
 				sessionKey: sessKey,
+				cwd: '',
 				tool: toolLabel,
-				target: slice.split('\n')[0] || `exit ${exitCode}`,
-				ruleId: '',
+				target: firstLine,
+				headline: truncateClean(firstLine, 76),
+				fileAnchor: extractFileAnchor([], firstLine),
+				ruleId: exitCode === 0 ? '' : `exit ${exitCode}`,
 				owaspAsi: '',
 				receiptDigest: '',
-				detail: `${runtimeName} · ${toolLabel} -> exit ${exitCode}`,
+				detail: `${sourceLabel} · ${toolLabel} completed with exit code ${exitCode}`,
+				tone: exitCode === 0 ? 'emerald' : 'amber',
 				stdoutSlice: slice
 			};
 		} else if (kind === 4) {
+			// Memory Committed (NEVER registers a fake coding agent called 'Strata Log' or prints raw HEAD hex!)
 			this.commitCount += 1;
 			const fullTip = hexSlice(bytes, 24, 32);
 			const fullReceipt = hexSlice(bytes, 56, 32);
 			if (isNonZeroHexDigest(fullTip)) {
-				this.lastMerkleTip = fullTip;
 				this.strata = { ...this.strata, headFrameHash: fullTip };
 			}
-			this.pulseEnergy = 0.9;
-			this.pulseTone = 'emerald';
 			this.triggerRailFlash('commit');
 
-			const nodeLo = view.getUint32(88, true);
-			const nodeHi = view.getUint32(92, true);
-			const hit = this.uidKeyToNode.get(`${nodeHi >>> 0}:${nodeLo >>> 0}`);
-			if (hit) {
-				this.liveHighlightPins.set(hit.idx, {
-					mode: 'commit',
-					label: `SEALED // ${hit.node.label.slice(0, 32)}`,
-					timestampMs
-				});
-			}
+			const nodeLo = view.getUint32(88, true) >>> 0;
+			const nodeHi = view.getUint32(92, true) >>> 0;
+			const hitNode = this.nodes.find((n) => n.uidLo === nodeLo && n.uidHi === nodeHi);
+			const headline = hitNode
+				? hitNode.headline
+				: 'Memory sealed to append-only Strata log';
 
 			entry = {
 				uid: `commit-${seq}-${timestampMs}`,
@@ -1228,80 +2002,67 @@ export class ObservatoryHost {
 				timestampMs,
 				kind,
 				kindName,
-				badge: 'COMMIT',
-				tone: 'emerald',
-				runtime: 'Strata Log',
+				verdict: 'SAVED',
+				actorKind: 'strata',
+				source: 'Strata',
+				runtime: '',
 				sessionKey: '',
-				tool: 'StrataCommit',
-				target: isNonZeroHexDigest(fullTip) ? `HEAD ${fullTip.slice(0, 16)}` : 'Strata frame appended',
+				cwd: '',
+				tool: 'remember',
+				target: headline,
+				headline,
+				fileAnchor: hitNode?.fileAnchor ?? null,
 				ruleId: '',
 				owaspAsi: '',
 				receiptDigest: isNonZeroHexDigest(fullReceipt) ? fullReceipt : '',
-				detail: isNonZeroHexDigest(fullTip)
-					? `Strata BLAKE3 head ${fullTip.slice(0, 16)} · Ed25519 sealed`
-					: 'Strata log commit appended',
-				relatedNodeId: hit?.node.id
+				detail: 'BLAKE3 frame appended and sealed in Strata',
+				tone: 'cyan',
+				relatedNodeId: hitNode?.id,
+				uidLo: nodeLo,
+				uidHi: nodeHi
 			};
 			this.pushAudioTrigger(3, -0.2, 0.25, 0.996);
 			void this.syncBootstrap(true);
 		} else if (kind === 5) {
 			const pKind = bytes[24];
 			const branchBig = view.getBigUint64(32, true);
-			const parentBig = view.getBigUint64(40, true);
 			const label = decodeUtf8Field(bytes, 48, 32);
 			this.passportCount += 1;
-			this.pulseEnergy = 0.84;
-			this.pulseTone = 'violet';
 			const tag = PASSPORT_KINDS[pKind] ?? 'FORK';
-			const branchKey = branchBig.toString(16);
-			this.passportMap.set(branchKey, {
-				branchId: branchKey,
-				parentBranchId: parentBig === 0n ? 'ROOT' : parentBig.toString(16),
-				status: tag,
-				label: label || `branch-${branchKey.slice(0, 8)}`,
-				updatedAtMs: timestampMs
-			});
+			const branchShort = branchBig.toString(16).slice(0, 8);
+			const cleanLabel = label || `Subagent branch ${branchShort}`;
 			entry = {
 				uid: `passport-${seq}-${timestampMs}`,
 				seq,
 				timestampMs,
 				kind,
 				kindName,
-				badge: tag,
-				tone: 'violet',
-				runtime: 'Subagent Passport',
+				verdict: tag === 'QUARANTINE' ? 'STOPPED' : 'ALLOWED',
+				actorKind: 'passport',
+				source: 'Strata',
+				runtime: '',
 				sessionKey: '',
-				tool: 'Passport',
-				target: label || `Branch ${branchKey.slice(0, 10)}`,
-				ruleId: '',
+				cwd: '',
+				tool: `Passport ${tag}`,
+				target: cleanLabel,
+				headline: `${tag}: ${cleanLabel}`,
+				fileAnchor: extractFileAnchor([], cleanLabel),
+				ruleId: tag,
 				owaspAsi: '',
 				receiptDigest: '',
-				detail: `Subagent Passport ${tag} · ${label || branchKey.slice(0, 10)}`
+				detail: `Subagent Passport ${tag.toLowerCase()} (${cleanLabel})`,
+				tone: tag === 'QUARANTINE' ? 'crimson' : 'amber'
 			};
 		} else if (kind === 6) {
 			const missed = Number(view.getBigUint64(24, true));
 			this.eventsDropped += missed;
-			entry = {
-				uid: `drop-${seq}-${timestampMs}`,
-				seq,
-				timestampMs,
-				kind,
-				kindName,
-				badge: 'DROP',
-				tone: 'rose',
-				runtime: 'Telemetry Spine',
-				sessionKey: '',
-				tool: 'Backpressure',
-				target: `${missed} frames dropped`,
-				ruleId: '',
-				owaspAsi: '',
-				receiptDigest: '',
-				detail: `${missed} frames dropped on WebSocket backpressure`
-			};
 		}
 
 		if (entry) {
 			this.recentEvents = [entry, ...this.recentEvents].slice(0, 256);
+			if (needsBusRefresh) {
+				this.uploadCausalBusToWasm(false);
+			}
 		}
 
 		this.updateProjectedCallouts();
@@ -1340,25 +2101,19 @@ export class ObservatoryHost {
 				t === 'ConnectionDiscovered'
 			) {
 				void this.syncBootstrap(t === 'MemoryCreated');
-			} else if (t === 'MemoryPrOpened' || t === 'MemoryPrDecided') {
-				void this.syncBootstrap(false);
 			} else if (t === 'SearchPerformed' && Array.isArray(d.result_ids)) {
-				const nowMs = Date.now();
-				for (const id of d.result_ids.slice(0, 2)) {
+				const focusPairs: Array<{ uidLo: number; uidHi: number }> = [];
+				for (const id of d.result_ids.slice(0, 6)) {
 					if (typeof id === 'string') {
-						const idx = this.idToGpuIdx.get(id);
-						const node = idx !== undefined ? this.gpuIdxToNode.get(idx) : undefined;
-						if (idx !== undefined && node) {
-							this.liveHighlightPins.set(idx, {
-								mode: 'lock',
-								label: `RECALL // ${node.label.slice(0, 32)}`,
-								timestampMs: nowMs
-							});
+						const node = this.nodes.find((n) => n.id === id);
+						if (node) {
+							focusPairs.push({ uidLo: node.uidLo, uidHi: node.uidHi });
 						}
 					}
 				}
-				this.updateProjectedCallouts();
-				this.notify();
+				if (focusPairs.length > 0) {
+					this.setCausalFocusUids(focusPairs);
+				}
 			}
 		} catch {
 			// Ignore malformed frames
@@ -1403,67 +2158,261 @@ export class ObservatoryHost {
 		}
 	}
 
+	/**
+	 * Deterministic frame scrubbing: calls `reset_replay_state()` BEFORE replaying `0..=idx`
+	 * so scrubbing backward or forward never inflates counters or corrupts WASM state.
+	 */
 	scrubTo(idx: number): void {
-		this.pausedForScrub = idx < this.replay.length - 1;
-		const frames = this.replay.sliceUpTo(idx);
+		if (this.replay.length === 0) return;
+		const clamped = Math.max(0, Math.min(idx, this.replay.length - 1));
+		this.scrubIndex = clamped;
+		this.pausedForScrub = clamped < this.replay.length - 1;
+		const frames = this.replay.sliceUpTo(clamped);
+
 		if (this.wasm) {
+			if (typeof this.wasm.reset_replay_state === 'function') {
+				this.wasm.reset_replay_state();
+			} else {
+				this.uploadCausalBusToWasm(false);
+			}
 			for (const f of frames) {
 				this.wasm.push_telemetry_frame(f.bytes);
 			}
 		}
-		const target = this.replay.at(idx);
+
+		// Deterministically recompute JS counters from baseline + 0..=clamped frames
+		let pass = this.basePassCount;
+		let block = this.baseBlockCount;
+		let warn = 0;
+		let rsb = 0;
+		let commit = 0;
+		let passport = 0;
+		const latSamples = [...this.baseLatencySamples];
+
+		for (const f of frames) {
+			if (f.kind === 1) {
+				rsb += 1;
+			} else if (f.kind === 2) {
+				const pre = decodePreToolUseFrame(f.bytes);
+				if (pre) {
+					if (pre.verdict === 2) block += 1;
+					else if (pre.verdict === 1) warn += 1;
+					else pass += 1;
+					if (pre.latencyUs > 0) latSamples.push(pre.latencyUs);
+				}
+			} else if (f.kind === 4) {
+				commit += 1;
+			} else if (f.kind === 5) {
+				passport += 1;
+			}
+		}
+
+		this.passCount = pass;
+		this.blockCount = block;
+		this.warnCount = warn;
+		this.rsbCount = rsb;
+		this.commitCount = commit;
+		this.passportCount = passport;
+		this.latencyHistory = latSamples.slice(-32);
+		this.lastLatencyUs =
+			this.latencyHistory.length > 0
+				? this.latencyHistory[this.latencyHistory.length - 1]
+				: 0;
+
+		const target = this.replay.at(clamped);
 		if (target) {
-			this.lastKind = `${target.kindName} @ #${target.seq.toString()}`;
+			this.lastKind = `${target.kindName} · #${target.seq.toString()}`;
 		}
 		this.updateProjectedCallouts();
 		this.notify();
 	}
 
 	resumeLive(): void {
+		if (this.replay.length > 0) {
+			this.scrubTo(this.replay.length - 1);
+		}
 		this.pausedForScrub = false;
 		this.notify();
 	}
 
-	private renderTacticalFallback2D(w: number, h: number): void {
+	private computeFallback2DLayout(cssW: number, cssH: number): void {
+		this.fallback2dLayout.clear();
+		const colCenters = [0.125, 0.375, 0.625, 0.875].map((f) => f * cssW);
+		const buckets: Array<CausalBusEntity[]> = [[], [], [], []];
+		for (const ent of this.entitiesByKey.values()) {
+			buckets[ent.column].push(ent);
+		}
+
+		const topPad = 56;
+		const botPad = 30;
+		const usableH = Math.max(80, cssH - topPad - botPad);
+		const slabW = Math.max(44, Math.min(108, cssW * 0.08));
+		const slabH = this.plan2d ? 20 : 24;
+
+		for (let col = 0; col < 4; col++) {
+			const list = buckets[col];
+			const n = list.length;
+			if (n === 0) continue;
+			const step = usableH / (n + 1);
+			for (let i = 0; i < n; i++) {
+				const ent = list[i];
+				const isoSkewX = this.plan2d ? 0 : (i % 2 === 0 ? -8 : 8) + Math.sin(this.orbitYaw) * 14;
+				const cx = colCenters[col] + isoSkewX;
+				const cy = topPad + step * (i + 1);
+				this.fallback2dLayout.set(ent.key, { x: cx, y: cy, w: slabW, h: slabH });
+			}
+		}
+	}
+
+	/**
+	 * Oxide 4-Column Causal Bus 2D Canvas Renderer (used when WebGPU is unavailable).
+	 * Draws the exact same 4-column left-to-right causal bus slabs and 45-degree PCB traces
+	 * with zero circles.
+	 */
+	private renderTacticalFallback2D(pixelW: number, pixelH: number): void {
 		const ctx = this.ctx2d;
-		if (!ctx) return;
+		if (!ctx || !this.canvas) return;
+		const dpr = pixelW / Math.max(1, this.canvas.clientWidth || pixelW);
+		const cssW = pixelW / dpr;
+		const cssH = pixelH / dpr;
 
-		ctx.fillStyle = '#020407';
-		ctx.fillRect(0, 0, w, h);
+		this.computeFallback2DLayout(cssW, cssH);
 
-		const cx = w * 0.5;
-		const cy = h * 0.54;
-		ctx.strokeStyle = '#152232';
+		ctx.save();
+		ctx.scale(dpr, dpr);
+
+		// Void & alternating workplane column bands
+		ctx.fillStyle = '#090B0E';
+		ctx.fillRect(0, 0, cssW, cssH);
+
+		const colW = cssW * 0.25;
+		for (let col = 0; col < 4; col++) {
+			if (col % 2 === 1) {
+				ctx.fillStyle = '#0B0E13';
+				ctx.fillRect(col * colW, 0, colW, cssH);
+			}
+			if (col > 0) {
+				ctx.strokeStyle = '#19212B';
+				ctx.lineWidth = 1;
+				ctx.beginPath();
+				ctx.moveTo(col * colW + 0.5, 0);
+				ctx.lineTo(col * colW + 0.5, cssH);
+				ctx.stroke();
+			}
+		}
+
+		// Subtle horizontal blueprint datum gridlines
+		ctx.strokeStyle = '#121820';
 		ctx.lineWidth = 1;
-
-		for (let s = -10; s <= 10; s++) {
-			const xEnd = cx + s * (w * 0.11) + Math.sin(this.orbitYaw) * 64;
+		for (let y = 56; y < cssH; y += 48) {
 			ctx.beginPath();
-			ctx.moveTo(cx, cy - 40);
-			ctx.lineTo(xEnd, h);
+			ctx.moveTo(0, y + 0.5);
+			ctx.lineTo(cssW, y + 0.5);
 			ctx.stroke();
 		}
 
-		// Render real hydrated Strata nodes as diamond polyhedra if WebGPU is unavailable
-		const count = this.nodes.length;
-		for (let i = 0; i < count; i++) {
-			const n = this.nodes[i];
-			const ang = (i / Math.max(1, count)) * Math.PI * 2 + this.orbitYaw;
-			const ring = 90 + (1 - Math.min(1, n.retention)) * Math.min(w, h) * 0.24;
-			const nx = cx + Math.cos(ang) * ring;
-			const ny = cy + Math.sin(ang) * ring * 0.52;
-			const r = 7 + Math.min(10, n.storageStrength * 2.5);
-			ctx.strokeStyle = nodeKindFromType(n.nodeType) === 1 ? '#FFD166' : '#66EAFF';
-			ctx.fillStyle = '#0A0F16';
+		const hasFocus = this.focusUidKeys.size > 0;
+		const colorForTone = (tone: SignalTone): string => {
+			if (tone === 'crimson') return '#F04438';
+			if (tone === 'emerald') return '#28C780';
+			if (tone === 'amber') return '#F79009';
+			return '#36BFFA';
+		};
+
+		// 45-degree chamfered PCB traces between connected columns
+		for (const edge of this.fallback2dEdges) {
+			const a = this.fallback2dLayout.get(edge.fromKey);
+			const b = this.fallback2dLayout.get(edge.toKey);
+			const entA = this.entitiesByKey.get(edge.fromKey);
+			const entB = this.entitiesByKey.get(edge.toKey);
+			if (!a || !b || !entA || !entB) continue;
+
+			const focusedEdge =
+				!hasFocus ||
+				(this.focusUidKeys.has(`${entA.uidHi}:${entA.uidLo}`) &&
+					this.focusUidKeys.has(`${entB.uidHi}:${entB.uidLo}`));
+
+			ctx.globalAlpha = focusedEdge ? 0.85 : 0.18;
+			ctx.strokeStyle = colorForTone(edge.tone);
+			ctx.lineWidth = focusedEdge && hasFocus ? 1.8 : 1.1;
+
+			const startX = a.x + (b.x >= a.x ? a.w * 0.5 : -a.w * 0.5);
+			const startY = a.y;
+			const endX = b.x + (b.x >= a.x ? -b.w * 0.5 : b.w * 0.5);
+			const endY = b.y;
+			const dy = endY - startY;
+			const chamfer = Math.min(Math.abs(dy), Math.abs(endX - startX) * 0.45);
+			const midX1 = (startX + endX) * 0.5 - Math.sign(endX - startX || 1) * (chamfer * 0.5);
+			const midX2 = midX1 + Math.sign(endX - startX || 1) * chamfer;
+
 			ctx.beginPath();
-			ctx.moveTo(nx, ny - r);
-			ctx.lineTo(nx + r * 0.78, ny);
-			ctx.lineTo(nx, ny + r);
-			ctx.lineTo(nx - r * 0.78, ny);
+			ctx.moveTo(startX, startY);
+			ctx.lineTo(midX1, startY);
+			ctx.lineTo(midX2, endY);
+			ctx.lineTo(endX, endY);
+			ctx.stroke();
+		}
+
+		// Chamfered 2.5D / 2D hardware bus slabs (strictly zero circles)
+		for (const [key, box] of this.fallback2dLayout.entries()) {
+			const ent = this.entitiesByKey.get(key);
+			if (!ent) continue;
+			const uidKey = `${ent.uidHi}:${ent.uidLo}`;
+			const isSelected = key === this.selectedEntityKey;
+			const isHovered = key === this.hoveredEntityKey;
+			const isFocused = !hasFocus || isSelected || this.focusUidKeys.has(uidKey);
+
+			ctx.globalAlpha = ent.isSuppressed ? 0.25 : isFocused ? 1.0 : 0.22;
+			const stroke = isSelected ? '#36BFFA' : colorForTone(ent.tone);
+			const x0 = box.x - box.w * 0.5;
+			const y0 = box.y - box.h * 0.5;
+			const cut = 5;
+
+			// Subtle 2.5D extruded base shadow slab when not in top-down 2D plan
+			if (!this.plan2d) {
+				ctx.fillStyle = '#07090C';
+				ctx.strokeStyle = '#1D2632';
+				ctx.lineWidth = 1;
+				ctx.beginPath();
+				ctx.moveTo(x0 + 4, y0 + 5);
+				ctx.lineTo(x0 + box.w - cut + 4, y0 + 5);
+				ctx.lineTo(x0 + box.w + 4, y0 + cut + 5);
+				ctx.lineTo(x0 + box.w + 4, y0 + box.h + 5);
+				ctx.lineTo(x0 + cut + 4, y0 + box.h + 5);
+				ctx.lineTo(x0 + 4, y0 + box.h - cut + 5);
+				ctx.closePath();
+				ctx.fill();
+				ctx.stroke();
+			}
+
+			ctx.fillStyle = isSelected || isHovered ? '#1A2330' : '#141A21';
+			ctx.strokeStyle = stroke;
+			ctx.lineWidth = isSelected ? 1.8 : 1.15;
+			ctx.beginPath();
+			ctx.moveTo(x0, y0);
+			ctx.lineTo(x0 + box.w - cut, y0);
+			ctx.lineTo(x0 + box.w, y0 + cut);
+			ctx.lineTo(x0 + box.w, y0 + box.h);
+			ctx.lineTo(x0 + cut, y0 + box.h);
+			ctx.lineTo(x0, y0 + box.h - cut);
 			ctx.closePath();
 			ctx.fill();
 			ctx.stroke();
+
+			// Center rotated square diamond pin
+			const r = 3.5;
+			ctx.fillStyle = stroke;
+			ctx.beginPath();
+			ctx.moveTo(box.x, box.y - r);
+			ctx.lineTo(box.x + r, box.y);
+			ctx.lineTo(box.x, box.y + r);
+			ctx.lineTo(box.x - r, box.y);
+			ctx.closePath();
+			ctx.fill();
 		}
+
+		ctx.globalAlpha = 1.0;
+		ctx.restore();
 	}
 
 	private drainWasmAudio(): void {
@@ -1481,7 +2430,6 @@ export class ObservatoryHost {
 	}
 
 	private stepHudDecay(dt: number): void {
-		this.pulseEnergy = Math.max(0, this.pulseEnergy - dt * 0.85);
 		if (this.railFlashTimer > 0) {
 			this.railFlashTimer = Math.max(0, this.railFlashTimer - dt);
 			if (this.railFlashTimer === 0) {
@@ -1489,7 +2437,7 @@ export class ObservatoryHost {
 			}
 		}
 		this.hudTickAccum += dt;
-		if (this.hudTickAccum >= 0.12) {
+		if (this.hudTickAccum >= 0.08) {
 			this.hudTickAccum = 0;
 			this.updateProjectedCallouts();
 			this.notify();

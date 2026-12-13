@@ -37,7 +37,7 @@
 						name: 'How is Vestige different from Mem0, Zep, Cognee, claude-mem, Supermemory, and Letta?',
 						acceptedAnswer: {
 							'@type': 'Answer',
-							text: 'Unlike pure memory layers or hosted cloud APIs, Vestige combines cross-session causal memory with 102 PreToolUse command guardrails, a tamper-evident BLAKE3 audit log called Strata, and offline Ed25519 in-toto DSSE Proof-Carrying PRs.'
+							text: 'Unlike pure memory layers or hosted cloud APIs, Vestige combines cross-session causal memory with 102 PreToolUse deterministic execution gates, a tamper-evident BLAKE3 audit log called Strata, and offline Ed25519 in-toto DSSE Proof-Carrying PRs.'
 						}
 					}
 				]
@@ -58,10 +58,10 @@
 				MCP Memory and Agent Safety Matrix
 			</p>
 			<h1 class="text-3xl font-bold text-white md:text-4xl">
-				How Vestige v{RELEASE_VERSION} compares to every major AI memory and MCP guardrail tool
+				How Vestige v{RELEASE_VERSION} compares to every major AI memory and MCP pre-execution authority tool
 			</h1>
 			<p class="max-w-3xl text-sm leading-relaxed text-[#c6deda]">
-				Most developer tools solve only half of the coding-agent reliability problem: memory plugins still let agents run <code class="text-white">git reset --hard</code> or leak <code class="text-white">.env</code> secrets, while static MCP scanners forget every architectural decision when a chat window closes. Vestige unifies deterministic CPU memory, 102 pre-execution Rust guardrails, and signed BLAKE3 plus Ed25519 audit logs in one local binary.
+				Most developer tools solve only half of the coding-agent reliability problem: memory plugins still let agents run <code class="text-white">git reset --hard</code> or leak <code class="text-white">.env</code> secrets, while static MCP scanners forget every architectural decision when a chat window closes. Vestige unifies deterministic CPU memory, 102 pre-execution Rust deterministic execution gates, and signed BLAKE3 plus Ed25519 audit logs in one local binary.
 			</p>
 		</header>
 
@@ -120,7 +120,7 @@
 						</tr>
 						<tr>
 							<td class="px-4 py-3 font-semibold text-white">claude-mem</td>
-							<td class="px-4 py-3 text-[#c6deda]">TypeScript / Bun + SQLite + Chroma</td>
+							<td class="px-4 py-3 text-[#c6deda]">TypeScript / Bun + local tables + Chroma</td>
 							<td class="px-4 py-3 text-[#c6deda]">Uses LLM summarization + embeddings</td>
 							<td class="px-4 py-3 text-[#8aa9a5]">Not included</td>
 							<td class="px-4 py-3 text-[#8aa9a5]">Not included</td>

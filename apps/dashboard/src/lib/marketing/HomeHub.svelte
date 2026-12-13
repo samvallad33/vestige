@@ -53,7 +53,7 @@
 </script>
 
 <HubShell
-	title="Vestige | Local Rust Guardrails, Signed Audit Logs, and Deterministic Agent Memory"
+	title="Vestige | Local Rust Pre-Execution Authority, Signed Audit Logs, and Deterministic Agent Memory"
 	description="Stop AI coding agents from breaking your repository, leaking secrets, or forgetting architectural decisions. Runs locally in Rust with 102 pre-execution block rules, BLAKE3 audit logs, and proven zero-vector memory."
 	path="/"
 	{jsonLd}
@@ -69,7 +69,7 @@
 			Vestige wires directly into Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity to block destructive shell commands before they execute, save your standing rules and git commits into a signed BLAKE3 audit log automatically, and restore exact project context across sessions at zero API cost.
 		</p>
 
-		<div class="rounded-lg border border-[#243836] bg-[#07100D] p-4">
+		<div class=" border border-[#243836] bg-[#07100D] p-4">
 			<p class="mb-2 text-xs text-[#8aa9a5]">Install and wire hooks in one command:</p>
 			<pre class="overflow-x-auto text-sm text-[#29F2A9]"><code>npx @vestige/init</code></pre>
 			<p class="mt-2 text-xs text-[#8aa9a5]">
@@ -78,16 +78,16 @@
 		</div>
 
 		<div class="flex flex-wrap gap-3 text-xs">
-			<a href="{base}/benchmarks/" class="rounded-md bg-[#29F2A9] px-4 py-2 font-semibold text-[#020307]">
+			<a href="{base}/benchmarks/" class=" bg-[#29F2A9] px-4 py-2 font-semibold text-[#020307]">
 				View Benchmark Proofs
 			</a>
-			<a href="{base}/hooks/" class="rounded-md border border-[#243836] bg-[#162422] px-4 py-2 text-white hover:border-[#29F2A9]">
+			<a href="{base}/hooks/" class=" border border-[#243836] bg-[#162422] px-4 py-2 text-white hover:border-[#29F2A9]">
 				See Live Hook Blocks
 			</a>
-			<a href="{base}/vs/mem0/" class="rounded-md border border-[#243836] px-4 py-2 text-[#c6deda] hover:border-[#22C7DE]">
+			<a href="{base}/vs/mem0/" class=" border border-[#243836] px-4 py-2 text-[#c6deda] hover:border-[#22C7DE]">
 				Compare vs Mem0
 			</a>
-			<a href="{base}/audit-log/" class="rounded-md border border-[#243836] px-4 py-2 text-[#c6deda] hover:border-[#22C7DE]">
+			<a href="{base}/audit-log/" class=" border border-[#243836] px-4 py-2 text-[#c6deda] hover:border-[#22C7DE]">
 				Cursor SOC 2 Audit Log
 			</a>
 		</div>
@@ -96,9 +96,9 @@
 	<section class="space-y-4 border-b border-[#243836] py-10">
 		<h2 class="text-2xl font-bold text-white">What happens during a live coding session</h2>
 		<p class="text-sm leading-relaxed text-[#c6deda]">
-			Most agent memory plugins wait for the language model to remember to call a tool, and most guardrails ask another cloud model to judge a command after the agent has already drifted. Vestige enforces deterministic rules in native Rust across every editor lifecycle step.
+			Most agent memory plugins wait for the language model to remember to call a tool, and most external policy wrappers ask another cloud model to judge a command after the agent has already drifted. Vestige enforces deterministic rules in native Rust across every editor lifecycle step.
 		</p>
-		<pre class="overflow-x-auto rounded-lg border border-[#243836] bg-[#07100D] p-4 text-xs leading-relaxed text-[#eafffb]"><code>1. You state a rule once:   "Never bypass pre-commit hooks or force push to main."
+		<pre class="overflow-x-auto  border border-[#243836] bg-[#07100D] p-4 text-xs leading-relaxed text-[#eafffb]"><code>1. You state a rule once:   "Never bypass pre-commit hooks or force push to main."
    Vestige PreInvocation:   Auto-saved to Strata as a pinned owner directive.
 
 2. Agent tries:             git reset --hard HEAD~1
@@ -119,7 +119,7 @@
 		<p class="text-sm leading-relaxed text-[#c6deda]">
 			Every score below was measured locally on CPU using deterministic exact-handle lookup, exact-token BM25, and structured causal traversal with zero vector databases or paid embedding APIs.
 		</p>
-		<div class="overflow-x-auto rounded-lg border border-[#243836]">
+		<div class="overflow-x-auto  border border-[#243836]">
 			<table class="w-full text-left text-xs">
 				<thead class="bg-[#0B171B] text-[#7ff3e6]">
 					<tr>
@@ -149,37 +149,37 @@
 			<a href="{base}/vs/" class="text-xs text-[#22C7DE] hover:underline">View full 7-tool comparison matrix</a>
 		</div>
 		<div class="grid gap-4 md:grid-cols-3">
-			<a href="{base}/vs/mem0/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+			<a href="{base}/vs/mem0/" class=" border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
 				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Mem0</h3>
 				<p class="text-xs leading-relaxed text-[#8aa9a5]">
 					Compare Keep It InMind, LongMemEval-S, LoCoMo-10, vector-database removal, and local CPU cost.
 				</p>
 			</a>
-			<a href="{base}/vs/cognee/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+			<a href="{base}/vs/cognee/" class=" border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
 				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Cognee MCP</h3>
 				<p class="text-xs leading-relaxed text-[#8aa9a5]">
 					Compare a single native Rust ledger and exact handles against Python cognify LLM graph ETL stacks.
 				</p>
 			</a>
-			<a href="{base}/vs/claude-mem/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+			<a href="{base}/vs/claude-mem/" class=" border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
 				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs claude-mem</h3>
 				<p class="text-xs leading-relaxed text-[#8aa9a5]">
 					Preserve exact code handles and block 102 destructive shell commands without Chroma vectors.
 				</p>
 			</a>
-			<a href="{base}/vs/zep/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+			<a href="{base}/vs/zep/" class=" border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
 				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Zep and Graphiti</h3>
 				<p class="text-xs leading-relaxed text-[#8aa9a5]">
 					Replace Neo4j, FalkorDB, and cloud credit tiers with a single local Rust binary and BLAKE3 ledger.
 				</p>
 			</a>
-			<a href="{base}/vs/supermemory/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+			<a href="{base}/vs/supermemory/" class=" border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
 				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs Supermemory</h3>
 				<p class="text-xs leading-relaxed text-[#8aa9a5]">
 					Keep repository context uncapped on local disk at zero runtime API cost with zero external egress.
 				</p>
 			</a>
-			<a href="{base}/vs/mcp-security/" class="rounded-lg border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
+			<a href="{base}/vs/mcp-security/" class=" border border-[#243836] bg-[#07100D] p-5 hover:border-[#29F2A9]">
 				<h3 class="mb-2 text-base font-semibold text-white">Vestige vs nono, Skylos, and agent-scan</h3>
 				<p class="text-xs leading-relaxed text-[#8aa9a5]">
 					Combine sub-10ms PreToolUse command blocking, O(1) owner directives, and offline DSSE PR proofs.

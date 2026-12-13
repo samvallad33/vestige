@@ -1,134 +1,89 @@
 <script lang="ts">
-	import type { ProjectedDiegeticCallout } from '$lib/wasm/observatory-bridge';
+	import type { ProjectedDiegeticCallout, SignalTone } from '$lib/wasm/observatory-bridge';
 
 	interface Props {
 		callouts: ProjectedDiegeticCallout[];
-		onSelectNode?: (nodeId: string) => void;
+		onSelectCallout?: (callout: ProjectedDiegeticCallout) => void;
 	}
 
-	let { callouts, onSelectNode }: Props = $props();
+	let { callouts, onSelectCallout }: Props = $props();
 
-	function strokeFor(mode: ProjectedDiegeticCallout['mode']): string {
-		if (mode === 'block') return '#FF3B38';
-		if (mode === 'commit') return '#00E68A';
-		return '#DFF140';
+	function accentFor(tone: SignalTone, focused: boolean): string {
+		if (focused && tone !== 'crimson') return '#36BFFA';
+		if (tone === 'crimson') return '#F04438';
+		if (tone === 'emerald') return '#28C780';
+		if (tone === 'amber') return '#F79009';
+		return '#36BFFA';
 	}
 
-	function inkFor(mode: ProjectedDiegeticCallout['mode']): string {
-		if (mode === 'block') return '#FFD6D6';
-		if (mode === 'commit') return '#47FFB2';
-		return '#DFF140';
+	function plateAnchorX(c: ProjectedDiegeticCallout): number {
+		if (c.tx <= c.boxX) return c.boxX;
+		if (c.tx >= c.boxX + c.boxW) return c.boxX + c.boxW;
+		return c.elbowX < c.boxX + c.boxW * 0.5 ? c.boxX : c.boxX + c.boxW;
+	}
+
+	function plateAnchorY(c: ProjectedDiegeticCallout): number {
+		return Math.round(c.boxY + c.boxH * 0.5);
 	}
 </script>
 
 {#if callouts.length > 0}
+	<!-- Decorative geometric vector layer: strictly zero interactive roles inside aria-hidden -->
 	<svg class="v-diegetic-svg" aria-hidden="true">
 		{#each callouts as c (c.key)}
-			{@const diag = Math.abs(c.offsetY)}
-			{@const elbowX = c.tx + c.side * diag}
-			{@const elbowY = c.ty + c.offsetY}
-			{@const shelfW = 248}
-			{@const endX = elbowX + c.side * shelfW}
-			{@const minX = Math.min(elbowX, endX)}
-			{@const maxX = Math.max(elbowX, endX)}
-			{@const stroke = strokeFor(c.mode)}
-			{@const ink = inkFor(c.mode)}
-			{@const signY = c.offsetY < 0 ? -1 : 1}
-
-			<g
-				class="v-callout-arm"
-				onclick={() => c.nodeId && onSelectNode?.(c.nodeId)}
-				role={c.nodeId ? 'button' : undefined}
-			>
-				<!-- Rotated 45-degree diamond target reticle (strictly zero circles) -->
+			{@const stroke = accentFor(c.tone, c.focused)}
+			{@const ax = plateAnchorX(c)}
+			{@const ay = plateAnchorY(c)}
+			<g opacity={c.suppressed ? 0.42 : 0.92}>
+				<!-- 4-vertex rotated square diamond target reticle (zero circles) -->
 				<polygon
-					points="{c.tx},{c.ty - 8} {c.tx + 8},{c.ty} {c.tx},{c.ty + 8} {c.tx - 8},{c.ty}"
-					fill="none"
+					points="{c.tx},{c.ty - 6} {c.tx + 6},{c.ty} {c.tx},{c.ty + 6} {c.tx - 6},{c.ty}"
+					fill="#090B0E"
+					fill-opacity="0.7"
 					stroke={stroke}
-					stroke-width="1.35"
+					stroke-width={c.focused ? '1.6' : '1.2'}
 					shape-rendering="geometricPrecision"
 				/>
-				{#if c.mode === 'block'}
-					<!-- MIL-STD-2525D hostile inner cross -->
+				{#if c.tone === 'crimson'}
 					<path
-						d="M {c.tx - 4} {c.ty - 4} L {c.tx + 4} {c.ty + 4} M {c.tx + 4} {c.ty - 4} L {c.tx - 4} {c.ty + 4}"
+						d="M {c.tx - 3} {c.ty - 3} L {c.tx + 3} {c.ty + 3} M {c.tx + 3} {c.ty - 3} L {c.tx - 3} {c.ty + 3}"
 						stroke={stroke}
 						stroke-width="1.1"
 					/>
 				{/if}
 
-				<!-- Vernier cross-ticks outside diamond vertices -->
-				<path
-					d="M {c.tx} {c.ty - 14} L {c.tx} {c.ty - 10}
-					   M {c.tx} {c.ty + 10} L {c.tx} {c.ty + 14}
-					   M {c.tx - 14} {c.ty} L {c.tx - 10} {c.ty}
-					   M {c.tx + 10} {c.ty} L {c.tx + 14} {c.ty}"
-					stroke={stroke}
-					stroke-width="1"
-				/>
-
-				<!-- Exact 45-degree diagonal + horizontal shelf leader arm -->
+				<!-- 45-degree chamfered blueprint leader arm -->
 				<polyline
-					points="{c.tx + c.side * 8},{c.ty + signY * 8} {elbowX},{elbowY} {endX},{elbowY}"
+					points="{c.tx},{c.ty} {c.elbowX},{c.elbowY} {ax},{ay}"
 					fill="none"
 					stroke={stroke}
-					stroke-width="1.15"
+					stroke-opacity={c.focused ? '0.92' : '0.62'}
+					stroke-width={c.focused ? '1.35' : '1'}
 					shape-rendering="geometricPrecision"
 				/>
-
-				<!-- 4px mechanical gusset joint triangle -->
-				<polygon
-					points="{elbowX},{elbowY} {elbowX + c.side * 6},{elbowY} {elbowX - c.side * 3},{elbowY - signY * 3}"
-					fill={stroke}
-				/>
-
-				<!-- 5-vertex chamfered flag backing plate -->
-				<polygon
-					points="{minX + 3},{elbowY - 38}
-					        {maxX - 9},{elbowY - 38}
-					        {maxX},{elbowY - 29}
-					        {maxX},{elbowY - 2}
-					        {minX + 3},{elbowY - 2}"
-					fill="#0A0F16"
-					fill-opacity="0.93"
-					stroke="#223042"
-					stroke-width="1"
-				/>
-
-				<!-- Vertical accent spine on flag plate -->
-				<line
-					x1={minX + 3}
-					y1={elbowY - 38}
-					x2={minX + 3}
-					y2={elbowY - 2}
-					stroke={stroke}
-					stroke-width="2"
-				/>
-
-				<!-- High-contrast tabular readouts (>= 13.8:1 contrast) -->
-				<text
-					x={minX + 10}
-					y={elbowY - 24}
-					fill="#CFD8E3"
-					font-family="JetBrains Mono, ui-monospace, monospace"
-					font-size="9.5"
-					letter-spacing="1.1"
-				>
-					{c.eyebrow} · {c.ageLabel}
-				</text>
-				<text
-					x={minX + 10}
-					y={elbowY - 9}
-					fill={ink}
-					font-family="JetBrains Mono, ui-monospace, monospace"
-					font-size="11"
-					font-weight="600"
-				>
-					{c.primary}
-				</text>
 			</g>
 		{/each}
 	</svg>
+
+	<!-- Accessible interactive HTML blueprint callout plates -->
+	<div class="v-callout-layer">
+		{#each callouts as c (c.key)}
+			{@const accent = accentFor(c.tone, c.focused)}
+			<button
+				type="button"
+				class="v-callout-plate"
+				data-tone={c.tone}
+				data-focused={c.focused ? 'true' : 'false'}
+				data-suppressed={c.suppressed ? 'true' : 'false'}
+				style="transform: translate3d({c.boxX}px, {c.boxY}px, 0); width: {c.boxW}px; height: {c.boxH}px; --plate-accent: {accent};"
+				onclick={() => onSelectCallout?.(c)}
+				title="{c.eyebrow} — {c.primary}"
+			>
+				<span class="v-plate-eyebrow">{c.eyebrow}</span>
+				<span class="v-plate-headline">{c.primary}</span>
+			</button>
+		{/each}
+	</div>
 {/if}
 
 <style>
@@ -138,12 +93,80 @@
 		width: 100%;
 		height: 100%;
 		pointer-events: none;
-		z-index: 15;
-		overflow: visible;
+		z-index: 14;
+		overflow: hidden;
 	}
 
-	.v-callout-arm {
+	.v-callout-layer {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		pointer-events: none;
+		z-index: 15;
+		overflow: hidden;
+	}
+
+	.v-callout-plate {
+		position: absolute;
+		top: 0;
+		left: 0;
+		display: flex;
+		flex-direction: column;
+		justify-content: center;
+		gap: 2px;
+		padding: 4px 8px 4px 9px;
+		background: rgba(14, 18, 23, 0.94);
+		border: 1px solid #232C38;
+		border-left: 2px solid var(--plate-accent);
+		border-radius: 0;
+		color: #EDF2F7;
+		font-family: inherit;
+		text-align: left;
 		pointer-events: auto;
 		cursor: pointer;
+	}
+
+	.v-callout-plate:hover,
+	.v-callout-plate[data-focused='true'] {
+		background: #141A21;
+		border-color: var(--plate-accent);
+	}
+
+	.v-callout-plate[data-suppressed='true'] {
+		opacity: 0.55;
+	}
+
+	.v-plate-eyebrow {
+		display: block;
+		width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-size: 9.5px;
+		line-height: 1.25;
+		color: #A3B1C2;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.v-callout-plate[data-tone='crimson'] .v-plate-eyebrow {
+		color: #F98A82;
+	}
+
+	.v-plate-headline {
+		display: block;
+		width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-size: 11px;
+		font-weight: 600;
+		line-height: 1.25;
+		color: #EDF2F7;
+	}
+
+	.v-callout-plate[data-suppressed='true'] .v-plate-headline {
+		text-decoration: line-through;
+		color: #6E7E91;
 	}
 </style>

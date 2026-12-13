@@ -1,7 +1,7 @@
-//! Allocation-free `LiveBridge`: manages the real 3D `Strata` crystal graph,
-//! causal edges, binary `/ws` `TelemetryFrame` ingestion, critically-damped
-//! camera focus glide, `< 15 µs` 3D ray-octahedron picking, 2D NDC projection,
-//! and spatial `AudioTrigger` emission.
+//! Allocation-free `LiveBridge`: manages the real 2.5D 4-Column `Strata` Causal Bus DAG,
+//! octilinear PCB edges, binary `/ws` `TelemetryFrame` ingestion, critically-damped
+//! 2.5D/2D camera glide, `< 15 µs` 3D ray-slab picking, 2D NDC projection,
+//! deterministic timeline replay reset, and spatial `AudioTrigger` emission.
 
 use bytemuck::Zeroable;
 use vestige_telemetry::{
@@ -9,18 +9,35 @@ use vestige_telemetry::{
 };
 
 use crate::cubecl_kernels::{
-    deterministic_node_seed, solve_strata_causal_layout, splitmix64, step_kinetic_nodes,
+    LIVE_BIRTH_SENTINEL, deterministic_node_seed, slab_elevation_y, solve_strata_causal_layout,
+    splitmix64, step_kinetic_nodes,
 };
 use crate::gpu_types::{
     AudioTrigger, EDGE_KIND_CAUSAL, EDGE_KIND_CONTRADICTS_BLOCK, EDGE_KIND_PASSPORT_FORK,
-    GpuCausalEdge, GpuStrataNode, NODE_KIND_DIRECTIVE, NODE_KIND_INTERCEPT, NODE_KIND_MEMORY,
-    NODE_KIND_PASSPORT, ObservatoryUniforms,
+    FOCUS_MASK_ACTIVE, GpuCausalEdge, GpuStrataNode, NODE_COL_AUTO, NODE_KIND_INTERCEPT,
+    NODE_KIND_MEMORY, NODE_KIND_PASSPORT, ObservatoryUniforms,
 };
 
 pub const MAX_NODES: usize = 512;
 pub const MAX_EDGES: usize = 2048;
 pub const RING_FRAMES: usize = 1024;
 pub const AUDIO_RING_CAP: usize = 32;
+const SESSION_HYDRATION_CAP: usize = 32;
+const INTERCEPT_POOL_CAP: usize = 64;
+
+/// Default 2.5D oblique CAD drafting camera parameters looking cleanly across `x = -3.6..+3.6`.
+pub const DEFAULT_ORBIT_YAW: f32 = 0.0;
+pub const DEFAULT_ORBIT_PITCH: f32 = 0.62;
+pub const TOP_DOWN_PLAN_PITCH: f32 = 1.48;
+pub const DEFAULT_ORBIT_DISTANCE: f32 = 7.6;
+
+#[derive(Clone, Copy, Default)]
+struct SessionHydrationSlot {
+    session_hash: u64,
+    uids: [u64; 4],
+    count: usize,
+    active: bool,
+}
 
 pub struct LiveBridge {
     frame_ring: Box<[TelemetryFrame]>,
@@ -28,14 +45,26 @@ pub struct LiveBridge {
     ring_count: usize,
 
     nodes: Box<[GpuStrataNode]>,
+    node_transient: Box<[bool]>,
+    node_base_stability: Box<[f32]>,
+    node_base_sealed: Box<[bool]>,
     node_count: usize,
 
     edges: Box<[GpuCausalEdge]>,
+    edge_transient: Box<[bool]>,
     edge_count: usize,
+
+    session_hydrated_uids: [SessionHydrationSlot; SESSION_HYDRATION_CAP],
+    session_hydration_head: usize,
+    unclaimed_hydrated_uids: ([u64; 4], usize),
+
+    intercept_pool: [u64; INTERCEPT_POOL_CAP],
+    intercept_pool_head: usize,
+    intercept_pool_len: usize,
 
     hovered_node: Option<u32>,
     selected_node: Option<u32>,
-    last_winning_node: Option<u32>,
+    causal_focus_active: bool,
 
     audio_ring: [AudioTrigger; AUDIO_RING_CAP],
     audio_head: usize,
@@ -45,7 +74,10 @@ pub struct LiveBridge {
     time_sec: f32,
     orbit_yaw: f32,
     orbit_pitch: f32,
+    target_orbit_pitch: f32,
+    orbit_pitch_vel: f32,
     orbit_distance: f32,
+    top_down_plan: bool,
 
     camera_target: [f32; 3],
     focus_target: [f32; 3],
@@ -80,20 +112,33 @@ impl LiveBridge {
             ring_head: 0,
             ring_count: 0,
             nodes: vec![GpuStrataNode::zeroed(); MAX_NODES].into_boxed_slice(),
+            node_transient: vec![false; MAX_NODES].into_boxed_slice(),
+            node_base_stability: vec![0.0; MAX_NODES].into_boxed_slice(),
+            node_base_sealed: vec![false; MAX_NODES].into_boxed_slice(),
             node_count: 0,
             edges: vec![GpuCausalEdge::zeroed(); MAX_EDGES].into_boxed_slice(),
+            edge_transient: vec![false; MAX_EDGES].into_boxed_slice(),
             edge_count: 0,
+            session_hydrated_uids: [SessionHydrationSlot::default(); SESSION_HYDRATION_CAP],
+            session_hydration_head: 0,
+            unclaimed_hydrated_uids: ([0; 4], 0),
+            intercept_pool: [0; INTERCEPT_POOL_CAP],
+            intercept_pool_head: 0,
+            intercept_pool_len: 0,
             hovered_node: None,
             selected_node: None,
-            last_winning_node: None,
+            causal_focus_active: false,
             audio_ring: [AudioTrigger::default(); AUDIO_RING_CAP],
             audio_head: 0,
             audio_tail: 0,
             uniforms: ObservatoryUniforms::zeroed(),
             time_sec: 0.0,
-            orbit_yaw: 0.0,
-            orbit_pitch: 0.38,
-            orbit_distance: 6.2,
+            orbit_yaw: DEFAULT_ORBIT_YAW,
+            orbit_pitch: DEFAULT_ORBIT_PITCH,
+            target_orbit_pitch: DEFAULT_ORBIT_PITCH,
+            orbit_pitch_vel: 0.0,
+            orbit_distance: DEFAULT_ORBIT_DISTANCE,
+            top_down_plan: false,
             camera_target: [0.0, 0.0, 0.0],
             focus_target: [0.0, 0.0, 0.0],
             camera_target_vel: [0.0, 0.0, 0.0],
@@ -113,19 +158,29 @@ impl LiveBridge {
         bridge
     }
 
-    /// Remove all nodes, causal edges, hover/selection reticles, and focus targets.
+    /// Remove all nodes, causal edges, hover/selection reticles, and focus masks.
     pub fn clear_strata_graph(&mut self) {
-        for node in &mut self.nodes[..self.node_count] {
-            *node = GpuStrataNode::zeroed();
+        for i in 0..self.node_count {
+            self.nodes[i] = GpuStrataNode::zeroed();
+            self.node_transient[i] = false;
+            self.node_base_stability[i] = 0.0;
+            self.node_base_sealed[i] = false;
         }
-        for edge in &mut self.edges[..self.edge_count] {
-            *edge = GpuCausalEdge::zeroed();
+        for i in 0..self.edge_count {
+            self.edges[i] = GpuCausalEdge::zeroed();
+            self.edge_transient[i] = false;
         }
         self.node_count = 0;
         self.edge_count = 0;
         self.hovered_node = None;
         self.selected_node = None;
-        self.last_winning_node = None;
+        self.causal_focus_active = false;
+        self.session_hydrated_uids = [SessionHydrationSlot::default(); SESSION_HYDRATION_CAP];
+        self.session_hydration_head = 0;
+        self.unclaimed_hydrated_uids = ([0; 4], 0);
+        self.intercept_pool = [0; INTERCEPT_POOL_CAP];
+        self.intercept_pool_head = 0;
+        self.intercept_pool_len = 0;
         self.focus_target = [0.0, 0.0, 0.0];
         self.sync_uniforms_and_matrices(0.016);
     }
@@ -139,7 +194,7 @@ impl LiveBridge {
             .position(|n| n.ids_flags[0] == uid_lo && n.ids_flags[1] == uid_hi)
     }
 
-    /// Upsert a real `Strata` memory, directive, intercept shard, or passport branch node.
+    /// Upsert a real `Strata` memory, directive, gate monolith, or agent intent slab.
     /// Returns the `0..node_count` index, or `-1` if capacity cannot accommodate it.
     #[allow(
         clippy::too_many_arguments,
@@ -155,17 +210,57 @@ impl LiveBridge {
         sealed: u32,
         is_live_birth: bool,
     ) -> i32 {
+        self.upsert_node_internal(
+            uid_lo,
+            uid_hi,
+            stability,
+            retention,
+            node_kind,
+            sealed != 0,
+            is_live_birth,
+            false,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal zero-allocation node upsert helper"
+    )]
+    fn upsert_node_internal(
+        &mut self,
+        uid_lo: u32,
+        uid_hi: u32,
+        stability: f32,
+        retention: f32,
+        node_kind: u32,
+        is_sealed: bool,
+        is_live_birth: bool,
+        is_transient_live: bool,
+    ) -> i32 {
         let stab = stability.max(0.05);
         let ret = retention.clamp(0.0, 1.0);
         let kind = node_kind.min(3);
-        let is_sealed = sealed != 0;
 
         if let Some(existing_idx) = self.find_node_by_uid(uid_lo, uid_hi) {
             let node = &mut self.nodes[existing_idx];
+            let prev_focus = node.is_causal_focus();
+            let prev_supp = node.is_suppressed();
+            let prev_raw_col = node.raw_column();
+
             node.pos_stability[3] = stab;
             node.target_retention[3] = ret;
             let keep_live = is_live_birth || node.is_live_birth();
             node.ids_flags[2] = GpuStrataNode::pack_kind_flags(kind, is_sealed, keep_live);
+            node.set_causal_focus(prev_focus);
+            node.set_suppressed(prev_supp);
+            if prev_raw_col <= 3 {
+                node.set_column(prev_raw_col);
+            }
+            if !is_transient_live {
+                self.node_transient[existing_idx] = false;
+                self.node_base_stability[existing_idx] = stab;
+                self.node_base_sealed[existing_idx] = is_sealed;
+            }
             if is_live_birth {
                 node.visual_state[0] = 1.0;
             }
@@ -176,19 +271,20 @@ impl LiveBridge {
             let i = self.node_count;
             self.node_count += 1;
             i
-        } else if let Some(evict) = self.nodes[..self.node_count]
-            .iter()
-            .position(|n| n.node_kind() == NODE_KIND_INTERCEPT && !n.is_sealed())
-        {
+        } else if let Some(evict) = (0..self.node_count).find(|&i| {
+            self.node_transient[i]
+                && self.nodes[i].node_kind() == NODE_KIND_INTERCEPT
+                && !self.nodes[i].is_sealed()
+        }) {
+            self.remove_incident_edges(evict as u32);
             evict
         } else {
             return -1;
         };
 
-        let (seed_pos, _r_shell, phase) =
-            deterministic_node_seed(uid_lo, uid_hi, stab, ret, kind);
+        let (seed_pos, _col_x, phase) = deterministic_node_seed(uid_lo, uid_hi, stab, ret, kind);
         let start_pos = if is_live_birth {
-            [0.0, 0.8, 0.0]
+            LIVE_BIRTH_SENTINEL
         } else {
             seed_pos
         };
@@ -204,11 +300,220 @@ impl LiveBridge {
             ],
             visual_state: [if is_live_birth { 1.0 } else { 0.0 }, 0.0, 0.0, phase],
         };
+        self.node_transient[idx] = is_transient_live;
+        self.node_base_stability[idx] = stab;
+        self.node_base_sealed[idx] = is_sealed;
         self.uniforms.counts[0] = self.node_count as u32;
         idx as i32
     }
 
-    /// Replace the causal edge table from flat `[src_idx, dst_idx, edge_kind, raw_weight, ...]` quads.
+    /// Assign explicit causal bus column (`0..=3`, or `>= 4` for `NODE_COL_AUTO`),
+    /// `group_hash` (`fileAnchor` / `RuntimeKind` swimlane), and `suppressed` state on node `idx`.
+    pub fn set_node_column_and_group(
+        &mut self,
+        idx: u32,
+        column: u32,
+        group_hash: u32,
+        suppressed: bool,
+    ) {
+        let i = idx as usize;
+        if i >= self.node_count {
+            return;
+        }
+        let col = if column <= 3 { column } else { NODE_COL_AUTO };
+        let node = &mut self.nodes[i];
+        node.set_column(col);
+        node.set_group_hash(group_hash);
+        node.set_suppressed(suppressed);
+
+        let y = slab_elevation_y(node.target_retention[3], suppressed);
+        node.target_retention[1] = y;
+        if !node.is_live_birth() {
+            node.pos_stability[1] = y;
+        }
+        if matches!(node.resolved_column(), 0 | 3) {
+            self.node_transient[i] = false;
+        }
+    }
+
+    /// Activate or clear the 1-click `WHY` causal focus cone from flat `[uid_lo, uid_hi, ...]` pairs.
+    /// Passing an empty slice clears `FOCUS_MASK_ACTIVE` and restores 100% brightness across all slabs.
+    pub fn set_causal_focus_uids(&mut self, flat_uid_pairs: &[u32]) {
+        for node in &mut self.nodes[..self.node_count] {
+            node.set_causal_focus(false);
+        }
+        let pairs = flat_uid_pairs.as_chunks::<2>().0;
+        if pairs.is_empty() {
+            self.causal_focus_active = false;
+            self.sync_counts_and_flux();
+            return;
+        }
+
+        for &[lo, hi] in pairs {
+            for node in &mut self.nodes[..self.node_count] {
+                if node.ids_flags[0] == lo && node.ids_flags[1] == hi {
+                    node.set_causal_focus(true);
+                }
+            }
+        }
+        self.causal_focus_active = true;
+        self.sync_counts_and_flux();
+    }
+
+    /// Mark or unmark a node identified by `(uid_lo, uid_hi)` as suppressed/superseded
+    /// (`NODE_FLAG_SUPPRESSED`, recessed terrace `y = -0.22`).
+    pub fn mark_node_suppressed(&mut self, uid_lo: u32, uid_hi: u32, suppressed: bool) {
+        for node in &mut self.nodes[..self.node_count] {
+            if node.ids_flags[0] == uid_lo && node.ids_flags[1] == uid_hi {
+                node.set_suppressed(suppressed);
+                let y = slab_elevation_y(node.target_retention[3], suppressed);
+                node.target_retention[1] = y;
+            }
+        }
+    }
+
+    /// Reset transient live telemetry state (`col 1/2` intents & gate monoliths, live edges,
+    /// counters, and pulses) while keeping bootstrapped `Strata` `col 0/3` slabs and edges
+    /// intact so timeline scrubbing is 100% deterministic.
+    pub fn reset_replay_state(&mut self) {
+        let mut remap = [u32::MAX; MAX_NODES];
+        let mut kept_nodes = 0_usize;
+
+        for old_i in 0..self.node_count {
+            let col = self.nodes[old_i].resolved_column();
+            let keep = !self.node_transient[old_i] && matches!(col, 0 | 3);
+            if keep {
+                let mut node = self.nodes[old_i];
+                let base_stab = self.node_base_stability[old_i];
+                let base_seal = self.node_base_sealed[old_i];
+                node.pos_stability[3] = base_stab;
+                node.set_sealed(base_seal);
+                node.visual_state[0] = 0.0;
+                node.visual_state[1] = 0.0;
+                node.clear_live_birth_flag();
+                self.nodes[kept_nodes] = node;
+                self.node_transient[kept_nodes] = false;
+                self.node_base_stability[kept_nodes] = base_stab;
+                self.node_base_sealed[kept_nodes] = base_seal;
+                remap[old_i] = kept_nodes as u32;
+                kept_nodes += 1;
+            }
+        }
+        for i in kept_nodes..self.node_count {
+            self.nodes[i] = GpuStrataNode::zeroed();
+            self.node_transient[i] = false;
+            self.node_base_stability[i] = 0.0;
+            self.node_base_sealed[i] = false;
+        }
+        self.node_count = kept_nodes;
+
+        let mut kept_edges = 0_usize;
+        for old_e in 0..self.edge_count {
+            if self.edge_transient[old_e] {
+                continue;
+            }
+            let e = self.edges[old_e];
+            let s_old = e.src_idx as usize;
+            let d_old = e.dst_idx as usize;
+            if s_old >= MAX_NODES || d_old >= MAX_NODES {
+                continue;
+            }
+            let ns = remap[s_old];
+            let nd = remap[d_old];
+            if ns != u32::MAX && nd != u32::MAX && ns != nd {
+                let mut clean_edge = e;
+                clean_edge.src_idx = ns;
+                clean_edge.dst_idx = nd;
+                clean_edge.set_pulse(0.0);
+                self.edges[kept_edges] = clean_edge;
+                self.edge_transient[kept_edges] = false;
+                kept_edges += 1;
+            }
+        }
+        for i in kept_edges..self.edge_count {
+            self.edges[i] = GpuCausalEdge::zeroed();
+            self.edge_transient[i] = false;
+        }
+        self.edge_count = kept_edges;
+
+        self.hovered_node = self
+            .hovered_node
+            .and_then(|h| remap.get(h as usize).copied())
+            .filter(|&m| m != u32::MAX);
+        self.selected_node = self
+            .selected_node
+            .and_then(|s| remap.get(s as usize).copied())
+            .filter(|&m| m != u32::MAX);
+
+        self.ring_head = 0;
+        self.ring_count = 0;
+        self.audio_head = 0;
+        self.audio_tail = 0;
+        self.session_hydrated_uids = [SessionHydrationSlot::default(); SESSION_HYDRATION_CAP];
+        self.session_hydration_head = 0;
+        self.unclaimed_hydrated_uids = ([0; 4], 0);
+        self.intercept_pool = [0; INTERCEPT_POOL_CAP];
+        self.intercept_pool_head = 0;
+        self.intercept_pool_len = 0;
+
+        self.energy_flux = [0.0, 0.0, 0.0, 0.0];
+        self.focus_impulse_pos = [0.0, 0.0, 0.0, 0.0];
+        self.pass_count = 0;
+        self.block_count = 0;
+        self.passport_count = 0;
+        self.commit_count = 0;
+        self.events_dropped = 0;
+
+        if self.node_count > 0 {
+            solve_strata_causal_layout(
+                &mut self.nodes[..self.node_count],
+                &self.edges[..self.edge_count],
+                32,
+            );
+        }
+        self.sync_uniforms_and_matrices(0.016);
+    }
+
+    /// Toggle between `1.48` rad top-down 2D CAD schematic plan (`true`) and
+    /// `0.62` rad 2.5D oblique execution bus perspective (`false`).
+    pub fn set_top_down_plan(&mut self, plan_2d: bool) {
+        self.top_down_plan = plan_2d;
+        self.target_orbit_pitch = if plan_2d {
+            TOP_DOWN_PLAN_PITCH
+        } else {
+            DEFAULT_ORBIT_PITCH
+        };
+    }
+
+    #[must_use]
+    pub const fn is_top_down_plan(&self) -> bool {
+        self.top_down_plan
+    }
+
+    #[must_use]
+    pub const fn orbit_pitch(&self) -> f32 {
+        self.orbit_pitch
+    }
+
+    fn remove_incident_edges(&mut self, dead_idx: u32) {
+        let mut dst_w = 0_usize;
+        for i in 0..self.edge_count {
+            let e = self.edges[i];
+            if e.src_idx != dead_idx && e.dst_idx != dead_idx {
+                self.edges[dst_w] = e;
+                self.edge_transient[dst_w] = self.edge_transient[i];
+                dst_w += 1;
+            }
+        }
+        for i in dst_w..self.edge_count {
+            self.edges[i] = GpuCausalEdge::zeroed();
+            self.edge_transient[i] = false;
+        }
+        self.edge_count = dst_w;
+        self.uniforms.counts[1] = self.edge_count as u32;
+    }
+
+    /// Replace the bootstrapped causal edge table from flat `[src_idx, dst_idx, edge_kind, raw_weight, ...]` quads.
     pub fn set_strata_edges(&mut self, flat_quads: &[u32]) {
         let prev_count = self.edge_count;
         let mut prev_pulses = [(0_u32, 0_u32, 0.0_f32); 64];
@@ -243,16 +548,18 @@ impl LiveBridge {
                 }
             }
             self.edges[out_idx] = GpuCausalEdge::new(src, dst, kind, weight, pulse);
+            self.edge_transient[out_idx] = false;
             out_idx += 1;
         }
-        for e in &mut self.edges[out_idx..prev_count.max(out_idx)] {
-            *e = GpuCausalEdge::zeroed();
+        for i in out_idx..prev_count.max(out_idx) {
+            self.edges[i] = GpuCausalEdge::zeroed();
+            self.edge_transient[i] = false;
         }
         self.edge_count = out_idx;
         self.uniforms.counts[1] = self.edge_count as u32;
     }
 
-    /// Upsert a single causal edge (used on real live `OperatorPreToolUse` / `PassportLifecycle` events).
+    /// Upsert a single live causal edge (`OperatorPreToolUse` / `PassportLifecycle` / `StrataCommit`).
     fn upsert_live_edge(
         &mut self,
         src_idx: u32,
@@ -276,7 +583,9 @@ impl LiveBridge {
             }
         }
         if self.edge_count < MAX_EDGES {
-            self.edges[self.edge_count] = GpuCausalEdge::new(src_idx, dst_idx, kind, weight, pulse);
+            let idx = self.edge_count;
+            self.edges[idx] = GpuCausalEdge::new(src_idx, dst_idx, kind, weight, pulse);
+            self.edge_transient[idx] = true;
             self.edge_count += 1;
             self.uniforms.counts[1] = self.edge_count as u32;
         }
@@ -291,7 +600,7 @@ impl LiveBridge {
         }
     }
 
-    /// Run deterministic 3D FSRS-7 horizon + spring-repulsion causal layout solver.
+    /// Run deterministic 4-Column Sugiyama + Barycenter Causal Bus layout solver.
     pub fn solve_strata_layout(&mut self, iterations: u32) {
         if self.node_count == 0 {
             return;
@@ -363,7 +672,7 @@ impl LiveBridge {
         }
     }
 
-    /// Project a 3D crystal node center into WebGPU NDC `[ndc_x, ndc_y, depth, visible]`
+    /// Project a 3D slab center into WebGPU NDC `[ndc_x, ndc_y, depth, visible]`
     /// for 60fps SVG leader-line tethering.
     #[must_use]
     pub fn project_node_to_ndc(&self, idx: u32) -> [f32; 4] {
@@ -391,8 +700,9 @@ impl LiveBridge {
         [ndc_x, ndc_y, depth, visible]
     }
 
-    /// `< 15 µs` allocation-free 3D ray-octahedron + pick-envelope intersection at `(ndc_x, ndc_y)`.
-    /// Returns `0..node_count` on hit, or `-1` when no crystal is intersected.
+    /// `< 15 µs` allocation-free 3D ray-AABB intersection matching the exact extruded
+    /// `0.72 x 0.12 x 0.34` CAD logic slab bounds at `(ndc_x, ndc_y)`.
+    /// Returns `0..node_count` on hit, or `-1` when no slab is intersected.
     #[must_use]
     pub fn pick_node_at_ndc(&self, ndc_x: f32, ndc_y: f32) -> i32 {
         if self.node_count == 0 {
@@ -425,21 +735,9 @@ impl LiveBridge {
                 node.pos_stability[1],
                 node.pos_stability[2],
             ];
-            let stab = node.pos_stability[3].clamp(0.1, 64.0);
-            let stab_log = (1.0 + stab).log2() * 0.16;
-            let base_scale = 0.115 + stab_log.min(0.085);
+            let half_extents = slab_pick_half_extents(node.node_kind());
 
-            // Match crystal aspect ratio per node_kind with ergonomic tactile pick halo
-            let y_stretch = if node.node_kind() == NODE_KIND_DIRECTIVE {
-                1.65
-            } else {
-                1.35
-            };
-            let rx = base_scale * 1.48;
-            let ry = base_scale * y_stretch * 1.28;
-            let rz = base_scale * 1.48;
-
-            if let Some(t_hit) = ray_intersect_octahedron_or_halo(ro, rd, center, [rx, ry, rz])
+            if let Some(t_hit) = ray_intersect_slab_aabb(ro, rd, center, half_extents)
                 && t_hit < best_t
             {
                 best_t = t_hit;
@@ -452,7 +750,7 @@ impl LiveBridge {
 
     pub fn set_active_sector(&mut self, sector_id: u32) {
         self.active_sector = sector_id.min(7);
-        self.uniforms.sector_and_flags[0] = self.active_sector;
+        self.sync_counts_and_flux();
     }
 
     #[must_use]
@@ -500,32 +798,139 @@ impl LiveBridge {
         (rel_az, elev)
     }
 
-    fn find_rule_or_winning_node(&self, rule_id: &[u8], rule_id_len: u8) -> Option<usize> {
-        let rlen = usize::from(rule_id_len).min(rule_id.len());
-        if rlen > 0 {
-            let h = fnv1a_64(&rule_id[..rlen]);
-            let lo = (h & 0xFFFF_FFFF) as u32;
-            let hi = (h >> 32) as u32;
-            if let Some(idx) = self.find_node_by_uid(lo, hi) {
-                return Some(idx);
+    fn record_session_hydration(&mut self, session_hash: u64, uids: [u64; 4], count: usize) {
+        if count == 0 {
+            return;
+        }
+        if session_hash != 0 {
+            for slot in &mut self.session_hydrated_uids {
+                if slot.active && slot.session_hash == session_hash {
+                    slot.uids = uids;
+                    slot.count = count;
+                    return;
+                }
             }
+            let h = self.session_hydration_head;
+            self.session_hydrated_uids[h] = SessionHydrationSlot {
+                session_hash,
+                uids,
+                count,
+                active: true,
+            };
+            self.session_hydration_head = (h + 1) % SESSION_HYDRATION_CAP;
+        } else {
+            self.unclaimed_hydrated_uids = (uids, count);
         }
-        if let Some(win) = self.last_winning_node
-            && (win as usize) < self.node_count
-        {
-            return Some(win as usize);
-        }
-        // Highest-stability constitutional directive / antibody node if present
-        let mut best_dir: Option<(usize, f32)> = None;
-        for (i, n) in self.nodes[..self.node_count].iter().enumerate() {
-            if n.node_kind() == NODE_KIND_DIRECTIVE {
-                let s = n.pos_stability[3];
-                if best_dir.is_none_or(|(_, bs)| s > bs) {
-                    best_dir = Some((i, s));
+    }
+
+    fn resolve_session_hydrated_uids(&mut self, session_hash: u64) -> ([u64; 4], usize) {
+        if session_hash != 0 {
+            for slot in &self.session_hydrated_uids {
+                if slot.active && slot.session_hash == session_hash {
+                    return (slot.uids, slot.count);
+                }
+            }
+            let folded32 = session_hash & 0xFFFF_FFFF;
+            if folded32 != 0 {
+                for slot in &self.session_hydrated_uids {
+                    if slot.active && slot.session_hash == folded32 {
+                        return (slot.uids, slot.count);
+                    }
                 }
             }
         }
-        best_dir.map(|(i, _)| i)
+
+        // Claim pending hydration recorded immediately prior on this stream for this session
+        if self.unclaimed_hydrated_uids.1 > 0 {
+            let (uids, cnt) = self.unclaimed_hydrated_uids;
+            self.unclaimed_hydrated_uids = ([0; 4], 0);
+            if session_hash != 0 {
+                self.record_session_hydration(session_hash, uids, cnt);
+            }
+            return (uids, cnt);
+        }
+
+        ([0; 4], 0)
+    }
+
+    fn upsert_gate_monolith_pooled(
+        &mut self,
+        gate_uid: u64,
+        runtime_id: u8,
+        verdict_state: f32,
+    ) -> Option<usize> {
+        let glo = (gate_uid & 0xFFFF_FFFF) as u32;
+        let ghi = (gate_uid >> 32) as u32;
+
+        if let Some(existing) = self.find_node_by_uid(glo, ghi) {
+            let node = &mut self.nodes[existing];
+            node.set_node_kind(NODE_KIND_INTERCEPT);
+            node.set_column(2);
+            node.set_group_hash(u32::from(runtime_id));
+            node.visual_state[1] = 1.0;
+            node.visual_state[2] = verdict_state;
+            return Some(existing);
+        }
+
+        // Bounded 64-slot intercept pool recycling so high-throughput tool streams never overflow MAX_NODES
+        if self.intercept_pool_len >= INTERCEPT_POOL_CAP {
+            let oldest_uid = self.intercept_pool[self.intercept_pool_head];
+            let olo = (oldest_uid & 0xFFFF_FFFF) as u32;
+            let ohi = (oldest_uid >> 32) as u32;
+            if let Some(recycle_idx) = self.find_node_by_uid(olo, ohi)
+                && self.node_transient[recycle_idx]
+            {
+                self.remove_incident_edges(recycle_idx as u32);
+                let (seed_pos, _cx, phase) =
+                    deterministic_node_seed(glo, ghi, 1.5, 1.0, NODE_KIND_INTERCEPT);
+                let mut node = GpuStrataNode {
+                    pos_stability: [seed_pos[0], seed_pos[1], seed_pos[2], 1.5],
+                    target_retention: [seed_pos[0], seed_pos[1], seed_pos[2], 1.0],
+                    ids_flags: [
+                        glo,
+                        ghi,
+                        GpuStrataNode::pack_kind_flags(NODE_KIND_INTERCEPT, false, false),
+                        u32::from(runtime_id),
+                    ],
+                    visual_state: [0.55, 1.0, verdict_state, phase],
+                };
+                node.set_column(2);
+                self.nodes[recycle_idx] = node;
+                self.node_transient[recycle_idx] = true;
+                self.intercept_pool[self.intercept_pool_head] = gate_uid;
+                self.intercept_pool_head = (self.intercept_pool_head + 1) % INTERCEPT_POOL_CAP;
+                return Some(recycle_idx);
+            }
+        }
+
+        let created = self.upsert_node_internal(
+            glo,
+            ghi,
+            1.5,
+            1.0,
+            NODE_KIND_INTERCEPT,
+            false,
+            false,
+            true,
+        );
+        if created < 0 {
+            return None;
+        }
+        let u = created as usize;
+        self.nodes[u].set_column(2);
+        self.nodes[u].set_group_hash(u32::from(runtime_id));
+        self.nodes[u].visual_state[0] = 0.55;
+        self.nodes[u].visual_state[1] = 1.0;
+        self.nodes[u].visual_state[2] = verdict_state;
+
+        let write_pos = (self.intercept_pool_head + self.intercept_pool_len) % INTERCEPT_POOL_CAP;
+        self.intercept_pool[write_pos] = gate_uid;
+        if self.intercept_pool_len < INTERCEPT_POOL_CAP {
+            self.intercept_pool_len += 1;
+        } else {
+            self.intercept_pool_head = (self.intercept_pool_head + 1) % INTERCEPT_POOL_CAP;
+        }
+        Some(u)
     }
 
     fn apply_frame(&mut self, frame: &TelemetryFrame) {
@@ -539,12 +944,18 @@ impl LiveBridge {
                     let win_n = (p.winning_count as usize).min(4);
                     let mut focus_pos = [0.0_f32; 3];
                     let mut any_winner = false;
+                    let mut recorded_uids = [0_u64; 4];
+                    let mut recorded_n = 0_usize;
+                    let mut created_any = false;
 
                     for i in 0..win_n {
                         let uid = p.winning_node_ids[i];
                         if uid == 0 {
                             continue;
                         }
+                        recorded_uids[recorded_n] = uid;
+                        recorded_n += 1;
+
                         let uid_lo = (uid & 0xFFFF_FFFF) as u32;
                         let uid_hi = (uid >> 32) as u32;
                         let delta_stab =
@@ -557,19 +968,22 @@ impl LiveBridge {
                             self.nodes[existing].visual_state[1] = 1.0;
                             existing
                         } else {
-                            let created = self.upsert_strata_node(
+                            let created = self.upsert_node_internal(
                                 uid_lo,
                                 uid_hi,
                                 delta_stab.max(2.0),
                                 0.90,
                                 NODE_KIND_MEMORY,
-                                0,
                                 false,
+                                false,
+                                true,
                             );
                             if created < 0 {
                                 continue;
                             }
+                            created_any = true;
                             let u = created as usize;
+                            self.nodes[u].set_column(0);
                             self.nodes[u].visual_state[1] = 1.0;
                             u
                         };
@@ -578,9 +992,18 @@ impl LiveBridge {
                         if !any_winner {
                             let np = self.nodes[idx].pos_stability;
                             focus_pos = [np[0], np[1], np[2]];
-                            self.last_winning_node = Some(idx as u32);
                             any_winner = true;
                         }
+                    }
+
+                    // Record top hydrated UIDs per session_hash (or pending stream slot if _pad == 0)
+                    if recorded_n > 0 {
+                        let explicit_sess = u64::from(p._pad);
+                        self.record_session_hydration(explicit_sess, recorded_uids, recorded_n);
+                    }
+
+                    if created_any {
+                        self.solve_strata_layout(16);
                     }
 
                     if any_winner {
@@ -588,7 +1011,7 @@ impl LiveBridge {
                     }
                     let (az, el) = self.spatial_angles(focus_pos);
                     self.push_audio(AudioTrigger {
-                        voice_kind: 2.0,
+                        voice_kind: 2.0, // rsbHydration
                         azimuth_rad: az,
                         elevation_rad: el,
                         gain_or_stability: boost,
@@ -597,18 +1020,11 @@ impl LiveBridge {
             }
             EventKind::OperatorPreToolUse => {
                 if let Some(p) = frame.as_pre_tool_use() {
-                    let raw_uid = if p.target_resource_id != 0 {
-                        p.target_resource_id
-                    } else if p.tool_name_hash != 0 {
-                        p.tool_name_hash
-                    } else {
-                        fnv1a_64(&p.tool_label[..usize::from(p.tool_label_len).min(32)])
-                    };
-                    let uid_lo = (raw_uid & 0xFFFF_FFFF) as u32;
-                    let uid_hi = (raw_uid >> 32) as u32;
-                    let is_block = p.verdict == GateVerdict::Block as u8;
+                    let is_deny = p.verdict == GateVerdict::Block as u8;
+                    let verdict_state = if is_deny { -1.0 } else { 1.0 };
+                    let rt_group = u32::from(p.runtime_id);
 
-                    if is_block {
+                    if is_deny {
                         self.block_count = self.block_count.saturating_add(1);
                         self.energy_flux[1] = 1.0;
                         self.energy_flux[0] = self.energy_flux[0].max(0.75);
@@ -617,80 +1033,178 @@ impl LiveBridge {
                         self.energy_flux[0] = 1.0;
                     }
 
-                    let rule_source = self.find_rule_or_winning_node(&p.rule_id, p.rule_id_len);
+                    // 1. Upsert Agent Intent carrier slab in Column 1 keyed by (runtime_id, session_hash)
+                    let mut intent_key = [0_u8; 17];
+                    intent_key[..8].copy_from_slice(b"V_INTENT");
+                    intent_key[8] = p.runtime_id;
+                    intent_key[9..17].copy_from_slice(&p.session_hash.to_le_bytes());
+                    let intent_uid = fnv1a_64(&intent_key);
+                    let intent_created = self.upsert_node_internal(
+                        (intent_uid & 0xFFFF_FFFF) as u32,
+                        (intent_uid >> 32) as u32,
+                        3.0,
+                        0.95,
+                        NODE_KIND_PASSPORT,
+                        false,
+                        false,
+                        true,
+                    );
 
-                    let target_idx = if let Some(existing) = self.find_node_by_uid(uid_lo, uid_hi) {
-                        let node = &mut self.nodes[existing];
-                        node.ids_flags[3] = u32::from(p.runtime_id);
-                        node.visual_state[1] = 1.0;
-                        node.visual_state[2] = f32::from(p.verdict);
-                        existing
-                    } else {
-                        // Upsert tactical intercept prism shard at outer gate perimeter r = 3.2
-                        let h = splitmix64(raw_uid);
-                        let az = (((h & 0xFFFF) as f32) * 2.399_963_1)
-                            .rem_euclid(std::f32::consts::TAU);
-                        let y_off = ((((h >> 16) & 0xFFFF) as f32 / 65_535.0) - 0.5) * 0.36;
-                        let pos = [az.cos() * 3.2, y_off, az.sin() * 3.2];
+                    // 2. Upsert distinct Gate Monolith in Column 2 keyed by fnv1a_64(header.seq, session_hash, target_resource_id, rule_id)
+                    let rlen = usize::from(p.rule_id_len).min(p.rule_id.len());
+                    let mut gate_key = [0_u8; 48];
+                    gate_key[0..8].copy_from_slice(&frame.header.seq.to_le_bytes());
+                    gate_key[8..16].copy_from_slice(&p.session_hash.to_le_bytes());
+                    gate_key[16..24].copy_from_slice(&p.target_resource_id.to_le_bytes());
+                    gate_key[24..24 + rlen].copy_from_slice(&p.rule_id[..rlen]);
+                    let gate_uid = fnv1a_64(&gate_key[..24 + rlen]);
 
-                        let created = self.upsert_strata_node(
-                            uid_lo,
-                            uid_hi,
-                            1.0,
-                            1.0,
-                            NODE_KIND_INTERCEPT,
-                            0,
-                            false,
-                        );
-                        if created >= 0 {
-                            let u = created as usize;
-                            self.nodes[u].pos_stability = [pos[0], pos[1], pos[2], 1.0];
-                            self.nodes[u].target_retention = [pos[0], pos[1], pos[2], 1.0];
-                            self.nodes[u].ids_flags[3] = u32::from(p.runtime_id);
-                            self.nodes[u].visual_state[0] = 0.55;
-                            self.nodes[u].visual_state[1] = 1.0;
-                            self.nodes[u].visual_state[2] = f32::from(p.verdict);
-                            u
-                        } else {
-                            0
-                        }
-                    };
+                    let maybe_gate_idx =
+                        self.upsert_gate_monolith_pooled(gate_uid, p.runtime_id, verdict_state);
 
-                    if target_idx < self.node_count {
-                        if let Some(src_idx) = rule_source
-                            && src_idx != target_idx
+                    let maybe_intent_idx = (intent_created >= 0).then_some(intent_created as usize);
+                    if let Some(i_idx) = maybe_intent_idx {
+                        self.nodes[i_idx].set_column(1);
+                        self.nodes[i_idx].set_group_hash(rt_group);
+                        self.nodes[i_idx].visual_state[1] = 0.85;
+                        self.nodes[i_idx].visual_state[2] = if is_deny { -0.2 } else { 0.5 };
+                    }
+
+                    if let Some(gate_idx) = maybe_gate_idx {
+                        // 3. Link Agent Intent (Col 1) -> Gate Monolith (Col 2)
+                        if let Some(i_idx) = maybe_intent_idx
+                            && i_idx != gate_idx
                         {
-                            self.nodes[src_idx].visual_state[1] = 1.0;
-                            let ek = if is_block {
+                            let ek = if is_deny {
                                 EDGE_KIND_CONTRADICTS_BLOCK
                             } else {
                                 EDGE_KIND_CAUSAL
                             };
-                            self.upsert_live_edge(
-                                src_idx as u32,
-                                target_idx as u32,
-                                ek,
-                                1.15,
-                                1.0,
-                            );
+                            self.upsert_live_edge(i_idx as u32, gate_idx as u32, ek, 1.15, 1.0);
                         }
-                        self.pulse_incident_edges(target_idx as u32, 1.0);
 
-                        let np = self.nodes[target_idx].pos_stability;
-                        let pos3 = [np[0], np[1], np[2]];
-                        self.focus_impulse_pos = [
-                            pos3[0],
-                            pos3[1],
-                            pos3[2],
-                            if is_block { 2.0 } else { 1.0 },
-                        ];
-                        let (az, el) = self.spatial_angles(pos3);
-                        self.push_audio(AudioTrigger {
-                            voice_kind: if is_block { 1.0 } else { 3.0 },
-                            azimuth_rad: az,
-                            elevation_rad: el,
-                            gain_or_stability: if is_block { 0.95 } else { 0.38 },
-                        });
+                        // 4a. Link real RsbHydration memory UIDs for this session_hash: Memory (Col 0) -> Agent Intent (Col 1)
+                        if let Some(i_idx) = maybe_intent_idx {
+                            let (hydrated_uids, hydrated_n) =
+                                self.resolve_session_hydrated_uids(p.session_hash);
+                            for &m_uid in hydrated_uids.iter().take(hydrated_n) {
+                                if m_uid == 0 {
+                                    continue;
+                                }
+                                let mlo = (m_uid & 0xFFFF_FFFF) as u32;
+                                let mhi = (m_uid >> 32) as u32;
+                                if let Some(m_idx) = self.find_node_by_uid(mlo, mhi)
+                                    && m_idx != i_idx
+                                {
+                                    self.nodes[m_idx].visual_state[1] = 0.85;
+                                    self.upsert_live_edge(
+                                        m_idx as u32,
+                                        i_idx as u32,
+                                        EDGE_KIND_CAUSAL,
+                                        1.05,
+                                        0.95,
+                                    );
+                                }
+                            }
+                        }
+
+                        // 4b. ONLY link Rule (Col 0) -> Gate Monolith (Col 2) if an actual node with fnv1a_64(rule_id) exists!
+                        // NEVER attach to an arbitrary highest-stability directive!
+                        if rlen > 0 {
+                            let rule_hash = fnv1a_64(&p.rule_id[..rlen]);
+                            let rlo = (rule_hash & 0xFFFF_FFFF) as u32;
+                            let rhi = (rule_hash >> 32) as u32;
+                            if let Some(rule_idx) = self.find_node_by_uid(rlo, rhi)
+                                && rule_idx != gate_idx
+                            {
+                                self.nodes[rule_idx].visual_state[1] = 1.0;
+                                let ek = if is_deny {
+                                    EDGE_KIND_CONTRADICTS_BLOCK
+                                } else {
+                                    EDGE_KIND_CAUSAL
+                                };
+                                self.upsert_live_edge(
+                                    rule_idx as u32,
+                                    gate_idx as u32,
+                                    ek,
+                                    1.25,
+                                    1.0,
+                                );
+                            }
+                        }
+
+                        // 5. If Allow and target_resource_id != 0, upsert/link Target Resource slab in Column 3
+                        if !is_deny && p.target_resource_id != 0 {
+                            let raw_tlo = (p.target_resource_id & 0xFFFF_FFFF) as u32;
+                            let raw_thi = (p.target_resource_id >> 32) as u32;
+                            let (tlo, thi) = if let Some(existing_t) =
+                                self.find_node_by_uid(raw_tlo, raw_thi)
+                            {
+                                if self.nodes[existing_t].resolved_column() == 3 {
+                                    (raw_tlo, raw_thi)
+                                } else {
+                                    let derived =
+                                        splitmix64(p.target_resource_id ^ 0x5441_5247_4554_3033);
+                                    ((derived & 0xFFFF_FFFF) as u32, (derived >> 32) as u32)
+                                }
+                            } else {
+                                (raw_tlo, raw_thi)
+                            };
+
+                            let t_created = self.upsert_node_internal(
+                                tlo,
+                                thi,
+                                2.2,
+                                0.95,
+                                NODE_KIND_MEMORY,
+                                true,
+                                false,
+                                true,
+                            );
+                            if t_created >= 0 {
+                                let t_idx = t_created as usize;
+                                self.nodes[t_idx].set_column(3);
+                                if self.nodes[t_idx].group_hash() == 0 {
+                                    self.nodes[t_idx].set_group_hash(rt_group);
+                                }
+                                self.nodes[t_idx].visual_state[1] = 0.90;
+                                if t_idx != gate_idx {
+                                    self.upsert_live_edge(
+                                        gate_idx as u32,
+                                        t_idx as u32,
+                                        EDGE_KIND_CAUSAL,
+                                        1.10,
+                                        1.0,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Solve 4-column swimlanes so live intents, gates, and outcomes align cleanly
+                        self.solve_strata_layout(20);
+
+                        if let Some(g_now) = self.find_node_by_uid(
+                            (gate_uid & 0xFFFF_FFFF) as u32,
+                            (gate_uid >> 32) as u32,
+                        ) {
+                            self.pulse_incident_edges(g_now as u32, 1.0);
+                            let np = self.nodes[g_now].pos_stability;
+                            let pos3 = [np[0], np[1], np[2]];
+                            self.focus_impulse_pos = [
+                                pos3[0],
+                                pos3[1],
+                                pos3[2],
+                                if is_deny { 2.0 } else { 1.0 },
+                            ];
+                            let (az, el) = self.spatial_angles(pos3);
+                            self.push_audio(AudioTrigger {
+                                // 1.0 = gateBlock, 3.0 = gatePass
+                                voice_kind: if is_deny { 1.0 } else { 3.0 },
+                                azimuth_rad: az,
+                                elevation_rad: el,
+                                gain_or_stability: if is_deny { 0.95 } else { 0.38 },
+                            });
+                        }
                     }
                 }
             }
@@ -734,23 +1248,27 @@ impl LiveBridge {
                     if primary_uid != 0 {
                         let lo = (primary_uid & 0xFFFF_FFFF) as u32;
                         let hi = (primary_uid >> 32) as u32;
+                        let mut spawned_new = false;
                         let commit_idx = if let Some(idx) = self.find_node_by_uid(lo, hi) {
                             self.nodes[idx].set_sealed(true);
                             self.nodes[idx].visual_state[0] = 1.0;
                             self.nodes[idx].visual_state[1] = 1.0;
                             Some(idx)
                         } else {
-                            let created = self.upsert_strata_node(
+                            let created = self.upsert_node_internal(
                                 lo,
                                 hi,
                                 2.4,
                                 1.0,
                                 NODE_KIND_MEMORY,
-                                1,
+                                true,
+                                true,
                                 true,
                             );
                             if created >= 0 {
+                                spawned_new = true;
                                 let u = created as usize;
+                                self.nodes[u].set_column(3);
                                 self.nodes[u].visual_state[1] = 1.0;
                                 Some(u)
                             } else {
@@ -776,6 +1294,9 @@ impl LiveBridge {
                                     );
                                 }
                             }
+                            if spawned_new {
+                                self.solve_strata_layout(16);
+                            }
                             self.pulse_incident_edges(c_idx as u32, 1.0);
                             let np = self.nodes[c_idx].target_retention;
                             self.focus_impulse_pos = [np[0], np[1], np[2], 3.0];
@@ -798,53 +1319,49 @@ impl LiveBridge {
                     if p.branch_id != 0 {
                         let blo = (p.branch_id & 0xFFFF_FFFF) as u32;
                         let bhi = (p.branch_id >> 32) as u32;
-                        let b_idx = self.upsert_strata_node(
+                        let b_idx = self.upsert_node_internal(
                             blo,
                             bhi,
                             3.2,
                             0.95,
                             NODE_KIND_PASSPORT,
-                            u32::from(is_join),
+                            is_join,
                             is_fork,
+                            true,
                         );
                         if b_idx >= 0 {
                             let bu = b_idx as usize;
+                            self.nodes[bu].set_column(1);
                             self.nodes[bu].visual_state[1] = 1.0;
                             if is_quarantine {
-                                self.nodes[bu].visual_state[2] = 2.0;
+                                self.nodes[bu].visual_state[2] = -1.0;
                                 self.energy_flux[1] = self.energy_flux[1].max(0.85);
                             } else {
+                                self.nodes[bu].visual_state[2] = 1.0;
                                 self.energy_flux[0] = self.energy_flux[0].max(0.70);
                             }
 
                             if p.parent_branch_id != 0 && p.parent_branch_id != p.branch_id {
                                 let plo = (p.parent_branch_id & 0xFFFF_FFFF) as u32;
                                 let phi = (p.parent_branch_id >> 32) as u32;
-                                let p_idx = self.find_node_by_uid(plo, phi).map_or_else(
-                                    || {
-                                        let c = self.upsert_strata_node(
-                                            plo,
-                                            phi,
-                                            5.0,
-                                            0.96,
-                                            NODE_KIND_PASSPORT,
-                                            0,
-                                            false,
-                                        );
-                                        (c >= 0).then_some(c as usize)
-                                    },
-                                    Some,
-                                );
+                                let p_idx = self.find_node_by_uid(plo, phi).or_else(|| {
+                                    let c = self.upsert_node_internal(
+                                        plo,
+                                        phi,
+                                        5.0,
+                                        0.96,
+                                        NODE_KIND_PASSPORT,
+                                        false,
+                                        false,
+                                        true,
+                                    );
+                                    (c >= 0).then(|| {
+                                        let cu = c as usize;
+                                        self.nodes[cu].set_column(1);
+                                        cu
+                                    })
+                                });
                                 if let Some(pu) = p_idx {
-                                    if is_fork
-                                        && (self.nodes[bu].pos_stability[0].abs() < 1e-4)
-                                        && ((self.nodes[bu].pos_stability[1] - 0.8).abs() < 1e-3)
-                                    {
-                                        let pp = self.nodes[pu].pos_stability;
-                                        self.nodes[bu].pos_stability[0] = pp[0];
-                                        self.nodes[bu].pos_stability[1] = pp[1];
-                                        self.nodes[bu].pos_stability[2] = pp[2];
-                                    }
                                     self.upsert_live_edge(
                                         pu as u32,
                                         bu as u32,
@@ -855,6 +1372,7 @@ impl LiveBridge {
                                 }
                             }
 
+                            self.solve_strata_layout(16);
                             self.pulse_incident_edges(bu as u32, 1.0);
                             let np = self.nodes[bu].target_retention;
                             self.focus_impulse_pos = [np[0], np[1], np[2], 3.0];
@@ -873,16 +1391,22 @@ impl LiveBridge {
     }
 
     pub fn set_camera_orbit(&mut self, yaw: f32, pitch: f32, distance: f32) {
+        let clamped_pitch = pitch.clamp(-1.25, 1.53);
         self.orbit_yaw = yaw;
-        self.orbit_pitch = pitch.clamp(-1.25, 1.25);
-        self.orbit_distance = distance.clamp(1.6, 18.0);
+        self.orbit_pitch = clamped_pitch;
+        self.target_orbit_pitch = clamped_pitch;
+        self.orbit_pitch_vel = 0.0;
+        self.orbit_distance = distance.clamp(1.6, 22.0);
         self.sync_uniforms_and_matrices(0.016);
     }
 
     pub fn reset_camera(&mut self) {
-        self.orbit_yaw = 0.0;
-        self.orbit_pitch = 0.38;
-        self.orbit_distance = 6.2;
+        self.top_down_plan = false;
+        self.orbit_yaw = DEFAULT_ORBIT_YAW;
+        self.orbit_pitch = DEFAULT_ORBIT_PITCH;
+        self.target_orbit_pitch = DEFAULT_ORBIT_PITCH;
+        self.orbit_pitch_vel = 0.0;
+        self.orbit_distance = DEFAULT_ORBIT_DISTANCE;
         self.focus_target = [0.0, 0.0, 0.0];
         self.sync_uniforms_and_matrices(0.016);
     }
@@ -891,7 +1415,7 @@ impl LiveBridge {
         let dt = dt_sec.clamp(0.001, 0.1);
         self.time_sec += dt;
 
-        // 1. Step real-time kinetic crystal springs & incident edge shockwaves
+        // 1. Step real-time kinetic slab springs & incident PCB trace pulses
         if self.node_count > 0 {
             step_kinetic_nodes(
                 &mut self.nodes[..self.node_count],
@@ -900,7 +1424,7 @@ impl LiveBridge {
             );
         }
 
-        // 2. Critically-damped harmonic glide of `camera_target` toward `focus_target` (omega = 10.5)
+        // 2. Critically-damped harmonic glide of `camera_target` and `orbit_pitch` (omega = 10.5)
         let omega = 10.5_f32;
         let exp_term = (-omega * dt).exp();
         for k in 0..3 {
@@ -908,6 +1432,17 @@ impl LiveBridge {
             let temp = (self.camera_target_vel[k] + omega * diff) * dt;
             self.camera_target_vel[k] = (self.camera_target_vel[k] - omega * temp) * exp_term;
             self.camera_target[k] = self.focus_target[k] + (diff + temp) * exp_term;
+        }
+
+        let p_diff = self.orbit_pitch - self.target_orbit_pitch;
+        if p_diff.abs() > 1e-6 || self.orbit_pitch_vel.abs() > 1e-6 {
+            let p_temp = (self.orbit_pitch_vel + omega * p_diff) * dt;
+            self.orbit_pitch_vel = (self.orbit_pitch_vel - omega * p_temp) * exp_term;
+            self.orbit_pitch =
+                (self.target_orbit_pitch + (p_diff + p_temp) * exp_term).clamp(-1.25, 1.53);
+        } else {
+            self.orbit_pitch = self.target_orbit_pitch;
+            self.orbit_pitch_vel = 0.0;
         }
 
         // 3. Smoothly interpolate sector emphasis weights
@@ -947,8 +1482,14 @@ impl LiveBridge {
             self.selected_node.map_or(0, |i| i + 1),
         ];
         self.uniforms.energy_flux = self.energy_flux;
+        let sector_word = (self.active_sector & 0xFF)
+            | if self.causal_focus_active {
+                FOCUS_MASK_ACTIVE
+            } else {
+                0
+            };
         self.uniforms.sector_and_flags = [
-            self.active_sector,
+            sector_word,
             self.pass_count,
             self.block_count,
             self.commit_count,
@@ -959,8 +1500,8 @@ impl LiveBridge {
     fn sync_uniforms_and_matrices(&mut self, dt: f32) {
         // ZERO automatic rotation: camera azimuth is strictly user-controlled `self.orbit_yaw`.
         let cam_angle = self.orbit_yaw;
-        let pitch = self.orbit_pitch.clamp(-1.25, 1.25);
-        let dist = self.orbit_distance.clamp(1.6, 18.0);
+        let pitch = self.orbit_pitch.clamp(-1.25, 1.53);
+        let dist = self.orbit_distance.clamp(1.6, 22.0);
         let horiz = dist * pitch.cos();
 
         let cam_x = self.camera_target[0] + cam_angle.sin() * horiz;
@@ -1052,6 +1593,55 @@ impl LiveBridge {
     }
 }
 
+fn slab_pick_half_extents(node_kind: u32) -> [f32; 3] {
+    match node_kind & 0xFF {
+        NODE_KIND_INTERCEPT => [0.365, 0.105, 0.190],
+        1 => [0.375, 0.088, 0.185],
+        _ => [0.375, 0.080, 0.185],
+    }
+}
+
+/// Exact Kay-Kajiya 3D ray-AABB intersection matching the grid-aligned 2.5D logic slab bounds.
+fn ray_intersect_slab_aabb(
+    ro: [f32; 3],
+    rd: [f32; 3],
+    center: [f32; 3],
+    half_extents: [f32; 3],
+) -> Option<f32> {
+    let mut t_min = 0.0_f32;
+    let mut t_max = f32::MAX;
+
+    for axis in 0..3 {
+        let lo = center[axis] - half_extents[axis];
+        let hi = center[axis] + half_extents[axis];
+        let d = rd[axis];
+        let o = ro[axis];
+        if d.abs() < 1e-6 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (lo - o) * inv_d;
+            let mut t2 = (hi - o) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+
+    if t_max > 0.0 {
+        Some(if t_min > 0.0 { t_min } else { t_max })
+    } else {
+        None
+    }
+}
+
 fn decode_raw_edge_weight(raw: u32) -> f32 {
     if raw <= 1 {
         1.0
@@ -1068,85 +1658,6 @@ fn decode_raw_edge_weight(raw: u32) -> f32 {
         ((raw as f32) / 1_000.0).clamp(0.10, 2.50)
     } else {
         ((raw as f32) / 100.0).clamp(0.10, 1.00)
-    }
-}
-
-/// Exact 4-slab ray-octahedron (`|x|/rx + |y|/ry + |z|/rz <= 1`) intersection with
-/// inner bounding-ellipsoid reticle fallback for sub-microsecond 3D crystal picking.
-fn ray_intersect_octahedron_or_halo(
-    ro: [f32; 3],
-    rd: [f32; 3],
-    center: [f32; 3],
-    radii: [f32; 3],
-) -> Option<f32> {
-    let inv_r = [
-        1.0 / radii[0].max(1e-4),
-        1.0 / radii[1].max(1e-4),
-        1.0 / radii[2].max(1e-4),
-    ];
-    let orig = [
-        (ro[0] - center[0]) * inv_r[0],
-        (ro[1] - center[1]) * inv_r[1],
-        (ro[2] - center[2]) * inv_r[2],
-    ];
-    let dir = [rd[0] * inv_r[0], rd[1] * inv_r[1], rd[2] * inv_r[2]];
-
-    // Exact 4-slab intersection for unit L1 octahedron `|x| + |y| + |z| <= 1`
-    let signs: [[f32; 3]; 4] = [
-        [1.0, 1.0, 1.0],
-        [1.0, 1.0, -1.0],
-        [1.0, -1.0, 1.0],
-        [-1.0, 1.0, 1.0],
-    ];
-    let mut t_min = 0.0_f32;
-    let mut t_max = f32::MAX;
-    let mut oct_valid = true;
-
-    for sign in signs {
-        let num_o = sign[0] * orig[0] + sign[1] * orig[1] + sign[2] * orig[2];
-        let den_d = sign[0] * dir[0] + sign[1] * dir[1] + sign[2] * dir[2];
-        if den_d.abs() < 1e-6 {
-            if num_o.abs() > 1.0 {
-                oct_valid = false;
-                break;
-            }
-        } else {
-            let t1 = (-1.0 - num_o) / den_d;
-            let t2 = (1.0 - num_o) / den_d;
-            let (lo, hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
-            t_min = t_min.max(lo);
-            t_max = t_max.min(hi);
-            if t_min > t_max {
-                oct_valid = false;
-                break;
-            }
-        }
-    }
-
-    if oct_valid && t_max > 0.0 {
-        return Some(if t_min > 0.0 { t_min } else { t_max });
-    }
-
-    // Ellipsoid Vernier reticle pick envelope (`|x/rx|^2 + |y/ry|^2 + |z/rz|^2 <= 0.78^2`)
-    let qa = dot3(dir, dir);
-    if qa < 1e-8 {
-        return None;
-    }
-    let qb = dot3(orig, dir);
-    let qc = dot3(orig, orig) - (0.78 * 0.78);
-    let disc = qb * qb - qa * qc;
-    if disc < 0.0 {
-        return None;
-    }
-    let sqrt_disc = disc.sqrt();
-    let t0 = (-qb - sqrt_disc) / qa;
-    let t1 = (-qb + sqrt_disc) / qa;
-    if t0 > 0.0 {
-        Some(t0)
-    } else if t1 > 0.0 {
-        Some(t1)
-    } else {
-        None
     }
 }
 

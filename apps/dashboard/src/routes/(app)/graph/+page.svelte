@@ -2,4 +2,4 @@
 	import ObservatoryShell from '$lib/observatory/ObservatoryShell.svelte';
 </script>
 
-<ObservatoryShell mode="Graph" />
+<ObservatoryShell mode="CausalBus" />

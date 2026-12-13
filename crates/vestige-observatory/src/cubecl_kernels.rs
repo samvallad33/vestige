@@ -1,17 +1,39 @@
-//! Deterministic 3D `Strata` causal graph solver, real-time kinetic live-birth /
-//! intercept dynamics, and `CubeCL` (`wgpu`) parallel force-relaxation kernel.
+//! Deterministic 2.5D 4-Column Sugiyama + Barycenter Causal Bus Layout solver,
+//! real-time kinetic slab dynamics, and active `CubeCL` (`wgpu`) parallel bus
+//! relaxation kernel.
 //!
 //! Zero random seeds, zero hardcoded node coordinates, and zero heap allocations
 //! on the `solve_strata_causal_layout` / `step_kinetic_nodes` hot path.
 
-use crate::gpu_types::{
-    GpuCausalEdge, GpuStrataNode, NODE_KIND_DIRECTIVE, NODE_KIND_INTERCEPT, NODE_KIND_PASSPORT,
-};
+use crate::gpu_types::{GpuCausalEdge, GpuStrataNode};
 
 /// Maximum nodes supported by the zero-allocation stack layout solver.
 pub const MAX_SOLVER_NODES: usize = 512;
 
-const GOLDEN_ANGLE: f32 = 2.399_963_1; // PI * (3 - sqrt(5))
+/// World-X centers of the 4 vertical Causal Bus stage tracks:
+/// - Col 0 (`-3.6`): `Strata` Memories & Constitutional Rules/Directives
+/// - Col 1 (`-1.2`): Coding-Agent Runtime Intent / Passport Carriers
+/// - Col 2 (`+1.2`): Operator Execution Gate Monoliths (`ALLOW` / `STOP`)
+/// - Col 3 (`+3.6`): Verified Target Resources & Sealed Outcomes
+pub const COL_X: [f32; 4] = [-3.6, -1.2, 1.2, 3.6];
+
+/// Minimum intra-track Z spacing between adjacent `0.72 x 0.12 x 0.34` slabs.
+pub const MIN_SLAB_DZ: f32 = 0.52;
+
+/// Minimum Z clearance across staggered `±0.28` sub-lanes when `> 8` slabs occupy a column.
+const MIN_STAGGER_DZ: f32 = 0.38;
+
+/// Mild X stagger offset applied when `> 8` slabs occupy a single causal bus column.
+pub const COL_STAGGER_X: f32 = 0.28;
+
+/// Recessed sunken terrace elevation for suppressed/superseded slabs (`NODE_FLAG_SUPPRESSED`).
+pub const SUPPRESSED_TERRACE_Y: f32 = -0.22;
+
+/// Active workplane Z half-span (`z in -2.6..=+2.6` for standard population).
+const DEFAULT_Z_HALF_SPAN: f32 = 2.60;
+
+/// Live-birth sentinel coordinate before parent/bus docking.
+pub const LIVE_BIRTH_SENTINEL: [f32; 3] = [0.0, 0.8, 0.0];
 
 /// Deterministic 64-bit SplitMix64 mixer for `(uid_lo, uid_hi)` node identifiers.
 #[inline]
@@ -23,39 +45,35 @@ pub const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Map a real `Strata` node's FSRS-7 `stability` (storage strength) and `retention`
-/// to concentric architectural horizon shells (`r in 1.10..=4.80`).
-///
-/// - Constitutional directives / antibodies (`node_kind == 1`) occupy the central
-///   high-authority inner horizon (`r = 1.10..1.60`).
-/// - Live tactical intercept targets (`node_kind == 2`) sit on the outer gate perimeter (`r = 3.20`).
-/// - Subagent Passport fork branches (`node_kind == 3`) sit on causal fork horizons (`r = 2.10..3.40`).
-/// - Verified `Strata` memories (`node_kind == 0`) map monotonically from high-stability
-///   consolidated memories (`r -> 1.12`) to newer low-stability episodic memories (`r -> 4.76`).
+/// Compute slab elevation `Y`:
+/// - Active slabs: `y = 0.06 + 0.14 * retention`
+/// - Suppressed slabs (`NODE_FLAG_SUPPRESSED`): recessed sunken terrace `y = -0.22`
 #[inline]
 #[must_use]
-pub fn target_fsrs_horizon_radius(stability: f32, retention: f32, node_kind: u32) -> f32 {
-    let s = stability.max(0.0);
-    let ret = retention.clamp(0.0, 1.0);
-    match node_kind {
-        NODE_KIND_DIRECTIVE => (1.54 - 0.38 * (s / (s + 4.0))).clamp(1.10, 1.60),
-        NODE_KIND_INTERCEPT => 3.20,
-        NODE_KIND_PASSPORT => (2.95 - 0.55 * (s / (s + 6.0))).clamp(2.10, 3.40),
-        _ => {
-            let s_norm = (0.84 * (s / (s + 6.0)) + 0.16 * ret).clamp(0.0, 1.0);
-            (4.76 - 3.64 * s_norm).clamp(1.10, 4.80)
-        }
+pub fn slab_elevation_y(retention: f32, suppressed: bool) -> f32 {
+    if suppressed {
+        SUPPRESSED_TERRACE_Y
+    } else {
+        0.06 + 0.14 * retention.clamp(0.0, 1.0)
     }
 }
 
-/// Compute deterministic initial `(seed_xyz, shell_radius, phase_rad)` strictly from
-/// a node's real 64-bit `(uid_lo, uid_hi)` hash and FSRS-7 parameters.
+/// Return the canonical world-X center for causal bus column `0..=3`.
+#[inline]
+#[must_use]
+pub const fn column_x_anchor(column: u32) -> f32 {
+    let idx = if column <= 3 { column as usize } else { 3 };
+    COL_X[idx]
+}
+
+/// Compute deterministic initial `(seed_xyz, col_x_anchor, phase_rad)` strictly from
+/// a node's real 64-bit `(uid_lo, uid_hi)` hash, FSRS-7 retention, and `node_kind`.
 #[inline]
 #[must_use]
 pub fn deterministic_node_seed(
     uid_lo: u32,
     uid_hi: u32,
-    stability: f32,
+    _stability: f32,
     retention: f32,
     node_kind: u32,
 ) -> ([f32; 3], f32, f32) {
@@ -63,26 +81,124 @@ pub fn deterministic_node_seed(
     let h0 = splitmix64(uid64);
     let h1 = splitmix64(h0);
 
-    let r_shell = target_fsrs_horizon_radius(stability, retention, node_kind);
+    let default_col = GpuStrataNode::default_column_for_kind(node_kind);
+    let col_x = column_x_anchor(default_col);
+    let y = slab_elevation_y(retention, false);
 
-    let golden_index = (h0 & 0xFFFF) as f32 + (((h0 >> 16) & 0xFF) as f32) * (1.0 / 256.0);
-    let azimuth = (golden_index * GOLDEN_ANGLE).rem_euclid(std::f32::consts::TAU);
-
-    let u_elev = ((h1 & 0xFFFF) as f32 / 65_535.0) - 0.5;
-    let y = match node_kind {
-        NODE_KIND_DIRECTIVE => 0.36 + u_elev * 0.40,
-        NODE_KIND_INTERCEPT => 0.08 + u_elev * 0.34,
-        NODE_KIND_PASSPORT => 0.18 + u_elev * 0.52,
-        _ => u_elev * 0.84,
-    };
-
+    let u_z = ((h0 & 0xFFFF) as f32 / 65_535.0) * 2.0 - 1.0;
+    let z = u_z * 2.35;
     let phase = (((h1 >> 16) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
-    let pos = [azimuth.cos() * r_shell, y, azimuth.sin() * r_shell];
-    (pos, r_shell, phase)
+
+    ([col_x, y, z], col_x, phase)
 }
 
-/// Deterministic 3D spring-repulsion causal layout solver over real `GpuStrataNode`
-/// and `GpuCausalEdge` slices.
+/// Project a sorted slice of node indices onto 1D `Z` so consecutive entries satisfy
+/// `z[k] - z[k - 1] >= min_gap` while preserving their barycenter mean and staying
+/// within `[-z_bound, +z_bound]`.
+fn enforce_1d_min_spacing(
+    order: &mut [usize],
+    z_pos: &mut [f32; MAX_SOLVER_NODES],
+    groups: &[u32; MAX_SOLVER_NODES],
+    uids: &[u64; MAX_SOLVER_NODES],
+    min_gap: f32,
+) {
+    let m = order.len();
+    if m <= 1 {
+        if m == 1 {
+            let idx = order[0];
+            z_pos[idx] = z_pos[idx].clamp(-DEFAULT_Z_HALF_SPAN, DEFAULT_Z_HALF_SPAN);
+        }
+        return;
+    }
+
+    // Deterministic insertion sort by current desired Z, breaking ties by (group_hash, uid64, idx)
+    for k in 1..m {
+        let cur = order[k];
+        let mut j = k;
+        while j > 0 {
+            let prev = order[j - 1];
+            let cmp = z_pos[prev]
+                .total_cmp(&z_pos[cur])
+                .then_with(|| groups[prev].cmp(&groups[cur]))
+                .then_with(|| uids[prev].cmp(&uids[cur]))
+                .then_with(|| prev.cmp(&cur));
+            if cmp.is_gt() {
+                order[j] = prev;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        order[j] = cur;
+    }
+
+    let mut desired_sum = 0.0_f32;
+    for &idx in order.iter() {
+        desired_sum += z_pos[idx];
+    }
+    let desired_mean = desired_sum / (m as f32);
+
+    // Forward pass enforcing minimum gap
+    for k in 1..m {
+        let prev_z = z_pos[order[k - 1]];
+        let cur_idx = order[k];
+        if z_pos[cur_idx] < prev_z + min_gap {
+            z_pos[cur_idx] = prev_z + min_gap;
+        }
+    }
+
+    // Recenter around the sub-lane's desired causal barycenter mean
+    let mut actual_sum = 0.0_f32;
+    for &idx in order.iter() {
+        actual_sum += z_pos[idx];
+    }
+    let shift = desired_mean - (actual_sum / (m as f32));
+    for &idx in order.iter() {
+        z_pos[idx] += shift;
+    }
+
+    let required_half = ((m - 1) as f32) * min_gap * 0.5;
+    let z_bound = DEFAULT_Z_HALF_SPAN.max(required_half + 0.04);
+
+    // Upper boundary push-back
+    let last_idx = order[m - 1];
+    if z_pos[last_idx] > z_bound {
+        z_pos[last_idx] = z_bound;
+        let mut k = m - 1;
+        while k > 0 {
+            let hi_z = z_pos[order[k]];
+            let lo_idx = order[k - 1];
+            if z_pos[lo_idx] > hi_z - min_gap {
+                z_pos[lo_idx] = hi_z - min_gap;
+            }
+            k -= 1;
+        }
+    }
+
+    // Lower boundary push-forward
+    let first_idx = order[0];
+    if z_pos[first_idx] < -z_bound {
+        z_pos[first_idx] = -z_bound;
+        for k in 1..m {
+            let lo_z = z_pos[order[k - 1]];
+            let hi_idx = order[k];
+            if z_pos[hi_idx] < lo_z + min_gap {
+                z_pos[hi_idx] = lo_z + min_gap;
+            }
+        }
+    }
+}
+
+/// Deterministic 4-Column Sugiyama + Barycenter Causal Bus Layout solver over real
+/// `GpuStrataNode` and `GpuCausalEdge` slices.
+///
+/// - Column X anchors: `COL_X = [-3.6, -1.2, +1.2, +3.6]`.
+/// - Sorts/seeds initial `Z` rows (`z in -2.6..=+2.6`) deterministically by `(group_hash, uid64)`
+///   so memories from the same `fileAnchor` cluster together in Column 0 and actions from the
+///   same coding-agent runtime align cleanly on horizontal `Z` swimlanes across Columns 1 -> 2 -> 3.
+/// - Runs forward/backward Sugiyama barycenter crossing-minimization + intra-column 1D
+///   minimum-spacing repulsion (`min_dz = 0.52`) + mild `X` stagger (`±0.28` when `> 8` slabs
+///   occupy one column) + FSRS-7 / suppressed terrace elevation `Y`.
 pub fn solve_strata_causal_layout(
     nodes: &mut [GpuStrataNode],
     edges: &[GpuCausalEdge],
@@ -93,162 +209,272 @@ pub fn solve_strata_causal_layout(
         return;
     }
 
-    let mut pos = [[0.0_f32; 3]; MAX_SOLVER_NODES];
-    let mut shells = [2.4_f32; MAX_SOLVER_NODES];
-    let mut elev_targets = [0.0_f32; MAX_SOLVER_NODES];
-    let mut forces = [[0.0_f32; 3]; MAX_SOLVER_NODES];
+    let mut cols = [0_usize; MAX_SOLVER_NODES];
+    let mut groups = [0_u32; MAX_SOLVER_NODES];
+    let mut uids = [0_u64; MAX_SOLVER_NODES];
+    let mut x_pos = [0.0_f32; MAX_SOLVER_NODES];
+    let mut y_pos = [0.0_f32; MAX_SOLVER_NODES];
+    let mut z_pos = [0.0_f32; MAX_SOLVER_NODES];
+    let mut seed_z = [0.0_f32; MAX_SOLVER_NODES];
+
+    let mut col_members = [[0_usize; MAX_SOLVER_NODES]; 4];
+    let mut col_counts = [0_usize; 4];
+
+    // Collect unique non-zero runtime/session swimlane group_hashes across Columns 1..=3
+    let mut runtime_lanes = [0_u32; 64];
+    let mut runtime_lane_count = 0_usize;
 
     for i in 0..n {
         let node = &nodes[i];
-        let (mut seed_p, r_shell, _phase) = deterministic_node_seed(
-            node.ids_flags[0],
-            node.ids_flags[1],
-            node.pos_stability[3],
-            node.target_retention[3],
-            node.node_kind(),
-        );
+        let c = (node.resolved_column() as usize).min(3);
+        let gh = node.group_hash();
+        cols[i] = c;
+        groups[i] = gh;
+        uids[i] = node.uid64();
+        y_pos[i] = slab_elevation_y(node.target_retention[3], node.is_suppressed());
 
-        let uid_i = node.uid64();
-        let mut dup_count = 0_u32;
-        for prev in &nodes[..i] {
-            if prev.uid64() == uid_i {
-                dup_count += 1;
+        let slot = col_counts[c];
+        col_members[c][slot] = i;
+        col_counts[c] = slot + 1;
+
+        if c >= 1 && gh != 0 && runtime_lane_count < runtime_lanes.len() {
+            let already = runtime_lanes[..runtime_lane_count].contains(&gh);
+            if !already {
+                runtime_lanes[runtime_lane_count] = gh;
+                runtime_lane_count += 1;
             }
         }
-        if dup_count > 0 {
-            let extra_ang = (dup_count as f32) * GOLDEN_ANGLE;
-            let ca = extra_ang.cos();
-            let sa = extra_ang.sin();
-            let rx = seed_p[0] * ca - seed_p[2] * sa;
-            let rz = seed_p[0] * sa + seed_p[2] * ca;
-            seed_p[0] = rx;
-            seed_p[2] = rz;
-        }
-
-        pos[i] = seed_p;
-        shells[i] = r_shell;
-        elev_targets[i] = seed_p[1];
     }
 
-    let iters = iterations.clamp(1, 256);
-    for step in 0..iters {
-        for f in &mut forces[..n] {
-            *f = [0.0, 0.0, 0.0];
+    // Sort runtime swimlanes ascending so every runtime gets a canonical horizontal Z lane
+    for k in 1..runtime_lane_count {
+        let cur = runtime_lanes[k];
+        let mut j = k;
+        while j > 0 && runtime_lanes[j - 1] > cur {
+            runtime_lanes[j] = runtime_lanes[j - 1];
+            j -= 1;
         }
+        runtime_lanes[j] = cur;
+    }
 
-        // 1. Pairwise inverse-square Coulomb repulsion + hard crystal exclusion
-        for i in 0..n {
-            let pi = pos[i];
-            for j in (i + 1)..n {
-                let pj = pos[j];
-                let mut dx = pi[0] - pj[0];
-                let mut dy = pi[1] - pj[1];
-                let mut dz = pi[2] - pj[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 < 1e-5 {
-                    let fallback_a = ((i * 7 + j * 13) as f32) * GOLDEN_ANGLE;
-                    dx = fallback_a.cos() * 0.02;
-                    dz = fallback_a.sin() * 0.02;
-                    dy = 0.01;
-                }
-                let dist2 = (dx * dx + dy * dy + dz * dz).max(1e-4);
-                let dist = dist2.sqrt();
-                let inv_d = 1.0 / dist;
+    let lookup_swimlane_z = |gh: u32| -> Option<f32> {
+        if gh == 0 || runtime_lane_count == 0 {
+            return None;
+        }
+        let pos_idx = runtime_lanes[..runtime_lane_count]
+            .iter()
+            .position(|&x| x == gh)?;
+        if runtime_lane_count == 1 {
+            Some(0.0)
+        } else {
+            let span = (((runtime_lane_count - 1) as f32) * 0.72).min(4.4);
+            let frac = (pos_idx as f32) / ((runtime_lane_count - 1) as f32);
+            Some(-0.5 * span + frac * span)
+        }
+    };
 
-                let coulomb = 0.22 / dist2;
-                let hard_core = if dist < 0.56 {
-                    (0.56 - dist) * 3.4
+    // Sort each column deterministically by (group_hash, uid64, index) and seed initial X, Z
+    for c in 0..4 {
+        let cnt = col_counts[c];
+        if cnt == 0 {
+            continue;
+        }
+        let members = &mut col_members[c][..cnt];
+        for k in 1..cnt {
+            let cur = members[k];
+            let mut j = k;
+            while j > 0 {
+                let prev = members[j - 1];
+                let cmp = groups[prev]
+                    .cmp(&groups[cur])
+                    .then_with(|| uids[prev].cmp(&uids[cur]))
+                    .then_with(|| prev.cmp(&cur));
+                if cmp.is_gt() {
+                    members[j] = prev;
+                    j -= 1;
                 } else {
-                    0.0
-                };
-                let mag = (coulomb + hard_core).min(4.0);
-
-                let fx = dx * inv_d * mag;
-                let fy = dy * inv_d * mag * 0.72;
-                let fz = dz * inv_d * mag;
-
-                forces[i][0] += fx;
-                forces[i][1] += fy;
-                forces[i][2] += fz;
-
-                forces[j][0] -= fx;
-                forces[j][1] -= fy;
-                forces[j][2] -= fz;
+                    break;
+                }
             }
+            members[j] = cur;
         }
 
-        // 2. Hooke spring attraction across real causal edges
-        for edge in edges {
-            let s_idx = edge.src_idx as usize;
-            let d_idx = edge.dst_idx as usize;
-            if s_idx >= n || d_idx >= n || s_idx == d_idx {
-                continue;
-            }
-            let ps = pos[s_idx];
-            let pd = pos[d_idx];
-            let dx = pd[0] - ps[0];
-            let dy = pd[1] - ps[1];
-            let dz = pd[2] - ps[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+        let staggered = cnt > 8;
+        let base_x = COL_X[c];
+        let pitch = if staggered { MIN_STAGGER_DZ } else { 0.56 };
+        let span = (((cnt.saturating_sub(1)) as f32) * pitch).min(DEFAULT_Z_HALF_SPAN * 2.0);
 
-            let shell_gap = (shells[d_idx] - shells[s_idx]).abs();
-            let rest_len = shell_gap.max(0.68);
-            let stretch = dist - rest_len;
-            let k_hooke = 0.92 * edge.weight();
-            let mag = (stretch * k_hooke) / dist;
-
-            let fx = dx * mag;
-            let fy = dy * mag * 0.85;
-            let fz = dz * mag;
-
-            forces[s_idx][0] += fx;
-            forces[s_idx][1] += fy;
-            forces[s_idx][2] += fz;
-
-            forces[d_idx][0] -= fx;
-            forces[d_idx][1] -= fy;
-            forces[d_idx][2] -= fz;
-        }
-
-        // 3. Concentric FSRS-7 horizon shell & vertical datum restoring potential
-        let cooling = 1.0 - 0.55 * ((step as f32) / (iters.max(1) as f32));
-        let dt_step = 0.14 * cooling;
-
-        for i in 0..n {
-            let p = pos[i];
-            let r_xz = (p[0] * p[0] + p[2] * p[2]).sqrt().max(1e-4);
-            let radial_err = r_xz - shells[i];
-            let k_shell = 1.85;
-
-            forces[i][0] -= (p[0] / r_xz) * (radial_err * k_shell);
-            forces[i][2] -= (p[2] / r_xz) * (radial_err * k_shell);
-            forces[i][1] -= (p[1] - elev_targets[i]) * 0.95;
-
-            let f = forces[i];
-            let f_norm = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
-            let scale = if f_norm > 3.2 {
-                (3.2 / f_norm) * dt_step
+        for (rank, &idx) in members.iter().enumerate() {
+            x_pos[idx] = if staggered {
+                if (rank & 1) == 0 {
+                    base_x - COL_STAGGER_X
+                } else {
+                    base_x + COL_STAGGER_X
+                }
             } else {
-                dt_step
+                base_x
             };
 
-            let mut nx = p[0] + f[0] * scale;
-            let mut ny = (p[1] + f[1] * scale).clamp(-1.05, 1.48);
-            let mut nz = p[2] + f[2] * scale;
+            let rank_z = if cnt == 1 {
+                0.0
+            } else {
+                -0.5 * span + ((rank as f32) / ((cnt - 1) as f32)) * span
+            };
 
-            let new_r = (nx * nx + nz * nz).sqrt().max(1e-4);
-            let clamped_r = new_r.clamp(0.95, 4.95);
-            nx *= clamped_r / new_r;
-            nz *= clamped_r / new_r;
-            if !ny.is_finite() {
-                ny = 0.0;
+            let init_z = if c >= 1
+                && let Some(lane_z) = lookup_swimlane_z(groups[idx])
+            {
+                if cnt == 1 {
+                    lane_z
+                } else {
+                    lane_z * 0.70 + rank_z * 0.30
+                }
+            } else {
+                rank_z
+            };
+
+            z_pos[idx] = init_z;
+            seed_z[idx] = init_z;
+        }
+
+        let min_gap = if staggered {
+            MIN_STAGGER_DZ
+        } else {
+            MIN_SLAB_DZ
+        };
+        enforce_1d_min_spacing(members, &mut z_pos, &groups, &uids, min_gap);
+    }
+
+    // Sugiyama Forward / Backward Barycenter Sweeps + Intra-Column 1D Spacing Projection
+    let sweeps = iterations.clamp(1, 96);
+    for step in 0..sweeps {
+        let forward = (step & 1) == 0;
+        let alpha = (0.58 - 0.25 * ((step as f32) / (sweeps.max(1) as f32))).clamp(0.25, 0.60);
+
+        for pass_i in 0..4 {
+            let col_idx = if forward { pass_i } else { 3 - pass_i };
+            let cnt = col_counts[col_idx];
+            if cnt == 0 {
+                continue;
             }
-            pos[i] = [nx, ny, nz];
+
+            for &node_u in col_members[col_idx].iter().take(cnt) {
+                let mut weighted_z = 0.0_f32;
+                let mut total_w = 0.0_f32;
+
+                // 1. Causal edge barycenter attraction (cross-column primary + intra-column clustering)
+                for edge in edges {
+                    let src_i = edge.src_idx as usize;
+                    let dst_i = edge.dst_idx as usize;
+                    if src_i >= n || dst_i >= n || src_i == dst_i {
+                        continue;
+                    }
+                    let nbr = if src_i == node_u {
+                        dst_i
+                    } else if dst_i == node_u {
+                        src_i
+                    } else {
+                        continue;
+                    };
+
+                    let w_base = edge.weight();
+                    let edge_w = if cols[nbr] == col_idx {
+                        w_base * 0.65
+                    } else {
+                        w_base * 1.40
+                    };
+                    weighted_z += z_pos[nbr] * edge_w;
+                    total_w += edge_w;
+                }
+
+                // 2. Group-hash swimlane cohesion (same fileAnchor in Col 0, same RuntimeKind in Cols 1..=3)
+                let gh = groups[node_u];
+                if gh != 0 {
+                    if col_idx >= 1
+                        && let Some(lane_z) = lookup_swimlane_z(gh)
+                    {
+                        weighted_z += lane_z * 0.42;
+                        total_w += 0.42;
+                    }
+
+                    let mut grp_sum = 0.0_f32;
+                    let mut grp_n = 0_u32;
+                    for other in 0..n {
+                        if other != node_u
+                            && groups[other] == gh
+                            && (cols[other] == col_idx || (col_idx >= 1 && cols[other] >= 1))
+                        {
+                            grp_sum += z_pos[other];
+                            grp_n += 1;
+                        }
+                    }
+                    if grp_n > 0 {
+                        let grp_mean = grp_sum / (grp_n as f32);
+                        weighted_z += grp_mean * 0.36;
+                        total_w += 0.36;
+                    }
+                }
+
+                // 3. Gentle deterministic seed anchor so isolated nodes retain canonical (group_hash, uid64) order
+                let anchor_w = if total_w > 0.0 { 0.12 } else { 1.0 };
+                weighted_z += seed_z[node_u] * anchor_w;
+                total_w += anchor_w;
+
+                let target_z = weighted_z / total_w.max(1e-4);
+                z_pos[node_u] += (target_z - z_pos[node_u]) * alpha;
+            }
+
+            let staggered = cnt > 8;
+            let members = &mut col_members[col_idx][..cnt];
+            if staggered {
+                // Reassign alternating ±0.28 sub-lanes in Z-sorted order, enforcing:
+                // - >= 0.38 combined Z clearance across staggered neighbors (0% 2D box overlap!)
+                // - >= 0.52 Z spacing within each individual sub-lane!
+                enforce_1d_min_spacing(members, &mut z_pos, &groups, &uids, MIN_STAGGER_DZ);
+                let base_x = COL_X[col_idx];
+                let mut lane_even = [0_usize; MAX_SOLVER_NODES];
+                let mut lane_odd = [0_usize; MAX_SOLVER_NODES];
+                let mut n_even = 0_usize;
+                let mut n_odd = 0_usize;
+
+                for (rank, &idx) in members.iter().enumerate() {
+                    if (rank & 1) == 0 {
+                        x_pos[idx] = base_x - COL_STAGGER_X;
+                        lane_even[n_even] = idx;
+                        n_even += 1;
+                    } else {
+                        x_pos[idx] = base_x + COL_STAGGER_X;
+                        lane_odd[n_odd] = idx;
+                        n_odd += 1;
+                    }
+                }
+                enforce_1d_min_spacing(
+                    &mut lane_even[..n_even],
+                    &mut z_pos,
+                    &groups,
+                    &uids,
+                    MIN_SLAB_DZ,
+                );
+                enforce_1d_min_spacing(
+                    &mut lane_odd[..n_odd],
+                    &mut z_pos,
+                    &groups,
+                    &uids,
+                    MIN_SLAB_DZ,
+                );
+                enforce_1d_min_spacing(members, &mut z_pos, &groups, &uids, MIN_STAGGER_DZ);
+            } else {
+                let base_x = COL_X[col_idx];
+                for &idx in members.iter() {
+                    x_pos[idx] = base_x;
+                }
+                enforce_1d_min_spacing(members, &mut z_pos, &groups, &uids, MIN_SLAB_DZ);
+            }
         }
     }
 
     for i in 0..n {
-        let solved = pos[i];
+        let solved = [x_pos[i], y_pos[i], z_pos[i]];
         nodes[i].target_retention[0] = solved[0];
         nodes[i].target_retention[1] = solved[1];
         nodes[i].target_retention[2] = solved[2];
@@ -258,57 +484,52 @@ pub fn solve_strata_causal_layout(
             nodes[i].pos_stability[0] = solved[0];
             nodes[i].pos_stability[1] = solved[1];
             nodes[i].pos_stability[2] = solved[2];
+        } else if (nodes[i].pos_stability[0] - LIVE_BIRTH_SENTINEL[0]).abs() < 1e-4
+            && (nodes[i].pos_stability[1] - LIVE_BIRTH_SENTINEL[1]).abs() < 1e-3
+            && (nodes[i].pos_stability[2] - LIVE_BIRTH_SENTINEL[2]).abs() < 1e-4
+        {
+            // Default live-birth entry glide offset along the causal bus if not yet docked to a parent
+            nodes[i].pos_stability[0] = solved[0] - 0.85;
+            nodes[i].pos_stability[1] = solved[1] + 0.28;
+            nodes[i].pos_stability[2] = solved[2];
         }
     }
 
+    // Dock fresh live-birth nodes to their causal parent slab so they glide cleanly across the bus
     for edge in edges {
         let s = edge.src_idx as usize;
         let d = edge.dst_idx as usize;
         if s >= n || d >= n || s == d {
             continue;
         }
-        if nodes[d].is_live_birth()
-            && nodes[d].visual_state[0] >= 0.95
-            && !nodes[s].is_live_birth()
-            && (nodes[d].pos_stability[0].abs() < 1e-4)
-            && ((nodes[d].pos_stability[1] - 0.8).abs() < 1e-3)
-            && (nodes[d].pos_stability[2].abs() < 1e-4)
+        if nodes[d].is_live_birth() && nodes[d].visual_state[0] >= 0.95 && !nodes[s].is_live_birth()
         {
             let parent_pos = [
                 nodes[s].pos_stability[0],
                 nodes[s].pos_stability[1],
                 nodes[s].pos_stability[2],
             ];
-            nodes[d].pos_stability[0] = parent_pos[0];
-            nodes[d].pos_stability[1] = parent_pos[1];
-            nodes[d].pos_stability[2] = parent_pos[2];
-        } else if nodes[s].is_live_birth()
-            && nodes[s].visual_state[0] >= 0.95
-            && !nodes[d].is_live_birth()
-            && (nodes[s].pos_stability[0].abs() < 1e-4)
-            && ((nodes[s].pos_stability[1] - 0.8).abs() < 1e-3)
-            && (nodes[s].pos_stability[2].abs() < 1e-4)
-        {
-            let parent_pos = [
-                nodes[d].pos_stability[0],
-                nodes[d].pos_stability[1],
-                nodes[d].pos_stability[2],
-            ];
-            nodes[s].pos_stability[0] = parent_pos[0];
-            nodes[s].pos_stability[1] = parent_pos[1];
-            nodes[s].pos_stability[2] = parent_pos[2];
+            let target = nodes[d].target_retention;
+            let dist_to_target = ((parent_pos[0] - target[0]).powi(2)
+                + (parent_pos[2] - target[2]).powi(2))
+            .sqrt();
+            if dist_to_target > 0.40 {
+                nodes[d].pos_stability[0] = parent_pos[0];
+                nodes[d].pos_stability[1] = parent_pos[1];
+                nodes[d].pos_stability[2] = parent_pos[2];
+            }
         }
     }
 }
 
-/// Real-time kinetic crystal integration & incident causal edge shockwave propagation.
+/// Real-time kinetic slab integration & incident causal PCB trace pulse propagation.
 pub fn step_kinetic_nodes(
     nodes: &mut [GpuStrataNode],
     edges: &mut [GpuCausalEdge],
     dt_sec: f32,
 ) {
     let dt = dt_sec.clamp(0.0005, 0.1);
-    let pos_alpha = 1.0 - (-dt * 7.8).exp();
+    let pos_alpha = 1.0 - (-dt * 8.4).exp();
     let birth_decay = (-dt * 1.95).exp();
     let hit_decay = (-dt * 2.15).exp();
     let edge_decay = (-dt * 1.85).exp();
@@ -316,18 +537,19 @@ pub fn step_kinetic_nodes(
     let n = nodes.len();
     for node in nodes.iter_mut() {
         let tx = node.target_retention[0];
-        let ty = node.target_retention[1];
+        let ty = slab_elevation_y(node.target_retention[3], node.is_suppressed());
+        node.target_retention[1] = ty;
         let tz = node.target_retention[2];
 
         let flare = node.visual_state[0];
-        let arc_lift = if flare > 0.05 {
-            flare * (1.0 - flare.min(1.0)) * 0.45 * dt * 6.0
+        let bus_lift = if flare > 0.05 {
+            flare * (1.0 - flare.min(1.0)) * 0.24 * dt * 6.0
         } else {
             0.0
         };
 
         node.pos_stability[0] += (tx - node.pos_stability[0]) * pos_alpha;
-        node.pos_stability[1] += (ty - node.pos_stability[1]) * pos_alpha + arc_lift;
+        node.pos_stability[1] += (ty - node.pos_stability[1]) * pos_alpha + bus_lift;
         node.pos_stability[2] += (tz - node.pos_stability[2]) * pos_alpha;
 
         let next_flare = flare * birth_decay;
@@ -363,8 +585,8 @@ pub fn step_kinetic_nodes(
     }
 }
 
-/// Real `CubeCL` (`#[cube(launch)]`) GPU parallel horizon & Coulomb relaxation kernel
-/// compilable across `cubecl::wgpu::WgpuRuntime` backends.
+/// Real `CubeCL` (`#[cube(launch)]`) GPU parallel 4-Column Causal Bus spacing & track
+/// anchor relaxation kernel compilable across `cubecl::wgpu::WgpuRuntime` backends.
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -380,50 +602,138 @@ pub mod gpu_cube_kernel {
 
     #[cube(launch)]
     pub fn cubecl_strata_repulsion_step(
-        pos_xyz_r: &Array<f32>,
-        out_xyz_r: &mut Array<f32>,
+        pos_xyz_col: &Array<f32>,
+        out_xyz_col: &mut Array<f32>,
         node_count: usize,
         dt_step: f32,
     ) {
         let i = ABSOLUTE_POS;
         if i < node_count {
             let base = i * 4;
-            let px = pos_xyz_r[base];
-            let py = pos_xyz_r[base + 1];
-            let pz = pos_xyz_r[base + 2];
-            let r_target = pos_xyz_r[base + 3];
+            let px = pos_xyz_col[base];
+            let py = pos_xyz_col[base + 1];
+            let pz = pos_xyz_col[base + 2];
+            let col_x_target = pos_xyz_col[base + 3];
 
             let mut fx = 0.0f32;
-            let mut fy = 0.0f32;
             let mut fz = 0.0f32;
 
             for j in 0..node_count {
                 if j != i {
                     let jb = j * 4;
-                    let dx = px - pos_xyz_r[jb];
-                    let dy = py - pos_xyz_r[jb + 1];
-                    let dz = pz - pos_xyz_r[jb + 2];
-                    let d2 = f32::max(dx * dx + dy * dy + dz * dz, 0.001f32);
-                    let inv_d = 1.0f32 / f32::sqrt(d2);
-                    let rep = 0.20f32 / d2;
-                    fx += dx * inv_d * rep;
-                    fy += dy * inv_d * rep * 0.7f32;
-                    fz += dz * inv_d * rep;
+                    let dx = px - pos_xyz_col[jb];
+                    let dz = pz - pos_xyz_col[jb + 2];
+                    let abs_dx = f32::abs(dx);
+                    let abs_dz = f32::abs(dz);
+                    let mut sign_z = 1.0f32;
+                    if dz < 0.0f32 {
+                        sign_z = -1.0f32;
+                    }
+
+                    // Intra-track 1D minimum-spacing repulsion (min_dz = 0.52)
+                    if abs_dx < 0.16f32 && abs_dz < 0.52f32 {
+                        fz += sign_z * (0.52f32 - abs_dz) * 2.10f32;
+                    } else if abs_dx < 0.72f32 && abs_dz < 0.38f32 {
+                        // Staggered sub-lane clearance (0.38)
+                        fz += sign_z * (0.38f32 - abs_dz) * 1.45f32;
+                    }
                 }
             }
 
-            let r_xz = f32::max(f32::sqrt(px * px + pz * pz), 0.001f32);
-            let r_err = r_xz - r_target;
-            fx -= (px / r_xz) * (r_err * 1.65f32);
-            fz -= (pz / r_xz) * (r_err * 1.65f32);
-            fy -= py * 0.45f32;
+            // Column X track restoring spring toward col_x_target
+            fx -= (px - col_x_target) * 2.40f32;
 
-            out_xyz_r[base] = px + fx * dt_step;
-            out_xyz_r[base + 1] = py + fy * dt_step;
-            out_xyz_r[base + 2] = pz + fz * dt_step;
-            out_xyz_r[base + 3] = r_target;
+            out_xyz_col[base] = px + fx * dt_step;
+            out_xyz_col[base + 1] = py;
+            out_xyz_col[base + 2] = pz + fz * dt_step;
+            out_xyz_col[base + 3] = col_x_target;
         }
     }
+}
+
+/// Execute one GPU `CubeCL` (`WgpuRuntime`) 4-column bus relaxation step over `nodes`
+/// on native `wgpu` when `nodes.len() >= 16`. Returns `true` when executed on GPU.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn execute_native_cubecl_bus_relaxation(
+    client: &cubecl::prelude::ComputeClient<cubecl::wgpu::WgpuRuntime>,
+    nodes: &mut [GpuStrataNode],
+    dt_step: f32,
+) -> bool {
+    use cubecl::prelude::*;
+    use gpu_cube_kernel::cubecl_strata_repulsion_step;
+
+    let n = nodes.len().min(MAX_SOLVER_NODES);
+    if n < 16 {
+        return false;
+    }
+
+    let mut packed = [0.0_f32; MAX_SOLVER_NODES * 4];
+    for (i, node) in nodes[..n].iter().enumerate() {
+        let b = i * 4;
+        packed[b] = node.pos_stability[0];
+        packed[b + 1] = node.pos_stability[1];
+        packed[b + 2] = node.pos_stability[2];
+        // Preserve solved sub-lane X target (`COL_X[c]` or `COL_X[c] ± 0.28`)
+        packed[b + 3] = node.target_retention[0];
+    }
+
+    let slice = &packed[..n * 4];
+    let in_handle = client.create_from_slice(bytemuck::cast_slice(slice));
+    let out_handle = client.empty(std::mem::size_of_val(slice));
+
+    let shape = [n * 4];
+    let strides = [1_usize];
+    let in_ref = TensorHandleRef::<cubecl::wgpu::WgpuRuntime> {
+        handle: &in_handle,
+        strides: &strides,
+        shape: &shape,
+        elem_size: size_of::<f32>(),
+        runtime: std::marker::PhantomData,
+    };
+    let out_ref = TensorHandleRef::<cubecl::wgpu::WgpuRuntime> {
+        handle: &out_handle,
+        strides: &strides,
+        shape: &shape,
+        elem_size: size_of::<f32>(),
+        runtime: std::marker::PhantomData,
+    };
+
+    let groups_x = (n as u32).div_ceil(64);
+    let launched = cubecl_strata_repulsion_step::launch::<cubecl::wgpu::WgpuRuntime>(
+        client,
+        CubeCount::Static(groups_x, 1, 1),
+        CubeDim::new_1d(64),
+        in_ref.as_array_arg(1),
+        out_ref.as_array_arg(1),
+        ScalarArg::new(n),
+        ScalarArg::new(dt_step),
+    );
+    if launched.is_err() {
+        return false;
+    }
+
+    let bytes = client.read_one(out_handle);
+    if bytes.len() != std::mem::size_of_val(slice) {
+        return false;
+    }
+    let out_floats: &[f32] = bytemuck::cast_slice(&bytes);
+    for (i, node) in nodes[..n].iter_mut().enumerate() {
+        let b = i * 4;
+        let nx = out_floats[b];
+        let ny = out_floats[b + 1];
+        let nz = out_floats[b + 2];
+        if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+            node.pos_stability[0] = nx;
+            node.pos_stability[1] = ny;
+            node.pos_stability[2] = nz;
+            if !node.is_live_birth() {
+                node.target_retention[0] = nx;
+                node.target_retention[1] = ny;
+                node.target_retention[2] = nz;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -436,7 +746,10 @@ pub mod gpu_cube_kernel {
 )]
 mod tests {
     use super::*;
-    use crate::gpu_types::{EDGE_KIND_CAUSAL, NODE_KIND_MEMORY};
+    use crate::gpu_types::{
+        EDGE_KIND_CAUSAL, NODE_KIND_DIRECTIVE, NODE_KIND_INTERCEPT, NODE_KIND_MEMORY,
+        NODE_KIND_PASSPORT,
+    };
     use bytemuck::Zeroable;
 
     fn make_test_node(
@@ -448,10 +761,10 @@ mod tests {
     ) -> GpuStrataNode {
         let uid_lo = (uid & 0xFFFF_FFFF) as u32;
         let uid_hi = (uid >> 32) as u32;
-        let (seed_pos, _r, phase) =
+        let (seed_pos, _cx, phase) =
             deterministic_node_seed(uid_lo, uid_hi, stability, retention, kind);
         let init_pos = if live_birth {
-            [0.0, 0.8, 0.0]
+            LIVE_BIRTH_SENTINEL
         } else {
             seed_pos
         };
@@ -462,86 +775,113 @@ mod tests {
                 uid_lo,
                 uid_hi,
                 GpuStrataNode::pack_kind_flags(kind, false, live_birth),
-                1,
+                0,
             ],
             visual_state: [if live_birth { 1.0 } else { 0.0 }, 0.0, 0.0, phase],
         }
     }
 
     #[test]
-    fn fsrs_horizon_shells_order_authority_and_stability_monotonically() {
-        let r_dir = target_fsrs_horizon_radius(25.0, 0.99, NODE_KIND_DIRECTIVE);
-        let r_core = target_fsrs_horizon_radius(60.0, 0.95, NODE_KIND_MEMORY);
-        let r_mid = target_fsrs_horizon_radius(6.0, 0.80, NODE_KIND_MEMORY);
-        let r_episodic = target_fsrs_horizon_radius(0.3, 0.55, NODE_KIND_MEMORY);
+    fn four_column_bus_assigns_canonical_x_anchors_and_suppressed_terrace_y() {
+        let n_mem = make_test_node(0x1001, 12.0, 0.85, NODE_KIND_MEMORY, false);
+        let mut n_sup = make_test_node(0x1002, 4.0, 0.50, NODE_KIND_MEMORY, false);
+        n_sup.set_suppressed(true);
+        let n_intent = make_test_node(0x2001, 2.0, 0.90, NODE_KIND_PASSPORT, false);
+        let n_gate = make_test_node(0x3001, 1.0, 1.00, NODE_KIND_INTERCEPT, false);
+        let mut n_out = make_test_node(0x4001, 6.0, 0.95, NODE_KIND_MEMORY, false);
+        n_out.set_column(3);
 
-        assert!((1.10..=1.60).contains(&r_dir), "directive radius {r_dir}");
-        assert!(
-            r_core < r_mid && r_mid < r_episodic,
-            "expected monotonic FSRS-7 horizon shells: core={r_core}, mid={r_mid}, episodic={r_episodic}"
-        );
-        assert!((1.10..=4.80).contains(&r_episodic));
+        let mut nodes = [n_mem, n_sup, n_intent, n_gate, n_out];
+        let edges = [
+            GpuCausalEdge::new(0, 2, EDGE_KIND_CAUSAL, 1.0, 0.0),
+            GpuCausalEdge::new(2, 3, EDGE_KIND_CAUSAL, 1.0, 0.0),
+            GpuCausalEdge::new(3, 4, EDGE_KIND_CAUSAL, 1.0, 0.0),
+        ];
+        solve_strata_causal_layout(&mut nodes, &edges, 32);
+
+        assert!((nodes[0].pos_stability[0] - (-3.6)).abs() < 1e-4);
+        assert!((nodes[1].pos_stability[0] - (-3.6)).abs() < 1e-4);
+        assert!((nodes[2].pos_stability[0] - (-1.2)).abs() < 1e-4);
+        assert!((nodes[3].pos_stability[0] - 1.2).abs() < 1e-4);
+        assert!((nodes[4].pos_stability[0] - 3.6).abs() < 1e-4);
+
+        // Active elevation y = 0.06 + 0.14 * retention vs suppressed recessed terrace y = -0.22
+        assert!((nodes[0].pos_stability[1] - (0.06 + 0.14 * 0.85)).abs() < 1e-4);
+        assert!((nodes[1].pos_stability[1] - (-0.22)).abs() < 1e-4);
+
+        // Connected swimlane chain 0 -> 2 -> 3 -> 4 aligns horizontally in Z
+        let z2 = nodes[2].pos_stability[2];
+        let z3 = nodes[3].pos_stability[2];
+        let z4 = nodes[4].pos_stability[2];
+        assert!((z2 - z3).abs() < 0.08, "z2={z2}, z3={z3}");
+        assert!((z3 - z4).abs() < 0.08, "z3={z3}, z4={z4}");
+        let _ = n_mem.pos_stability;
     }
 
     #[test]
-    fn deterministic_layout_eliminates_crystal_overlap_and_clusters_connected_nodes() {
-        let mut nodes = [GpuStrataNode::zeroed(); 12];
+    fn group_hash_clusters_file_anchors_and_staggers_dense_columns_without_overlap() {
+        let mut nodes = [GpuStrataNode::zeroed(); 14];
         for (idx, slot) in nodes.iter_mut().enumerate() {
             let uid = 0x9000_0000_0000_0001_u64.wrapping_add((idx as u64) * 0x1_0007);
-            let stab = if idx == 0 {
-                32.0
-            } else {
-                3.5 + (idx as f32) * 0.4
-            };
             let kind = if idx == 0 {
                 NODE_KIND_DIRECTIVE
             } else {
                 NODE_KIND_MEMORY
             };
-            *slot = make_test_node(uid, stab, 0.9, kind, false);
+            let mut n = make_test_node(uid, 6.0, 0.85, kind, false);
+            // Alternate 3 fileAnchor groups so same-file memories must cluster together
+            n.set_group_hash(match idx % 3 {
+                0 => 0xAAAA_0001,
+                1 => 0xBBBB_0002,
+                _ => 0xCCCC_0003,
+            });
+            *slot = n;
         }
 
         let edges = [
-            GpuCausalEdge::new(0, 1, EDGE_KIND_CAUSAL, 1.5, 0.0),
-            GpuCausalEdge::new(0, 2, EDGE_KIND_CAUSAL, 1.5, 0.0),
-            GpuCausalEdge::new(1, 2, EDGE_KIND_CAUSAL, 1.5, 0.0),
+            GpuCausalEdge::new(1, 4, EDGE_KIND_CAUSAL, 1.4, 0.0),
+            GpuCausalEdge::new(2, 5, EDGE_KIND_CAUSAL, 1.4, 0.0),
         ];
 
         let mut nodes_clone = nodes;
-        solve_strata_causal_layout(&mut nodes, &edges, 64);
-        solve_strata_causal_layout(&mut nodes_clone, &edges, 64);
+        solve_strata_causal_layout(&mut nodes, &edges, 48);
+        solve_strata_causal_layout(&mut nodes_clone, &edges, 48);
 
         for i in 0..nodes.len() {
             assert_eq!(nodes[i].pos_stability, nodes_clone[i].pos_stability);
+            // > 8 slabs in Column 0 -> mild ±0.28 X stagger around -3.6
+            let dx_col = (nodes[i].pos_stability[0] - (-3.6)).abs();
+            assert!((dx_col - 0.28).abs() < 1e-4, "expected ±0.28 stagger, got dx={dx_col}");
         }
 
+        // Verify zero 2D slab footprint overlap (slab is 0.72 x 0.34)
         for i in 0..nodes.len() {
             for j in (i + 1)..nodes.len() {
                 let a = nodes[i].pos_stability;
                 let b = nodes[j].pos_stability;
-                let dist = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
-                    .sqrt();
-                assert!(
-                    dist > 0.36,
-                    "crystals {i} and {j} overlapped at distance {dist}"
-                );
+                let same_sublane = (a[0] - b[0]).abs() < 0.05;
+                if same_sublane {
+                    assert!(
+                        (a[2] - b[2]).abs() >= 0.519,
+                        "same-sublane slabs {i} and {j} violated min_dz=0.52: dz={}",
+                        (a[2] - b[2]).abs()
+                    );
+                } else {
+                    assert!(
+                        (a[2] - b[2]).abs() >= 0.375,
+                        "staggered slabs {i} and {j} overlapped in Z: dz={}",
+                        (a[2] - b[2]).abs()
+                    );
+                }
             }
         }
-
-        let p1 = nodes[1].pos_stability;
-        let p2 = nodes[2].pos_stability;
-        let cluster_d =
-            ((p1[0] - p2[0]).powi(2) + (p1[1] - p2[1]).powi(2) + (p1[2] - p2[2]).powi(2)).sqrt();
-        assert!(
-            cluster_d < 1.35,
-            "causally linked crystals should cluster together, got dist={cluster_d}"
-        );
     }
 
     #[test]
     fn kinetic_live_birth_glides_to_equilibrium_and_surges_incident_edges() {
         let parent = make_test_node(0x1111_2222, 18.0, 0.95, NODE_KIND_MEMORY, false);
-        let child = make_test_node(0x3333_4444, 1.2, 0.88, NODE_KIND_MEMORY, true);
+        let mut child = make_test_node(0x3333_4444, 1.2, 0.88, NODE_KIND_PASSPORT, true);
+        child.set_column(1);
         let mut nodes = [parent, child];
         let mut edges = [GpuCausalEdge::new(0, 1, EDGE_KIND_CAUSAL, 1.0, 0.0)];
 
@@ -552,14 +892,14 @@ mod tests {
         .sqrt();
         assert!(
             start_dist > 0.35,
-            "live-birth node must start away from final target"
+            "live-birth slab must start docked at parent away from final target, got {start_dist}"
         );
 
         nodes[0].visual_state[1] = 1.0;
         step_kinetic_nodes(&mut nodes, &mut edges, 0.032);
         assert!(
             edges[0].pulse() > 0.5,
-            "incident causal edge must surge when endpoint fires, got {}",
+            "incident causal PCB trace must surge when endpoint fires, got {}",
             edges[0].pulse()
         );
 
@@ -573,7 +913,7 @@ mod tests {
         .sqrt();
         assert!(
             end_dist < 0.02,
-            "live-born crystal must settle smoothly into solved equilibrium, got {end_dist}"
+            "live-born slab must settle smoothly into solved equilibrium, got {end_dist}"
         );
         assert!(nodes[1].visual_state[0] < 0.05);
         assert!(!nodes[1].is_live_birth());

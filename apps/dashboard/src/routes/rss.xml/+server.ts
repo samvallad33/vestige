@@ -20,7 +20,7 @@ const ITEMS = [
 			'Vestige v7.2.1 hardens Strata crash recovery and head.sig verification, unifies 4-gate quote, Unicode smuggling, and PowerShell -EncodedCommand parity across all native and JS runtimes, isolates machine commit receipts, and achieves 0 missed PR-diff mutants across all gates.'
 	},
 	{
-		title: 'Vestige v7.2.0: Zero-Nudge Hard-Gate OS, 4-Organ Security Hardening, Gendlin Focusing & Local Vestige-SEED Guard',
+		title: 'Vestige v7.2.0: Zero-Nudge Hard-Gate OS, 4-Gate Security Hardening, Gendlin Focusing & Local Vestige-SEED Guard',
 		link: `${SITE_URL}/playground/`,
 		pubDate: 'Tue, 08 Dec 2026 17:30:00 GMT',
 		description:
@@ -82,7 +82,7 @@ export function GET() {
 	).join('\n');
 
 	const channelDesc = escapeXml(
-		`Local Rust safety guardrails, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks from ${RELEASE_DATE} at ${REPO_URL}.`
+		`Local Rust pre-execution authority, deterministic execution gates, tamper-evident BLAKE3 audit logs, and deterministic agent memory benchmarks from ${RELEASE_DATE} at ${REPO_URL}.`
 	);
 
 	const xml = `<?xml version="1.0" encoding="UTF-8"?>

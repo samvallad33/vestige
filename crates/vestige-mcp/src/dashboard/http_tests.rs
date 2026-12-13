@@ -1459,3 +1459,327 @@ async fn native_gate_and_reflex_post_tool_use_emit_real_udp_telemetry_frames() {
 
     state.stop();
 }
+
+#[tokio::test]
+async fn observatory_bootstrap_enriches_anchors_sessions_contradictions_and_verify_commands() {
+    let (dir, storage) = strata();
+
+    let upstream = storage
+        .ingest(IngestInput {
+            content: "Enforce deterministic gate receipts\nFull body for `crates/vestige-mcp/src/tools/precedent.rs`".to_string(),
+            node_type: "rule".to_string(),
+            tags: vec![
+                "symbol:build_item".to_string(),
+                "commit:a35ab7d".to_string(),
+                "project:vestige".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    let tagged = storage
+        .ingest(IngestInput {
+            content: "Keep Observatory bootstrap single-round-trip".to_string(),
+            node_type: "decision".to_string(),
+            tags: vec![
+                "file:crates/vestige-mcp/src/dashboard/handlers.rs".to_string(),
+                "symbol:get_observatory_bootstrap".to_string(),
+                "project:vestige".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    let now = chrono::Utc::now();
+    storage
+        .save_connection(&vestige_core::ConnectionRecord {
+            source_id: tagged.clone(),
+            target_id: upstream.clone(),
+            strength: 0.95,
+            link_type: "corrects".to_string(),
+            created_at: now,
+            last_activated: now,
+            activation_count: 1,
+        })
+        .unwrap();
+
+    let reflex_dir = dir.path().join("reflex");
+    std::fs::create_dir_all(&reflex_dir).unwrap();
+    let sessions_payload = serde_json::json!({
+        "sess-wave2a-1": {
+            "turn": 4,
+            "touched": 1_797_120_000_i64,
+            "contexts": {
+                "": {
+                    "held": [
+                        [upstream, { "turn": 1, "via": "hook", "chars": 80, "hashes": [] }],
+                        [tagged, { "turn": 2, "via": "recall", "chars": 64, "hashes": [] }]
+                    ],
+                    "touched": 1_797_120_000_i64
+                }
+            }
+        }
+    });
+    std::fs::write(
+        reflex_dir.join("sessions.json"),
+        serde_json::to_string(&sessions_payload).unwrap(),
+    )
+    .unwrap();
+
+    let app = router(&storage);
+    let reply = own(&app, "GET", "/api/observatory/bootstrap", None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let body = reply.json();
+
+    assert_eq!(
+        body["verifyCommands"]["commitProofCli"],
+        "vestige verify-proof --repo . --commit HEAD"
+    );
+    assert_eq!(
+        body["verifyCommands"]["strataVerifyEndpoint"],
+        "/api/strata/verify"
+    );
+
+    let nodes = body["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    let up_node = nodes.iter().find(|n| n["id"] == upstream).unwrap();
+    assert_eq!(up_node["headline"], "Enforce deterministic gate receipts");
+    assert_eq!(
+        up_node["fileAnchor"],
+        "crates/vestige-mcp/src/tools/precedent.rs"
+    );
+    assert_eq!(up_node["symbolAnchor"], "build_item");
+    assert_eq!(up_node["commitAnchor"], "a35ab7d");
+    assert_eq!(up_node["projectAnchor"], "vestige");
+    assert_eq!(up_node["isSuppressed"], false);
+
+    let tag_node = nodes.iter().find(|n| n["id"] == tagged).unwrap();
+    assert_eq!(
+        tag_node["fileAnchor"],
+        "crates/vestige-mcp/src/dashboard/handlers.rs"
+    );
+    assert_eq!(tag_node["symbolAnchor"], "get_observatory_bootstrap");
+
+    let sessions = body["activeSessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{body}");
+    assert_eq!(sessions[0]["sessionId"], "sess-wave2a-1");
+    assert_eq!(sessions[0]["lastActiveMs"], 1_797_120_000_000_i64);
+    let injected = sessions[0]["injectedMemoryIds"].as_array().unwrap();
+    assert_eq!(injected.len(), 2);
+
+    let contradictions = body["contradictions"].as_array().unwrap();
+    assert_eq!(contradictions.len(), 1, "{body}");
+    assert_eq!(contradictions[0]["relation"], "corrects");
+}
+
+#[tokio::test]
+async fn observatory_why_explains_stops_memories_and_files_with_causal_lineage() {
+    use vestige_telemetry::fnv1a_64;
+
+    let (dir, storage) = strata();
+    let root_cause = storage
+        .ingest(IngestInput {
+            content: "Root Strata invariant on precedent fields".to_string(),
+            node_type: "rule".to_string(),
+            tags: vec!["file:crates/vestige-mcp/src/tools/precedent.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let mid_anchor = storage
+        .ingest(IngestInput {
+            content: "Mid causal node wiring Observatory bootstrap".to_string(),
+            node_type: "decision".to_string(),
+            tags: vec!["file:crates/vestige-mcp/src/dashboard/handlers.rs".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let leaf_dep = storage
+        .ingest(IngestInput {
+            content: "Downstream HTTP router registration in `crates/vestige-mcp/src/dashboard/mod.rs`".to_string(),
+            node_type: "fact".to_string(),
+            tags: vec![],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    // Causal chain: root_cause -> mid_anchor -> leaf_dep
+    link(&storage, &root_cause, &mid_anchor);
+    link(&storage, &mid_anchor, &leaf_dep);
+
+    let reflex_dir = dir.path().join("reflex");
+    std::fs::create_dir_all(&reflex_dir).unwrap();
+    std::fs::write(
+        reflex_dir.join("sessions.json"),
+        serde_json::json!({
+            "sess-why-9": {
+                "touched": 1_797_120_500_i64,
+                "injectedMemoryIds": [root_cause]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let app = router(&storage);
+
+    // Case A: Agent tool call / STOP verdict explanation (synthesized live frame before disk flush)
+    let stop_reply = own(
+        &app,
+        "GET",
+        "/api/observatory/why?rule=OP-006&target=crates/vestige-mcp/src/dashboard/handlers.rs&session=sess-why-9",
+        None,
+    )
+    .await;
+    assert_eq!(stop_reply.status, StatusCode::OK, "{}", stop_reply.body);
+    let stop_why = stop_reply.json();
+    assert_eq!(stop_why["focusKind"], "stop");
+    assert_eq!(stop_why["verdict"]["decision"], "STOP");
+    assert_eq!(stop_why["verdict"]["processSpawned"], false);
+    assert_eq!(stop_why["verdict"]["ruleId"], "OP-006");
+    let stop_inputs = stop_why["inputs"].as_array().unwrap();
+    let firing_rule = stop_inputs
+        .iter()
+        .find(|i| i["kind"] == "rule" && i["relation"] == "firing_rule")
+        .expect("firing_rule input");
+    let expected_rule_uid = fnv1a_64(b"OP-006");
+    assert_eq!(
+        firing_rule["uidLo"].as_u64().unwrap(),
+        expected_rule_uid & 0xFFFF_FFFF
+    );
+    assert_eq!(
+        firing_rule["uidHi"].as_u64().unwrap(),
+        expected_rule_uid >> 32
+    );
+    assert!(
+        stop_inputs
+            .iter()
+            .any(|i| i["kind"] == "memory" && i["id"] == root_cause && i["relation"] == "hydrated_in_session"),
+        "expected session-hydrated memory in inputs: {stop_why}"
+    );
+    assert!(
+        stop_inputs
+            .iter()
+            .any(|i| i["kind"] == "memory" && i["id"] == mid_anchor && i["relation"] == "file_context"),
+        "expected file-anchored memory in inputs: {stop_why}"
+    );
+    assert!(
+        stop_why["blastRadius"]["affectedFiles"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(
+                "crates/vestige-mcp/src/dashboard/handlers.rs"
+            ))
+    );
+
+    // Case B1: Strata memory slab causal lineage (upstream cause + downstream blast radius)
+    let mem_reply = own(
+        &app,
+        "GET",
+        &format!("/api/observatory/why?memory_id={mid_anchor}"),
+        None,
+    )
+    .await;
+    assert_eq!(mem_reply.status, StatusCode::OK, "{}", mem_reply.body);
+    let mem_why = mem_reply.json();
+    assert_eq!(mem_why["focusKind"], "memory");
+    assert_eq!(mem_why["verdict"]["decision"], "COMMITTED");
+    assert_eq!(mem_why["verdict"]["processSpawned"], false);
+    assert_eq!(
+        mem_why["verdict"]["detail"],
+        "Persisted in Strata append-only causal log"
+    );
+    let mem_inputs = mem_why["inputs"].as_array().unwrap();
+    assert!(
+        mem_inputs
+            .iter()
+            .any(|i| i["id"] == root_cause && i["relation"] == "upstream_cause"),
+        "expected upstream cause in inputs: {mem_why}"
+    );
+    let deps = mem_why["blastRadius"]["dependentMemories"]
+        .as_array()
+        .unwrap();
+    assert!(
+        deps.iter().any(|d| d["id"] == leaf_dep),
+        "expected downstream dependent memory in blastRadius: {mem_why}"
+    );
+    let files = mem_why["blastRadius"]["affectedFiles"]
+        .as_array()
+        .unwrap();
+    assert!(files.contains(&serde_json::json!(
+        "crates/vestige-mcp/src/dashboard/handlers.rs"
+    )));
+    assert!(files.contains(&serde_json::json!(
+        "crates/vestige-mcp/src/dashboard/mod.rs"
+    )));
+
+    // Case B2: File filter focus
+    let file_reply = own(
+        &app,
+        "GET",
+        "/api/observatory/why?file=crates/vestige-mcp/src/dashboard/handlers.rs",
+        None,
+    )
+    .await;
+    assert_eq!(file_reply.status, StatusCode::OK, "{}", file_reply.body);
+    assert_eq!(file_reply.json()["focusKind"], "file");
+}
+
+#[tokio::test]
+async fn suppress_memory_http_endpoint_evicts_compiled_mem_rules() {
+    let (_dir, storage) = strata();
+    let rule_mem = storage
+        .ingest(IngestInput {
+            content: r#"RULE: forbid-command "git push --force""#.to_string(),
+            node_type: "rule".to_string(),
+            tags: vec!["owner-directive".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+
+    let compiled = vestige_rules::upsert_memory_rules(
+        storage.data_dir(),
+        &rule_mem,
+        r#"RULE: forbid-command "git push --force""#,
+        "rule",
+        &["owner-directive".to_string()],
+        "user",
+        1_797_120_000_000,
+    )
+    .unwrap();
+    assert!(
+        !compiled.is_empty(),
+        "expected compiled MEM-RULE before suppression"
+    );
+    assert!(
+        vestige_rules::load_snapshot(storage.data_dir())
+            .rules
+            .iter()
+            .any(|r| r.source_memory_id == rule_mem)
+    );
+
+    let app = router(&storage);
+    let reply = own(
+        &app,
+        "POST",
+        &format!("/api/memories/{rule_mem}/suppress"),
+        Some(r#"{"reason":"superseded rule"}"#),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    let remaining = vestige_rules::load_snapshot(storage.data_dir());
+    assert!(
+        remaining
+            .rules
+            .iter()
+            .all(|r| r.source_memory_id != rule_mem),
+        "HTTP suppress_memory left orphaned compiled MEM-RULEs: {:?}",
+        remaining.rules
+    );
+}

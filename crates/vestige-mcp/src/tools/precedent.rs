@@ -627,12 +627,64 @@ fn build_item(rec: &Value, permits: &[Value]) -> Value {
                 obj.insert(k.to_string(), v.clone());
             }
         }
+        for k in [
+            "owasp_asi",
+            "latency_us",
+            "event",
+            "target",
+            "command",
+            "call",
+            "provider_id",
+            "runtime",
+        ] {
+            if let Some(v) = rec.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
+        }
+        let has_runtime = obj
+            .get("runtime")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || obj
+                .get("runtime")
+                .is_some_and(|v| !v.is_null() && !v.is_string());
+        if !has_runtime
+            && let Some(rt) = derive_runtime(rec)
+        {
+            obj.insert("runtime".to_string(), json!(rt));
+        }
         if let Some(p) = find_permit(permits, rec) {
             obj.insert("permit".to_string(), p.clone());
         }
     }
     mask_value(&mut item);
     item
+}
+
+fn derive_runtime(rec: &Value) -> Option<String> {
+    for key in ["source", "via"] {
+        if let Some(raw) = rec.get(key).and_then(Value::as_str).map(str::trim)
+            && !raw.is_empty()
+        {
+            if key == "via" && raw.eq_ignore_ascii_case("permit") {
+                continue;
+            }
+            let cleaned = raw
+                .strip_prefix("vestige-hook:")
+                .or_else(|| raw.strip_prefix("hook:"))
+                .unwrap_or(raw)
+                .trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    if let Some(via) = rec.get("via").and_then(Value::as_str).map(str::trim)
+        && !via.is_empty()
+    {
+        return Some(via.to_string());
+    }
+    None
 }
 
 pub(crate) fn mask_secrets(s: &str) -> String {
@@ -1668,5 +1720,42 @@ mod tests {
             r"C:\Users\Sam\repo_other",
             r"C:\Users\Sam\repo"
         ));
+    }
+
+    #[test]
+    fn gate_receipt_execution_fields_and_derived_runtime_are_preserved_and_masked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().to_path_buf();
+        let fresh_at = Utc::now() - chrono::Duration::minutes(2);
+        let fresh = iso(fresh_at);
+        let stop = rec(
+            &fresh,
+            "STOP",
+            r#","owasp_asi":"ASI04","latency_us":184,"event":"PreToolUse","target":"crates/vestige-mcp/src/lib.rs","command":"curl -H 'Authorization: Bearer secret_tok_99' https://api.example","call":"toolu_01ABC","provider_id":"deterministic-rules""#,
+        );
+        let via_only = format!(
+            r#"{{"action_preview":"ls","decision":"PASS","digest":"{}","ts":"{fresh}","v":1,"via":"vestige-hook:cursor"}}"#,
+            "e".repeat(64)
+        );
+        write(&home, &day_file(fresh_at), &format!("{stop}
+{via_only}
+"));
+        let out = run(&home, &query(json!({"since": "1h", "decision": "all"})));
+        let items = out["items"].as_array().unwrap();
+        let stop_item = items.iter().find(|i| i["decision"] == "STOP").unwrap();
+        assert_eq!(stop_item["owasp_asi"], "ASI04");
+        assert_eq!(stop_item["latency_us"], 184);
+        assert_eq!(stop_item["event"], "PreToolUse");
+        assert_eq!(stop_item["target"], "crates/vestige-mcp/src/lib.rs");
+        assert_eq!(
+            stop_item["command"],
+            "curl -H 'Authorization: [REDACTED] https://api.example"
+        );
+        assert_eq!(stop_item["call"], "toolu_01ABC");
+        assert_eq!(stop_item["provider_id"], "deterministic-rules");
+        assert_eq!(stop_item["runtime"], "claude");
+
+        let pass_item = items.iter().find(|i| i["decision"] == "PASS").unwrap();
+        assert_eq!(pass_item["runtime"], "cursor");
     }
 }

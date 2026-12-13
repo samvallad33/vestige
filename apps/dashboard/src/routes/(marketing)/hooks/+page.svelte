@@ -33,14 +33,14 @@
 
 <HubShell
 	title="Vestige Hooks | Stop Claude Code and Cursor Destructive Commands in Rust"
-	description="Sub-10ms native Rust PreToolUse guardrails that block git reset --hard, destructive rm commands, test exit-code masking, npm postinstall RCE, and secret leaks before execution."
+	description="Sub-10ms native Rust PreToolUse deterministic execution gates that block git reset --hard, destructive rm commands, test exit-code masking, npm postinstall RCE, and secret leaks before execution."
 	path="/hooks/"
 	{jsonLd}
 >
 	<article class="space-y-8">
 		<header class="space-y-4 border-b border-[#243836] pb-8">
 			<p class="text-xs font-semibold uppercase tracking-widest text-[#29F2A9]">
-				Native Rust PreToolUse and Lifecycle Guardrails
+				Native Rust PreToolUse Authority and Deterministic Execution Gates
 			</p>
 			<h1 class="text-3xl font-bold text-white md:text-4xl">
 				How do you stop coding agents from running destructive commands or faking tests?

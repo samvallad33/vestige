@@ -11,6 +11,18 @@ pub const NODE_KIND_PASSPORT: u32 = 3;
 /// Bit flags packed in `GpuStrataNode::ids_flags[2]`.
 pub const NODE_FLAG_SEALED: u32 = 1 << 8;
 pub const NODE_FLAG_LIVE_BIRTH: u32 = 1 << 9;
+pub const NODE_FLAG_CAUSAL_FOCUS: u32 = 1 << 10;
+pub const NODE_FLAG_SUPPRESSED: u32 = 1 << 11;
+
+/// Explicit 4-column bus assignment packed in bits `12..16` of `GpuStrataNode::ids_flags[2]`.
+/// `0..=3` selects an explicit column; `NODE_COL_AUTO (0xF)` defaults by `node_kind`.
+pub const NODE_COL_SHIFT: u32 = 12;
+pub const NODE_COL_MASK: u32 = 0xF << NODE_COL_SHIFT;
+pub const NODE_COL_AUTO: u32 = 0xF;
+
+/// Bit `16` on `ObservatoryUniforms::sector_and_flags[0]`: indicates an active 1-click `WHY`
+/// causal focus mask so shaders dim non-focused slabs/traces to `22%`.
+pub const FOCUS_MASK_ACTIVE: u32 = 1 << 16;
 
 /// Causal edge kind constants (`GpuCausalEdge::edge_kind`).
 pub const EDGE_KIND_CAUSAL: u32 = 0;
@@ -36,7 +48,7 @@ pub struct ObservatoryUniforms {
     pub counts: [u32; 4],
     /// `[gate_pulse, block_alert, rsb_flash, commit_flash]` — real-event decaying HDR envelopes.
     pub energy_flux: [f32; 4],
-    /// `[active_sector, pass_count, block_count, commit_count]`.
+    /// `[active_sector | (focus_mask ? FOCUS_MASK_ACTIVE : 0), pass_count, block_count, commit_count]`.
     pub sector_and_flags: [u32; 4],
     /// `[ix, iy, iz, kind]` — world origin and discriminant of the most recent real telemetry event.
     pub focus_impulse_pos: [f32; 4],
@@ -46,13 +58,13 @@ pub struct ObservatoryUniforms {
 
 /// 64-byte per-node GPU state matching `GpuStrataNode` in `common.slang`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuStrataNode {
     /// `[x, y, z, stability]` — current 3D world position and FSRS-7 stability.
     pub pos_stability: [f32; 4],
     /// `[tx, ty, tz, retention]` — solved 3D equilibrium target and FSRS-7 retrievability `[0, 1]`.
     pub target_retention: [f32; 4],
-    /// `[uid_lo, uid_hi, kind_and_sealed_bits, runtime_id]`.
+    /// `[uid_lo, uid_hi, kind_and_flags, group_hash]`.
     pub ids_flags: [u32; 4],
     /// `[birth_flare, hit_energy, verdict_state, phase]`.
     pub visual_state: [f32; 4],
@@ -61,8 +73,19 @@ pub struct GpuStrataNode {
 impl GpuStrataNode {
     #[inline]
     #[must_use]
+    pub const fn default_column_for_kind(node_kind: u32) -> u32 {
+        match node_kind & 0xFF {
+            NODE_KIND_MEMORY | NODE_KIND_DIRECTIVE => 0,
+            NODE_KIND_PASSPORT => 1,
+            NODE_KIND_INTERCEPT => 2,
+            _ => 3,
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn pack_kind_flags(node_kind: u32, sealed: bool, is_live_birth: bool) -> u32 {
-        let mut bits = node_kind & 0xFF;
+        let mut bits = (node_kind & 0xFF) | (NODE_COL_AUTO << NODE_COL_SHIFT);
         if sealed {
             bits |= NODE_FLAG_SEALED;
         }
@@ -85,6 +108,11 @@ impl GpuStrataNode {
     }
 
     #[inline]
+    pub fn set_node_kind(&mut self, kind: u32) {
+        self.ids_flags[2] = (self.ids_flags[2] & !0xFF) | (kind & 0xFF);
+    }
+
+    #[inline]
     #[must_use]
     pub const fn is_sealed(&self) -> bool {
         (self.ids_flags[2] & NODE_FLAG_SEALED) != 0
@@ -97,6 +125,52 @@ impl GpuStrataNode {
     }
 
     #[inline]
+    #[must_use]
+    pub const fn is_causal_focus(&self) -> bool {
+        (self.ids_flags[2] & NODE_FLAG_CAUSAL_FOCUS) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_suppressed(&self) -> bool {
+        (self.ids_flags[2] & NODE_FLAG_SUPPRESSED) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn raw_column(&self) -> u32 {
+        (self.ids_flags[2] >> NODE_COL_SHIFT) & 0xF
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolved_column(&self) -> u32 {
+        let raw = self.raw_column();
+        if raw <= 3 {
+            raw
+        } else {
+            Self::default_column_for_kind(self.node_kind())
+        }
+    }
+
+    #[inline]
+    pub fn set_column(&mut self, col: u32) {
+        let packed = if col <= 3 { col } else { NODE_COL_AUTO };
+        self.ids_flags[2] = (self.ids_flags[2] & !NODE_COL_MASK) | (packed << NODE_COL_SHIFT);
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn group_hash(&self) -> u32 {
+        self.ids_flags[3]
+    }
+
+    #[inline]
+    pub fn set_group_hash(&mut self, group_hash: u32) {
+        self.ids_flags[3] = group_hash;
+    }
+
+    #[inline]
     pub fn set_sealed(&mut self, sealed: bool) {
         if sealed {
             self.ids_flags[2] |= NODE_FLAG_SEALED;
@@ -106,14 +180,41 @@ impl GpuStrataNode {
     }
 
     #[inline]
+    pub fn set_live_birth(&mut self, live_birth: bool) {
+        if live_birth {
+            self.ids_flags[2] |= NODE_FLAG_LIVE_BIRTH;
+        } else {
+            self.ids_flags[2] &= !NODE_FLAG_LIVE_BIRTH;
+        }
+    }
+
+    #[inline]
     pub fn clear_live_birth_flag(&mut self) {
         self.ids_flags[2] &= !NODE_FLAG_LIVE_BIRTH;
+    }
+
+    #[inline]
+    pub fn set_causal_focus(&mut self, focused: bool) {
+        if focused {
+            self.ids_flags[2] |= NODE_FLAG_CAUSAL_FOCUS;
+        } else {
+            self.ids_flags[2] &= !NODE_FLAG_CAUSAL_FOCUS;
+        }
+    }
+
+    #[inline]
+    pub fn set_suppressed(&mut self, suppressed: bool) {
+        if suppressed {
+            self.ids_flags[2] |= NODE_FLAG_SUPPRESSED;
+        } else {
+            self.ids_flags[2] &= !NODE_FLAG_SUPPRESSED;
+        }
     }
 }
 
 /// 16-byte real causal edge matching `GpuCausalEdge` in `common.slang`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuCausalEdge {
     pub src_idx: u32,
     pub dst_idx: u32,

@@ -3,133 +3,122 @@
 	import { base } from '$app/paths';
 	import { onDestroy, onMount } from 'svelte';
 	import {
-		decideMemoryPr,
-		demoteMemory,
+		DEFAULT_COMMIT_PROOF_CLI,
+		extractHeadline,
+		fetchBlastRadius,
 		fetchContradictions,
-		fetchMemoryAudit,
-		fetchMemoryDetail,
-		fetchMemoryPrs,
-		fetchOperatorStops,
-		fetchReceiptDetail,
-		isNonZeroHexDigest,
-		promoteMemory,
-		recallStrataHandle,
-		setGovernanceMode,
-		suppressMemory,
+		fnv1a64Parts,
+		normalizeNodeTypeLabel,
+		recallStrata,
+		rememberCorrectiveRule,
+		resolveObservatoryWhy,
+		shortDigest,
+		smartMiddlePath,
+		suppressStrataMemory,
 		verifyStrataLog,
+		walkCausalLineage,
 		type ContradictionRecord,
-		type GovernanceMode,
-		type MemoryPrRecord,
-		type OperatorChainStatus,
+		type DependentMemorySummary,
+		type EnrichedStrataNode,
+		type LocalWhyFallbackContext,
+		type ObservatoryWhyResponse,
+		type OperatorStopItem,
 		type StrataBootstrapEdge,
-		type StrataBootstrapNode,
 		type StrataHeadSummary,
-		type StrataMemoryAuditEvent,
-		type StrataMemoryDetail,
-		type StrataVerifyResponse
+		type StrataVerifyResponse,
+		type WhyInputItem,
+		type WhyQueryParams
 	} from '$lib/api/vestige-client';
-	import DiegeticCalloutOverlay from './DiegeticCalloutOverlay.svelte';
-	import SteppedFanDropdown, { type FanOption } from './SteppedFanDropdown.svelte';
 	import {
 		ObservatoryHost,
+		type CausalBusEntity,
 		type DecodedTelemetrySummary,
 		type LiveAgentSession,
-		type LivePassportBranch,
-		type ProjectedDiegeticCallout,
-		type TelemetryTone
+		type ProjectedDiegeticCallout
 	} from '$lib/wasm/observatory-bridge';
+	import AgentSwimlaneTimeline from './AgentSwimlaneTimeline.svelte';
+	import DiegeticCalloutOverlay from './DiegeticCalloutOverlay.svelte';
+	import SteppedFanDropdown, { type FanOption } from './SteppedFanDropdown.svelte';
+	import WhyForensicDrawer from './WhyForensicDrawer.svelte';
 
-	let { mode = 'Palace' }: { mode?: string } = $props();
+	let { mode = 'CausalBus' }: { mode?: string } = $props();
 
-	type PrimarySector = 'intercept' | 'topology' | 'vault' | 'proof';
-	type StreamFilter = 'ALL' | 'BLOCK' | 'PASS' | 'RSB' | 'COMMIT' | 'PASSPORT';
-	type InspectorTab = 'intercept' | 'strata' | 'proof';
+	type WorkspaceView = 'bus' | 'stops' | 'memories' | 'proof';
+	type LedgerTab = 'all' | 'stopped' | 'commands' | 'writes' | 'contradictions' | 'memories';
 
-	function modeToPrimarySector(m: string): PrimarySector {
+	function modeToWorkspaceView(m: string): WorkspaceView {
 		const lower = m.trim().toLowerCase();
 		if (
-			lower === 'graph' ||
-			lower === 'field' ||
-			lower === 'causal' ||
-			lower === 'explore' ||
-			lower === 'activation' ||
-			lower === 'patterns'
+			lower === 'guard' ||
+			lower === 'executionstops' ||
+			lower === 'stops' ||
+			lower === 'trace' ||
+			lower === 'reasoning' ||
+			lower === 'blackbox' ||
+			lower === 'timeline'
 		) {
-			return 'topology';
+			return 'stops';
 		}
 		if (
 			lower === 'memories' ||
 			lower === 'memory' ||
-			lower === 'memory-prs' ||
 			lower === 'contradictions' ||
 			lower === 'duplicates' ||
+			lower === 'patterns' ||
 			lower === 'healing' ||
-			lower === 'intentions' ||
 			lower === 'importance' ||
+			lower === 'intentions' ||
 			lower === 'dreams' ||
-			lower === 'schedule'
+			lower === 'schedule' ||
+			lower === 'feed' ||
+			lower === 'memory-prs'
 		) {
-			return 'vault';
+			return 'memories';
 		}
 		if (
 			lower === 'ledger' ||
-			lower === 'trace' ||
-			lower === 'blackbox' ||
-			lower === 'timeline' ||
-			lower === 'reasoning' ||
+			lower === 'integrityproof' ||
+			lower === 'proof' ||
 			lower === 'stats' ||
 			lower === 'system' ||
 			lower === 'settings'
 		) {
 			return 'proof';
 		}
-		return 'intercept';
+		return 'bus';
 	}
 
 	let canvasEl: HTMLCanvasElement | null = $state(null);
 	let searchInputEl: HTMLInputElement | null = $state(null);
+	let verifyMenuRootEl: HTMLDivElement | null = $state(null);
 	let host: ObservatoryHost | null = null;
 
-	let activeSector = $state<PrimarySector>('intercept');
-	let inspectorTab = $state<InspectorTab>('intercept');
-	let streamFilter = $state<StreamFilter>('ALL');
+	let activeView = $state<WorkspaceView>('bus');
+	let ledgerTab = $state<LedgerTab>('all');
+	let dockCollapsed = $state(false);
 	let runtimeFilter = $state<string>('ALL');
-	let sessionFilter = $state<string>('');
-	let streamSearch = $state<string>('');
-	let probeQuery = $state<string>('');
-	let probeBusy = $state(false);
-	let probeResultLabel = $state<string>('');
+	let omniboxQuery = $state<string>('');
+	let recallBusy = $state(false);
+	let recallSummaryBadge = $state<string>('');
 
-	// Live kernel state — strictly zero/empty until daemon hydrates
+	// Live kernel telemetry state — strictly zero/Idle until hydrated from Strata & vestige-hook
 	let connected = $state(false);
 	let daemonVersion = $state('');
-	let daemonUptimeSecs = $state(0);
 	let wasmReady = $state(false);
 	let audioReady = $state(false);
-	let eventsDropped = $state(0);
+	let audioMuted = $state(false);
+	let plan2d = $state(false);
 	let frameCount = $state(0);
-	let lastKind = $state('IDLE');
-	let pulseTone = $state<TelemetryTone>('cyan');
-	let pulseEnergy = $state(0);
+	let scrubIndex = $state(0);
+	let scrubbing = $state(false);
 	let railFlash = $state<'none' | 'block' | 'commit' | 'rsb'>('none');
 
-	let rsbCount = $state(0);
 	let passCount = $state(0);
-	let warnCount = $state(0);
 	let blockCount = $state(0);
-	let commitCount = $state(0);
-	let passportCount = $state(0);
-	let lastLatencyUs = $state(0);
-	let p50LatencyUs = $state(0);
 	let p99LatencyUs = $state(0);
-	let latencyHistory = $state<number[]>([]);
-	let lastRuntime = $state('');
-	let lastTool = $state('');
-	let lastMerkleTip = $state('');
-	let lastPtySlice = $state('');
-
 	let totalMemories = $state(0);
-	let suppressedCount = $state(0);
+	let commitProofCli = $state(DEFAULT_COMMIT_PROOF_CLI);
+
 	let strata = $state<StrataHeadSummary>({
 		isStrata: false,
 		headSeq: 0,
@@ -140,183 +129,484 @@
 		checkpointCount: 0,
 		proofHeader: null
 	});
-	let governanceMode = $state<GovernanceMode>('risk_gated');
-	let pendingPrCount = $state(0);
-	let operatorChain = $state<OperatorChainStatus | null>(null);
 
-	let nodes = $state<StrataBootstrapNode[]>([]);
+	let nodes = $state<EnrichedStrataNode[]>([]);
 	let edges = $state<StrataBootstrapEdge[]>([]);
-	let selectedNodeId = $state<string | null>(null);
+	let stops = $state<OperatorStopItem[]>([]);
+	let contradictions = $state<ContradictionRecord[]>([]);
 	let callouts = $state<ProjectedDiegeticCallout[]>([]);
 	let activeSessions = $state<LiveAgentSession[]>([]);
-	let activePassports = $state<LivePassportBranch[]>([]);
+	let codingAgents = $state<string[]>([]);
 	let recentEvents = $state<DecodedTelemetrySummary[]>([]);
 
-	// Inspector deep details
-	let selectedEvent = $state<DecodedTelemetrySummary | null>(null);
-	let selectedMemoryDetail = $state<StrataMemoryDetail | null>(null);
-	let selectedMemoryAudit = $state<StrataMemoryAuditEvent[]>([]);
-	let selectedReceiptJson = $state<Record<string, unknown> | null>(null);
-	let strataVerifyReport = $state<StrataVerifyResponse | null>(null);
+	// Integrity Seal non-blocking popover state
+	let verifyDropdownOpen = $state(false);
 	let verifyBusy = $state(false);
-	let memoryActionBusy = $state(false);
-	let memoryPrs = $state<MemoryPrRecord[]>([]);
-	let contradictions = $state<ContradictionRecord[]>([]);
-	let copiedHash = $state(false);
+	let strataVerifyReport = $state<StrataVerifyResponse | null>(null);
+	let copiedSealCli = $state(false);
 
-	let scrubIndex = $state(0);
-	let scrubbing = $state(false);
+	// On-Selection Right Forensic WHY & REMEDIATION Drawer state (ONLY open when explicitly selected!)
+	let drawerOpen = $state(false);
+	let selectedEventUid = $state<string | null>(null);
+	let selectedMemoryId = $state<string | null>(null);
+	let whyLoading = $state(false);
+	let whyData = $state<ObservatoryWhyResponse | null>(null);
+	let busySuppressId = $state<string | null>(null);
+	let walkingMemoryId = $state<string | null>(null);
+	let teachBusy = $state(false);
+	let teachSavedMessage = $state('');
+
 	let nowTickMs = $state(Date.now());
+	let ageTimer: ReturnType<typeof setInterval> | null = null;
 
-	// 3D Orbit pointer state (distinguishes click vs drag)
+	// Pointer drag vs click state on 2.5D Causal Bus canvas
 	let dragging = $state(false);
 	let pointerStartX = 0;
 	let pointerStartY = 0;
 	let lastPtrX = 0;
 	let lastPtrY = 0;
 	let movedDist = 0;
-	let yaw = $state(0);
-	let pitch = $state(0.35);
-	let distance = $state(6.2);
 
 	$effect(() => {
-		activeSector = modeToPrimarySector(mode);
+		const view = modeToWorkspaceView(mode);
+		activeView = view;
 		host?.setMode(mode);
+		if (mode.trim().toLowerCase() === 'contradictions') {
+			dockCollapsed = false;
+			ledgerTab = 'contradictions';
+			void refreshContradictions();
+		} else if (view === 'stops') {
+			dockCollapsed = false;
+			ledgerTab = 'stopped';
+		} else if (view === 'memories') {
+			dockCollapsed = false;
+			ledgerTab = 'memories';
+			void refreshContradictions();
+		} else if (view === 'proof') {
+			verifyDropdownOpen = true;
+			void runStrataVerification(false);
+		}
 	});
 
-	const selectedBootstrapNode = $derived(
-		selectedNodeId ? (nodes.find((n) => n.id === selectedNodeId) ?? null) : null
-	);
-
-	const runtimeFanOptions = $derived.by<FanOption[]>(() => {
-		const counts = new Map<string, number>();
-		for (const ev of recentEvents) {
-			if (ev.runtime) {
-				counts.set(ev.runtime, (counts.get(ev.runtime) ?? 0) + 1);
-			}
-		}
-		for (const s of activeSessions) {
-			if (!counts.has(s.runtime)) counts.set(s.runtime, s.passCount + s.blockCount);
-		}
-		const opts: FanOption[] = [
-			{
-				value: 'ALL',
-				label: 'ALL TRACKS',
-				code: '0x00',
-				count: recentEvents.length,
-				tone: 'volt'
-			}
-		];
-		let idx = 1;
-		for (const [rt, cnt] of counts.entries()) {
-			opts.push({
-				value: rt,
-				label: rt,
-				code: `0x${idx.toString(16).padStart(2, '0').toUpperCase()}`,
-				count: cnt,
-				tone: 'cyan'
-			});
-			idx += 1;
-		}
-		return opts;
+	$effect(() => {
+		host?.setFilterContext(omniboxQuery, runtimeFilter);
 	});
 
-	const governanceFanOptions = $derived<FanOption[]>([
-		{ value: 'fast', label: 'FAST // AUTO', code: 'G1', tone: 'cyan' },
+	const workspaceViewOptions = $derived<FanOption[]>([
 		{
-			value: 'risk_gated',
-			label: 'RISK GATED',
-			code: 'G2',
-			count: pendingPrCount,
-			tone: 'volt'
+			value: '/observatory',
+			label: 'Causal Bus [1]',
+			count: nodes.length,
+			tone: 'cyan'
 		},
 		{
-			value: 'paranoid',
-			label: 'PARANOID // LOCK',
-			code: 'G3',
-			count: pendingPrCount,
-			tone: 'amber'
+			value: '/guard',
+			label: 'Execution Stops [2]',
+			count: blockCount,
+			tone: blockCount > 0 ? 'crimson' : 'emerald'
+		},
+		{
+			value: '/memories',
+			label: 'Memory & Contradictions [3]',
+			count: totalMemories,
+			tone: contradictions.length > 0 ? 'amber' : 'cyan'
+		},
+		{
+			value: '/ledger',
+			label: 'Integrity Proof [4]',
+			count: strataVerifyReport?.frames ?? strata.frames ?? strata.headSeq,
+			tone: 'emerald'
 		}
 	]);
 
-	const routeMatrixOptions: FanOption[] = [
-		{ value: '/palace', label: 'PALACE // LIVE', code: 'S1', tone: 'volt' },
-		{ value: '/guard', label: 'GUARD // STOPS', code: 'S2', tone: 'danger' },
-		{ value: '/graph', label: 'CAUSAL GRAPH', code: 'S3', tone: 'cyan' },
-		{ value: '/memories', label: 'STRATA VAULT', code: 'S4', tone: 'mint' },
-		{ value: '/memory-prs', label: 'MEMORY PR QUEUE', code: 'S5', tone: 'amber' },
-		{ value: '/contradictions', label: 'CONTRADICTIONS', code: 'S6', tone: 'danger' },
-		{ value: '/ledger', label: 'STRATA LEDGER', code: 'S7', tone: 'mint' },
-		{ value: '/trace', label: 'PASSPORT TRACE', code: 'S8', tone: 'cyan' }
-	];
+	const activeViewRoute = $derived(
+		activeView === 'stops'
+			? '/guard'
+			: activeView === 'memories'
+				? '/memories'
+				: activeView === 'proof'
+					? '/ledger'
+					: '/observatory'
+	);
 
-	const filteredEvents = $derived.by(() => {
-		const q = streamSearch.trim().toLowerCase();
+	const sealFrameCount = $derived(
+		strataVerifyReport?.frames ?? strata.frames ?? strata.headSeq ?? 0
+	);
+
+	const sealVerified = $derived(
+		strataVerifyReport ? strataVerifyReport.verified : (strata.verified ?? strata.isStrata)
+	);
+
+	const filteredEventsByAgentAndQuery = $derived.by(() => {
+		const q = omniboxQuery.trim().toLowerCase();
 		return recentEvents.filter((ev) => {
-			if (streamFilter === 'BLOCK' && ev.badge !== 'BLOCK') return false;
-			if (streamFilter === 'PASS' && ev.badge !== 'PASS') return false;
-			if (streamFilter === 'RSB' && ev.badge !== 'RSB') return false;
-			if (streamFilter === 'COMMIT' && ev.badge !== 'COMMIT') return false;
-			if (
-				streamFilter === 'PASSPORT' &&
-				ev.badge !== 'FORK' &&
-				ev.badge !== 'JOIN' &&
-				ev.badge !== 'QUARANTINE'
-			) {
-				return false;
+			if (runtimeFilter !== 'ALL') {
+				if (ev.actorKind !== 'agent' || ev.runtime !== runtimeFilter) return false;
 			}
-			if (runtimeFilter !== 'ALL' && ev.runtime !== runtimeFilter) return false;
-			if (sessionFilter && ev.sessionKey !== sessionFilter) return false;
 			if (q) {
-				const hay = `${ev.runtime} ${ev.tool} ${ev.target} ${ev.ruleId} ${ev.owaspAsi} ${ev.detail}`.toLowerCase();
+				const hay =
+					`${ev.verdict} ${ev.source} ${ev.tool} ${ev.target} ${ev.headline} ${ev.fileAnchor ?? ''} ${ev.ruleId} ${ev.owaspAsi} ${ev.detail}`.toLowerCase();
 				if (!hay.includes(q)) return false;
 			}
 			return true;
 		});
 	});
 
-	const latencySparkPolyline = $derived.by(() => {
-		if (latencyHistory.length < 2) return '';
-		const maxV = Math.max(...latencyHistory, 500);
-		const minV = Math.min(...latencyHistory, 0);
-		const span = Math.max(1, maxV - minV);
-		return latencyHistory
-			.map((v, idx) => {
-				const x = (idx / (latencyHistory.length - 1)) * 188;
-				const y = 30 - ((v - minV) / span) * 26;
-				return `${x.toFixed(1)},${y.toFixed(1)}`;
-			})
-			.join(' ');
+	const ledgerCounts = $derived.by(() => {
+		const baseList = filteredEventsByAgentAndQuery;
+		return {
+			all: baseList.length,
+			stopped: baseList.filter((e) => e.verdict === 'STOPPED').length,
+			commands: baseList.filter((e) => e.actorKind === 'agent').length,
+			writes: baseList.filter((e) => e.verdict === 'SAVED' || e.verdict === 'RECALLED').length
+		};
 	});
 
-	function formatAge(tsMs: number): string {
+	const visibleLedgerEvents = $derived.by(() => {
+		const list = filteredEventsByAgentAndQuery;
+		if (ledgerTab === 'stopped') return list.filter((e) => e.verdict === 'STOPPED');
+		if (ledgerTab === 'commands') return list.filter((e) => e.actorKind === 'agent');
+		if (ledgerTab === 'writes') {
+			return list.filter((e) => e.verdict === 'SAVED' || e.verdict === 'RECALLED');
+		}
+		return list;
+	});
+
+	const filteredMemoryRows = $derived.by(() => {
+		const q = omniboxQuery.trim().toLowerCase();
+		if (!q) return nodes;
+		return nodes.filter((n) => {
+			const hay =
+				`${n.headline} ${n.content} ${n.fileAnchor ?? ''} ${n.nodeType} ${n.tags.join(' ')}`.toLowerCase();
+			return hay.includes(q);
+		});
+	});
+
+	function formatRelativeAge(tsMs: number): string {
+		if (!tsMs || tsMs <= 0) return 'now';
 		const sec = Math.max(0, Math.floor((nowTickMs - tsMs) / 1000));
-		if (sec < 60) return `00:${String(sec).padStart(2, '0')}s`;
+		if (sec < 60) return `${String(sec).padStart(2, '0')}s ago`;
 		const m = Math.floor(sec / 60);
 		const s = sec % 60;
-		if (m < 60) return `${String(m).padStart(2, '0')}m:${String(s).padStart(2, '0')}s`;
-		return `${Math.floor(m / 60)}h`;
+		if (m < 60) return `${String(m).padStart(2, '0')}m:${String(s).padStart(2, '0')}s ago`;
+		const h = Math.floor(m / 60);
+		if (h < 24) return `${h}h ago`;
+		return `${Math.floor(h / 24)}d ago`;
 	}
 
-	async function loadVaultExtras(): Promise<void> {
+	function buildLocalWhyContext(
+		eventHint?: LocalWhyFallbackContext['eventHint']
+	): LocalWhyFallbackContext {
+		return {
+			nodes,
+			edges,
+			stops,
+			contradictions,
+			commitProofCli,
+			eventHint
+		};
+	}
+
+	async function openWhyForQuery(
+		params: WhyQueryParams,
+		eventHint?: LocalWhyFallbackContext['eventHint']
+	): Promise<void> {
+		drawerOpen = true;
+		whyLoading = true;
+		teachSavedMessage = '';
 		try {
-			const [prsRes, contraRes] = await Promise.all([
-				fetchMemoryPrs().catch(() => null),
-				fetchContradictions().catch(() => null)
-			]);
-			if (prsRes) {
-				memoryPrs = prsRes.prs ?? [];
-				pendingPrCount = prsRes.pendingCount ?? memoryPrs.length;
+			const resolved = await resolveObservatoryWhy(params, buildLocalWhyContext(eventHint));
+			whyData = resolved;
+			if (resolved.focusUids.length > 0) {
+				host?.setCausalFocusUids(resolved.focusUids);
 			}
-			if (contraRes) {
-				contradictions = contraRes.contradictions ?? [];
-			}
-		} catch {
-			// Ignore when offline
+		} finally {
+			whyLoading = false;
 		}
 	}
 
-	async function runStrataVerification(): Promise<void> {
+	async function selectMemoryForWhy(memoryId: string): Promise<void> {
+		selectedMemoryId = memoryId;
+		selectedEventUid = null;
+		host?.selectNodeById(memoryId);
+		const node = nodes.find((n) => n.id === memoryId);
+		await openWhyForQuery({
+			memory_id: memoryId,
+			file: node?.fileAnchor ?? undefined
+		});
+	}
+
+	async function selectTelemetryEventForWhy(ev: DecodedTelemetrySummary): Promise<void> {
+		selectedEventUid = ev.uid;
+		selectedMemoryId = ev.relatedNodeId ?? null;
+		const gateKey = `gate:${ev.uid}`;
+		const memKey = ev.relatedNodeId ? `mem:${ev.relatedNodeId}` : null;
+		if (host?.getEntityByKey(gateKey)) {
+			host.selectEntity(gateKey);
+		} else if (memKey && host?.getEntityByKey(memKey)) {
+			host.selectEntity(memKey);
+		}
+
+		await openWhyForQuery(
+			{
+				memory_id: ev.relatedNodeId,
+				stop_digest: ev.receiptDigest || undefined,
+				session: ev.sessionKey || undefined,
+				file: ev.fileAnchor ?? undefined,
+				rule: ev.ruleId || undefined,
+				target: ev.target || undefined
+			},
+			{
+				verdict: ev.verdict,
+				runtime: ev.source,
+				sessionKey: ev.sessionKey,
+				cwd: ev.cwd,
+				tool: ev.tool,
+				target: ev.target,
+				ruleId: ev.ruleId,
+				owaspAsi: ev.owaspAsi,
+				latencyUs: ev.latencyUs,
+				receiptDigest: ev.receiptDigest,
+				detail: ev.detail,
+				timestampMs: ev.timestampMs,
+				uidLo: ev.uidLo,
+				uidHi: ev.uidHi,
+				agentUidLo: ev.agentUidLo,
+				agentUidHi: ev.agentUidHi
+			}
+		);
+	}
+
+	async function selectBusEntityForWhy(ent: CausalBusEntity): Promise<void> {
+		if (ent.eventUid) {
+			const matchedEv = recentEvents.find((e) => e.uid === ent.eventUid);
+			if (matchedEv) {
+				await selectTelemetryEventForWhy(matchedEv);
+				return;
+			}
+		}
+		if (ent.memoryId) {
+			await selectMemoryForWhy(ent.memoryId);
+			return;
+		}
+		await openWhyForQuery({
+			stop_digest: ent.stopDigest,
+			rule: ent.ruleId,
+			file: ent.fileAnchor ?? undefined,
+			target: ent.headline
+		});
+	}
+
+	function handleSelectCallout(callout: ProjectedDiegeticCallout): void {
+		const ent = host?.selectEntity(callout.entityKey);
+		if (ent) {
+			void selectBusEntityForWhy(ent);
+		} else if (callout.memoryId) {
+			void selectMemoryForWhy(callout.memoryId);
+		}
+	}
+
+	function closeWhyDrawer(): void {
+		drawerOpen = false;
+		whyData = null;
+		selectedEventUid = null;
+		selectedMemoryId = null;
+		teachSavedMessage = '';
+		host?.clearSelection();
+	}
+
+	async function handleFocusUpstream(memoryId: string): Promise<void> {
+		if (walkingMemoryId) return;
+		walkingMemoryId = memoryId;
+		try {
+			const [walkRes, blastRes] = await Promise.all([
+				walkCausalLineage(memoryId, 2, 'both').catch(() => null),
+				fetchBlastRadius(memoryId, 4).catch(() => null)
+			]);
+			if (!whyData) return;
+
+			const nodeById = new Map(nodes.map((n) => [n.id, n]));
+			const nextInputs: WhyInputItem[] = [...whyData.inputs];
+			const nextDeps: DependentMemorySummary[] = [...whyData.blastRadius.dependentMemories];
+			const nextFocusUids = [...whyData.focusUids];
+
+			const harvestList = [
+				...(Array.isArray(walkRes?.nodes) ? (walkRes.nodes as unknown[]) : []),
+				...(Array.isArray(walkRes?.reached) ? (walkRes.reached as unknown[]) : []),
+				...(Array.isArray(blastRes?.affected) ? (blastRes.affected as unknown[]) : []),
+				...(Array.isArray(blastRes?.items) ? (blastRes.items as unknown[]) : [])
+			];
+
+			for (const raw of harvestList) {
+				if (!raw || typeof raw !== 'object') continue;
+				const rec = raw as Record<string, unknown>;
+				const id = String(rec.id ?? rec.node_id ?? rec.memory_id ?? '').trim();
+				if (!id) continue;
+				const local = nodeById.get(id);
+				const uid = local ? { uidLo: local.uidLo, uidHi: local.uidHi } : fnv1a64Parts(id);
+				nextFocusUids.push(uid);
+
+				if (!nextInputs.some((i) => i.id === id) && !nextDeps.some((d) => d.id === id)) {
+					const content = typeof rec.content === 'string' ? rec.content : (local?.content ?? '');
+					nextInputs.push({
+						id,
+						kind: 'memory',
+						headline: local?.headline ?? extractHeadline(content, id, 68),
+						content: content || local?.headline || id,
+						nodeType: local?.nodeType ?? 'decision',
+						fileAnchor: local?.fileAnchor ?? null,
+						retention: local?.retention ?? 1,
+						ruleId: '',
+						owaspAsi: '',
+						isSuppressed: local?.isSuppressed ?? false,
+						uidLo: uid.uidLo,
+						uidHi: uid.uidHi
+					});
+				}
+			}
+
+			// Also add direct graph parents from loaded edges
+			for (const e of edges) {
+				if (e.target === memoryId || e.source === memoryId) {
+					const otherId = e.target === memoryId ? e.source : e.target;
+					const other = nodeById.get(otherId);
+					if (other && !nextInputs.some((i) => i.id === other.id)) {
+						nextFocusUids.push({ uidLo: other.uidLo, uidHi: other.uidHi });
+						nextInputs.push({
+							id: other.id,
+							kind: 'memory',
+							headline: other.headline,
+							content: other.content,
+							nodeType: other.nodeType,
+							fileAnchor: other.fileAnchor,
+							retention: other.retention,
+							ruleId: '',
+							owaspAsi: '',
+							isSuppressed: other.isSuppressed,
+							uidLo: other.uidLo,
+							uidHi: other.uidHi
+						});
+					}
+				}
+			}
+
+			whyData = {
+				...whyData,
+				inputs: nextInputs,
+				blastRadius: {
+					...whyData.blastRadius,
+					dependentMemories: nextDeps
+				},
+				focusUids: nextFocusUids
+			};
+			host?.setCausalFocusUids(nextFocusUids);
+			host?.selectNodeById(memoryId);
+		} finally {
+			walkingMemoryId = null;
+		}
+	}
+
+	async function handleSuppressMemory(memoryId: string): Promise<void> {
+		if (busySuppressId) return;
+		busySuppressId = memoryId;
+		try {
+			await suppressStrataMemory(memoryId, 'Suppressed from Vestige Control Plane');
+			host?.markMemorySuppressedLocal(memoryId, true);
+			if (whyData) {
+				whyData = {
+					...whyData,
+					inputs: whyData.inputs.map((inp) =>
+						inp.id === memoryId ? { ...inp, isSuppressed: true, retention: 0 } : inp
+					)
+				};
+			}
+			await host?.syncBootstrap(false);
+			void refreshContradictions();
+		} finally {
+			busySuppressId = null;
+		}
+	}
+
+	async function handleSaveCorrectiveRule(params: {
+		content: string;
+		nodeType: 'decision' | 'fact' | 'pattern';
+		tags: string[];
+	}): Promise<void> {
+		teachBusy = true;
+		teachSavedMessage = '';
+		try {
+			const targetFileTag = params.tags.find((t) => t.startsWith('file:'));
+			const firstMemoryInput = whyData?.inputs.find((inp) => inp.kind === 'memory' && !inp.isSuppressed);
+			await rememberCorrectiveRule({
+				...params,
+				repoPath: whyData?.intent?.cwd ?? null,
+				targetFile: targetFileTag ? targetFileTag.slice(5) : null,
+				supersedesId: firstMemoryInput?.id ?? null,
+				incidentSummary: whyData?.verdict?.detail ?? null
+			});
+			teachSavedMessage = 'Rule sealed to Strata';
+			await host?.syncBootstrap(true);
+		} catch {
+			teachSavedMessage = 'Failed to reach daemon';
+		} finally {
+			teachBusy = false;
+		}
+	}
+
+	async function submitOmniboxRecall(e: SubmitEvent): Promise<void> {
+		e.preventDefault();
+		const q = omniboxQuery.trim();
+		if (!q || recallBusy) return;
+		recallBusy = true;
+		const t0 = performance.now();
+		try {
+			const res = await recallStrata(q, 12, nodes);
+			const hits = res.memories ?? res.results ?? res.items ?? [];
+			const elapsed = (performance.now() - t0).toFixed(1);
+			recallSummaryBadge = `${hits.length} recalled · ${elapsed} ms`;
+
+			const focusPairs: Array<{ uidLo: number; uidHi: number }> = [];
+			for (const h of hits) {
+				if (!h.id) continue;
+				const local = nodes.find((n) => n.id === h.id);
+				focusPairs.push(local ? { uidLo: local.uidLo, uidHi: local.uidHi } : fnv1a64Parts(h.id));
+			}
+			if (focusPairs.length > 0) {
+				host?.setCausalFocusUids(focusPairs);
+			}
+			if (hits[0]?.id) {
+				await selectMemoryForWhy(hits[0].id);
+			}
+		} catch {
+			recallSummaryBadge = '0 matches';
+		} finally {
+			recallBusy = false;
+		}
+	}
+
+	function clearOmnibox(): void {
+		omniboxQuery = '';
+		recallSummaryBadge = '';
+		if (!drawerOpen) {
+			host?.setCausalFocusUids([]);
+		}
+	}
+
+	async function refreshContradictions(): Promise<void> {
+		try {
+			const res = await fetchContradictions();
+			contradictions = res.contradictions ?? [];
+		} catch {
+			// Keep bootstrap contradictions when offline
+		}
+	}
+
+	async function runStrataVerification(toggleIfAlreadyVerified = true): Promise<void> {
+		if (toggleIfAlreadyVerified && verifyDropdownOpen && strataVerifyReport) {
+			verifyDropdownOpen = false;
+			return;
+		}
+		verifyDropdownOpen = true;
 		if (verifyBusy) return;
 		verifyBusy = true;
 		try {
@@ -324,10 +614,10 @@
 		} catch (err) {
 			strataVerifyReport = {
 				verified: false,
-				error: err instanceof Error ? err.message : 'Verification request failed',
-				segments: 0,
+				error: err instanceof Error ? err.message : 'Unable to reach Strata daemon',
+				segments: strata.segments ?? 0,
 				sealedSegments: 0,
-				frames: 0,
+				frames: strata.frames ?? 0,
 				headSeq: strata.headSeq,
 				headFrameHash: strata.headFrameHash,
 				prevSegmentHash: strata.prevSegmentHash,
@@ -339,147 +629,38 @@
 		}
 	}
 
-	async function inspectNodeDetails(nodeId: string): Promise<void> {
-		selectedNodeId = nodeId;
-		inspectorTab = 'strata';
-		host?.selectNodeById(nodeId);
-		try {
-			const [detail, audit] = await Promise.all([
-				fetchMemoryDetail(nodeId).catch(() => null),
-				fetchMemoryAudit(nodeId).catch(() => null)
-			]);
-			if (detail) selectedMemoryDetail = detail;
-			selectedMemoryAudit = audit?.events ?? [];
-		} catch {
-			selectedMemoryDetail = null;
-			selectedMemoryAudit = [];
-		}
-	}
-
-	async function inspectTelemetryEvent(ev: DecodedTelemetrySummary): Promise<void> {
-		selectedEvent = ev;
-		inspectorTab = 'intercept';
-		selectedReceiptJson = null;
-		if (ev.relatedNodeId) {
-			host?.selectNodeById(ev.relatedNodeId);
-			selectedNodeId = ev.relatedNodeId;
-		}
-		if (ev.receiptDigest) {
-			try {
-				if (ev.kind === 2) {
-					const stopsRes = await fetchOperatorStops(60);
-					const match = (stopsRes.items ?? []).find((it) => it.digest === ev.receiptDigest);
-					selectedReceiptJson = match ? (match as unknown as Record<string, unknown>) : null;
-				} else {
-					selectedReceiptJson = await fetchReceiptDetail(ev.receiptDigest);
-				}
-			} catch {
-				selectedReceiptJson = null;
-			}
-		}
-	}
-
-	async function handleMemoryMutation(action: 'promote' | 'demote' | 'suppress'): Promise<void> {
-		const targetId = selectedNodeId;
-		if (!targetId || memoryActionBusy) return;
-		memoryActionBusy = true;
-		try {
-			if (action === 'promote') await promoteMemory(targetId);
-			else if (action === 'demote') await demoteMemory(targetId);
-			else await suppressMemory(targetId);
-			await host?.syncBootstrap(false);
-			await inspectNodeDetails(targetId);
-		} finally {
-			memoryActionBusy = false;
-		}
-	}
-
-	async function handleGovernanceSelect(val: string): Promise<void> {
-		const next = val as GovernanceMode;
-		host?.setGovernanceModeLocal(next);
-		try {
-			await setGovernanceMode(next);
-			await loadVaultExtras();
-		} catch {
-			// Keep optimistic state if offline
-		}
-	}
-
-	async function handlePrDecision(id: string, action: 'approve' | 'reject'): Promise<void> {
-		try {
-			await decideMemoryPr(id, action);
-			await loadVaultExtras();
-			await host?.syncBootstrap(true);
-		} catch {
-			// Ignore error
-		}
-	}
-
-	async function submitCausalProbe(e: SubmitEvent): Promise<void> {
-		e.preventDefault();
-		const q = probeQuery.trim();
-		if (!q || probeBusy) return;
-		probeBusy = true;
-		const t0 = performance.now();
-		try {
-			// Resolve exact Strata handle/tag (or fallback to first matching loaded node handle)
-			const ql = q.toLowerCase();
-			const localHit =
-				nodes.find((n) => n.id === q || n.tags.includes(q)) ??
-				nodes.find(
-					(n) =>
-						n.id.toLowerCase().startsWith(ql) ||
-						n.tags.some((t) => t.toLowerCase() === ql) ||
-						n.content.toLowerCase().includes(ql)
-				);
-			const handleToRecall = localHit ? (localHit.tags.includes(q) ? q : localHit.id) : q;
-			const res = await recallStrataHandle(handleToRecall, 12);
-			const items = res.memories ?? res.results ?? [];
-			const elapsedMs = (performance.now() - t0).toFixed(1);
-			const winId = items[0]?.id ?? localHit?.id;
-			probeResultLabel = `${Math.max(items.length, winId ? 1 : 0)} HANDLE · ${elapsedMs}ms`;
-			if (winId) {
-				await inspectNodeDetails(winId);
-			}
-		} catch {
-			probeResultLabel = '0 HANDLE MATCH';
-		} finally {
-			probeBusy = false;
-		}
-	}
-
-	function switchPrimarySector(sec: PrimarySector): void {
-		activeSector = sec;
-		if (sec === 'intercept') {
-			host?.setMode('Palace');
-		} else if (sec === 'topology') {
-			host?.setMode('Graph');
-		} else if (sec === 'vault') {
-			host?.setMode('Memories');
-			void loadVaultExtras();
-		} else if (sec === 'proof') {
-			host?.setMode('Ledger');
-			void runStrataVerification();
-		}
-	}
-
-	async function copyHeadHash(): Promise<void> {
-		const h = strata.headFrameHash || lastMerkleTip;
-		if (!isNonZeroHexDigest(h) || typeof navigator === 'undefined' || !navigator.clipboard) return;
-		await navigator.clipboard.writeText(h);
-		copiedHash = true;
-		setTimeout(() => (copiedHash = false), 1400);
-	}
-
-	async function copyVerifyCli(): Promise<void> {
+	async function copyCommitProofCommand(): Promise<void> {
 		if (typeof navigator === 'undefined' || !navigator.clipboard) return;
-		const digest = selectedEvent?.receiptDigest || strata.headFrameHash || '';
-		const cmd = digest
-			? `vestige-verify-proof --digest ${digest}`
-			: 'vestige-verify-proof --store ~/.vestige/store';
-		await navigator.clipboard.writeText(cmd);
-		copiedHash = true;
-		setTimeout(() => (copiedHash = false), 1400);
+		await navigator.clipboard.writeText(commitProofCli || DEFAULT_COMMIT_PROOF_CLI);
+		copiedSealCli = true;
+		setTimeout(() => (copiedSealCli = false), 1500);
+	}
+
+	function navigateWorkspaceRoute(routePath: string): void {
+		void goto(`${base}${routePath}`);
+	}
+
+	function jumpToLatestStop(): void {
+		const latest = recentEvents.find((e) => e.verdict === 'STOPPED');
+		if (latest) {
+			dockCollapsed = false;
+			ledgerTab = 'stopped';
+			void selectTelemetryEventForWhy(latest);
+		}
+	}
+
+	function handleScrub(idx: number): void {
+		host?.scrubTo(idx);
+	}
+
+	function handleStepFrame(delta: -1 | 1): void {
+		if (frameCount === 0) return;
+		const next = Math.max(0, Math.min(frameCount - 1, scrubIndex + delta));
+		host?.scrubTo(next);
+	}
+
+	function handleResumeLive(): void {
+		host?.resumeLive();
 	}
 
 	function onPointerDown(e: PointerEvent): void {
@@ -504,9 +685,7 @@
 		lastPtrX = e.clientX;
 		lastPtrY = e.clientY;
 		if (movedDist > 4) {
-			yaw += dx * 0.0065;
-			pitch = Math.max(-1.05, Math.min(1.05, pitch + dy * 0.0052));
-			host?.setCameraOrbit(yaw, pitch, distance);
+			host?.orbitBy(dx * 0.0065, dy * 0.0052);
 		}
 	}
 
@@ -517,64 +696,72 @@
 		if (totalMove <= 5) {
 			const hit = host?.selectAtClient(e.clientX, e.clientY);
 			if (hit) {
-				void inspectNodeDetails(hit.id);
+				void selectBusEntityForWhy(hit);
 			}
 		}
 	}
 
 	function onWheel(e: WheelEvent): void {
 		e.preventDefault();
-		distance = Math.max(2.0, Math.min(14.0, distance + e.deltaY * 0.0045));
-		host?.setCameraOrbit(yaw, pitch, distance);
+		host?.zoomBy(e.deltaY * 0.0045);
 	}
 
-	function resetCamera(): void {
-		yaw = 0;
-		pitch = 0.35;
-		distance = 6.2;
-		host?.resetCamera();
-	}
-
-	function onScrub(e: Event): void {
-		const target = e.currentTarget as HTMLInputElement;
-		const idx = Number(target.value);
-		scrubIndex = idx;
-		scrubbing = idx < Math.max(0, frameCount - 1);
-		host?.scrubTo(idx);
-	}
-
-	function resumeLive(): void {
-		scrubbing = false;
-		scrubIndex = Math.max(0, frameCount - 1);
-		host?.resumeLive();
+	function onWindowPointerDown(e: PointerEvent): void {
+		if (verifyDropdownOpen && verifyMenuRootEl && !verifyMenuRootEl.contains(e.target as Node)) {
+			verifyDropdownOpen = false;
+		}
 	}
 
 	function onGlobalKeydown(e: KeyboardEvent): void {
-		const tag = (e.target as HTMLElement | null)?.tagName;
+		const target = e.target as HTMLElement | null;
+		const tag = target?.tagName;
 		if (tag === 'INPUT' || tag === 'TEXTAREA') {
-			if (e.key === 'Escape') (e.target as HTMLElement).blur();
+			if (e.key === 'Escape') {
+				target?.blur();
+			}
 			return;
 		}
+		if (e.metaKey || e.ctrlKey || e.altKey) return;
+
 		if (e.key === '/') {
 			e.preventDefault();
 			searchInputEl?.focus();
-		} else if (e.key === '1') {
-			switchPrimarySector('intercept');
-		} else if (e.key === '2') {
-			switchPrimarySector('topology');
-		} else if (e.key === '3') {
-			switchPrimarySector('vault');
-		} else if (e.key === '4') {
-			switchPrimarySector('proof');
+		} else if (e.key === 'Tab') {
+			e.preventDefault();
+			host?.toggleTopDownPlan();
+		} else if (e.key === 'Escape') {
+			if (verifyDropdownOpen) {
+				verifyDropdownOpen = false;
+			} else if (drawerOpen) {
+				closeWhyDrawer();
+			}
+		} else if (e.key === 'q' || e.key === 'Q') {
+			e.preventDefault();
+			dockCollapsed = !dockCollapsed;
 		} else if (e.key === 'r' || e.key === 'R') {
-			resetCamera();
+			e.preventDefault();
+			host?.resetCamera();
+		} else if (e.key === 'b' || e.key === 'B') {
+			e.preventDefault();
+			jumpToLatestStop();
+		} else if (e.key === ',') {
+			e.preventDefault();
+			handleStepFrame(-1);
+		} else if (e.key === '.') {
+			e.preventDefault();
+			handleStepFrame(1);
+		} else if (e.key === '1') {
+			navigateWorkspaceRoute('/observatory');
+		} else if (e.key === '2') {
+			navigateWorkspaceRoute('/guard');
+		} else if (e.key === '3') {
+			navigateWorkspaceRoute('/memories');
+		} else if (e.key === '4') {
+			navigateWorkspaceRoute('/ledger');
 		}
 	}
 
-	let ageTimer: ReturnType<typeof setInterval> | null = null;
-
 	onMount(() => {
-		activeSector = modeToPrimarySector(mode);
 		ageTimer = setInterval(() => {
 			nowTickMs = Date.now();
 		}, 1000);
@@ -584,58 +771,34 @@
 			onStatus: (s) => {
 				connected = s.connected;
 				daemonVersion = s.daemonVersion;
-				daemonUptimeSecs = s.daemonUptimeSecs;
 				wasmReady = s.wasmReady;
 				audioReady = s.audioReady;
-				eventsDropped = s.eventsDropped;
+				audioMuted = s.audioMuted;
+				plan2d = s.plan2d;
 				frameCount = s.frameCount;
-				lastKind = s.lastKind;
-				pulseTone = s.pulseTone;
-				pulseEnergy = s.pulseEnergy;
+				scrubIndex = s.scrubIndex;
+				scrubbing = s.scrubbing;
 				railFlash = s.railFlash;
-				rsbCount = s.rsbCount;
 				passCount = s.passCount;
-				warnCount = s.warnCount;
 				blockCount = s.blockCount;
-				commitCount = s.commitCount;
-				passportCount = s.passportCount;
-				lastLatencyUs = s.lastLatencyUs;
-				p50LatencyUs = s.p50LatencyUs;
 				p99LatencyUs = s.p99LatencyUs;
-				latencyHistory = s.latencyHistory;
-				lastRuntime = s.lastRuntime;
-				lastTool = s.lastTool;
-				lastMerkleTip = s.lastMerkleTip;
-				lastPtySlice = s.lastPtySlice;
 				totalMemories = s.totalMemories;
-				suppressedCount = s.suppressedCount;
+				commitProofCli = s.commitProofCli;
 				strata = s.strata;
-				governanceMode = s.governanceMode;
-				pendingPrCount = s.pendingPrCount;
-				operatorChain = s.operatorChain;
 				nodes = s.nodes;
 				edges = s.edges;
-				selectedNodeId = s.selectedNodeId;
+				stops = s.stops;
+				if (s.contradictions.length > 0 || contradictions.length === 0) {
+					contradictions = s.contradictions;
+				}
 				callouts = s.callouts;
 				activeSessions = s.activeSessions;
-				activePassports = s.activePassports;
+				codingAgents = s.codingAgents;
 				recentEvents = s.recentEvents;
-				if (!scrubbing) {
-					scrubIndex = Math.max(0, s.frameCount - 1);
-				}
-				if (!selectedEvent && s.recentEvents.length > 0) {
-					selectedEvent = s.recentEvents[0];
-				}
-			},
-			onNodeSelected: (node) => {
-				if (node) {
-					selectedNodeId = node.id;
-				}
 			}
 		});
 		void host.mount(canvasEl, mode);
-		if (activeSector === 'vault') void loadVaultExtras();
-		if (activeSector === 'proof') void runStrataVerification();
+		void refreshContradictions();
 	});
 
 	onDestroy(() => {
@@ -645,323 +808,282 @@
 	});
 </script>
 
-<svelte:window onkeydown={onGlobalKeydown} />
+<svelte:window onkeydown={onGlobalKeydown} onpointerdown={onWindowPointerDown} />
 
 <div class="v-chassis" data-rail-flash={railFlash}>
 	<!-- =====================================================================
-	     TOP AUTHORITY SPINE (Zero Boxes, Zero Circles, Angular Crystal Emblem)
+	     TOP 36PX BARE-METAL COMMAND SPINE (Single Row — Zero Double Header)
 	     ===================================================================== -->
-	<header class="v-top-spine">
-		<div class="v-brand-cluster">
-			<a href={`${base}/palace`} class="v-brand-link" aria-label="Vestige Control Plane Home">
-				<!-- Machined Bipyramid SVG Crystal Emblem -->
-				<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-					<polygon
-						points="12,1.5 21,9.5 12,22.5 3,9.5"
-						stroke="#66EAFF"
-						stroke-width="1.35"
-						fill="#0A0F16"
-					/>
-					<polygon points="12,1.5 17,9.5 12,14.5 7,9.5" fill="#DFF140" fill-opacity="0.24" />
-					<polyline points="3,9.5 12,14.5 21,9.5" stroke="#DFF140" stroke-width="1.15" />
-					<line x1="12" y1="1.5" x2="12" y2="22.5" stroke="#66EAFF" stroke-width="0.9" opacity="0.65" />
+	<header class="v-command-spine">
+		<div class="v-spine-left">
+			<a href="{base}/observatory" class="v-brand" title="Vestige Live Control Plane">
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+					<polygon points="8,1 15,8 8,15 1,8" stroke="#36BFFA" stroke-width="1.35" fill="#141A21" />
+					<polygon points="8,4.5 11.5,8 8,11.5 4.5,8" fill="#28C780" />
 				</svg>
-				<span class="v-brand-title">VESTIGE</span>
-				<span class="v-brand-sub">CONTROL PLANE</span>
+				<span class="v-brand-word">VESTIGE</span>
 			</a>
 
-			<!-- Rotated 45deg Diamond Daemon Link Readout -->
-			<div class="v-daemon-status" data-online={connected ? 'true' : 'false'}>
-				<span class="v-diamond-indicator"></span>
-				<span class="v-daemon-text">
-					{#if connected}
-						ONLINE{daemonVersion ? ` · v${daemonVersion}` : ''}
-					{:else}
-						DAEMON OFFLINE
-					{/if}
-				</span>
+			<div
+				class="v-conn-pill"
+				data-online={connected ? 'true' : 'false'}
+				title={connected
+					? `Connected to vestige-mcp${daemonVersion ? ` v${daemonVersion}` : ''}`
+					: 'vestige-mcp daemon offline'}
+			>
+				<span class="v-conn-diamond"></span>
+				<span>{connected ? 'LIVE' : 'OFFLINE'}</span>
 			</div>
 
-			<!-- Live Strata Vault & Head Frame Digest Blade -->
 			<button
 				type="button"
-				class="v-head-blade"
-				onclick={copyHeadHash}
-				title="Click to copy full 64-char Strata BLAKE3 head frame hash"
+				class="v-repo-summary"
+				data-warn={contradictions.length > 0 ? 'true' : 'false'}
+				onclick={() => {
+					dockCollapsed = false;
+					ledgerTab = contradictions.length > 0 ? 'contradictions' : 'memories';
+				}}
+				title="Inspect repository Strata memories and contradictions"
 			>
-				<span class="v-hex-marker"></span>
-				<span class="v-eyebrow">STRATA</span>
-				<span class="v-telemetry-val">{totalMemories} NODES</span>
-				<span class="v-sep">//</span>
-				<span class="v-eyebrow">HEAD</span>
-				<span class="v-hash-val">
-					{#if copiedHash}
-						COPIED
-					{:else if isNonZeroHexDigest(strata.headFrameHash)}
-						{strata.headFrameHash.slice(0, 14)}
-					{:else if isNonZeroHexDigest(lastMerkleTip)}
-						{lastMerkleTip.slice(0, 14)}
-					{:else}
-						--
-					{/if}
+				<span>{totalMemories} Memories</span>
+				<span class="v-dot">·</span>
+				<span class:v-contra-alert={contradictions.length > 0}>
+					{contradictions.length} {contradictions.length === 1 ? 'Contradiction' : 'Contradictions'}
 				</span>
 			</button>
+
+			<SteppedFanDropdown
+				value={activeViewRoute}
+				options={workspaceViewOptions}
+				onSelect={navigateWorkspaceRoute}
+				align="left"
+				minWidthPx={152}
+			/>
+
+			<!-- Active Coding-Agent Filter Blades (only real coding agents, never Strata storage) -->
+			<div class="v-agent-blades" role="group" aria-label="Filter by active coding agent">
+				<button
+					type="button"
+					class="v-agent-blade"
+					data-active={runtimeFilter === 'ALL' ? 'true' : 'false'}
+					onclick={() => (runtimeFilter = 'ALL')}
+				>
+					All Agents
+				</button>
+				{#each codingAgents as agent (agent)}
+					<button
+						type="button"
+						class="v-agent-blade"
+						data-active={runtimeFilter === agent ? 'true' : 'false'}
+						onclick={() => (runtimeFilter = runtimeFilter === agent ? 'ALL' : agent)}
+					>
+						<span class="v-blade-diamond"></span>
+						<span>{agent}</span>
+					</button>
+				{/each}
+			</div>
 		</div>
 
-		<!-- Bespoke Diagonal Stepped-Blade Tactical Fan Selectors -->
-		<div class="v-top-controls">
-			<SteppedFanDropdown
-				eyebrow="TRACK"
-				value={runtimeFilter}
-				options={runtimeFanOptions}
-				onSelect={(v) => (runtimeFilter = v)}
-				align="right"
-				minWidthPx={178}
+		<!-- Center Omnibox Search & Recall Bar -->
+		<form class="v-omnibox" onsubmit={submitOmniboxRecall}>
+			<span class="v-omni-slash" aria-hidden="true">/</span>
+			<input
+				bind:this={searchInputEl}
+				bind:value={omniboxQuery}
+				type="text"
+				placeholder="Filter by file, command, or rule — Enter to recall..."
+				class="v-omni-input"
+				aria-label="Filter causal bus and ledger or press Enter to recall Strata"
 			/>
+			{#if recallBusy}
+				<span class="v-omni-badge">Recalling…</span>
+			{:else if recallSummaryBadge && omniboxQuery.trim()}
+				<span class="v-omni-badge">{recallSummaryBadge}</span>
+			{/if}
+			{#if omniboxQuery.length > 0}
+				<button
+					type="button"
+					class="v-omni-clear"
+					onclick={clearOmnibox}
+					aria-label="Clear search filter"
+					title="Clear filter"
+				>
+					×
+				</button>
+			{/if}
+		</form>
 
-			<SteppedFanDropdown
-				eyebrow="GATE"
-				value={governanceMode}
-				options={governanceFanOptions}
-				onSelect={handleGovernanceSelect}
-				align="right"
-				minWidthPx={182}
-			/>
-
-			<SteppedFanDropdown
-				eyebrow="ROUTE"
-				value={`/${mode.toLowerCase()}`}
-				options={routeMatrixOptions}
-				onSelect={(path) => void goto(`${base}${path}`)}
-				align="right"
-				minWidthPx={178}
-			/>
+		<!-- Right Viewport Controls, Gate p99 SLA & 1-Click Integrity Seal -->
+		<div class="v-spine-right">
+			<button
+				type="button"
+				class="v-spine-btn"
+				data-active={plan2d ? 'true' : 'false'}
+				onclick={() => host?.toggleTopDownPlan()}
+				title="Toggle 2.5D Isometric Bus vs 2D Blueprint Plan [Tab]"
+			>
+				{plan2d ? '2D Plan [Tab]' : '2.5D Bus [Tab]'}
+			</button>
 
 			<button
 				type="button"
-				class="v-btn-tactical"
-				data-active={audioReady ? 'true' : 'false'}
-				onclick={() => host?.enableAudio()}
+				class="v-spine-btn"
+				onclick={() => host?.resetCamera()}
+				title="Reset camera framing [R]"
 			>
-				<span class="v-diamond-sm"></span>
-				<span>{audioReady ? 'KEMAR ON' : 'AUDIO'}</span>
+				Fit [R]
 			</button>
+
+			<button
+				type="button"
+				class="v-spine-btn"
+				data-active={!dockCollapsed ? 'true' : 'false'}
+				onclick={() => (dockCollapsed = !dockCollapsed)}
+				title="Toggle lower execution waterfall dock [Q]"
+			>
+				Dock [Q]
+			</button>
+
+			<button
+				type="button"
+				class="v-spine-btn"
+				data-active={audioReady && !audioMuted ? 'true' : 'false'}
+				onclick={() => void host?.toggleAudio()}
+				title="Toggle telemetry audio feedback"
+			>
+				{audioReady && !audioMuted ? 'Audio On' : 'Audio'}
+			</button>
+
+			<div class="v-gate-readout" title="Pre-execution hook p99 latency">
+				{#if p99LatencyUs > 0}
+					Gate p99: <strong>{p99LatencyUs} µs</strong>
+				{:else}
+					Gate: <span>Idle</span>
+				{/if}
+			</div>
+
+			<div bind:this={verifyMenuRootEl} class="v-seal-anchor">
+				<button
+					type="button"
+					class="v-seal-btn"
+					data-verified={sealVerified ? 'true' : 'false'}
+					onclick={() => void runStrataVerification(true)}
+					title="Run cryptographic BLAKE3 + Ed25519 verification across Strata log"
+				>
+					<span class="v-seal-diamond"></span>
+					<span>
+						{verifyBusy
+							? 'Verifying…'
+							: `${sealVerified ? 'Strata Verified' : 'Verify Strata'} · ${sealFrameCount} frames`}
+					</span>
+				</button>
+
+				{#if verifyDropdownOpen}
+					<div class="v-seal-popover" role="dialog" aria-label="Strata cryptographic verification">
+						<div class="v-seal-pop-head">
+							<span class="v-seal-pop-status" data-ok={strataVerifyReport?.verified !== false ? 'true' : 'false'}>
+								<span class="v-seal-diamond"></span>
+								{#if verifyBusy}
+									Re-hashing Strata log…
+								{:else if strataVerifyReport?.verified}
+									BLAKE3 + Ed25519 Verified
+								{:else if strataVerifyReport?.error}
+									Verification Fault
+								{:else}
+									Strata Head Ready
+								{/if}
+							</span>
+							<button
+								type="button"
+								class="v-pop-close"
+								onclick={() => (verifyDropdownOpen = false)}
+								aria-label="Close verification readout"
+							>
+								×
+							</button>
+						</div>
+
+						{#if strataVerifyReport?.error}
+							<div class="v-seal-err">{strataVerifyReport.error}</div>
+						{/if}
+
+						<dl class="v-seal-kv">
+							<div class="v-seal-row">
+								<dt>Segments</dt>
+								<dd>
+									{strataVerifyReport?.segments ?? strata.segments ?? 0}
+									{#if strataVerifyReport}
+										({strataVerifyReport.sealedSegments} sealed)
+									{/if}
+								</dd>
+							</div>
+							<div class="v-seal-row">
+								<dt>Frames Re-hashed</dt>
+								<dd>{strataVerifyReport?.frames ?? strata.frames ?? strata.headSeq}</dd>
+							</div>
+							<div class="v-seal-row">
+								<dt>Head Digest</dt>
+								<dd class="v-digest-badge">
+									{shortDigest(
+										strataVerifyReport?.headFrameHash || strata.headFrameHash,
+										12
+									) || 'Empty'}
+								</dd>
+							</div>
+							<div class="v-seal-row">
+								<dt>Mesh Digest</dt>
+								<dd class="v-digest-badge">
+									{shortDigest(strataVerifyReport?.meshDigest || strata.meshDigest, 12) || 'Empty'}
+								</dd>
+							</div>
+						</dl>
+
+						<div class="v-seal-cli-box">
+							<code>{commitProofCli}</code>
+							<button type="button" class="v-copy-cli-btn" onclick={copyCommitProofCommand}>
+								{copiedSealCli ? 'Copied' : 'Copy Commit Proof CLI'}
+							</button>
+						</div>
+					</div>
+				{/if}
+			</div>
 		</div>
 	</header>
 
 	<!-- =====================================================================
-	     INTERLOCKING AXIAL VERNIER SECTOR BLADE TRACK (Primary Navigation)
+	     MAIN WORKSPACE BODY + ON-SELECTION RIGHT FORENSIC DRAWER
 	     ===================================================================== -->
-	<nav class="v-vernier-blade-track" aria-label="Control Plane Sectors">
-		<button
-			type="button"
-			class="v-sector-blade"
-			data-active={activeSector === 'intercept'}
-			onclick={() => switchPrimarySector('intercept')}
-		>
-			<span class="v-blade-idx">[1]</span>
-			<span class="v-blade-name">01 // LIVE INTERCEPT</span>
-			<span class="v-blade-metric" data-alert={blockCount > 0 ? 'true' : 'false'}>
-				{blockCount} DENY · {passCount} PASS
-			</span>
-		</button>
-
-		<button
-			type="button"
-			class="v-sector-blade"
-			data-active={activeSector === 'topology'}
-			onclick={() => switchPrimarySector('topology')}
-		>
-			<span class="v-blade-idx">[2]</span>
-			<span class="v-blade-name">02 // CAUSAL TOPOLOGY</span>
-			<span class="v-blade-metric">{nodes.length} CRYSTALS · {edges.length} EDGES</span>
-		</button>
-
-		<button
-			type="button"
-			class="v-sector-blade"
-			data-active={activeSector === 'vault'}
-			onclick={() => switchPrimarySector('vault')}
-		>
-			<span class="v-blade-idx">[3]</span>
-			<span class="v-blade-name">03 // STRATA VAULT &amp; PRs</span>
-			<span class="v-blade-metric">{totalMemories} MEM · {pendingPrCount} PR</span>
-		</button>
-
-		<button
-			type="button"
-			class="v-sector-blade"
-			data-active={activeSector === 'proof'}
-			onclick={() => switchPrimarySector('proof')}
-		>
-			<span class="v-blade-idx">[4]</span>
-			<span class="v-blade-name">04 // CRYPTO PROOF</span>
-			<span class="v-blade-metric">SEQ #{strata.headSeq}</span>
-		</button>
-
-		<div class="v-track-tail">
-			<span class="v-eyebrow">ENGINE</span>
-			<span class="v-engine-tag">{wasmReady ? 'SLANG + CUBECL' : '2D FALLBACK'}</span>
-			<span class="v-sep">//</span>
-			<span class="v-eyebrow">DROP</span>
-			<span class="v-telemetry-val" data-alert={eventsDropped > 0 ? 'true' : 'false'}>
-				{eventsDropped}
-			</span>
-		</div>
-	</nav>
-
-	<!-- =====================================================================
-	     MAIN WORKSPACE GRID: Left Agent Rail | Center 3D WebGPU + Stream | Right Proof Blade
-	     ===================================================================== -->
-	<div class="v-workspace" data-sector={activeSector}>
-		<!-- LEFT RAIL: GATE SLA CALIPER & ACTIVE CODING-AGENT SESSIONS -->
-		<aside class="v-left-rail">
-			<!-- Deterministic Gate Latency Caliper Hull -->
-			<div class="v-panel-hull">
-				<div class="v-panel-surface">
-					<div class="v-panel-head">
-						<span class="v-eyebrow">PRE-EXECUTION GATE SLA</span>
-						<span class="v-sla-cap">&lt; 5,000 µs</span>
+	<div class="v-body-row">
+		<main class="v-main-stack">
+			<!-- UPPER WORKSPACE (64% height, 100% height when lower dock collapsed via Q) -->
+			<section
+				class="v-upper-bus"
+				data-expanded={dockCollapsed ? 'true' : 'false'}
+				aria-label="4-Column Causal Bus Stage"
+			>
+				<!-- Pinned 4-Column World Header Bar -->
+				<div class="v-bus-columns-bar">
+					<div class="v-bus-col-head">
+						<span class="v-col-num">01</span>
+						<span class="v-col-dot">·</span>
+						<span class="v-col-title">Strata Inputs &amp; Rules</span>
 					</div>
-
-					<div class="v-caliper-readout-row">
-						<div class="v-caliper-kpi">
-							{#if lastLatencyUs > 0}
-								{lastLatencyUs}<span class="v-unit">µs</span>
-							{:else}
-								--<span class="v-unit">IDLE</span>
-							{/if}
-						</div>
-						<div class="v-percentile-stack">
-							<div>P50 <span>{p50LatencyUs > 0 ? `${p50LatencyUs}µs` : '--'}</span></div>
-							<div>P99 <span>{p99LatencyUs > 0 ? `${p99LatencyUs}µs` : '--'}</span></div>
-						</div>
+					<div class="v-bus-col-head">
+						<span class="v-col-num">02</span>
+						<span class="v-col-dot">·</span>
+						<span class="v-col-title">Agent Action</span>
 					</div>
-
-					<!-- Angular Polyline Sparkline (strictly real samples only) -->
-					<div class="v-spark-frame">
-						{#if latencySparkPolyline}
-							<svg width="100%" height="34" viewBox="0 0 188 34" preserveAspectRatio="none">
-								<line x1="0" y1="6" x2="188" y2="6" stroke="#223042" stroke-dasharray="3 3" />
-								<polyline
-									fill="none"
-									stroke={pulseTone === 'rose' ? '#FF3B38' : '#DFF140'}
-									stroke-width="1.5"
-									points={latencySparkPolyline}
-								/>
-							</svg>
-						{:else}
-							<div class="v-idle-spark">0 HOOK SAMPLES RECORDED</div>
-						{/if}
+					<div class="v-bus-col-head">
+						<span class="v-col-num">03</span>
+						<span class="v-col-dot">·</span>
+						<span class="v-col-title">Execution Gate</span>
 					</div>
-
-					<!-- Honest Zero/Live Counter Matrix -->
-					<div class="v-counter-grid">
-						<div class="v-counter-cell">
-							<span class="v-eyebrow">PASS</span>
-							<span class="v-cnt-mint">{passCount}</span>
-						</div>
-						<div class="v-counter-cell" data-danger={blockCount > 0 ? 'true' : 'false'}>
-							<span class="v-eyebrow">BLOCK</span>
-							<span class="v-cnt-danger">{blockCount}</span>
-						</div>
-						<div class="v-counter-cell">
-							<span class="v-eyebrow">RSB</span>
-							<span class="v-cnt-cyan">{rsbCount}</span>
-						</div>
-						<div class="v-counter-cell">
-							<span class="v-eyebrow">COMMIT</span>
-							<span class="v-cnt-volt">{commitCount}</span>
-						</div>
+					<div class="v-bus-col-head">
+						<span class="v-col-num">04</span>
+						<span class="v-col-dot">·</span>
+						<span class="v-col-title">Repo &amp; Memory Impact</span>
 					</div>
 				</div>
-			</div>
-
-			<!-- Live Coding-Agent Tracks Hull -->
-			<div class="v-panel-hull v-flex-fill">
-				<div class="v-panel-surface v-scroll-y">
-					<div class="v-panel-head">
-						<span class="v-eyebrow">LIVE AGENT SESSIONS ({activeSessions.length})</span>
-						{#if sessionFilter}
-							<button type="button" class="v-micro-clear" onclick={() => (sessionFilter = '')}>
-								CLEAR
-							</button>
-						{/if}
-					</div>
-
-					{#if activeSessions.length === 0}
-						<div class="v-empty-callout">
-							<div class="v-empty-title">0 ACTIVE AGENT TRACKS</div>
-							<div class="v-empty-copy">
-								Run Claude Code, Cursor, or Codex with <code>vestige-hook</code> to stream live pre-execution
-								verdicts over UDP &rarr; <code>/ws</code>.
-							</div>
-						</div>
-					{:else}
-						<div class="v-track-list">
-							{#each activeSessions as sess (sess.key)}
-								{@const locked = sessionFilter === sess.key}
-								<button
-									type="button"
-									class="v-session-blade"
-									data-locked={locked ? 'true' : 'false'}
-									data-has-block={sess.blockCount > 0 ? 'true' : 'false'}
-									onclick={() => (sessionFilter = locked ? '' : sess.key)}
-								>
-									<div class="v-sess-top">
-										<span class="v-sess-name">
-											<span class="v-volt-prick"></span>
-											{sess.runtime}
-										</span>
-										<span class="v-sess-age">{formatAge(sess.lastSeenMs)} AGO</span>
-									</div>
-									<div class="v-sess-mid">
-										<span>#{sess.sessionHex}</span>
-										<span>{sess.lastTool}</span>
-										<span>{sess.lastLatencyUs > 0 ? `${sess.lastLatencyUs}µs` : '--'}</span>
-									</div>
-									<div class="v-sess-bot">
-										<span class="v-cnt-mint">{sess.passCount} PASS</span>
-										<span class="v-cnt-danger">{sess.blockCount} DENY</span>
-									</div>
-								</button>
-							{/each}
-						</div>
-					{/if}
-
-					<!-- Subagent Passport Delegation Tree -->
-					<div class="v-panel-head v-mt">
-						<span class="v-eyebrow">SUBAGENT PASSPORTS ({activePassports.length})</span>
-					</div>
-					{#if activePassports.length === 0}
-						<div class="v-muted-line">0 DELEGATED SUBAGENT BRANCHES</div>
-					{:else}
-						<div class="v-track-list">
-							{#each activePassports as pp (pp.branchId)}
-								<div class="v-passport-blade" data-status={pp.status}>
-									<div class="v-sess-top">
-										<span class="v-pp-tag">{pp.status}</span>
-										<span class="v-sess-age">{formatAge(pp.updatedAtMs)} AGO</span>
-									</div>
-									<div class="v-sess-mid">
-										<span>{pp.label}</span>
-										<span>PARENT: {pp.parentBranchId.slice(0, 8)}</span>
-									</div>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</div>
-			</div>
-		</aside>
-
-		<!-- CENTER COLUMN: 3D SLANG WEBGPU STAGE + DOCKED LIVE INTERCEPT STREAM -->
-		<section class="v-center-col">
-			<!-- 3D SLANG + CUBECL CAUSAL STAGE -->
-			<div class="v-stage-wrap" data-expanded={activeSector === 'topology' ? 'true' : 'false'}>
-				<!-- Left & Right 4px Caliper Vernier Tick Rails -->
-				<div class="v-vernier-rail v-vernier-left" aria-hidden="true"></div>
-				<div class="v-vernier-rail v-vernier-right" aria-hidden="true"></div>
 
 				<canvas
 					bind:this={canvasEl}
@@ -970,2133 +1092,1143 @@
 					onpointerup={onPointerUp}
 					onpointercancel={onPointerUp}
 					onwheel={onWheel}
-					class="v-webgpu-canvas"
-					aria-label="Vestige Slang WebGPU 3D Strata Causal Stage"
+					class="v-bus-canvas"
+					aria-label="Vestige 2.5D Causal Bus Canvas"
 				></canvas>
 
-				<!-- 60fps WASM-Projected 45-Degree SVG Leader-Line Callout Arms -->
-				<DiegeticCalloutOverlay
-					{callouts}
-					onSelectNode={(id) => void inspectNodeDetails(id)}
-				/>
+				<DiegeticCalloutOverlay {callouts} onSelectCallout={handleSelectCallout} />
 
-				<!-- Top-Left Floating Live Strata Causal Recall Probe (`/` Hotkey) -->
-				<form class="v-probe-bar" onsubmit={submitCausalProbe}>
-					<span class="v-probe-key">/</span>
-					<input
-						bind:this={searchInputEl}
-						bind:value={probeQuery}
-						type="text"
-						placeholder="PROBE STRATA LATTICE [/]..."
-						class="v-probe-input"
-					/>
-					<button type="submit" class="v-probe-btn" disabled={probeBusy}>
-						{probeBusy ? 'PROBING' : 'RECALL'}
-					</button>
-					{#if probeResultLabel}
-						<span class="v-probe-stat">{probeResultLabel}</span>
-					{/if}
-				</form>
-
-				<!-- Top-Right Stage Controls & Crystal Legend -->
-				<div class="v-stage-legend">
-					<span class="v-leg-item"><i class="v-leg-amber"></i>RULE</span>
-					<span class="v-leg-item"><i class="v-leg-cyan"></i>CRYSTAL</span>
-					<span class="v-leg-item"><i class="v-leg-danger"></i>INTERCEPT</span>
-					<button type="button" class="v-stage-reset" onclick={resetCamera}>
-						[R] CAM
-					</button>
-				</div>
-
-				<!-- Honest Empty-Vault Datum Overlay (only when 0 real memories & 0 frames) -->
-				{#if nodes.length === 0 && frameCount === 0}
-					<div class="v-stage-zero-placard">
-						<div class="v-zero-eyebrow">STRATA ASTROLABE DATUM // 0 CRYSTALS HYDRATED</div>
-						<div class="v-zero-sub">
+				{#if nodes.length === 0 && recentEvents.length === 0}
+					<div class="v-bus-empty-placard">
+						<div class="v-empty-head">
 							{connected
-								? 'Connected to vestige-mcp. Save a memory via MCP remember or trigger vestige-hook to watch real-time 3D crystallization.'
-								: 'Waiting for vestige-mcp daemon on 127.0.0.1:3927.'}
+								? '0 Strata Memories · 0 Hook Events Recorded'
+								: 'Waiting for vestige-mcp on 127.0.0.1:3927'}
+						</div>
+						<div class="v-empty-sub">
+							{connected
+								? 'Run Claude Code, Codex, or Cursor with vestige-hook or save a rule via MCP remember to populate the live 4-column causal bus.'
+								: 'Start vestige-mcp to hydrate live Strata causal lineage and pre-execution hook verdicts.'}
 						</div>
 					</div>
 				{/if}
 
-				<!-- Millisecond Black-Box Telemetry Replay Scrubber (visible once frames arrive) -->
-				{#if frameCount > 0}
-					<div class="v-scrubber-bar">
-						<span class="v-eyebrow">BLACK-BOX REPLAY</span>
-						<input
-							type="range"
-							min="0"
-							max={Math.max(0, frameCount - 1)}
-							value={scrubIndex}
-							oninput={onScrub}
-							class="v-scrub-range"
-							aria-label="Scrub live binary telemetry frames"
-						/>
-						<span class="v-telemetry-val">#{scrubIndex + 1}/{frameCount} · {lastKind}</span>
-						{#if scrubbing}
-							<button type="button" class="v-resume-btn" onclick={resumeLive}>LIVE</button>
-						{/if}
-					</div>
-				{/if}
+				<div class="v-bus-status-foot">
+					<span>{wasmReady ? 'WebGPU Slang + CubeCL' : '2D Blueprint Bus'}</span>
+					<span>·</span>
+					<span>{blockCount} Stopped</span>
+					<span>·</span>
+					<span>{passCount} Allowed</span>
+					{#if activeSessions.length > 0}
+						<span>·</span>
+						<span>{activeSessions.length} Active {activeSessions.length === 1 ? 'Session' : 'Sessions'}</span>
+					{/if}
+				</div>
+			</section>
 
-				<!-- =================================================================
-				     SECTOR 03 OVERLAY DECK: STRATA VAULT, MEMORY PRs & CONTRADICTIONS
-				     ================================================================= -->
-				{#if activeSector === 'vault'}
-					<div class="v-sector-deck">
-						<div class="v-deck-header">
-							<div>
-								<div class="v-eyebrow">SECTOR 03 // STRATA CAUSAL VAULT &amp; GOVERNANCE</div>
-								<div class="v-deck-title">
-									{nodes.length} Hydrated Crystals · {memoryPrs.length} Memory PRs · {contradictions.length}
-									Contradictions
-								</div>
-							</div>
+			<!-- LOWER SYNCHRONIZED EXECUTION WATERFALL & VERDICT LEDGER (36% height, toggleable via Q) -->
+			{#if !dockCollapsed}
+				<div class="v-lower-dock">
+					<!-- Left (46%): Perfetto-Style Multi-Agent Execution Swimlanes -->
+					<AgentSwimlaneTimeline
+						events={filteredEventsByAgentAndQuery}
+						{codingAgents}
+						{selectedEventUid}
+						{frameCount}
+						{scrubIndex}
+						{scrubbing}
+						onSelectEvent={(ev) => void selectTelemetryEventForWhy(ev)}
+						onScrub={handleScrub}
+						onStepFrame={handleStepFrame}
+						onResumeLive={handleResumeLive}
+						onJumpLatestStop={jumpToLatestStop}
+					/>
+
+					<!-- Right (54%): Cilium Hubble-Style Plain-English Flow Ledger -->
+					<section class="v-ledger-pane" aria-label="Execution Verdict and Memory Flow Ledger">
+						<div class="v-ledger-tabs" role="tablist">
 							<button
 								type="button"
-								class="v-btn-tactical"
-								onclick={() => switchPrimarySector('intercept')}
+								role="tab"
+								aria-selected={ledgerTab === 'all'}
+								class="v-ledger-tab"
+								data-active={ledgerTab === 'all' ? 'true' : 'false'}
+								onclick={() => (ledgerTab = 'all')}
 							>
-								RETURN TO 3D STAGE
+								All <span class="v-tab-cnt">{ledgerCounts.all}</span>
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={ledgerTab === 'stopped'}
+								class="v-ledger-tab"
+								data-active={ledgerTab === 'stopped' ? 'true' : 'false'}
+								data-alert={ledgerCounts.stopped > 0 ? 'true' : 'false'}
+								onclick={() => (ledgerTab = 'stopped')}
+							>
+								Stopped <span class="v-tab-cnt">{ledgerCounts.stopped}</span>
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={ledgerTab === 'commands'}
+								class="v-ledger-tab"
+								data-active={ledgerTab === 'commands' ? 'true' : 'false'}
+								onclick={() => (ledgerTab = 'commands')}
+							>
+								Commands <span class="v-tab-cnt">{ledgerCounts.commands}</span>
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={ledgerTab === 'writes'}
+								class="v-ledger-tab"
+								data-active={ledgerTab === 'writes' ? 'true' : 'false'}
+								onclick={() => (ledgerTab = 'writes')}
+							>
+								Memory Writes <span class="v-tab-cnt">{ledgerCounts.writes}</span>
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={ledgerTab === 'contradictions'}
+								class="v-ledger-tab"
+								data-active={ledgerTab === 'contradictions' ? 'true' : 'false'}
+								data-warn={contradictions.length > 0 ? 'true' : 'false'}
+								onclick={() => {
+									ledgerTab = 'contradictions';
+									void refreshContradictions();
+								}}
+							>
+								Contradictions <span class="v-tab-cnt">{contradictions.length}</span>
+							</button>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={ledgerTab === 'memories'}
+								class="v-ledger-tab"
+								data-active={ledgerTab === 'memories' ? 'true' : 'false'}
+								onclick={() => (ledgerTab = 'memories')}
+							>
+								Memories <span class="v-tab-cnt">{filteredMemoryRows.length}</span>
 							</button>
 						</div>
 
-						<div class="v-vault-columns">
-							<!-- Column 1: Live Strata Memories -->
-							<div class="v-vault-col">
-								<div class="v-eyebrow v-mb">ACTIVE STRATA CRYSTALS ({nodes.length})</div>
-								{#if nodes.length === 0}
-									<div class="v-muted-line">0 MEMORIES IN STRATA STORE</div>
+						<div class="v-ledger-scroll">
+							{#if ledgerTab === 'contradictions'}
+								{#if contradictions.length === 0}
+									<div class="v-ledger-empty">
+										0 contradictions detected across {totalMemories} Strata memories.
+									</div>
 								{:else}
-									{#each nodes as n (n.id)}
+									{#each contradictions as contra (`${contra.memory_a_id}-${contra.memory_b_id}`)}
+										<div class="v-contra-row">
+											<div class="v-contra-pair">
+												<button
+													type="button"
+													class="v-contra-side"
+													onclick={() => void selectMemoryForWhy(contra.memory_a_id)}
+												>
+													<span class="v-verdict-cell" data-verdict="CONFLICT">CONFLICT A</span>
+													<span class="v-contra-text">{contra.memory_a_preview}</span>
+												</button>
+												<button
+													type="button"
+													class="v-contra-side"
+													onclick={() => void selectMemoryForWhy(contra.memory_b_id)}
+												>
+													<span class="v-verdict-cell" data-verdict="CONFLICT">CONFLICT B</span>
+													<span class="v-contra-text">{contra.memory_b_preview}</span>
+												</button>
+											</div>
+											<div class="v-contra-actions">
+												<span class="v-rule-lat">{Math.round(contra.similarity * 100)}% overlap</span>
+												<button
+													type="button"
+													class="v-mini-suppress"
+													onclick={() => void handleSuppressMemory(contra.memory_a_id)}
+												>
+													Suppress A
+												</button>
+											</div>
+										</div>
+									{/each}
+								{/if}
+							{:else if ledgerTab === 'memories'}
+								{#if filteredMemoryRows.length === 0}
+									<div class="v-ledger-empty">
+										{omniboxQuery.trim()
+											? '0 Strata memories match active filter.'
+											: '0 Strata memories stored yet.'}
+									</div>
+								{:else}
+									<div class="v-ledger-head-row">
+										<span>Updated</span>
+										<span>Type</span>
+										<span>Source</span>
+										<span>Memory Headline &amp; File Anchor</span>
+										<span class="v-align-right">Retention</span>
+									</div>
+									{#each filteredMemoryRows as mem (mem.id)}
+										{@const selected = selectedMemoryId === mem.id}
 										<button
 											type="button"
-											class="v-vault-card"
-											data-selected={selectedNodeId === n.id ? 'true' : 'false'}
-											onclick={() => void inspectNodeDetails(n.id)}
+											class="v-ledger-row"
+											data-selected={selected ? 'true' : 'false'}
+											data-suppressed={mem.isSuppressed ? 'true' : 'false'}
+											onclick={() => void selectMemoryForWhy(mem.id)}
 										>
-											<div class="v-vc-top">
-												<span class="v-vc-type">{n.nodeType}</span>
-												<span class="v-vc-ret">
-													FSRS {Math.round(n.retention * 100)}% · S={n.storageStrength.toFixed(1)}
-												</span>
-											</div>
-											<div class="v-vc-body">{n.label}</div>
-											<div class="v-vc-id">{n.id}</div>
+											<span class="v-col-time">
+												{formatRelativeAge(Date.parse(mem.updatedAt || mem.createdAt) || 0)}
+											</span>
+											<span class="v-verdict-cell" data-verdict="SAVED">
+												{normalizeNodeTypeLabel(mem.nodeType).toUpperCase()}
+											</span>
+											<span class="v-col-source">{mem.source || 'Strata'}</span>
+											<span class="v-col-target">
+												{#if mem.fileAnchor}
+													<span class="v-row-file" title={mem.fileAnchor}>
+														{smartMiddlePath(mem.fileAnchor, 28)}
+													</span>
+												{/if}
+												<span class="v-row-text">{mem.headline}</span>
+											</span>
+											<span class="v-col-metric">
+												{mem.isSuppressed ? 'Suppressed' : `${Math.round(mem.retention * 100)}%`}
+											</span>
 										</button>
 									{/each}
 								{/if}
-							</div>
-
-							<!-- Column 2: Pending Memory PRs & Contradictions -->
-							<div class="v-vault-col">
-								<div class="v-eyebrow v-mb">
-									RISK-GATED MEMORY PR QUEUE ({memoryPrs.length}) · MODE: {governanceMode.toUpperCase()}
-								</div>
-								{#if memoryPrs.length === 0}
-									<div class="v-muted-line">0 PENDING MEMORY PR MUTATIONS</div>
-								{:else}
-									{#each memoryPrs as pr (pr.id)}
-										<div class="v-vault-card">
-											<div class="v-vc-top">
-												<span class="v-vc-type">{pr.kind} · {pr.status}</span>
-												<span class="v-vc-id">{pr.id.slice(0, 12)}</span>
-											</div>
-											<div class="v-vc-body">{pr.title}</div>
-											{#if pr.status === 'pending'}
-												<div class="v-pr-actions">
-													<button
-														type="button"
-														class="v-btn-tactical"
-														onclick={() => void handlePrDecision(pr.id, 'approve')}
-													>
-														APPROVE
-													</button>
-													<button
-														type="button"
-														class="v-btn-tactical"
-														onclick={() => void handlePrDecision(pr.id, 'reject')}
-													>
-														REJECT
-													</button>
-												</div>
-											{/if}
-										</div>
-									{/each}
-								{/if}
-
-								<div class="v-eyebrow v-mt v-mb">
-									DETECTED CAUSAL CONTRADICTIONS ({contradictions.length})
-								</div>
-								{#if contradictions.length === 0}
-									<div class="v-muted-line">0 BITEMPORAL CONTRADICTIONS</div>
-								{:else}
-									{#each contradictions as c, idx (`${c.memory_a_id}-${c.memory_b_id}-${idx}`)}
-										<div class="v-vault-card v-hazard-blocked">
-											<div class="v-vc-top">
-												<span class="v-cnt-danger">CONFLICT · {c.topic || 'CAUSAL'}</span>
-												<span>SIM {(c.similarity * 100).toFixed(0)}%</span>
-											</div>
-											<div class="v-vc-body">A: {c.memory_a_preview}</div>
-											<div class="v-vc-body">B: {c.memory_b_preview}</div>
-										</div>
-									{/each}
-								{/if}
-							</div>
-						</div>
-					</div>
-				{/if}
-
-				<!-- =================================================================
-				     SECTOR 04 OVERLAY DECK: WHOLE-LOG STRATA CRYPTOGRAPHIC VERIFICATION
-				     ================================================================= -->
-				{#if activeSector === 'proof'}
-					<div class="v-sector-deck">
-						<div class="v-deck-header">
-							<div>
-								<div class="v-eyebrow">
-									SECTOR 04 // WHOLE-LOG STRATA BLAKE3 &amp; ED25519 VERIFICATION
-								</div>
-								<div class="v-deck-title">
-									{#if strataVerifyReport?.verified}
-										CRYPTOGRAPHIC INTEGRITY VERIFIED · {strataVerifyReport.frames} FRAMES RE-HASHED
-									{:else if verifyBusy}
-										RE-HASHING STRATA SEGMENTS &amp; SEALED ED25519 TRAILERS...
-									{:else}
-										LIVE STRATA MERKLE &amp; PRECEDENT RECEIPT AUDITOR
-									{/if}
-								</div>
-							</div>
-							<div class="v-deck-btns">
-								<button
-									type="button"
-									class="v-btn-tactical"
-									onclick={() => void runStrataVerification()}
-									disabled={verifyBusy}
-								>
-									{verifyBusy ? 'VERIFYING...' : 'RE-VERIFY WHOLE STRATA LOG'}
-								</button>
-								<button type="button" class="v-btn-tactical" onclick={copyVerifyCli}>
-									COPY OFFLINE VERIFY CLI
-								</button>
-							</div>
-						</div>
-
-						<div class="v-proof-grid">
-							<div class="v-proof-plate">
-								<div class="v-eyebrow">STRATA LOG HEAD SEQUENCE</div>
-								<div class="v-caliper-kpi">#{strataVerifyReport?.headSeq ?? strata.headSeq}</div>
-								<div class="v-proof-kv">
-									<span>SEGMENTS SCANNED</span>
-									<strong>{strataVerifyReport?.segments ?? '--'}</strong>
-								</div>
-								<div class="v-proof-kv">
-									<span>SEALED ED25519 TRAILERS</span>
-									<strong>{strataVerifyReport?.sealedSegments ?? '--'}</strong>
-								</div>
-								<div class="v-proof-kv">
-									<span>FRAMES RE-HASHED</span>
-									<strong>{strataVerifyReport?.frames ?? '--'}</strong>
-								</div>
-							</div>
-
-							<div class="v-proof-plate">
-								<div class="v-eyebrow">CRYPTOGRAPHIC DIGESTS (BLAKE3)</div>
-								<div class="v-digest-block">
-									<span>HEAD FRAME HASH</span>
-									<code>
-										{isNonZeroHexDigest(strata.headFrameHash) ? strata.headFrameHash : '--'}
-									</code>
-								</div>
-								<div class="v-digest-block">
-									<span>PREV SEGMENT HASH</span>
-									<code>
-										{isNonZeroHexDigest(strata.prevSegmentHash) ? strata.prevSegmentHash : '--'}
-									</code>
-								</div>
-								<div class="v-digest-block">
-									<span>MESH PROVENANCE DIGEST</span>
-									<code>{isNonZeroHexDigest(strata.meshDigest) ? strata.meshDigest : '--'}</code>
-								</div>
-							</div>
-
-							<div class="v-proof-plate v-col-span-2">
-								<div class="v-eyebrow">CONNECT PROOF HEADER &amp; PRECEDENT CHAIN</div>
-								<code class="v-proof-line">
-									{strataVerifyReport?.proofHeader ??
-										strata.proofHeader ??
-										'No active Strata proof header (daemon offline or empty store).'}
-								</code>
-								{#if operatorChain}
-									<div class="v-chain-row">
-										<span>PRECEDENT CHAIN STATUS: <strong>{operatorChain.status ?? 'OK'}</strong></span>
-										<span>RECEIPTS CHECKED: <strong>{operatorChain.receipts_checked ?? 0}</strong></span>
-										<span>CHAIN BREAKS: <strong>{operatorChain.breaks_total ?? 0}</strong></span>
+							{:else}
+								{#if visibleLedgerEvents.length === 0}
+									<div class="v-ledger-empty">
+										{omniboxQuery.trim() || runtimeFilter !== 'ALL'
+											? '0 execution or memory events match active filter.'
+											: '0 execution or memory events recorded in current window.'}
 									</div>
+								{:else}
+									<div class="v-ledger-head-row">
+										<span>Time</span>
+										<span>Verdict</span>
+										<span>Source</span>
+										<span>Target File / Command / Memory</span>
+										<span class="v-align-right">Rule / Latency</span>
+									</div>
+									{#each visibleLedgerEvents as ev (ev.uid)}
+										{@const selected = selectedEventUid === ev.uid}
+										<button
+											type="button"
+											class="v-ledger-row"
+											data-selected={selected ? 'true' : 'false'}
+											data-verdict={ev.verdict}
+											onclick={() => void selectTelemetryEventForWhy(ev)}
+										>
+											<span class="v-col-time">{formatRelativeAge(ev.timestampMs)}</span>
+											<span class="v-verdict-cell" data-verdict={ev.verdict}>{ev.verdict}</span>
+											<span class="v-col-source">{ev.source}</span>
+											<span class="v-col-target">
+												{#if ev.fileAnchor}
+													<span class="v-row-file" title={ev.fileAnchor}>
+														{smartMiddlePath(ev.fileAnchor, 26)}
+													</span>
+												{/if}
+												<span class="v-row-text">{ev.headline}</span>
+											</span>
+											<span class="v-col-metric">
+												{#if ev.ruleId && ev.latencyUs}
+													{ev.ruleId} · {ev.latencyUs} µs
+												{:else if ev.ruleId}
+													{ev.ruleId}
+												{:else if ev.latencyUs}
+													{ev.latencyUs} µs
+												{:else}
+													{ev.tool}
+												{/if}
+											</span>
+										</button>
+									{/each}
 								{/if}
-							</div>
+							{/if}
 						</div>
-					</div>
-				{/if}
-			</div>
-
-			<!-- DOCKED BOTTOM TACTICAL STREAM: LIVE PRE-EXECUTION INTERCEPTS & COMMITS -->
-			{#if activeSector !== 'topology'}
-				<div class="v-stream-dock">
-					<div class="v-stream-toolbar">
-						<div class="v-filter-blades">
-							{#each ['ALL', 'BLOCK', 'PASS', 'RSB', 'COMMIT', 'PASSPORT'] as const as f (f)}
-								<button
-									type="button"
-									class="v-filter-blade"
-									data-active={streamFilter === f ? 'true' : 'false'}
-									data-danger={f === 'BLOCK' ? 'true' : 'false'}
-									onclick={() => (streamFilter = f)}
-								>
-									{f}
-								</button>
-							{/each}
-						</div>
-
-						<input
-							bind:value={streamSearch}
-							type="text"
-							placeholder="FILTER COMMANDS, PATHS, RULE IDs..."
-							class="v-stream-search"
-						/>
-					</div>
-
-					<div class="v-stream-rows">
-						{#if filteredEvents.length === 0}
-							<div class="v-stream-empty">
-								0 LIVE EVENTS MATCHING FILTER · WAITING FOR VESTIGE-HOOK OR MCP TRAFFIC
-							</div>
-						{:else}
-							{#each filteredEvents as ev (ev.uid)}
-								{@const isBlocked = ev.badge === 'BLOCK'}
-								{@const isCommit = ev.badge === 'COMMIT'}
-								{@const activeRow = selectedEvent?.uid === ev.uid}
-								<button
-									type="button"
-									class="v-stream-row"
-									class:v-hazard-blocked={isBlocked}
-									data-selected={activeRow ? 'true' : 'false'}
-									onclick={() => void inspectTelemetryEvent(ev)}
-								>
-									<!-- Geometric Status Primitive (Zero Circles) -->
-									<span class="v-row-glyph">
-										{#if isBlocked}
-											<svg width="13" height="13" viewBox="0 0 12 12" aria-hidden="true">
-												<polygon
-													points="6,0.75 11.25,6 6,11.25 0.75,6"
-													fill="none"
-													stroke="#FF3B38"
-													stroke-width="1.3"
-												/>
-												<path
-													d="M 3.6 3.6 L 8.4 8.4 M 8.4 3.6 L 3.6 8.4"
-													stroke="#FF3B38"
-													stroke-width="1.1"
-												/>
-											</svg>
-										{:else if isCommit}
-											<span class="v-hex-marker"></span>
-										{:else}
-											<span class="v-row-diamond" data-tone={ev.tone}></span>
-										{/if}
-									</span>
-
-									<span class="v-row-badge" data-tone={ev.tone}>{ev.badge}</span>
-									<span class="v-row-runtime">{ev.runtime}</span>
-									<span class="v-row-tool">{ev.tool}</span>
-									<span class="v-row-target">{ev.target}</span>
-
-									{#if ev.ruleId}
-										<span class="v-row-rule">
-											{ev.ruleId}{ev.owaspAsi ? ` · ${ev.owaspAsi}` : ''}
-										</span>
-									{/if}
-
-									<span class="v-row-lat">
-										{ev.latencyUs ? `${ev.latencyUs}µs` : ''}
-									</span>
-									<span class="v-row-age">{formatAge(ev.timestampMs)} AGO</span>
-								</button>
-							{/each}
-						{/if}
-					</div>
+					</section>
 				</div>
 			{/if}
-		</section>
+		</main>
 
-		<!-- RIGHT TACTICAL BLADE INSPECTOR: INTERCEPT PAYLOAD, STRATA CRYSTAL & PROOF -->
-		<aside class="v-right-rail">
-			<div class="v-panel-hull v-flex-fill">
-				<div class="v-panel-surface v-inspector-surface">
-					<!-- Interlocking Slanted Sub-Tab Blades -->
-					<div class="v-insp-tabs">
-						<button
-							type="button"
-							class="v-insp-tab"
-							data-active={inspectorTab === 'intercept'}
-							onclick={() => (inspectorTab = 'intercept')}
-						>
-							INTERCEPT
-						</button>
-						<button
-							type="button"
-							class="v-insp-tab"
-							data-active={inspectorTab === 'strata'}
-							onclick={() => (inspectorTab = 'strata')}
-						>
-							STRATA NODE
-						</button>
-						<button
-							type="button"
-							class="v-insp-tab"
-							data-active={inspectorTab === 'proof'}
-							onclick={() => {
-								inspectorTab = 'proof';
-								if (!strataVerifyReport) void runStrataVerification();
-							}}
-						>
-							PROOF
-						</button>
-					</div>
-
-					<div class="v-insp-body">
-						{#if inspectorTab === 'intercept'}
-							{#if selectedEvent}
-								<div
-									class="v-insp-verdict-banner"
-									class:v-hazard-blocked={selectedEvent.badge === 'BLOCK'}
-									data-tone={selectedEvent.tone}
-								>
-									<div class="v-eyebrow">VERDICT // {selectedEvent.kindName}</div>
-									<div class="v-verdict-headline">
-										<span>{selectedEvent.badge}</span>
-										<span>{selectedEvent.latencyUs ? `${selectedEvent.latencyUs} µs` : ''}</span>
-									</div>
-								</div>
-
-								<div class="v-kv-list">
-									<div class="v-kv-row">
-										<span>AGENT HOST</span>
-										<strong>{selectedEvent.runtime || '--'}</strong>
-									</div>
-									<div class="v-kv-row">
-										<span>TOOL</span>
-										<strong>{selectedEvent.tool || '--'}</strong>
-									</div>
-									{#if selectedEvent.ruleId}
-										<div class="v-kv-row">
-											<span>FIRING RULE</span>
-											<strong class="v-cnt-danger">
-												{selectedEvent.ruleId}
-												{selectedEvent.owaspAsi ? ` (${selectedEvent.owaspAsi})` : ''}
-											</strong>
-										</div>
-									{/if}
-									{#if selectedEvent.sessionKey}
-										<div class="v-kv-row">
-											<span>SESSION TRACK</span>
-											<strong>{selectedEvent.sessionKey}</strong>
-										</div>
-									{/if}
-								</div>
-
-								<div class="v-code-section">
-									<div class="v-eyebrow">INTERCEPTED TARGET / COMMAND</div>
-									<pre class="v-code-plate">{selectedEvent.target || selectedEvent.detail}</pre>
-								</div>
-
-								{#if selectedEvent.stdoutSlice || lastPtySlice}
-									<div class="v-code-section">
-										<div class="v-eyebrow">POST-TOOL STDOUT / STDERR SLICE</div>
-										<pre class="v-code-plate">{selectedEvent.stdoutSlice || lastPtySlice}</pre>
-									</div>
-								{/if}
-
-								{#if selectedEvent.receiptDigest}
-									<div class="v-code-section">
-										<div class="v-eyebrow">GATE RECEIPT DIGEST</div>
-										<code class="v-digest-inline">{selectedEvent.receiptDigest}</code>
-										<button type="button" class="v-btn-tactical v-mt-sm" onclick={copyVerifyCli}>
-											COPY VESTIGE-VERIFY-PROOF CMD
-										</button>
-									</div>
-								{/if}
-
-								{#if selectedReceiptJson}
-									<div class="v-code-section">
-										<div class="v-eyebrow">PERSISTED RECEIPT ENVELOPE</div>
-										<pre class="v-code-plate">{JSON.stringify(selectedReceiptJson, null, 2)}</pre>
-									</div>
-								{/if}
-							{:else}
-								<div class="v-empty-callout">
-									<div class="v-empty-title">NO INTERCEPT SELECTED</div>
-									<div class="v-empty-copy">
-										Trigger a tool call through <code>vestige-hook</code> or click any row in the live
-										intercept stream to inspect its command, firing rule, and receipt digest.
-									</div>
-								</div>
-							{/if}
-						{:else if inspectorTab === 'strata'}
-							{@const mem = selectedMemoryDetail ?? selectedBootstrapNode}
-							{#if mem}
-								<div class="v-node-header">
-									<span class="v-vc-type">{mem.nodeType}</span>
-									<span class="v-vc-id">{mem.id}</span>
-								</div>
-
-								<div class="v-code-section">
-									<div class="v-eyebrow">STRATA MEMORY CONTENT</div>
-									<div class="v-memory-prose">{mem.content}</div>
-								</div>
-
-								<!-- FSRS-7 Dual-Stability Linear Vernier Bars -->
-								<div class="v-fsrs-bars">
-									<div class="v-bar-row">
-										<div class="v-bar-lbl">
-											<span>FSRS-7 RETENTION</span>
-											<strong>
-												{Math.round(
-													(('retentionStrength' in mem ? mem.retentionStrength : mem.retention) ||
-														0) * 100
-												)}%
-											</strong>
-										</div>
-										<div class="v-bar-track">
-											<div
-												class="v-bar-fill-mint"
-												style="width: {Math.min(
-													100,
-													Math.round(
-														(('retentionStrength' in mem ? mem.retentionStrength : mem.retention) ||
-															0) * 100
-													)
-												)}%;"
-											></div>
-										</div>
-									</div>
-
-									<div class="v-bar-row">
-										<div class="v-bar-lbl">
-											<span>STORAGE STABILITY</span>
-											<strong>{mem.storageStrength.toFixed(2)}</strong>
-										</div>
-										<div class="v-bar-track">
-											<div
-												class="v-bar-fill-cyan"
-												style="width: {Math.min(100, Math.round(mem.storageStrength * 12))}%;"
-											></div>
-										</div>
-									</div>
-								</div>
-
-								{#if mem.tags && mem.tags.length > 0}
-									<div class="v-tag-row">
-										{#each mem.tags as t (t)}
-											<span class="v-tag-blade">{t}</span>
-										{/each}
-									</div>
-								{/if}
-
-								<div class="v-action-row">
-									<button
-										type="button"
-										class="v-btn-tactical"
-										disabled={memoryActionBusy}
-										onclick={() => void handleMemoryMutation('promote')}
-									>
-										PROMOTE
-									</button>
-									<button
-										type="button"
-										class="v-btn-tactical"
-										disabled={memoryActionBusy}
-										onclick={() => void handleMemoryMutation('demote')}
-									>
-										DEMOTE
-									</button>
-									<button
-										type="button"
-										class="v-btn-tactical"
-										disabled={memoryActionBusy}
-										onclick={() => void handleMemoryMutation('suppress')}
-									>
-										SUPPRESS
-									</button>
-								</div>
-
-								{#if selectedMemoryAudit.length > 0}
-									<div class="v-code-section">
-										<div class="v-eyebrow">CAUSAL AUDIT LOG ({selectedMemoryAudit.length})</div>
-										{#each selectedMemoryAudit.slice(0, 6) as a, i (`${a.timestamp}-${i}`)}
-											<div class="v-audit-item">
-												<span>{a.action}</span>
-												<span>{a.reason}</span>
-											</div>
-										{/each}
-									</div>
-								{/if}
-							{:else}
-								<div class="v-empty-callout">
-									<div class="v-empty-title">NO STRATA CRYSTAL LOCKED</div>
-									<div class="v-empty-copy">
-										Click any 3D polyhedral crystal in the WebGPU viewport or run a causal recall
-										probe with <code>/</code> to inspect its FSRS-7 stability and bitemporal audit log.
-									</div>
-								</div>
-							{/if}
-						{:else}
-							<!-- PROOF TAB -->
-							<div class="v-kv-list">
-								<div class="v-kv-row">
-									<span>STRATA BACKEND</span>
-									<strong class="v-cnt-mint">{strata.isStrata ? 'ACTIVE LOG' : 'OFFLINE'}</strong>
-								</div>
-								<div class="v-kv-row">
-									<span>HEAD SEQUENCE</span>
-									<strong>#{strata.headSeq}</strong>
-								</div>
-								<div class="v-kv-row">
-									<span>CHECKPOINTS</span>
-									<strong>{strata.checkpointCount}</strong>
-								</div>
-								{#if strataVerifyReport}
-									<div class="v-kv-row">
-										<span>WHOLE-LOG VERIFY</span>
-										<strong class={strataVerifyReport.verified ? 'v-cnt-mint' : 'v-cnt-danger'}>
-											{strataVerifyReport.verified
-												? `PASS (${strataVerifyReport.frames} FRAMES)`
-												: 'FAILED'}
-										</strong>
-									</div>
-								{/if}
-							</div>
-
-							<div class="v-code-section">
-								<div class="v-eyebrow">BLAKE3 HEAD FRAME HASH</div>
-								<code class="v-digest-inline">
-									{isNonZeroHexDigest(strata.headFrameHash) ? strata.headFrameHash : '--'}
-								</code>
-							</div>
-
-							<div class="v-code-section">
-								<div class="v-eyebrow">MESH PROVENANCE DIGEST</div>
-								<code class="v-digest-inline">
-									{isNonZeroHexDigest(strata.meshDigest) ? strata.meshDigest : '--'}
-								</code>
-							</div>
-
-							<div class="v-action-row">
-								<button
-									type="button"
-									class="v-btn-tactical"
-									disabled={verifyBusy}
-									onclick={() => void runStrataVerification()}
-								>
-									{verifyBusy ? 'VERIFYING...' : 'VERIFY LOG'}
-								</button>
-								<button type="button" class="v-btn-tactical" onclick={copyVerifyCli}>
-									COPY CLI PROOF
-								</button>
-							</div>
-						{/if}
-					</div>
-				</div>
-			</div>
-		</aside>
+		<!-- ON-SELECTION RIGHT FORENSIC WHY & REMEDIATION DRAWER (388px — ONLY renders when selected!) -->
+		{#if drawerOpen}
+			<WhyForensicDrawer
+				{whyData}
+				loading={whyLoading}
+				busyMemoryId={busySuppressId}
+				{walkingMemoryId}
+				{teachBusy}
+				{teachSavedMessage}
+				onClose={closeWhyDrawer}
+				onFocusUpstream={(id) => void handleFocusUpstream(id)}
+				onSuppressMemory={(id) => void handleSuppressMemory(id)}
+				onSelectMemory={(id) => void selectMemoryForWhy(id)}
+				onFilterByFile={(fp) => {
+					omniboxQuery = fp;
+				}}
+				onSaveCorrectiveRule={handleSaveCorrectiveRule}
+			/>
+		{/if}
 	</div>
 </div>
 
 <style>
-	/* Strict Zero-Radius, Zero-Shadow Tactical Avionics Law */
-	.v-chassis,
-	.v-chassis *,
-	.v-chassis *::before,
-	.v-chassis *::after {
-		border-radius: 0 !important;
-		box-shadow: none !important;
-		box-sizing: border-box;
-	}
-
 	.v-chassis {
-		position: relative;
 		display: flex;
 		flex-direction: column;
 		width: 100%;
 		height: 100dvh;
+		background: #090B0E;
+		color: #EDF2F7;
 		overflow: hidden;
-		background: #020407;
-		color: #f2f5f8;
-		font-family: 'Inter Tight', system-ui, sans-serif;
-		user-select: none;
-	}
-
-	.v-eyebrow {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		font-weight: 600;
-		letter-spacing: 0.14em;
-		text-transform: uppercase;
-		color: #cfd8e3;
-	}
-
-	.v-telemetry-val {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 11px;
+		font-family: 'JetBrains Mono', 'IBM Plex Mono', 'SF Mono', ui-monospace, monospace;
 		font-variant-numeric: tabular-nums;
-		color: #f2f5f8;
 	}
 
-	.v-telemetry-val[data-alert='true'] {
-		color: #ffd6d6;
-	}
-
-	.v-sep {
-		color: #3a516e;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-	}
-
-	/* =========================================================================
-	   TOP AUTHORITY SPINE
-	   ========================================================================= */
-	.v-top-spine {
-		position: relative;
-		z-index: 60;
+	/* =====================================================================
+	   TOP 36PX BARE-METAL COMMAND SPINE
+	   ===================================================================== */
+	.v-command-spine {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
-		height: 44px;
-		padding: 0 14px;
-		background: #06090e;
-		border-bottom: 1px solid #223042;
+		gap: 8px;
+		height: 36px;
+		padding: 0 10px;
+		background: #0E1217;
+		border-bottom: 1px solid #232C38;
+		flex-shrink: 0;
+		z-index: 40;
 	}
 
-	.v-brand-cluster {
+	.v-chassis[data-rail-flash='block'] .v-command-spine {
+		border-bottom-color: #F04438;
+	}
+
+	.v-chassis[data-rail-flash='commit'] .v-command-spine {
+		border-bottom-color: #28C780;
+	}
+
+	.v-chassis[data-rail-flash='rsb'] .v-command-spine {
+		border-bottom-color: #36BFFA;
+	}
+
+	.v-spine-left {
 		display: flex;
 		align-items: center;
-		gap: 12px;
+		gap: 6px;
 		min-width: 0;
+		flex-shrink: 1;
 	}
 
-	.v-brand-link {
+	.v-brand {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: 6px;
 		text-decoration: none;
-		color: #f2f5f8;
+		color: #EDF2F7;
+		padding-right: 4px;
+		flex-shrink: 0;
 	}
 
-	.v-brand-title {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 12.5px;
+	.v-brand-word {
+		font-size: 12px;
 		font-weight: 700;
-		letter-spacing: 0.22em;
+		letter-spacing: 0.09em;
 	}
 
-	.v-brand-sub {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		letter-spacing: 0.16em;
-		color: #dff140;
-		padding: 2px 7px;
-		background: #0e151f;
-		clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
-	}
-
-	.v-daemon-status {
+	.v-conn-pill {
 		display: inline-flex;
 		align-items: center;
-		gap: 7px;
-		height: 26px;
-		padding: 0 12px;
-		background: #0a0f16;
-		border-left: 2px solid #ff3b38;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+		gap: 5px;
+		height: 24px;
+		padding: 0 7px;
+		background: #141A21;
+		border: 1px solid #232C38;
 		font-size: 10px;
-		letter-spacing: 0.1em;
-		color: #ffd6d6;
-		clip-path: polygon(7px 0, 100% 0, calc(100% - 7px) 100%, 0 100%);
+		color: #6E7E91;
+		white-space: nowrap;
+		flex-shrink: 0;
 	}
 
-	.v-daemon-status[data-online='true'] {
-		border-left-color: #00e68a;
-		color: #47ffb2;
+	.v-conn-pill[data-online='true'] {
+		color: #28C780;
+		border-color: rgba(40, 199, 128, 0.4);
 	}
 
-	.v-diamond-indicator {
-		width: 8px;
-		height: 8px;
-		background: currentColor;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
-	}
-
-	.v-diamond-sm {
+	.v-conn-diamond {
 		width: 6px;
 		height: 6px;
 		background: currentColor;
 		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
 	}
 
-	.v-hex-marker {
-		display: inline-block;
-		width: 10px;
-		height: 9px;
-		flex-shrink: 0;
-		background: #47ffb2;
-		clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%);
-	}
-
-	.v-head-blade {
-		display: none;
-		align-items: center;
-		gap: 8px;
-		height: 28px;
-		padding: 0 14px;
-		border: 0;
-		background: #0a0f16;
-		color: #f2f5f8;
-		cursor: pointer;
-		clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-	}
-
-	@media (min-width: 1120px) {
-		.v-head-blade {
-			display: inline-flex;
-		}
-	}
-
-	.v-head-blade:hover {
-		background: #131d2b;
-	}
-
-	.v-hash-val {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 11px;
-		color: #66eaff;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.v-top-controls {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-
-	/* 8-Vertex Double-Notched Tactical Trigger */
-	.v-btn-tactical {
+	.v-repo-summary {
 		display: inline-flex;
 		align-items: center;
-		gap: 7px;
-		height: 30px;
-		padding: 0 14px;
-		border: 0;
-		background: #0e151f;
-		color: #f2f5f8;
-		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+		gap: 5px;
+		height: 26px;
+		padding: 0 8px;
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #A3B1C2;
+		font-family: inherit;
 		font-size: 10.5px;
+		white-space: nowrap;
+		cursor: pointer;
+		flex-shrink: 0;
+	}
+
+	.v-repo-summary:hover {
+		border-color: #36BFFA;
+		color: #EDF2F7;
+	}
+
+	.v-repo-summary[data-warn='true'] {
+		border-color: rgba(247, 144, 9, 0.5);
+	}
+
+	.v-contra-alert {
+		color: #F79009;
 		font-weight: 600;
-		letter-spacing: 0.1em;
-		text-transform: uppercase;
-		clip-path: polygon(
-			8px 0,
-			calc(100% - 4px) 0,
-			100% 4px,
-			100% calc(100% - 8px),
-			calc(100% - 8px) 100%,
-			4px 100%,
-			0 calc(100% - 4px),
-			0 8px
-		);
-		transition:
-			background 90ms cubic-bezier(0.4, 1, 0.75, 0.9),
-			color 90ms cubic-bezier(0.4, 1, 0.75, 0.9);
 	}
 
-	.v-btn-tactical:hover,
-	.v-btn-tactical[data-active='true'] {
-		background: #dff140;
-		color: #020407;
+	.v-dot {
+		color: #6E7E91;
 	}
 
-	.v-btn-tactical:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
-	}
-
-	/* =========================================================================
-	   INTERLOCKING AXIAL VERNIER SECTOR BLADE TRACK
-	   ========================================================================= */
-	.v-vernier-blade-track {
-		position: relative;
-		z-index: 40;
+	.v-agent-blades {
 		display: flex;
-		align-items: stretch;
-		height: 34px;
-		padding-left: 14px;
-		background: #020407;
-		border-bottom: 1px solid #223042;
+		align-items: center;
+		gap: 3px;
 		overflow-x: auto;
+		max-width: 290px;
 	}
 
-	.v-sector-blade {
-		position: relative;
+	.v-agent-blade {
 		display: inline-flex;
 		align-items: center;
-		gap: 9px;
-		padding: 0 16px;
-		margin-left: -10px;
-		border: 0;
-		background: #06090e;
-		color: #cfd8e3;
+		gap: 5px;
+		height: 26px;
+		padding: 0 8px;
+		background: #090B0E;
+		border: 1px solid #232C38;
+		color: #A3B1C2;
+		font-family: inherit;
+		font-size: 10.5px;
+		white-space: nowrap;
 		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		white-space: nowrap;
-		clip-path: polygon(13px 0, 100% 0, calc(100% - 13px) 100%, 0 100%);
-		transition:
-			background 90ms cubic-bezier(0.4, 1, 0.75, 0.9),
-			color 90ms cubic-bezier(0.4, 1, 0.75, 0.9);
 	}
 
-	.v-sector-blade:first-child {
-		margin-left: 0;
+	.v-agent-blade:hover {
+		background: #141A21;
+		color: #EDF2F7;
 	}
 
-	.v-sector-blade:hover {
-		background: #0c131d;
-		color: #f2f5f8;
+	.v-agent-blade[data-active='true'] {
+		background: #141A21;
+		border-color: #36BFFA;
+		color: #36BFFA;
 	}
 
-	.v-sector-blade[data-active='true'] {
-		z-index: 2;
-		background: #0e151f;
-		color: #dff140;
+	.v-blade-diamond {
+		width: 5px;
+		height: 5px;
+		background: currentColor;
+		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
 	}
 
-	.v-sector-blade[data-active='true']::after {
-		content: '';
-		position: absolute;
-		left: 13px;
-		right: 13px;
-		bottom: 0;
-		height: 3px;
-		background: repeating-linear-gradient(
-			90deg,
-			#dff140 0px,
-			#dff140 1.5px,
-			transparent 1.5px,
-			transparent 5px
-		);
-	}
-
-	.v-blade-idx {
-		font-size: 9.5px;
-		opacity: 0.7;
-	}
-
-	.v-blade-name {
-		font-size: 11px;
-		font-weight: 600;
-		letter-spacing: 0.08em;
-	}
-
-	.v-blade-metric {
-		font-size: 10px;
-		color: #66eaff;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.v-blade-metric[data-alert='true'] {
-		color: #ffd6d6;
-	}
-
-	.v-track-tail {
-		margin-left: auto;
-		white-space: nowrap;
-		flex-shrink: 0;
-		display: none;
-		align-items: center;
-		gap: 8px;
-		padding: 0 14px;
-	}
-
-	@media (min-width: 1200px) {
-		.v-track-tail {
-			display: flex;
-		}
-	}
-
-	.v-engine-tag {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-		color: #47ffb2;
-		letter-spacing: 0.08em;
-	}
-
-	/* =========================================================================
-	   4-ZONE WORKSPACE LAYOUT
-	   ========================================================================= */
-	.v-workspace {
-		flex: 1;
-		min-height: 0;
-		display: grid;
-		grid-template-columns: 272px minmax(0, 1fr) 344px;
-		gap: 6px;
-		padding: 6px;
-		background: #020407;
-	}
-
-	@media (max-width: 1100px) {
-		.v-workspace {
-			grid-template-columns: minmax(0, 1fr);
-		}
-		.v-left-rail,
-		.v-right-rail {
-			display: none;
-		}
-	}
-
-	.v-left-rail,
-	.v-right-rail {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		min-height: 0;
-	}
-
-	.v-flex-fill {
-		flex: 1;
-		min-height: 0;
-		display: flex;
-		flex-direction: column;
-	}
-
-	/* Asymmetric 6-Vertex Chamfered Double-Hull Panel */
-	.v-panel-hull {
-		padding: 1px;
-		background: #223042;
-		clip-path: polygon(
-			12px 0,
-			100% 0,
-			100% calc(100% - 16px),
-			calc(100% - 16px) 100%,
-			0 100%,
-			0 12px
-		);
-	}
-
-	.v-panel-surface {
-		background: #06090e;
-		padding: 11px 12px;
-		clip-path: polygon(
-			12px 0,
-			100% 0,
-			100% calc(100% - 16px),
-			calc(100% - 16px) 100%,
-			0 100%,
-			0 12px
-		);
-	}
-
-	.v-scroll-y {
-		flex: 1;
-		min-height: 0;
-		overflow-y: auto;
-	}
-
-	.v-panel-head {
+	/* Center Omnibox */
+	.v-omnibox {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		margin-bottom: 8px;
+		gap: 6px;
+		flex: 1;
+		min-width: 190px;
+		max-width: 440px;
+		height: 26px;
+		padding: 0 8px;
+		background: #090B0E;
+		border: 1px solid #232C38;
 	}
 
-	.v-sla-cap {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		color: #47ffb2;
+	.v-omnibox:focus-within {
+		border-color: #36BFFA;
 	}
 
-	.v-caliper-readout-row {
-		display: flex;
-		align-items: baseline;
-		justify-content: space-between;
-		margin-bottom: 6px;
-	}
-
-	.v-caliper-kpi {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 27px;
-		font-weight: 300;
-		letter-spacing: -0.03em;
-		font-variant-numeric: tabular-nums;
-		color: #f2f5f8;
-	}
-
-	.v-unit {
-		margin-left: 4px;
-		font-size: 11px;
-		font-weight: 500;
-		color: #cfd8e3;
-	}
-
-	.v-percentile-stack {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+	.v-omni-slash {
+		padding: 0 4px;
+		background: #141A21;
+		border: 1px solid #232C38;
 		font-size: 10px;
-		color: #cfd8e3;
-		text-align: right;
-		font-variant-numeric: tabular-nums;
+		color: #6E7E91;
+		line-height: 16px;
 	}
 
-	.v-percentile-stack span {
-		color: #66eaff;
+	.v-omni-input {
+		flex: 1;
+		min-width: 0;
+		height: 100%;
+		border: 0;
+		background: transparent;
+		color: #EDF2F7;
+		font-family: inherit;
+		font-size: 11px;
 	}
 
-	.v-spark-frame {
-		height: 36px;
-		padding: 1px 4px;
-		background: #0a0f16;
-		border: 1px solid #182332;
-		margin-bottom: 8px;
-		display: flex;
+	.v-omni-input::placeholder {
+		color: #6E7E91;
+	}
+
+	.v-omni-input:focus {
+		outline: none;
+	}
+
+	.v-omni-badge {
+		font-size: 10px;
+		color: #36BFFA;
+		white-space: nowrap;
+	}
+
+	.v-omni-clear {
+		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-	}
-
-	.v-idle-spark {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		letter-spacing: 0.1em;
-		color: #cfd8e3;
-	}
-
-	.v-counter-grid {
-		display: grid;
-		grid-template-columns: repeat(4, 1fr);
-		gap: 4px;
-	}
-
-	.v-counter-cell {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		padding: 5px 6px;
-		background: #0a0f16;
-		border-left: 2px solid #223042;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 13px;
-		font-variant-numeric: tabular-nums;
-	}
-
-	.v-counter-cell[data-danger='true'] {
-		border-left-color: #ff3b38;
-	}
-
-	.v-cnt-mint {
-		color: #47ffb2;
-	}
-	.v-cnt-danger {
-		color: #ffd6d6;
-	}
-	.v-cnt-cyan {
-		color: #66eaff;
-	}
-	.v-cnt-volt {
-		color: #dff140;
-	}
-
-	.v-track-list {
-		display: flex;
-		flex-direction: column;
-		gap: 5px;
-	}
-
-	.v-session-blade {
-		width: 100%;
-		text-align: left;
-		padding: 7px 10px;
-		border: 0;
-		border-left: 2px solid #00c8f0;
-		background: #0a0f16;
-		color: #dde4ed;
+		width: 18px;
+		height: 18px;
+		padding: 0;
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #A3B1C2;
+		font-family: inherit;
+		font-size: 12px;
+		line-height: 1;
 		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%);
 	}
 
-	.v-session-blade[data-has-block='true'] {
-		border-left-color: #ff3b38;
+	.v-omni-clear:hover {
+		border-color: #36BFFA;
+		color: #EDF2F7;
 	}
 
-	.v-session-blade[data-locked='true'],
-	.v-session-blade:hover {
-		background: #131e2c;
-		border-left-color: #dff140;
+	/* Right cluster */
+	.v-spine-right {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		flex-shrink: 0;
 	}
 
-	.v-sess-top,
-	.v-sess-mid,
-	.v-sess-bot {
+	.v-spine-btn {
+		height: 26px;
+		padding: 0 8px;
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #A3B1C2;
+		font-family: inherit;
+		font-size: 10.5px;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.v-spine-btn:hover {
+		border-color: #344255;
+		color: #EDF2F7;
+	}
+
+	.v-spine-btn[data-active='true'] {
+		border-color: #36BFFA;
+		color: #36BFFA;
+	}
+
+	.v-gate-readout {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 26px;
+		padding: 0 8px;
+		background: #090B0E;
+		border: 1px solid #232C38;
+		font-size: 10.5px;
+		color: #A3B1C2;
+		white-space: nowrap;
+	}
+
+	.v-gate-readout strong {
+		color: #28C780;
+		font-weight: 600;
+	}
+
+	/* 1-Click Integrity Seal */
+	.v-seal-anchor {
+		position: relative;
+	}
+
+	.v-seal-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 26px;
+		padding: 0 9px;
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #EDF2F7;
+		font-family: inherit;
+		font-size: 10.5px;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.v-seal-btn[data-verified='true'] {
+		border-color: rgba(40, 199, 128, 0.5);
+		color: #28C780;
+	}
+
+	.v-seal-btn:hover {
+		background: #1A222D;
+	}
+
+	.v-seal-diamond {
+		width: 6px;
+		height: 6px;
+		background: currentColor;
+		flex-shrink: 0;
+		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+	}
+
+	.v-seal-popover {
+		position: absolute;
+		top: calc(100% + 4px);
+		right: 0;
+		width: 320px;
+		padding: 10px;
+		background: #0E1217;
+		border: 1px solid #232C38;
+		border-top: 2px solid #28C780;
+		z-index: 95;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.v-seal-pop-head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 6px;
 	}
 
-	.v-sess-name {
+	.v-seal-pop-status {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
 		font-size: 11px;
 		font-weight: 600;
-		color: #f2f5f8;
+		color: #28C780;
 	}
 
-	.v-volt-prick {
-		width: 6px;
-		height: 6px;
-		background: #dff140;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+	.v-seal-pop-status[data-ok='false'] {
+		color: #F04438;
 	}
 
-	.v-sess-age {
-		font-size: 9.5px;
-		color: #cfd8e3;
-		font-variant-numeric: tabular-nums;
+	.v-pop-close {
+		width: 20px;
+		height: 20px;
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #A3B1C2;
+		font-family: inherit;
+		cursor: pointer;
 	}
 
-	.v-sess-mid {
-		margin-top: 3px;
-		font-size: 10px;
-		color: #66eaff;
+	.v-seal-err {
+		padding: 6px 8px;
+		background: rgba(240, 68, 56, 0.1);
+		border: 1px solid #F04438;
+		font-size: 10.5px;
+		color: #F04438;
 	}
 
-	.v-sess-bot {
-		margin-top: 3px;
-		font-size: 9.5px;
+	.v-seal-kv {
+		margin: 0;
+		border: 1px solid #232C38;
+		background: #090B0E;
 	}
 
-	.v-passport-blade {
-		padding: 6px 9px;
-		background: #0a0f16;
-		border-left: 2px solid #a855f7;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+	.v-seal-row {
+		display: grid;
+		grid-template-columns: 124px 1fr;
+		border-bottom: 1px solid #19202A;
+		font-size: 10.5px;
 	}
 
-	.v-pp-tag {
-		font-size: 10px;
-		font-weight: 700;
-		color: #dff140;
+	.v-seal-row:last-child {
+		border-bottom: 0;
 	}
 
-	/* =========================================================================
-	   CENTER 3D WEBGPU STAGE & VERNIER CALIPER RAILS
-	   ========================================================================= */
-	.v-center-col {
+	.v-seal-row dt {
+		padding: 4px 8px;
+		color: #6E7E91;
+		border-right: 1px solid #19202A;
+	}
+
+	.v-seal-row dd {
+		margin: 0;
+		padding: 4px 8px;
+		color: #EDF2F7;
+	}
+
+	.v-digest-badge {
+		color: #36BFFA;
+	}
+
+	.v-seal-cli-box {
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
+		padding: 7px;
+		background: #141A21;
+		border: 1px solid #232C38;
+	}
+
+	.v-seal-cli-box code {
+		font-size: 10px;
+		color: #EDF2F7;
+		word-break: break-all;
+	}
+
+	.v-copy-cli-btn {
+		height: 24px;
+		background: #090B0E;
+		border: 1px solid #28C780;
+		color: #28C780;
+		font-family: inherit;
+		font-size: 10.5px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.v-copy-cli-btn:hover {
+		background: rgba(40, 199, 128, 0.12);
+	}
+
+	/* =====================================================================
+	   MAIN BODY & UPPER 4-COLUMN CAUSAL BUS
+	   ===================================================================== */
+	.v-body-row {
+		display: flex;
+		flex: 1;
+		min-height: 0;
+		width: 100%;
+	}
+
+	.v-main-stack {
+		display: flex;
+		flex-direction: column;
+		flex: 1;
 		min-width: 0;
 		min-height: 0;
 	}
 
-	.v-stage-wrap {
+	.v-upper-bus {
 		position: relative;
-		flex: 1 1 58%;
-		min-height: 260px;
-		background: #020407;
-		border: 1px solid #223042;
+		height: 64%;
+		min-height: 240px;
+		background: #090B0E;
 		overflow: hidden;
 	}
 
-	.v-stage-wrap[data-expanded='true'] {
-		flex: 1 1 100%;
-	}
-
-	.v-webgpu-canvas {
-		display: block;
-		width: 100%;
+	.v-upper-bus[data-expanded='true'] {
 		height: 100%;
-		cursor: crosshair;
 	}
 
-	.v-vernier-rail {
+	.v-bus-columns-bar {
 		position: absolute;
 		top: 0;
-		bottom: 0;
-		width: 5px;
+		left: 0;
+		right: 0;
+		height: 28px;
+		display: grid;
+		grid-template-columns: repeat(4, 1fr);
+		background: rgba(14, 18, 23, 0.92);
+		border-bottom: 1px solid #232C38;
 		z-index: 18;
 		pointer-events: none;
-		background: repeating-linear-gradient(
-			180deg,
-			#3a516e 0px,
-			#3a516e 1px,
-			transparent 1px,
-			transparent 8px
-		);
-		transition: background-color 110ms ease-out;
 	}
 
-	.v-vernier-left {
-		left: 0;
-	}
-	.v-vernier-right {
-		right: 0;
-	}
-
-	.v-chassis[data-rail-flash='block'] .v-vernier-rail {
-		background-color: #ff3b38;
-	}
-	.v-chassis[data-rail-flash='commit'] .v-vernier-rail {
-		background-color: #00e68a;
-	}
-	.v-chassis[data-rail-flash='rsb'] .v-vernier-rail {
-		background-color: #00c8f0;
-	}
-
-	.v-probe-bar {
-		position: absolute;
-		top: 10px;
-		left: 14px;
-		z-index: 22;
+	.v-bus-col-head {
 		display: flex;
 		align-items: center;
-		gap: 6px;
-		height: 30px;
-		padding: 0 8px 0 10px;
-		background: rgba(10, 15, 22, 0.92);
-		border: 1px solid #223042;
-		clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-	}
-
-	.v-probe-key {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 11px;
-		font-weight: 700;
-		color: #dff140;
-	}
-
-	.v-probe-input {
-		width: 176px;
-		background: transparent;
-		border: 0;
-		outline: none;
-		color: #f2f5f8;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+		gap: 5px;
+		padding: 0 12px;
+		border-right: 1px solid #19202A;
 		font-size: 10.5px;
 	}
 
-	.v-probe-btn {
-		height: 22px;
-		padding: 0 10px;
-		border: 0;
-		background: #0e151f;
-		color: #66eaff;
-		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		font-weight: 600;
-		letter-spacing: 0.1em;
-		clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%);
+	.v-bus-col-head:last-child {
+		border-right: 0;
 	}
 
-	.v-probe-btn:hover {
-		background: #dff140;
-		color: #020407;
+	.v-col-num {
+		color: #36BFFA;
+		font-weight: 700;
 	}
 
-	.v-probe-stat {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		color: #47ffb2;
+	.v-col-dot {
+		color: #6E7E91;
 	}
 
-	.v-stage-legend {
+	.v-col-title {
+		color: #A3B1C2;
+		font-weight: 500;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.v-bus-canvas {
+		display: block;
+		width: 100%;
+		height: 100%;
+		cursor: grab;
+		touch-action: none;
+	}
+
+	.v-bus-canvas:active {
+		cursor: grabbing;
+	}
+
+	.v-bus-empty-placard {
 		position: absolute;
-		top: 10px;
-		right: 14px;
-		z-index: 22;
-		display: none;
+		left: 50%;
+		top: 52%;
+		transform: translate(-50%, -50%);
+		max-width: 460px;
+		padding: 14px 18px;
+		background: rgba(14, 18, 23, 0.94);
+		border: 1px solid #232C38;
+		border-left: 2px solid #36BFFA;
+		pointer-events: none;
+		z-index: 16;
+	}
+
+	.v-empty-head {
+		font-size: 12px;
+		font-weight: 600;
+		color: #EDF2F7;
+		margin-bottom: 5px;
+	}
+
+	.v-empty-sub {
+		font-size: 11px;
+		line-height: 1.5;
+		color: #A3B1C2;
+	}
+
+	.v-bus-status-foot {
+		position: absolute;
+		left: 10px;
+		bottom: 8px;
+		display: inline-flex;
 		align-items: center;
-		gap: 10px;
+		gap: 6px;
+		padding: 2px 8px;
+		background: rgba(14, 18, 23, 0.88);
+		border: 1px solid #232C38;
+		font-size: 10px;
+		color: #6E7E91;
+		pointer-events: none;
+		z-index: 16;
+	}
+
+	/* =====================================================================
+	   LOWER SYNCHRONIZED EXECUTION WATERFALL & CILIUM HUBBLE FLOW LEDGER (36%)
+	   ===================================================================== */
+	.v-lower-dock {
+		display: flex;
+		height: 36%;
+		min-height: 168px;
+		border-top: 1px solid #232C38;
+		background: #090B0E;
+	}
+
+	.v-ledger-pane {
+		display: flex;
+		flex-direction: column;
+		width: 54%;
+		min-width: 0;
+		height: 100%;
+		background: #090B0E;
+	}
+
+	.v-ledger-tabs {
+		display: flex;
+		align-items: center;
 		height: 28px;
-		padding: 0 12px;
-		background: rgba(10, 15, 22, 0.88);
-		border: 1px solid #223042;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		color: #cfd8e3;
-		clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+		background: #0E1217;
+		border-bottom: 1px solid #232C38;
+		overflow-x: auto;
+		flex-shrink: 0;
 	}
 
-	@media (min-width: 1280px) {
-		.v-stage-legend {
-			display: flex;
-		}
-	}
-
-	.v-leg-item {
+	.v-ledger-tab {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-	}
-
-	.v-leg-amber,
-	.v-leg-cyan,
-	.v-leg-danger {
-		display: inline-block;
-		width: 7px;
-		height: 7px;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
-	}
-
-	.v-leg-amber {
-		background: #ffd166;
-	}
-	.v-leg-cyan {
-		background: #66eaff;
-	}
-	.v-leg-danger {
-		background: #ff3b38;
-	}
-
-	.v-stage-reset {
+		height: 100%;
+		padding: 0 11px;
+		background: transparent;
 		border: 0;
-		background: #131d2b;
-		color: #dff140;
-		padding: 3px 8px;
-		cursor: pointer;
+		border-right: 1px solid #19202A;
+		border-bottom: 2px solid transparent;
+		color: #A3B1C2;
 		font-family: inherit;
-		font-size: 9.5px;
+		font-size: 10.5px;
+		white-space: nowrap;
+		cursor: pointer;
 	}
 
-	.v-stage-zero-placard {
-		position: absolute;
-		left: 50%;
-		bottom: 16px;
-		transform: translateX(-50%);
-		z-index: 16;
-		padding: 8px 18px;
-		background: rgba(6, 9, 14, 0.9);
-		border: 1px solid #223042;
-		text-align: center;
-		pointer-events: none;
-		clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
+	.v-ledger-tab:hover {
+		background: #141A21;
+		color: #EDF2F7;
 	}
 
-	.v-zero-eyebrow {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+	.v-ledger-tab[data-active='true'] {
+		background: #141A21;
+		color: #EDF2F7;
+		border-bottom-color: #36BFFA;
+	}
+
+	.v-ledger-tab[data-alert='true'] .v-tab-cnt {
+		color: #F04438;
+	}
+
+	.v-ledger-tab[data-warn='true'] .v-tab-cnt {
+		color: #F79009;
+	}
+
+	.v-tab-cnt {
 		font-size: 10px;
-		letter-spacing: 0.14em;
-		color: #66eaff;
+		color: #6E7E91;
 	}
 
-	.v-zero-sub {
-		margin-top: 3px;
-		font-size: 11.5px;
-		color: #dde4ed;
-	}
-
-	.v-scrubber-bar {
-		position: absolute;
-		left: 14px;
-		right: 14px;
-		bottom: 10px;
-		z-index: 22;
+	.v-ledger-scroll {
+		flex: 1;
+		overflow-y: auto;
 		display: flex;
+		flex-direction: column;
+	}
+
+	.v-ledger-empty {
+		padding: 16px 12px;
+		font-size: 11px;
+		color: #6E7E91;
+	}
+
+	.v-ledger-head-row {
+		display: grid;
+		grid-template-columns: 82px 74px 96px 1fr 118px;
 		align-items: center;
-		gap: 10px;
+		gap: 8px;
+		height: 24px;
+		padding: 0 10px;
+		background: #0B0F14;
+		border-bottom: 1px solid #19202A;
+		font-size: 9.5px;
+		color: #6E7E91;
+		position: sticky;
+		top: 0;
+		z-index: 2;
+	}
+
+	.v-align-right {
+		text-align: right;
+	}
+
+	.v-ledger-row {
+		display: grid;
+		grid-template-columns: 82px 74px 96px 1fr 118px;
+		align-items: center;
+		gap: 8px;
 		height: 28px;
-		padding: 0 12px;
-		background: rgba(6, 9, 14, 0.92);
-		border: 1px solid #223042;
-		clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-	}
-
-	.v-scrub-range {
-		flex: 1;
-		-webkit-appearance: none;
-		appearance: none;
-		height: 4px;
-		background: #182332;
-		outline: none;
-		cursor: pointer;
-	}
-	.v-scrub-range::-webkit-slider-thumb {
-		-webkit-appearance: none;
-		appearance: none;
-		width: 12px;
-		height: 12px;
-		background: #dff140;
+		min-height: 28px;
+		padding: 0 10px;
+		background: #090B0E;
 		border: 0;
-		cursor: pointer;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
-	}
-	.v-scrub-range::-moz-range-thumb {
-		width: 12px;
-		height: 12px;
-		background: #dff140;
-		border: 0;
-		cursor: pointer;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
-	}
-
-	.v-resume-btn {
-		border: 0;
-		background: #dff140;
-		color: #020407;
-		padding: 2px 9px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		font-weight: 700;
-		cursor: pointer;
-	}
-
-	/* =========================================================================
-	   SECTOR 03 & 04 OVERLAY DECKS
-	   ========================================================================= */
-	.v-sector-deck {
-		position: absolute;
-		inset: 0;
-		z-index: 30;
-		display: flex;
-		flex-direction: column;
-		padding: 16px 20px;
-		background: rgba(4, 7, 12, 0.93);
-		overflow-y: auto;
-	}
-
-	.v-deck-header {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		padding-bottom: 12px;
-		border-bottom: 1px solid #223042;
-		margin-bottom: 14px;
-	}
-
-	.v-deck-title {
-		margin-top: 4px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 14px;
-		font-weight: 600;
-		color: #dff140;
-	}
-
-	.v-deck-btns {
-		display: flex;
-		gap: 8px;
-	}
-
-	.v-vault-columns {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 14px;
-	}
-
-	.v-vault-col {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-	}
-
-	.v-vault-card {
-		width: 100%;
-		text-align: left;
-		padding: 9px 12px;
-		border: 1px solid #223042;
-		border-left: 2px solid #00c8f0;
-		background: #0a0f16;
-		color: #f2f5f8;
-		cursor: pointer;
-		clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
-	}
-
-	.v-vault-card[data-selected='true'],
-	.v-vault-card:hover {
-		border-color: #dff140;
-		background: #101926;
-	}
-
-	.v-vc-top {
-		display: flex;
-		justify-content: space-between;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-		color: #66eaff;
-		margin-bottom: 4px;
-	}
-
-	.v-vc-type {
-		text-transform: uppercase;
-		color: #dff140;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-	}
-
-	.v-vc-ret {
-		color: #47ffb2;
-	}
-
-	.v-vc-body {
-		font-size: 12.5px;
-		color: #f2f5f8;
-		line-height: 1.35;
-	}
-
-	.v-vc-id {
-		margin-top: 3px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		color: #cfd8e3;
-	}
-
-	.v-pr-actions {
-		display: flex;
-		gap: 8px;
-		margin-top: 8px;
-	}
-
-	.v-proof-grid {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 12px;
-	}
-
-	.v-proof-plate {
-		padding: 12px 14px;
-		background: #0a0f16;
-		border: 1px solid #223042;
-		clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
-	}
-
-	.v-col-span-2 {
-		grid-column: span 2;
-	}
-
-	.v-proof-kv {
-		display: flex;
-		justify-content: space-between;
-		margin-top: 6px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+		border-bottom: 1px solid #151B24;
+		border-left: 2px solid transparent;
+		color: #EDF2F7;
+		font-family: inherit;
 		font-size: 11px;
-		color: #cfd8e3;
-	}
-
-	.v-proof-kv strong {
-		color: #47ffb2;
-	}
-
-	.v-digest-block {
-		margin-top: 8px;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-		color: #cfd8e3;
-	}
-
-	.v-digest-block code {
-		color: #66eaff;
-		word-break: break-all;
-		font-size: 11px;
-	}
-
-	.v-proof-line {
-		display: block;
-		margin-top: 6px;
-		padding: 8px 10px;
-		background: #06090e;
-		border-left: 2px solid #00e68a;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 11px;
-		color: #47ffb2;
-		word-break: break-all;
-	}
-
-	.v-chain-row {
-		margin-top: 8px;
-		display: flex;
-		gap: 18px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10.5px;
-		color: #cfd8e3;
-	}
-
-	/* =========================================================================
-	   DOCKED TACTICAL INTERCEPT STREAM & -45DEG HAZARD HATCHING
-	   ========================================================================= */
-	.v-stream-dock {
-		flex: 0 0 39%;
-		min-height: 170px;
-		display: flex;
-		flex-direction: column;
-		background: #06090e;
-		border: 1px solid #223042;
-		clip-path: polygon(10px 0, 100% 0, 100% 100%, 0 100%, 0 10px);
-	}
-
-	.v-stream-toolbar {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 5px 10px;
-		background: #0a0f16;
-		border-bottom: 1px solid #223042;
-	}
-
-	.v-filter-blades {
-		display: flex;
-		align-items: center;
-		gap: 3px;
-	}
-
-	.v-filter-blade {
-		height: 23px;
-		padding: 0 12px;
-		border: 0;
-		background: #0e151f;
-		color: #cfd8e3;
-		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		font-weight: 600;
-		letter-spacing: 0.1em;
-		clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
-	}
-
-	.v-filter-blade[data-active='true'] {
-		background: #dff140;
-		color: #020407;
-	}
-
-	.v-filter-blade[data-danger='true'][data-active='true'] {
-		background: #ff3b38;
-		color: #f2f5f8;
-	}
-
-	.v-stream-search {
-		width: 240px;
-		height: 23px;
-		padding: 0 8px;
-		background: #020407;
-		border: 1px solid #223042;
-		outline: none;
-		color: #f2f5f8;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-	}
-
-	.v-stream-rows {
-		flex: 1;
-		min-height: 0;
-		overflow-y: auto;
-		display: flex;
-		flex-direction: column;
-	}
-
-	.v-stream-empty {
-		padding: 24px 16px;
-		text-align: center;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10.5px;
-		letter-spacing: 0.1em;
-		color: #cfd8e3;
-	}
-
-	.v-stream-row {
-		display: grid;
-		grid-template-columns: 18px 68px 112px 92px minmax(0, 1fr) auto 58px 72px;
-		align-items: center;
-		gap: 8px;
-		width: 100%;
-		min-height: 29px;
-		padding: 4px 10px;
-		border: 0;
-		border-bottom: 1px solid #121b27;
-		background: #06090e;
-		color: #dde4ed;
 		text-align: left;
 		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 11px;
+	}
+
+	.v-ledger-row:hover {
+		background: #141A21;
+	}
+
+	.v-ledger-row[data-verdict='STOPPED'] {
+		background: rgba(240, 68, 56, 0.05);
+	}
+
+	.v-ledger-row[data-selected='true'] {
+		background: #141A21;
+		border-left-color: #36BFFA;
+	}
+
+	.v-ledger-row[data-suppressed='true'] {
+		opacity: 0.5;
+	}
+
+	.v-col-time {
+		font-size: 10px;
+		color: #6E7E91;
+		white-space: nowrap;
 		font-variant-numeric: tabular-nums;
 	}
 
-	.v-stream-row:hover,
-	.v-stream-row[data-selected='true'] {
-		background-color: #101926;
-		outline: 1px solid #dff140;
-		outline-offset: -1px;
-	}
-
-	/* -45deg Tactical Hazard Hatching for Blocked Executions */
-	.v-hazard-blocked {
-		background-color: #0d0a0e !important;
-		background-image: repeating-linear-gradient(
-			-45deg,
-			rgba(255, 59, 56, 0.2) 0px,
-			rgba(255, 59, 56, 0.2) 6px,
-			transparent 6px,
-			transparent 12px
-		) !important;
-	}
-
-	.v-row-glyph {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-	}
-
-	.v-row-diamond {
-		width: 7px;
-		height: 7px;
-		background: #66eaff;
-		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
-	}
-
-	.v-row-diamond[data-tone='emerald'] {
-		background: #47ffb2;
-	}
-	.v-row-diamond[data-tone='amber'] {
-		background: #ffd166;
-	}
-	.v-row-diamond[data-tone='violet'] {
-		background: #c084fc;
-	}
-
-	.v-row-badge {
+	.v-verdict-cell {
 		font-size: 10px;
 		font-weight: 700;
-		letter-spacing: 0.08em;
-		color: #66eaff;
+		white-space: nowrap;
+		color: #36BFFA;
 	}
 
-	.v-row-badge[data-tone='rose'] {
-		color: #ffd6d6;
-	}
-	.v-row-badge[data-tone='emerald'] {
-		color: #47ffb2;
-	}
-	.v-row-badge[data-tone='amber'] {
-		color: #ffd166;
-	}
-	.v-row-badge[data-tone='violet'] {
-		color: #e9d5ff;
+	.v-verdict-cell[data-verdict='STOPPED'] {
+		color: #F04438;
 	}
 
-	.v-row-runtime {
-		color: #f2f5f8;
+	.v-verdict-cell[data-verdict='ALLOWED'] {
+		color: #28C780;
+	}
+
+	.v-verdict-cell[data-verdict='RECALLED'],
+	.v-verdict-cell[data-verdict='SAVED'] {
+		color: #36BFFA;
+	}
+
+	.v-verdict-cell[data-verdict='CONFLICT'] {
+		color: #F79009;
+	}
+
+	.v-col-source {
+		font-size: 10.5px;
+		color: #A3B1C2;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 
-	.v-row-tool {
-		color: #66eaff;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.v-row-target {
-		color: #dde4ed;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.v-row-rule {
-		padding: 1px 6px;
-		background: rgba(255, 59, 56, 0.22);
-		border-left: 2px solid #ff3b38;
-		font-size: 9.5px;
-		color: #ffd6d6;
-		white-space: nowrap;
-	}
-
-	.v-row-lat {
-		text-align: right;
-		color: #dff140;
-		font-size: 10.5px;
-	}
-
-	.v-row-age {
-		text-align: right;
-		color: #cfd8e3;
-		font-size: 9.5px;
-	}
-
-	/* =========================================================================
-	   RIGHT TACTICAL INSPECTOR DRAWER
-	   ========================================================================= */
-	.v-inspector-surface {
-		flex: 1;
-		min-height: 0;
+	.v-col-target {
 		display: flex;
-		flex-direction: column;
-		padding: 0;
-	}
-
-	.v-insp-tabs {
-		display: flex;
-		border-bottom: 1px solid #223042;
-		background: #0a0f16;
-	}
-
-	.v-insp-tab {
-		flex: 1;
-		height: 32px;
-		border: 0;
-		background: transparent;
-		color: #cfd8e3;
-		cursor: pointer;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-		font-weight: 600;
-		letter-spacing: 0.1em;
-		clip-path: polygon(7px 0, 100% 0, calc(100% - 7px) 100%, 0 100%);
-	}
-
-	.v-insp-tab[data-active='true'] {
-		background: #0e151f;
-		color: #dff140;
-		border-bottom: 2px solid #dff140;
-	}
-
-	.v-insp-body {
-		flex: 1;
-		min-height: 0;
-		overflow-y: auto;
-		padding: 12px;
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-	}
-
-	.v-insp-verdict-banner {
-		padding: 8px 10px;
-		background: #0a0f16;
-		border-left: 3px solid #00e68a;
-	}
-
-	.v-insp-verdict-banner[data-tone='rose'] {
-		border-left-color: #ff3b38;
-	}
-
-	.v-verdict-headline {
-		margin-top: 3px;
-		display: flex;
-		justify-content: space-between;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 16px;
-		font-weight: 700;
-		color: #f2f5f8;
-	}
-
-	.v-kv-list {
-		display: flex;
-		flex-direction: column;
-		gap: 5px;
-	}
-
-	.v-kv-row {
-		display: flex;
-		justify-content: space-between;
-		gap: 8px;
-		padding-bottom: 4px;
-		border-bottom: 1px solid #141e2b;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10.5px;
-		color: #cfd8e3;
-	}
-
-	.v-kv-row strong {
-		color: #f2f5f8;
-		text-align: right;
-		word-break: break-all;
-	}
-
-	.v-code-section {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.v-code-plate {
-		margin: 0;
-		padding: 8px 10px;
-		background: #0a0f16;
-		border: 1px solid #1b2838;
-		color: #dde4ed;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 11px;
-		line-height: 1.4;
-		white-space: pre-wrap;
-		word-break: break-all;
-		user-select: text;
-		max-height: 180px;
-		overflow-y: auto;
-	}
-
-	.v-digest-inline {
-		padding: 6px 8px;
-		background: #0a0f16;
-		border-left: 2px solid #00c8f0;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10.5px;
-		color: #66eaff;
-		word-break: break-all;
-		user-select: text;
-	}
-
-	.v-node-header {
-		display: flex;
-		justify-content: space-between;
 		align-items: center;
-		gap: 8px;
-	}
-
-	.v-memory-prose {
-		padding: 9px 10px;
-		background: #0a0f16;
-		border-left: 2px solid #47ffb2;
-		font-size: 12.5px;
-		line-height: 1.45;
-		color: #f2f5f8;
-		user-select: text;
-	}
-
-	.v-fsrs-bars {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-	}
-
-	.v-bar-row {
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-
-	.v-bar-lbl {
-		display: flex;
-		justify-content: space-between;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-		color: #cfd8e3;
-	}
-
-	.v-bar-track {
-		height: 6px;
-		background: #0e151f;
-		border: 1px solid #223042;
-	}
-
-	.v-bar-fill-mint {
-		height: 100%;
-		background: #00e68a;
-	}
-
-	.v-bar-fill-cyan {
-		height: 100%;
-		background: #00c8f0;
-	}
-
-	.v-tag-row {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 4px;
-	}
-
-	.v-tag-blade {
-		padding: 2px 8px;
-		background: #0e151f;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9.5px;
-		color: #66eaff;
-		clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%);
-	}
-
-	.v-action-row {
-		display: flex;
-		flex-wrap: wrap;
 		gap: 6px;
+		min-width: 0;
+		overflow: hidden;
 	}
 
-	.v-audit-item {
-		display: flex;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 4px 6px;
-		background: #0a0f16;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10px;
-		color: #dde4ed;
-	}
-
-	.v-empty-callout {
-		padding: 12px 10px;
-		background: #0a0f16;
-		border-left: 2px solid #3a516e;
-	}
-
-	.v-empty-title {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 10.5px;
-		font-weight: 600;
-		letter-spacing: 0.1em;
-		color: #dff140;
-		margin-bottom: 4px;
-	}
-
-	.v-empty-copy {
-		font-size: 11.5px;
-		line-height: 1.4;
-		color: #dde4ed;
-	}
-
-	.v-empty-copy code {
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		color: #66eaff;
-	}
-
-	.v-muted-line {
-		padding: 8px 6px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
+	.v-row-file {
+		padding: 0 5px;
+		height: 18px;
+		line-height: 16px;
+		background: #141A21;
+		border: 1px solid #232C38;
+		color: #36BFFA;
 		font-size: 9.5px;
-		letter-spacing: 0.1em;
-		color: #cfd8e3;
+		white-space: nowrap;
+		flex-shrink: 0;
 	}
 
-	.v-micro-clear {
+	.v-row-text {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: #EDF2F7;
+	}
+
+	.v-col-metric {
+		font-size: 10px;
+		color: #A3B1C2;
+		text-align: right;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.v-contra-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		padding: 6px 10px;
+		border-bottom: 1px solid #19202A;
+		background: rgba(247, 144, 9, 0.05);
+	}
+
+	.v-contra-pair {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+		flex: 1;
+	}
+
+	.v-contra-side {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 2px 4px;
+		background: transparent;
 		border: 0;
-		background: #172334;
-		color: #dff140;
-		padding: 1px 6px;
-		font-family: 'JetBrains Mono', ui-monospace, monospace;
-		font-size: 9px;
+		color: #EDF2F7;
+		font-family: inherit;
+		font-size: 10.5px;
+		text-align: left;
 		cursor: pointer;
 	}
 
-	.v-mt {
-		margin-top: 10px;
+	.v-contra-side:hover {
+		background: #141A21;
 	}
-	.v-mt-sm {
-		margin-top: 6px;
+
+	.v-contra-text {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
-	.v-mb {
-		margin-bottom: 4px;
+
+	.v-contra-actions {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-shrink: 0;
+	}
+
+	.v-rule-lat {
+		font-size: 10px;
+		color: #F79009;
+		white-space: nowrap;
+	}
+
+	.v-mini-suppress {
+		height: 22px;
+		padding: 0 7px;
+		background: #141A21;
+		border: 1px solid rgba(240, 68, 56, 0.45);
+		color: #F04438;
+		font-family: inherit;
+		font-size: 10px;
+		cursor: pointer;
+	}
+
+	.v-mini-suppress:hover {
+		border-color: #F04438;
+		background: rgba(240, 68, 56, 0.12);
 	}
 </style>

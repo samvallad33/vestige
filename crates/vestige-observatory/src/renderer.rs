@@ -1,13 +1,17 @@
-//! `wgpu` precision 3D `Strata` Causal Observatory rendering pipeline driven 100% by
-//! Slang-compiled WGSL shaders (`environment_sky`, `strata_chladni`, `causal_edges`, `tonemap`).
+//! `wgpu` 2.5D Architectural Causal DAG & PCB Execution Bus rendering pipeline driven 100% by
+//! Slang-compiled WGSL shaders (`environment_sky`, `strata_chladni`, `causal_edges`, `tonemap`)
+//! and native `CubeCL` (`wgpu`) parallel layout relaxation (`node_count >= 16`).
 //!
 //! Zero ungrounded screensaver compute passes, zero forced dummy instances (`0` nodes -> `0` draws,
-//! `0` edges -> `0` draws), zero temporal ghost smear, and zero chromatic aberration blur.
+//! `0` edges -> `0` draws), zero additive edge soup, and zero chromatic aberration blur.
 
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+use vestige_telemetry::fnv1a_64;
 
 use crate::gpu_types::{GpuCausalEdge, GpuStrataNode, ObservatoryUniforms};
 use crate::live_bridge::{LiveBridge, MAX_EDGES, MAX_NODES};
@@ -17,7 +21,6 @@ use crate::shaders;
 enum BlendMode {
     Replace,
     Alpha,
-    Additive,
 }
 
 struct ResizableTargets {
@@ -46,6 +49,13 @@ pub struct ObservatoryGpuCore {
     tonemap_pipeline: wgpu::RenderPipeline,
 
     targets: ResizableTargets,
+
+    #[cfg(not(target_arch = "wasm32"))]
+    cubecl_client: Option<cubecl::prelude::ComputeClient<cubecl::wgpu::WgpuRuntime>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cubecl_last_digest: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    cubecl_scratch: Box<[GpuStrataNode]>,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -89,7 +99,10 @@ impl std::future::Future for BufferMapFuture {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(res) = guard.0.take() {
             std::task::Poll::Ready(res)
         } else {
@@ -246,7 +259,9 @@ impl ObservatoryOffscreenRenderer {
 
         let slice = self.readback_buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            let mut guard = state_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = state_cb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.0 = Some(res);
             if let Some(waker) = guard.1.take() {
                 waker.wake();
@@ -305,6 +320,32 @@ impl ObservatoryOffscreenRenderer {
             sealed,
             is_live_birth,
         )
+    }
+
+    pub fn set_node_column_and_group(
+        &mut self,
+        idx: u32,
+        column: u32,
+        group_hash: u32,
+        suppressed: bool,
+    ) {
+        crate::wasm_api::set_node_column_and_group(idx, column, group_hash, suppressed);
+    }
+
+    pub fn set_causal_focus_uids(&mut self, flat_uid_pairs: &[u32]) {
+        crate::wasm_api::set_causal_focus_uids(flat_uid_pairs);
+    }
+
+    pub fn mark_node_suppressed(&mut self, uid_lo: u32, uid_hi: u32, suppressed: bool) {
+        crate::wasm_api::mark_node_suppressed(uid_lo, uid_hi, suppressed);
+    }
+
+    pub fn reset_replay_state(&mut self) {
+        crate::wasm_api::reset_replay_state();
+    }
+
+    pub fn set_top_down_plan(&mut self, plan_2d: bool) {
+        crate::wasm_api::set_top_down_plan(plan_2d);
     }
 
     pub fn set_strata_edges(&mut self, flat_quads: &[u32]) {
@@ -471,6 +512,32 @@ impl ObservatoryRenderer {
         )
     }
 
+    pub fn set_node_column_and_group(
+        &mut self,
+        idx: u32,
+        column: u32,
+        group_hash: u32,
+        suppressed: bool,
+    ) {
+        crate::wasm_api::set_node_column_and_group(idx, column, group_hash, suppressed);
+    }
+
+    pub fn set_causal_focus_uids(&mut self, flat_uid_pairs: &[u32]) {
+        crate::wasm_api::set_causal_focus_uids(flat_uid_pairs);
+    }
+
+    pub fn mark_node_suppressed(&mut self, uid_lo: u32, uid_hi: u32, suppressed: bool) {
+        crate::wasm_api::mark_node_suppressed(uid_lo, uid_hi, suppressed);
+    }
+
+    pub fn reset_replay_state(&mut self) {
+        crate::wasm_api::reset_replay_state();
+    }
+
+    pub fn set_top_down_plan(&mut self, plan_2d: bool) {
+        crate::wasm_api::set_top_down_plan(plan_2d);
+    }
+
     pub fn set_strata_edges(&mut self, flat_quads: &[u32]) {
         crate::wasm_api::set_strata_edges(flat_quads);
     }
@@ -573,12 +640,13 @@ impl ObservatoryGpuCore {
             BlendMode::Alpha,
             Some((true, wgpu::CompareFunction::LessEqual)),
         );
+        // Standard alpha blending with LessEqual depth test so PCB traces never wash out into additive white soup!
         let edges_pipeline = make_render_pipeline(
             &device,
             "causal_edges",
             &edges_mod,
             hdr_fmt,
-            BlendMode::Additive,
+            BlendMode::Alpha,
             Some((false, wgpu::CompareFunction::LessEqual)),
         );
         let tonemap_pipeline = make_render_pipeline(
@@ -638,6 +706,13 @@ impl ObservatoryGpuCore {
         let targets =
             create_resizable_targets(&device, w, h, &uniform_buf, &sampler, &tonemap_pipeline);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let cubecl_client = std::panic::catch_unwind(|| {
+            use cubecl::Runtime;
+            cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::DefaultDevice)
+        })
+        .ok();
+
         Self {
             device,
             queue,
@@ -655,7 +730,26 @@ impl ObservatoryGpuCore {
             edges_bg,
             tonemap_pipeline,
             targets,
+            #[cfg(not(target_arch = "wasm32"))]
+            cubecl_client,
+            #[cfg(not(target_arch = "wasm32"))]
+            cubecl_last_digest: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            cubecl_scratch: vec![bytemuck::Zeroable::zeroed(); MAX_NODES].into_boxed_slice(),
         }
+    }
+
+    /// Invoke GPU `CubeCL` (`WgpuRuntime`) 4-column bus relaxation directly on `nodes`
+    /// when `nodes.len() >= 16` on native `wgpu`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn relax_nodes_with_cubecl(&self, nodes: &mut [GpuStrataNode], dt_step: f32) -> bool {
+        if nodes.len() < 16 {
+            return false;
+        }
+        let Some(client) = self.cubecl_client.as_ref() else {
+            return false;
+        };
+        crate::cubecl_kernels::execute_native_cubecl_bus_relaxation(client, nodes, dt_step)
     }
 
     pub fn render_to_view(
@@ -685,10 +779,43 @@ impl ObservatoryGpuCore {
 
         self.queue
             .write_buffer(&self.uniform_buf, 0, bridge.uniforms_bytes());
+
         if n_nodes > 0 {
-            self.queue
-                .write_buffer(&self.node_buf, 0, bridge.nodes_bytes());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let count_usize = n_nodes as usize;
+                if count_usize >= 16 && self.cubecl_client.is_some() {
+                    let raw_bytes = bridge.nodes_bytes();
+                    let digest = fnv1a_64(raw_bytes);
+                    if digest != self.cubecl_last_digest {
+                        self.cubecl_scratch[..count_usize]
+                            .copy_from_slice(&bridge.nodes()[..count_usize]);
+                        if let Some(client) = self.cubecl_client.as_ref() {
+                            let _ = crate::cubecl_kernels::execute_native_cubecl_bus_relaxation(
+                                client,
+                                &mut self.cubecl_scratch[..count_usize],
+                                0.04,
+                            );
+                        }
+                        self.cubecl_last_digest = digest;
+                    }
+                    self.queue.write_buffer(
+                        &self.node_buf,
+                        0,
+                        bytemuck::cast_slice(&self.cubecl_scratch[..count_usize]),
+                    );
+                } else {
+                    self.queue
+                        .write_buffer(&self.node_buf, 0, bridge.nodes_bytes());
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.queue
+                    .write_buffer(&self.node_buf, 0, bridge.nodes_bytes());
+            }
         }
+
         if n_edges > 0 {
             self.queue
                 .write_buffer(&self.edge_buf, 0, bridge.edges_bytes());
@@ -700,7 +827,7 @@ impl ObservatoryGpuCore {
                 label: Some("observatory_precision_encoder"),
             });
 
-        // 1. HDR 3D Astrolabe + Machined Crystalline Polyhedra + Causal Optical Waveguides
+        // 1. HDR 2.5D CAD Lithography Workplane + Extruded Logic Slabs + 45-Degree Octilinear PCB Traces
         {
             let mut hdr_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr_scene_pass"),
@@ -710,9 +837,9 @@ impl ObservatoryGpuCore {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.001,
-                            g: 0.002,
-                            b: 0.004,
+                            r: 0.00273,
+                            g: 0.00334,
+                            b: 0.00425,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -730,23 +857,23 @@ impl ObservatoryGpuCore {
                 timestamp_writes: None,
             });
 
-            // 1a. Precision machined titanium-obsidian astrolabe stage & FSRS-7 horizon rings
+            // 1a. 4-Column Oxide / CAD Architectural Lithography Workplane
             hdr_pass.set_pipeline(&self.sky_pipeline);
             hdr_pass.set_bind_group(0, &self.sky_bg, &[]);
             hdr_pass.draw(0..3, 0..1);
 
-            // 1b. Real Strata crystalline polyhedra + 45-degree diamond Vernier reticles (0 when empty!)
+            // 1b. 42-vertex 2.5D Extruded Chamfered Logic Slabs & Gate Monoliths (0 when empty!)
             if n_nodes > 0 {
                 hdr_pass.set_pipeline(&self.strata_pipeline);
                 hdr_pass.set_bind_group(0, &self.strata_bg, &[]);
                 hdr_pass.draw(0..42, 0..n_nodes);
             }
 
-            // 1c. Real causal optical waveguide ribbons with directional chevrons (0 when empty!)
+            // 1c. 18-vertex (3-segment) 45-Degree Octilinear PCB Traces (0 when empty!)
             if n_edges > 0 && n_nodes > 0 {
                 hdr_pass.set_pipeline(&self.edges_pipeline);
                 hdr_pass.set_bind_group(0, &self.edges_bg, &[]);
-                hdr_pass.draw(0..6, 0..n_edges);
+                hdr_pass.draw(0..18, 0..n_edges);
             }
         }
 
@@ -856,18 +983,6 @@ fn make_render_pipeline(
     let blend = match blend_mode {
         BlendMode::Replace => Some(wgpu::BlendState::REPLACE),
         BlendMode::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
-        BlendMode::Additive => Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        }),
     };
 
     let depth_stencil = depth.map(|(write_enabled, compare)| wgpu::DepthStencilState {
@@ -914,15 +1029,17 @@ fn make_render_pipeline(
     clippy::expect_used,
     clippy::panic,
     clippy::float_cmp,
-    reason = "unit and headless Vulkan GPU integration test assertions"
+    reason = "unit and headless Vulkan Lavapipe GPU integration test assertions"
 )]
 mod tests {
     use super::*;
     use crate::gpu_types::{
-        EDGE_KIND_CONTRADICTS_BLOCK, EDGE_KIND_PASSPORT_FORK, NODE_KIND_DIRECTIVE,
-        NODE_KIND_INTERCEPT, NODE_KIND_MEMORY,
+        EDGE_KIND_CAUSAL, EDGE_KIND_CONTRADICTS_BLOCK, EDGE_KIND_PASSPORT_FORK, FOCUS_MASK_ACTIVE,
+        NODE_KIND_DIRECTIVE, NODE_KIND_INTERCEPT, NODE_KIND_MEMORY, NODE_KIND_PASSPORT,
     };
-    use crate::live_bridge::{invert_mat4, mul4};
+    use crate::live_bridge::{
+        DEFAULT_ORBIT_PITCH, TOP_DOWN_PLAN_PITCH, invert_mat4, mul4,
+    };
     use vestige_telemetry::{
         BlockReason, GateVerdict, OperatorPreToolUsePayload, PassportEventKind,
         PassportLifecyclePayload, RsbHydrationPayload, RuntimeKind, StrataCommitPayload,
@@ -951,13 +1068,13 @@ mod tests {
     }
 
     #[test]
-    fn inverse_view_proj_roundtrips_and_camera_never_auto_rotates() {
+    fn oblique_cad_camera_and_top_down_plan_glide_without_auto_rotation() {
         let mut bridge = LiveBridge::new();
         assert_eq!(bridge.node_count(), 0);
         assert_eq!(bridge.edge_count(), 0);
         assert_eq!(bridge.uniforms().energy_flux, [0.0, 0.0, 0.0, 0.0]);
+        assert!((bridge.orbit_pitch() - DEFAULT_ORBIT_PITCH).abs() < 1e-5);
 
-        bridge.set_camera_orbit(0.65, 0.38, 6.4);
         bridge.update_viewport(1440, 900, 0.016);
         let initial_cam = [
             bridge.uniforms().camera_pos[0],
@@ -980,6 +1097,28 @@ mod tests {
             );
         }
 
+        // Toggle top-down 2D CAD schematic plan (1.48 rad) and verify smooth glide
+        bridge.set_top_down_plan(true);
+        for _ in 0..80 {
+            bridge.step(0.016);
+        }
+        assert!(
+            (bridge.orbit_pitch() - TOP_DOWN_PLAN_PITCH).abs() < 0.01,
+            "expected pitch ~1.48, got {}",
+            bridge.orbit_pitch()
+        );
+
+        // Toggle back to 0.62 rad 2.5D oblique bus
+        bridge.set_top_down_plan(false);
+        for _ in 0..80 {
+            bridge.step(0.016);
+        }
+        assert!(
+            (bridge.orbit_pitch() - DEFAULT_ORBIT_PITCH).abs() < 0.01,
+            "expected pitch ~0.62, got {}",
+            bridge.orbit_pitch()
+        );
+
         let vp = bridge.uniforms().view_proj;
         let inv = invert_mat4(vp);
         let prod = mul4(vp, inv);
@@ -992,158 +1131,196 @@ mod tests {
     }
 
     #[test]
-    fn ray_picking_projection_and_critically_damped_focus_glide() {
+    fn slab_aabb_picking_projection_suppression_focus_and_replay_reset() {
         let mut bridge = LiveBridge::new();
         bridge.update_viewport(1440, 900, 0.016);
         assert_eq!(bridge.pick_node_at_ndc(0.0, 0.0), -1);
 
         let i0 = bridge.upsert_strata_node(0x1010_2020, 0xAAAA_BBBB, 42.0, 0.96, NODE_KIND_DIRECTIVE, 1, false);
         let i1 = bridge.upsert_strata_node(0x3030_4040, 0xCCCC_DDDD, 8.5, 0.88, NODE_KIND_MEMORY, 0, false);
-        let i2 = bridge.upsert_strata_node(0x5050_6060, 0xEEEE_FFFF, 1.1, 0.62, NODE_KIND_MEMORY, 0, false);
+        let i2 = bridge.upsert_strata_node(0x5050_6060, 0xEEEE_FFFF, 1.1, 0.62, NODE_KIND_MEMORY, 1, false);
         assert_eq!((i0, i1, i2), (0, 1, 2));
 
-        bridge.set_strata_edges(&[0, 1, 0, 1000, 1, 2, 1, 850]);
+        bridge.set_node_column_and_group(0, 0, 0xF11E_0001, false);
+        bridge.set_node_column_and_group(1, 0, 0xF11E_0001, false);
+        bridge.set_node_column_and_group(2, 3, 0xF11E_0002, false);
+
+        bridge.set_strata_edges(&[0, 1, 0, 1000, 1, 2, 0, 850]);
         assert_eq!(bridge.edge_count(), 2);
-        bridge.solve_strata_layout(64);
+        bridge.solve_strata_layout(48);
         bridge.update_viewport(1440, 900, 0.016);
 
         let t0 = std::time::Instant::now();
         for idx in 0..3_u32 {
             let proj = bridge.project_node_to_ndc(idx);
-            assert_eq!(proj[3], 1.0, "node {idx} should be visible in viewport: {proj:?}");
+            assert_eq!(proj[3], 1.0, "slab {idx} must be visible in 2.5D viewport: {proj:?}");
             let picked = bridge.pick_node_at_ndc(proj[0], proj[1]);
-            assert_eq!(picked, idx as i32, "projected NDC center must pick node {idx}");
+            assert_eq!(picked, idx as i32, "projected NDC center must pick slab {idx}");
         }
         let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / 3.0;
-        assert!(elapsed_us < 50.0, "ray pick took {elapsed_us:.2} us");
+        assert!(elapsed_us < 50.0, "ray-AABB slab pick took {elapsed_us:.2} us");
 
-        assert_eq!(bridge.node_uid_lo(0), 0x1010_2020);
-        assert_eq!(bridge.node_uid_hi(0), 0xAAAA_BBBB);
+        // Test mark_node_suppressed -> recessed terrace y = -0.22
+        bridge.mark_node_suppressed(0x3030_4040, 0xCCCC_DDDD, true);
+        bridge.solve_strata_layout(16);
+        assert!(bridge.nodes()[1].is_suppressed());
+        assert!((bridge.nodes()[1].pos_stability[1] - (-0.22)).abs() < 1e-4);
 
-        bridge.set_hovered_node(1);
-        bridge.set_selected_node(2);
-        assert_eq!(bridge.uniforms().counts[2], 2);
-        assert_eq!(bridge.uniforms().counts[3], 3);
+        // Test set_causal_focus_uids -> sets FOCUS_MASK_ACTIVE and NODE_FLAG_CAUSAL_FOCUS
+        bridge.set_causal_focus_uids(&[0x1010_2020, 0xAAAA_BBBB, 0x5050_6060, 0xEEEE_FFFF]);
+        assert_ne!(bridge.uniforms().sector_and_flags[0] & FOCUS_MASK_ACTIVE, 0);
+        assert!(bridge.nodes()[0].is_causal_focus());
+        assert!(!bridge.nodes()[1].is_causal_focus());
+        assert!(bridge.nodes()[2].is_causal_focus());
 
-        // Focus glide onto node 2
-        let target_pos = bridge.nodes()[2].pos_stability;
-        bridge.focus_on_node(2);
-        for _ in 0..80 {
-            bridge.step(0.016);
-        }
-        let ct = bridge.uniforms().camera_target;
-        assert!((ct[0] - target_pos[0]).abs() < 0.02);
-        assert!((ct[1] - target_pos[1]).abs() < 0.02);
-        assert!((ct[2] - target_pos[2]).abs() < 0.02);
-
-        bridge.clear_strata_graph();
-        assert_eq!(bridge.node_count(), 0);
-        assert_eq!(bridge.edge_count(), 0);
+        bridge.set_causal_focus_uids(&[]);
+        assert_eq!(bridge.uniforms().sector_and_flags[0] & FOCUS_MASK_ACTIVE, 0);
+        assert!(!bridge.nodes()[0].is_causal_focus());
     }
 
     #[test]
-    fn live_telemetry_ingestion_wires_intercept_shards_commits_and_passports() {
+    fn operator_pre_tool_use_prevents_false_directive_attribution_and_replays_deterministically() {
         let mut bridge = LiveBridge::new();
 
-        // Hydrate a constitutional directive rule OP-004
-        let rule_hash = fnv1a_64(b"OP-004");
-        let r_idx = bridge.upsert_strata_node(
-            (rule_hash & 0xFFFF_FFFF) as u32,
-            (rule_hash >> 32) as u32,
-            30.0,
+        // Bootstrap two Col 0 nodes: an unrelated high-stability directive OP-999 and a memory M1
+        let unrelated_dir = fnv1a_64(b"OP-999");
+        let mem_uid = 0xCAFE_0001_0000_0042_u64;
+        bridge.upsert_strata_node(
+            (unrelated_dir & 0xFFFF_FFFF) as u32,
+            (unrelated_dir >> 32) as u32,
+            99.0,
             0.99,
             NODE_KIND_DIRECTIVE,
             1,
             false,
         );
-        assert_eq!(r_idx, 0);
+        bridge.upsert_strata_node(
+            (mem_uid & 0xFFFF_FFFF) as u32,
+            (mem_uid >> 32) as u32,
+            8.0,
+            0.92,
+            NODE_KIND_MEMORY,
+            1,
+            false,
+        );
         bridge.solve_strata_layout(24);
 
-        // 1. OperatorPreToolUse(BLOCK) targeting a new resource -> spawns kind=2 shard at r=3.2 + block edge!
-        let mut block_p: OperatorPreToolUsePayload = bytemuck::Zeroable::zeroed();
-        block_p.runtime_id = RuntimeKind::ClaudeCode as u8;
-        block_p.verdict = GateVerdict::Block as u8;
-        block_p.block_reason = BlockReason::VestigeRules as u8;
-        block_p.latency_us = 410;
-        block_p.tool_name_hash = fnv1a_64(b"Bash");
-        block_p.target_resource_id = fnv1a_64(b"git push --force origin main");
-        block_p.tool_label_len = copy_truncated_utf8(b"Bash", &mut block_p.tool_label) as u8;
-        block_p.set_rule_id("OP-004");
-        assert!(bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(1, 100, &block_p).as_bytes()));
+        // 1. Tool call with NO prior hydration and NO matching rule_id -> MUST NOT link to OP-999!
+        let mut allow_a: OperatorPreToolUsePayload = bytemuck::Zeroable::zeroed();
+        allow_a.runtime_id = RuntimeKind::ClaudeCode as u8;
+        allow_a.verdict = GateVerdict::Pass as u8;
+        allow_a.session_hash = fnv1a_64(b"session-alpha");
+        allow_a.tool_name_hash = fnv1a_64(b"Bash");
+        allow_a.target_resource_id = fnv1a_64(b"cargo check");
+        allow_a.tool_label_len = copy_truncated_utf8(b"Bash", &mut allow_a.tool_label) as u8;
+        assert!(bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(1, 100, &allow_a).as_bytes()));
 
-        assert_eq!(bridge.node_count(), 2);
-        assert_eq!(bridge.nodes()[1].node_kind(), NODE_KIND_INTERCEPT);
-        let intercept_r =
-            (bridge.nodes()[1].pos_stability[0].powi(2) + bridge.nodes()[1].pos_stability[2].powi(2)).sqrt();
-        assert!((intercept_r - 3.2).abs() < 0.05);
-        assert_eq!(bridge.edge_count(), 1);
-        assert_eq!(bridge.edges()[0].edge_kind, EDGE_KIND_CONTRADICTS_BLOCK);
-        assert!(bridge.edges()[0].pulse() > 0.9);
+        // Verify OP-999 (idx 0) has ZERO incident edges!
+        assert!(
+            !bridge.edges().iter().any(|e| e.src_idx == 0 || e.dst_idx == 0),
+            "unrelated highest-stability directive OP-999 must NEVER receive false causal edges!"
+        );
+        // Verify Col 1 Agent Intent (-1.2), Col 2 Gate Monolith (+1.2, verdict +1.0), and Col 3 Outcome (+3.6) exist
+        assert!(bridge.nodes().iter().any(|n| n.node_kind() == NODE_KIND_PASSPORT && (n.pos_stability[0] - (-1.2)).abs() < 0.05));
+        assert!(bridge.nodes().iter().any(|n| n.node_kind() == NODE_KIND_INTERCEPT && (n.pos_stability[0] - 1.2).abs() < 0.05 && n.visual_state[2] > 0.5));
+        assert!(bridge.nodes().iter().any(|n| n.resolved_column() == 3 && (n.pos_stability[0] - 3.6).abs() < 0.05));
 
-        // 2. RsbHydration matching rule_hash surges hit_energy and incident edge
+        // 2. Second distinct Bash command in same session -> spawns a DISTINCT Gate Monolith in Col 2 (does NOT overwrite!)
+        let mut block_b: OperatorPreToolUsePayload = bytemuck::Zeroable::zeroed();
+        block_b.runtime_id = RuntimeKind::ClaudeCode as u8;
+        block_b.verdict = GateVerdict::Block as u8;
+        block_b.block_reason = BlockReason::VestigeRules as u8;
+        block_b.session_hash = fnv1a_64(b"session-alpha");
+        block_b.tool_name_hash = fnv1a_64(b"Bash");
+        block_b.target_resource_id = fnv1a_64(b"git push --force origin main");
+        block_b.tool_label_len = copy_truncated_utf8(b"Bash", &mut block_b.tool_label) as u8;
+        block_b.set_rule_id("OP-999");
+
+        // Hydrate M1 first so session-beta links Memory (Col 0) -> Agent Intent (Col 1)
         let rsb = RsbHydrationPayload {
             query_anchor: [65_536, 0, 0, 0],
             candidate_count: 16,
             winning_count: 1,
-            winning_node_ids: [rule_hash, 0, 0, 0],
+            winning_node_ids: [mem_uid, 0, 0, 0],
             fsrs_stability_deltas: [65_536, 0, 0, 0],
             retroactive_salience_boost: 65_536,
             _pad: 0,
             query_hash: 0x1234,
         };
+        block_b.session_hash = fnv1a_64(b"session-beta");
         assert!(bridge.ingest_bytes(TelemetryFrame::from_rsb_hydration(2, 200, &rsb).as_bytes()));
-        assert!(bridge.nodes()[0].visual_state[1] > 0.95);
+        assert!(bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(3, 300, &block_b).as_bytes()));
 
-        // 3. StrataCommit seals and flares a newly saved memory node
-        let mem_uid = 0xCAFE_BABE_1234_5678_u64;
-        bridge.upsert_strata_node(
-            (mem_uid & 0xFFFF_FFFF) as u32,
-            (mem_uid >> 32) as u32,
-            4.0,
-            0.92,
-            NODE_KIND_MEMORY,
-            0,
-            true,
-        );
-        let mut commit_p: StrataCommitPayload = bytemuck::Zeroable::zeroed();
-        commit_p.parent_count = 1;
-        commit_p.parent_edge_ids[0] = mem_uid;
-        assert!(
-            bridge.ingest_bytes(TelemetryFrame::from_strata_commit(3, 300, &commit_p).as_bytes())
-        );
-        let mem_idx = bridge
-            .find_node_by_uid((mem_uid & 0xFFFF_FFFF) as u32, (mem_uid >> 32) as u32)
-            .unwrap();
-        assert!(bridge.nodes()[mem_idx].is_sealed());
-        assert!(bridge.nodes()[mem_idx].visual_state[0] > 0.95);
-        assert!(bridge.uniforms().energy_flux[3] > 0.95);
+        let gate_nodes: Vec<&GpuStrataNode> = bridge
+            .nodes()
+            .iter()
+            .filter(|n| n.node_kind() == NODE_KIND_INTERCEPT)
+            .collect();
+        assert_eq!(gate_nodes.len(), 2, "two distinct Bash commands must create two distinct Col 2 Gate Monoliths");
+        assert!(gate_nodes.iter().any(|g| g.visual_state[2] < -0.5)); // STOP = -1.0
+        assert!(gate_nodes.iter().any(|g| g.visual_state[2] > 0.5));  // ALLOW = +1.0
 
-        // 4. PassportLifecycle(Fork) connects edge_kind == 3 (PassportFork)
-        let mut pass_p: PassportLifecyclePayload = bytemuck::Zeroable::zeroed();
-        pass_p.lifecycle_kind = PassportEventKind::Fork as u8;
-        pass_p.parent_branch_id = mem_uid;
-        pass_p.branch_id = 0x7777_8888_9999_AAAA;
-        assert!(
-            bridge.ingest_bytes(
-                TelemetryFrame::from_passport_lifecycle(4, 400, &pass_p).as_bytes()
-            )
-        );
+        // OP-999 matched exact fnv1a_64("OP-999") on block_b -> linked with EDGE_KIND_CONTRADICTS_BLOCK
         assert!(
             bridge
                 .edges()
                 .iter()
-                .any(|e| e.edge_kind == EDGE_KIND_PASSPORT_FORK)
+                .any(|e| e.src_idx == 0 && e.edge_kind == EDGE_KIND_CONTRADICTS_BLOCK)
+        );
+        // M1 (idx 1) was hydrated -> linked to session-beta Agent Intent with EDGE_KIND_CAUSAL
+        assert!(
+            bridge
+                .edges()
+                .iter()
+                .any(|e| e.src_idx == 1 && e.edge_kind == EDGE_KIND_CAUSAL)
         );
 
+        // Verify AudioTrigger consistency: 3.0 = gatePass, 2.0 = rsbHydration, 1.0 = gateBlock
         let mut triggers = [0.0_f32; 16];
         let trig_n = bridge.drain_audio_triggers(&mut triggers);
-        assert_eq!(trig_n, 2);
-        assert_eq!(triggers[0], 1.0); // gateBlock
+        assert_eq!(trig_n, 3);
+        assert_eq!(triggers[0], 3.0); // gatePass
         assert_eq!(triggers[4], 2.0); // rsbHydration
+        assert_eq!(triggers[8], 1.0); // gateBlock
+
+        // Verify StrataCommit & PassportLifecycle still wire cleanly
+        let mut commit_p: StrataCommitPayload = bytemuck::Zeroable::zeroed();
+        commit_p.parent_count = 1;
+        commit_p.parent_edge_ids[0] = mem_uid;
+        assert!(bridge.ingest_bytes(TelemetryFrame::from_strata_commit(4, 400, &commit_p).as_bytes()));
+
+        let mut pass_p: PassportLifecyclePayload = bytemuck::Zeroable::zeroed();
+        pass_p.lifecycle_kind = PassportEventKind::Fork as u8;
+        pass_p.parent_branch_id = mem_uid;
+        pass_p.branch_id = 0x7777_8888_9999_AAAA;
+        assert!(bridge.ingest_bytes(TelemetryFrame::from_passport_lifecycle(5, 500, &pass_p).as_bytes()));
+        assert!(bridge.edges().iter().any(|e| e.edge_kind == EDGE_KIND_PASSPORT_FORK));
+
+        // 3. Test reset_replay_state() -> strips transient live col 1/2/live-spawned nodes, keeps bootstrapped col 0 nodes,
+        // and replaying frames 1..=3 produces bit-identical state!
+        bridge.reset_replay_state();
+        assert_eq!(bridge.node_count(), 2, "only the 2 bootstrapped Strata nodes must remain after reset_replay_state");
+        assert_eq!(bridge.edge_count(), 0);
+        assert_eq!(bridge.uniforms().sector_and_flags[1], 0); // pass_count reset
+        assert_eq!(bridge.uniforms().sector_and_flags[2], 0); // block_count reset
+
+        // Replay frames 1, 2, 3 twice and verify 100% deterministic node & edge tables!
+        bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(1, 100, &allow_a).as_bytes());
+        bridge.ingest_bytes(TelemetryFrame::from_rsb_hydration(2, 200, &rsb).as_bytes());
+        bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(3, 300, &block_b).as_bytes());
+        let snap_nodes_1 = bridge.nodes().to_vec();
+        let snap_edges_1 = bridge.edges().to_vec();
+
+        bridge.reset_replay_state();
+        bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(1, 100, &allow_a).as_bytes());
+        bridge.ingest_bytes(TelemetryFrame::from_rsb_hydration(2, 200, &rsb).as_bytes());
+        bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(3, 300, &block_b).as_bytes());
+        assert_eq!(bridge.nodes(), snap_nodes_1.as_slice());
+        assert_eq!(bridge.edges(), snap_edges_1.as_slice());
     }
 
     #[test]
-    fn vulkan_executes_bespoke_slang_pipelines_and_cubecl_kernel() {
+    fn vulkan_lavapipe_verifies_4_column_cad_workplane_focus_dimming_octilinear_pcb_and_cubecl() {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..Default::default()
@@ -1164,7 +1341,7 @@ mod tests {
             .using_alignment(adapter.limits());
         let (device, queue) = futures_poll_block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("headless-vulkan-test"),
+                label: Some("headless-vulkan-wave2b-test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: limits,
                 ..Default::default()
@@ -1200,162 +1377,219 @@ mod tests {
         });
         let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Phase A: Render empty idle astrolabe (0 nodes, 0 edges) across two time steps
+        // Phase A: Empty idle CAD Lithography Workplane -> 0.0 motion across time steps,
+        // deep carbon #090B0E upper background, and crisp #1A222D / divider grid on workplane.
         let mut bridge = LiveBridge::new();
         bridge.update_viewport(w, h, 0.016);
         core.render_to_view(&out_view, &bridge, w, h);
-        let idle_rgba = readback_rgba(&device, &queue, &out_tex, w, h);
+        let idle_rgba_t0 = readback_rgba(&device, &queue, &out_tex, w, h);
 
-        bridge.step(0.50);
-        bridge.update_viewport(w, h, 0.50);
+        bridge.step(0.75);
+        bridge.update_viewport(w, h, 0.75);
         core.render_to_view(&out_view, &bridge, w, h);
-        let idle_rgba_later = readback_rgba(&device, &queue, &out_tex, w, h);
+        let idle_rgba_t1 = readback_rgba(&device, &queue, &out_tex, w, h);
 
-        // 100% calm precision instrument when idle: zero animated screensaver drift!
         assert_eq!(
-            idle_rgba, idle_rgba_later,
-            "idle empty observatory must be 100% calm with zero screensaver motion"
+            idle_rgba_t0, idle_rgba_t1,
+            "idle CAD lithography workplane must have 0.0 motion across frames"
         );
-        // Upper sky hemisphere above horizon must contain zero fake floating crystals
-        let upper_rows_bytes = ((h * 38 / 100) * w * 4) as usize;
-        let upper_lit = idle_rgba[..upper_rows_bytes]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[0] > 32 || px[1] > 40 || px[2] > 60)
-            .count();
-        assert_eq!(upper_lit, 0, "idle sky must have zero fake floating nodes");
 
-        let idle_engraved_rings = idle_rgba
+        // Top-left sky background pixel must match flat deep carbon #090B0E (~9, 11, 14) with zero glowing fog
+        let bg_px = &idle_rgba_t0[0..4];
+        assert!(
+            bg_px[0].abs_diff(9) <= 3 && bg_px[1].abs_diff(11) <= 3 && bg_px[2].abs_diff(14) <= 3,
+            "expected deep carbon #090B0E background, got rgba={bg_px:?}"
+        );
+
+        // Workplane must contain crisp rectilinear grid & lane divider pixels above #0D1117 base
+        let grid_pixels = idle_rgba_t0
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| px[2] > 45)
+            .filter(|px| px[2] >= 24 && px[2] <= 95)
             .count();
         assert!(
-            idle_engraved_rings > 200,
-            "idle astrolabe must render engraved FSRS-7 horizon rings and Vernier ticks"
+            grid_pixels > 400,
+            "CAD workplane must render rectilinear grid hairlines and 4-column lane dividers (got {grid_pixels})"
         );
 
-        // Phase B: Hydrate real Strata nodes + causal edges + live Operator block impulse
-        for k in 0..8_u32 {
-            let kind = if k == 0 {
-                NODE_KIND_DIRECTIVE
-            } else {
-                NODE_KIND_MEMORY
+        // Phase B: Populate >= 16 nodes across all 4 columns + octilinear PCB edges (exercises active CubeCL GPU relaxation in render_to_view!)
+        for k in 0..16_u32 {
+            let col = k % 4;
+            let kind = match col {
+                0 => if k == 0 { NODE_KIND_DIRECTIVE } else { NODE_KIND_MEMORY },
+                1 => NODE_KIND_PASSPORT,
+                2 => NODE_KIND_INTERCEPT,
+                _ => NODE_KIND_MEMORY,
             };
-            bridge.upsert_strata_node(
+            let idx = bridge.upsert_strata_node(
                 0xA000 + k * 97,
                 0xB000 + k,
-                24.0 / (k as f32 + 1.0),
-                0.95 - (k as f32) * 0.08,
+                16.0 / (k as f32 + 1.0),
+                0.92 - (k as f32) * 0.03,
                 kind,
-                u32::from(k % 2 == 0),
+                u32::from(col == 3 || k == 0),
                 false,
             );
+            bridge.set_node_column_and_group(idx as u32, col, (k / 4) + 1, false);
         }
         bridge.set_strata_edges(&[
-            0, 1, 0, 1000, 0, 2, 0, 1000, 1, 3, 1, 900, 2, 4, 0, 950, 3, 5, 0, 850, 4, 6, 3, 1000,
-            5, 7, 2, 1000,
+            0, 1, EDGE_KIND_CAUSAL, 1000,
+            1, 2, EDGE_KIND_CAUSAL, 1000,
+            2, 3, EDGE_KIND_CAUSAL, 1000,
+            4, 5, EDGE_KIND_CAUSAL, 1000,
+            5, 6, EDGE_KIND_CONTRADICTS_BLOCK, 1000,
         ]);
         bridge.solve_strata_layout(48);
-        bridge.set_selected_node(0);
 
-        let mut block_p: OperatorPreToolUsePayload = bytemuck::Zeroable::zeroed();
-        block_p.runtime_id = RuntimeKind::Codex as u8;
-        block_p.verdict = GateVerdict::Block as u8;
-        block_p.latency_us = 310;
-        block_p.target_resource_id = fnv1a_64(b"rm -rf /");
-        block_p.tool_label_len = copy_truncated_utf8(b"Bash", &mut block_p.tool_label) as u8;
-        bridge.ingest_bytes(TelemetryFrame::from_pre_tool_use(1, 100, &block_p).as_bytes());
-
-        bridge.step(0.016);
+        // Settle all transient pulses to 0.0 and verify 100% motionless PCB traces & slabs when idle!
         bridge.update_viewport(w, h, 0.016);
         core.render_to_view(&out_view, &bridge, w, h);
+        let populated_t0 = readback_rgba(&device, &queue, &out_tex, w, h);
 
-        let active_rgba = readback_rgba(&device, &queue, &out_tex, w, h);
-        let changed_pixels = active_rgba
+        bridge.step(0.60);
+        bridge.update_viewport(w, h, 0.60);
+        core.render_to_view(&out_view, &bridge, w, h);
+        let populated_t1 = readback_rgba(&device, &queue, &out_tex, w, h);
+
+        assert_eq!(
+            populated_t0, populated_t1,
+            "populated 4-column slabs and octilinear PCB traces must have 0.0 perpetual motion when idle!"
+        );
+
+        let slab_edge_diff = populated_t0
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(idle_rgba.as_chunks::<4>().0.iter())
+            .zip(idle_rgba_t0.as_chunks::<4>().0.iter())
             .filter(|(a, b)| {
-                a[0].abs_diff(b[0]) > 20 || a[1].abs_diff(b[1]) > 20 || a[2].abs_diff(b[2]) > 20
+                a[0].abs_diff(b[0]) > 12 || a[1].abs_diff(b[1]) > 12 || a[2].abs_diff(b[2]) > 12
             })
             .count();
         assert!(
-            changed_pixels > 800,
-            "populated observatory must render bright crystals, edges, and shockwaves (changed={changed_pixels})"
+            slab_edge_diff > 1_200,
+            "16 extruded slabs and 3-segment PCB traces must render clearly across the 4 columns (diff={slab_edge_diff})"
         );
-        if let Ok(ppm_path) = std::env::var("OBSERVATORY_DUMP_PPM") {
+
+        // Phase C: Verify Focus-Cone Dimming (`FOCUS_MASK_ACTIVE`) dims unfocused slabs while illuminating focused lineage
+        let unfocused_proj = bridge.project_node_to_ndc(12); // node 12 is NOT in focus chain 0->1->2->3
+        assert_eq!(unfocused_proj[3], 1.0);
+        let uf_px_x = (((unfocused_proj[0] * 0.5) + 0.5) * (w as f32)).clamp(0.0, (w - 1) as f32) as usize;
+        let uf_px_y = (((-unfocused_proj[1] * 0.5) + 0.5) * (h as f32)).clamp(0.0, (h - 1) as f32) as usize;
+        let uf_offset = (uf_px_y * (w as usize) + uf_px_x) * 4;
+        let luma_before = u32::from(populated_t0[uf_offset])
+            + u32::from(populated_t0[uf_offset + 1])
+            + u32::from(populated_t0[uf_offset + 2]);
+
+        bridge.set_causal_focus_uids(&[
+            bridge.node_uid_lo(0), bridge.node_uid_hi(0),
+            bridge.node_uid_lo(1), bridge.node_uid_hi(1),
+            bridge.node_uid_lo(2), bridge.node_uid_hi(2),
+            bridge.node_uid_lo(3), bridge.node_uid_hi(3),
+        ]);
+        core.render_to_view(&out_view, &bridge, w, h);
+        let focused_rgba = readback_rgba(&device, &queue, &out_tex, w, h);
+
+        let luma_after = u32::from(focused_rgba[uf_offset])
+            + u32::from(focused_rgba[uf_offset + 1])
+            + u32::from(focused_rgba[uf_offset + 2]);
+        assert!(
+            luma_after < luma_before,
+            "unfocused slab at ({uf_px_x},{uf_px_y}) must dim under FOCUS_MASK_ACTIVE (before={luma_before}, after={luma_after})"
+        );
+
+        // Focused cyan PCB trace / bevel rim pixels (#36BFFA -> high B & G) must increase under WHY causal focus!
+        let cyan_before = populated_t0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[2] > 170 && px[1] > 120 && px[0] < 110)
+            .count();
+        let cyan_after = focused_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[2] > 170 && px[1] > 120 && px[0] < 110)
+            .count();
+        assert!(
+            cyan_after > cyan_before,
+            "active WHY causal focus must illuminate #36BFFA cyan bevel rims and octilinear PCB conductors (before={cyan_before}, after={cyan_after})"
+        );
+
+        // Phase D: Verify 3-segment 45-degree octilinear PCB trace routing on GPU pixels!
+        // Place two focused nodes across Col 0 (-3.6, z=-1.0) -> Col 1 (-1.2, z=+0.6):
+        // Port P0 = (-3.255, y, -1.0), Port P3 = (-1.545, y, +0.6) => dx = 1.71, dz = 1.60 (adz <= adx).
+        // Horizontal segment 0 runs at z = -1.0, 45-degree diagonal segment 1 bends across center, horizontal segment 2 docks at z = +0.6.
+        let mut pcb_bridge = LiveBridge::new();
+        pcb_bridge.set_camera_orbit(0.0, TOP_DOWN_PLAN_PITCH, 7.6);
+        let a0_idx = pcb_bridge.upsert_strata_node(0x1111, 0x0001, 10.0, 0.90, NODE_KIND_MEMORY, 1, false);
+        let a1_idx = pcb_bridge.upsert_strata_node(0x1112, 0x0001, 8.0, 0.55, NODE_KIND_DIRECTIVE, 1, false);
+        let b_idx = pcb_bridge.upsert_strata_node(0x2222, 0x0002, 5.0, 0.90, NODE_KIND_PASSPORT, 0, false);
+        let c_idx = pcb_bridge.upsert_strata_node(0x3333, 0x0003, 2.0, 1.00, NODE_KIND_INTERCEPT, 0, false);
+        pcb_bridge.set_node_column_and_group(a0_idx as u32, 0, 10, false);
+        pcb_bridge.set_node_column_and_group(a1_idx as u32, 0, 10, false);
+        pcb_bridge.set_node_column_and_group(b_idx as u32, 1, 20, false);
+        pcb_bridge.set_node_column_and_group(c_idx as u32, 2, 20, false);
+        pcb_bridge.set_strata_edges(&[
+            0, 2, EDGE_KIND_CAUSAL, 1000,
+            1, 3, EDGE_KIND_CONTRADICTS_BLOCK, 1000,
+            2, 3, EDGE_KIND_CONTRADICTS_BLOCK, 1000,
+        ]);
+        pcb_bridge.solve_strata_layout(32);
+
+        // First render with 0 edges at identical 2-row fan-in coordinates
+        pcb_bridge.set_strata_edges(&[]);
+        pcb_bridge.update_viewport(w, h, 0.016);
+        core.render_to_view(&out_view, &pcb_bridge, w, h);
+        let no_edge_rgba = readback_rgba(&device, &queue, &out_tex, w, h);
+
+        // Re-enable fan-in 3-segment 45-degree octilinear PCB edges (`dz != 0` forces horizontal -> 45° diagonal -> horizontal bends!)
+        pcb_bridge.set_strata_edges(&[
+            0, 2, EDGE_KIND_CAUSAL, 1000,
+            1, 3, EDGE_KIND_CONTRADICTS_BLOCK, 1000,
+            2, 3, EDGE_KIND_CONTRADICTS_BLOCK, 1000,
+        ]);
+        pcb_bridge.set_causal_focus_uids(&[
+            0x1111, 0x0001,
+            0x1112, 0x0001,
+            0x2222, 0x0002,
+            0x3333, 0x0003,
+        ]);
+        core.render_to_view(&out_view, &pcb_bridge, w, h);
+        let with_pcb_rgba = readback_rgba(&device, &queue, &out_tex, w, h);
+
+        let pcb_trace_pixels = with_pcb_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(no_edge_rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| {
+                // Cyan (#36BFFA) or Crimson (#F04438) illuminated 3-segment PCB trace pixels
+                (a[2] > b[2].saturating_add(70)) || (a[0] > b[0].saturating_add(90))
+            })
+            .count();
+        assert!(
+            pcb_trace_pixels > 120,
+            "3-segment 45-degree octilinear PCB traces must illuminate cyan & crimson spans between columns (got {pcb_trace_pixels})"
+        );
+
+        if let Ok(dump_dir) = std::env::var("OBSERVATORY_DUMP_DIR") {
             use std::io::Write;
-            let mut f = std::fs::File::create(ppm_path).unwrap();
-            writeln!(f, "P6
+            for (fname, buf) in [("populated.ppm", &populated_t0), ("focused.ppm", &focused_rgba), ("pcb_topdown.ppm", &with_pcb_rgba)] {
+                let mut f = std::fs::File::create(format!("{dump_dir}/{fname}")).unwrap();
+                writeln!(f, "P6
 {w} {h}
 255").unwrap();
-            for px in active_rgba.as_chunks::<4>().0 {
-                f.write_all(&px[..3]).unwrap();
+                for px in buf.as_chunks::<4>().0 {
+                    f.write_all(&px[..3]).unwrap();
+                }
             }
         }
 
-        // Phase C: Exercise CubeCL parallel WgpuRuntime repulsion kernel on headless Vulkan
-        {
-            use crate::cubecl_kernels::gpu_cube_kernel::cubecl_strata_repulsion_step;
-            use cubecl::prelude::*;
-            use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
-
-            let c_dev = WgpuDevice::DefaultDevice;
-            let client = WgpuRuntime::client(&c_dev);
-            let input_floats: [f32; 16] = [
-                1.2, 0.1, 0.0, 1.2, -1.2, -0.1, 0.2, 1.2, 0.0, 0.2, 2.4, 2.4, 0.3, -0.2, -3.0, 3.0,
-            ];
-            let in_handle = client.create_from_slice(bytemuck::cast_slice(&input_floats));
-            let out_handle = client.empty(size_of_val(&input_floats));
-
-            unsafe_free_cubecl_launch(&client, &in_handle, &out_handle, 4);
-
-            let bytes = client.read_one(out_handle);
-            let out_floats: &[f32] = bytemuck::cast_slice(&bytes);
-            assert_eq!(out_floats.len(), 16);
-            assert!(out_floats.iter().all(|v| v.is_finite()));
-            let _ = cubecl_strata_repulsion_step::launch::<WgpuRuntime>;
-        }
-    }
-
-    fn unsafe_free_cubecl_launch(
-        client: &cubecl::prelude::ComputeClient<cubecl::wgpu::WgpuRuntime>,
-        in_handle: &cubecl::server::Handle,
-        out_handle: &cubecl::server::Handle,
-        n: usize,
-    ) {
-        use crate::cubecl_kernels::gpu_cube_kernel::cubecl_strata_repulsion_step;
-        use cubecl::prelude::*;
-        let shape = [n * 4];
-        let strides = [1_usize];
-        let in_ref = TensorHandleRef::<cubecl::wgpu::WgpuRuntime> {
-            handle: in_handle,
-            strides: &strides,
-            shape: &shape,
-            elem_size: size_of::<f32>(),
-            runtime: std::marker::PhantomData,
-        };
-        let out_ref = TensorHandleRef::<cubecl::wgpu::WgpuRuntime> {
-            handle: out_handle,
-            strides: &strides,
-            shape: &shape,
-            elem_size: size_of::<f32>(),
-            runtime: std::marker::PhantomData,
-        };
-        cubecl_strata_repulsion_step::launch::<cubecl::wgpu::WgpuRuntime>(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(16),
-            in_ref.as_array_arg(1),
-            out_ref.as_array_arg(1),
-            ScalarArg::new(n),
-            ScalarArg::new(0.05_f32),
-        )
-        .unwrap();
+        // Phase E: Explicitly verify ObservatoryGpuCore::relax_nodes_with_cubecl on 16 nodes
+        let mut nodes_copy = bridge.nodes().to_vec();
+        assert!(core.relax_nodes_with_cubecl(&mut nodes_copy, 0.04));
+        assert!(nodes_copy.iter().all(|n| n.pos_stability[0].is_finite() && n.pos_stability[2].is_finite()));
     }
 
     fn readback_rgba(

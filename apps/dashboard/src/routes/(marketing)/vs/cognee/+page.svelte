@@ -28,7 +28,7 @@
 						name: 'What is the best local Rust alternative to the Cognee MCP memory server?',
 						acceptedAnswer: {
 							'@type': 'Answer',
-							text: 'Vestige replaces Cognee Python ETL, vector, and graph database stacks with a single local Rust binary that runs at $0.00 API cost while adding 102 PreToolUse safety guardrails and BLAKE3 hash-chained audit logs.'
+							text: 'Vestige replaces Cognee Python ETL, vector, and graph database stacks with a single local Rust binary that runs at $0.00 API cost while adding 102 PreToolUse deterministic execution gates and BLAKE3 hash-chained audit logs.'
 						}
 					},
 					{
@@ -46,7 +46,7 @@
 </script>
 
 <HubShell
-	title="Vestige vs Cognee MCP | Local Rust Memory and Guardrails Without Python ETL"
+	title="Vestige vs Cognee MCP | Local Rust Memory and Pre-Execution Authority Without Python ETL"
 	description="Compare Vestige and the Cognee MCP Memory Server across setup footprint, LLM cognify API costs, CPU retrieval benchmarks, 102 PreToolUse safety hooks, and signed DSSE audit proofs."
 	path="/vs/cognee/"
 	{jsonLd}

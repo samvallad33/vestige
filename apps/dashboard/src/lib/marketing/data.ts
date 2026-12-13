@@ -97,7 +97,7 @@ export const MEM0_COMPARISON: ComparisonRow[] = [
 		competitor: '80.0% in the Agent Memory Benchmark comparison table'
 	},
 	{
-		dimension: 'Execution safety guardrails',
+		dimension: 'Deterministic execution gates',
 		vestige: 'Includes 102 deterministic PreToolUse block rules via native vestige-hook',
 		competitor: 'Memory storage layer only with no pre-execution command firewall'
 	},
@@ -168,7 +168,7 @@ export const CLAUDE_MEM_COMPARISON: ComparisonRow[] = [
 	{
 		dimension: 'Core engine and storage model',
 		vestige: 'Native Rust binary writing an append-only BLAKE3 hash-chained Strata ledger on disk',
-		competitor: 'TypeScript worker service combining SQLite tables with a local Chroma vector database'
+		competitor: 'TypeScript worker service combining local relational tables with a Chroma vector database'
 	},
 	{
 		dimension: 'Compression vs exact provenance',
@@ -316,7 +316,7 @@ export const COMPARISON_CATALOG: ComparisonCard[] = [
 		slug: 'mcp-security',
 		href: '/vs/mcp-security/',
 		name: 'Vestige vs nono, Skylos, and Snyk agent-scan',
-		category: 'MCP Security & Guardrails',
+		category: 'MCP Security & Pre-Execution Authority',
 		summary: 'Unifies 102 PreToolUse command blocks, O(1) owner directives, BLAKE3 audit logs, and offline DSSE PR proofs.'
 	}
 ];
@@ -380,7 +380,7 @@ export function baseSoftwareSchema() {
 		url: SITE_URL,
 		codeRepository: REPO_URL,
 		description:
-			'Local-first Rust command guardrails, tamper-evident BLAKE3 audit logs, and deterministic zero-vector cross-session memory for AI coding agents.',
+			'Local-first Rust pre-execution authority, deterministic execution gates, tamper-evident BLAKE3 audit logs, and zero-vector cross-session memory for AI coding agents.',
 		offers: {
 			'@type': 'Offer',
 			price: '0',
