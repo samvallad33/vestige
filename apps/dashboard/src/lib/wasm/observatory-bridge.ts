@@ -208,6 +208,7 @@ export interface ObservatoryStatus {
 	audioReady: boolean;
 	audioMuted: boolean;
 	plan2d: boolean;
+	zoomedIn: boolean;
 	eventsDropped: number;
 	frameCount: number;
 	scrubIndex: number;
@@ -537,50 +538,65 @@ function rectsOverlap(a: Rect2D, b: Rect2D, pad = 14): boolean {
 
 /**
  * Pure 2D bounding-box collision-culling solver for up to `maxCallouts` projected
- * blueprint tags across the 4 Causal Bus columns. Two callouts NEVER overlap.
+ * chamfered telemetry blades across the 4 Causal Bus columns. Two callouts NEVER overlap,
+ * and zoomed-in 3D hardware sculptures reserve a wide hero exclusion zone so callouts
+ * frame the sculpture from the side instead of occluding its 3D silhouette.
  */
 export function cullCalloutOverlaps(
 	candidates: CalloutPlacementCandidate[],
 	viewportW: number,
 	viewportH: number,
-	maxCallouts = 10
+	maxCallouts = 10,
+	zoomedIn = false
 ): ProjectedDiegeticCallout[] {
 	if (viewportW < 120 || viewportH < 90 || candidates.length === 0) return [];
 	const sorted = [...candidates].sort((a, b) => b.priority - a.priority);
 	const accepted: ProjectedDiegeticCallout[] = [];
 	const occupied: Rect2D[] = [];
 
-	// Reserve target diamond reticle footprints for top candidates
 	const boxH = 42;
 	const topHeaderMargin = 32;
+	const bottomHudMargin = 34;
 	const edgePad = 8;
 
-	for (const cand of sorted) {
+	for (let cIdx = 0; cIdx < sorted.length; cIdx++) {
+		const cand = sorted[cIdx];
 		if (accepted.length >= maxCallouts) break;
-		if (cand.tx < 16 || cand.tx > viewportW - 16 || cand.ty < topHeaderMargin || cand.ty > viewportH - 12) {
+		if (
+			cand.tx < 16 ||
+			cand.tx > viewportW - 16 ||
+			cand.ty < topHeaderMargin ||
+			cand.ty > viewportH - 12
+		) {
 			continue;
 		}
 
 		const estimatedChars = Math.max(cand.eyebrow.length * 6.1, cand.primary.length * 6.8);
-		const boxW = Math.round(Math.max(196, Math.min(292, estimatedChars + 26)));
+		const boxW = Math.round(Math.max(198, Math.min(294, estimatedChars + 28)));
 
-		const preferRight = cand.tx < viewportW * 0.68;
+		const isHeroZoomTarget = zoomedIn && (cIdx === 0 || cand.focused);
+		const preferRight = cand.tx < viewportW * (isHeroZoomTarget ? 0.56 : 0.68);
 		const sides: Array<1 | -1> = preferRight ? [1, -1] : [-1, 1];
-		const dyOffsets = [-38, 22, -74, 58, -108, 92];
+		const dyOffsets = isHeroZoomTarget
+			? [-86, 62, -124, 98, -48, 34]
+			: [-40, 24, -76, 60, -110, 94];
 
 		let placed: ProjectedDiegeticCallout | null = null;
 
 		for (const dy of dyOffsets) {
 			if (placed) break;
 			for (const side of sides) {
-				const diag = 16;
+				const diag = isHeroZoomTarget ? 82 : 18;
 				const elbowX = Math.round(cand.tx + side * diag);
-				const elbowY = Math.round(cand.ty + (dy < 0 ? -12 : 12));
-				const rawBoxX = side === 1 ? elbowX + 4 : elbowX - boxW - 4;
+				const elbowY = Math.round(cand.ty + (dy < 0 ? (isHeroZoomTarget ? -34 : -13) : isHeroZoomTarget ? 28 : 13));
+				const rawBoxX = side === 1 ? elbowX + 6 : elbowX - boxW - 6;
 				const rawBoxY = Math.round(cand.ty + dy);
 
 				const boxX = Math.max(edgePad, Math.min(viewportW - boxW - edgePad, rawBoxX));
-				const boxY = Math.max(topHeaderMargin, Math.min(viewportH - boxH - edgePad, rawBoxY));
+				const boxY = Math.max(
+					topHeaderMargin,
+					Math.min(viewportH - boxH - bottomHudMargin, rawBoxY)
+				);
 				const rect: Rect2D = {
 					x0: boxX,
 					y0: boxY,
@@ -588,13 +604,21 @@ export function cullCalloutOverlaps(
 					y1: boxY + boxH
 				};
 
-				// Prevent covering own target diamond reticle
-				const ownTarget: Rect2D = {
-					x0: cand.tx - 10,
-					y0: cand.ty - 10,
-					x1: cand.tx + 10,
-					y1: cand.ty + 10
-				};
+				// Keep zoomed-in 3D hardware sculptures (including tall 3.5x Crimson Arrest Pylons) completely unobstructed
+				const ownTarget: Rect2D = isHeroZoomTarget
+					? {
+							x0: cand.tx - 78,
+							y0: cand.ty - 94,
+							x1: cand.tx + 78,
+							y1: cand.ty + 46
+						}
+					: {
+							x0: cand.tx - 12,
+							y0: cand.ty - 12,
+							x1: cand.tx + 12,
+							y1: cand.ty + 12
+						};
+
 				if (rectsOverlap(rect, ownTarget, 2)) continue;
 				if (occupied.some((occ) => rectsOverlap(rect, occ, 6))) continue;
 
@@ -648,6 +672,7 @@ export class ObservatoryHost {
 	private destroyed = false;
 	private lastTs = 0;
 	private hudTickAccum = 0;
+	private cameraGlideTimer = 0;
 	private canvas: HTMLCanvasElement | null = null;
 	private ctx2d: CanvasRenderingContext2D | null = null;
 	private audioCtx: AudioContext | null = null;
@@ -658,6 +683,7 @@ export class ObservatoryHost {
 
 	private mode = 'CausalBus';
 	private plan2d = false;
+	private zoomedIn = false;
 	private connected = false;
 	private daemonVersion = '';
 	private daemonUptimeSecs = 0;
@@ -671,8 +697,8 @@ export class ObservatoryHost {
 	private railFlash: 'none' | 'block' | 'commit' | 'rsb' = 'none';
 	private railFlashTimer = 0;
 	private orbitYaw = 0;
-	private orbitPitch = 0.35;
-	private orbitDistance = 6.2;
+	private orbitPitch = 0.62;
+	private orbitDistance = 7.6;
 
 	private basePassCount = 0;
 	private baseBlockCount = 0;
@@ -722,6 +748,7 @@ export class ObservatoryHost {
 	private hoveredEntityKey: string | null = null;
 	private selectedEntityKey: string | null = null;
 	private focusUidKeys = new Set<string>();
+	private lastFocusFlatUids = new Uint32Array(0);
 	private activeFilterQuery = '';
 	private activeRuntimeFilter = 'ALL';
 
@@ -735,6 +762,10 @@ export class ObservatoryHost {
 
 	constructor(callbacks: ObservatoryHostCallbacks = {}) {
 		this.callbacks = callbacks;
+	}
+
+	private armCameraGlide(seconds = 1.65): void {
+		this.cameraGlideTimer = Math.max(this.cameraGlideTimer, seconds);
 	}
 
 	setMode(mode: string): void {
@@ -756,6 +787,10 @@ export class ObservatoryHost {
 
 	setTopDownPlan(plan2d: boolean): void {
 		this.plan2d = plan2d;
+		if (plan2d) {
+			this.zoomedIn = false;
+		}
+		this.armCameraGlide(1.4);
 		if (this.wasm && typeof this.wasm.set_top_down_plan === 'function') {
 			this.wasm.set_top_down_plan(plan2d);
 		} else if (this.wasm && typeof this.wasm.set_camera_orbit === 'function') {
@@ -784,6 +819,7 @@ export class ObservatoryHost {
 			flat[i * 2 + 1] = hi;
 			this.focusUidKeys.add(`${hi}:${lo}`);
 		}
+		this.lastFocusFlatUids = flat;
 		if (this.wasm && typeof this.wasm.set_causal_focus_uids === 'function') {
 			this.wasm.set_causal_focus_uids(flat);
 		}
@@ -794,9 +830,16 @@ export class ObservatoryHost {
 	clearSelection(): void {
 		this.selectedGpuIdx = -1;
 		this.selectedEntityKey = null;
+		this.zoomedIn = false;
+		this.orbitYaw = 0;
+		this.orbitPitch = 0.62;
+		this.orbitDistance = 7.6;
 		this.focusUidKeys.clear();
+		this.lastFocusFlatUids = new Uint32Array(0);
+		this.armCameraGlide(1.65);
 		if (this.wasm) {
 			this.wasm.set_selected_node(-1);
+			this.wasm.focus_on_node(-1);
 			if (typeof this.wasm.set_causal_focus_uids === 'function') {
 				this.wasm.set_causal_focus_uids(new Uint32Array(0));
 			}
@@ -821,6 +864,7 @@ export class ObservatoryHost {
 			}
 		}
 		this.suppressedCount = this.nodes.filter((n) => n.isSuppressed).length;
+		this.armCameraGlide(0.9);
 		this.updateProjectedCallouts();
 		this.notify();
 	}
@@ -828,6 +872,7 @@ export class ObservatoryHost {
 	orbitBy(deltaYaw: number, deltaPitch: number): void {
 		this.orbitYaw += deltaYaw;
 		this.orbitPitch = Math.max(-1.15, Math.min(1.15, this.orbitPitch + deltaPitch));
+		this.armCameraGlide(0.95);
 		if (this.wasm) {
 			if (typeof this.wasm.orbit_camera === 'function') {
 				this.wasm.orbit_camera(deltaYaw, deltaPitch);
@@ -839,7 +884,9 @@ export class ObservatoryHost {
 	}
 
 	zoomBy(deltaDistance: number): void {
-		this.orbitDistance = Math.max(2.0, Math.min(14.0, this.orbitDistance + deltaDistance));
+		this.orbitDistance = Math.max(1.85, Math.min(14.0, this.orbitDistance + deltaDistance));
+		this.zoomedIn = this.orbitDistance < 4.5;
+		this.armCameraGlide(0.95);
 		if (this.wasm) {
 			if (typeof this.wasm.zoom_camera === 'function') {
 				this.wasm.zoom_camera(deltaDistance);
@@ -848,12 +895,54 @@ export class ObservatoryHost {
 			}
 		}
 		this.updateProjectedCallouts();
+		this.notify();
 	}
 
-	resetCamera(): void {
+	/**
+	 * Smoothly swoops and zooms the 3D WebGPU camera directly onto the selected hardware
+	 * sculpture (or automatically locks onto the most recent STOPPED gate if none selected).
+	 */
+	zoomInInspect(): CausalBusEntity | null {
+		if (this.plan2d) {
+			this.plan2d = false;
+			this.wasm?.set_top_down_plan?.(false);
+		}
+		if (this.selectedEntityKey) {
+			const current = this.entitiesByKey.get(this.selectedEntityKey) ?? null;
+			if (current && current.gpuIdx >= 0) {
+				this.zoomedIn = true;
+				this.orbitDistance = 2.55;
+				this.orbitPitch = 0.39;
+				this.armCameraGlide(1.65);
+				this.wasm?.focus_on_node(current.gpuIdx);
+				this.updateProjectedCallouts();
+				this.notify();
+				return current;
+			}
+		}
+		// Pick highest-priority live entity (most recent STOPPED gate first)
+		let best: CausalBusEntity | null = null;
+		for (const ent of this.entitiesByKey.values()) {
+			if (!best || ent.priorityBase > best.priorityBase || (ent.priorityBase === best.priorityBase && ent.timestampMs > best.timestampMs)) {
+				best = ent;
+			}
+		}
+		if (best) {
+			return this.selectEntity(best.key, true);
+		}
+		return null;
+	}
+
+	/**
+	 * Smoothly glides back out to the 4-column macro bus view while keeping any open
+	 * forensic selection intact so engineers can compare macro vs close-up live.
+	 */
+	zoomOutMacro(): void {
 		this.orbitYaw = 0;
-		this.orbitPitch = 0.35;
-		this.orbitDistance = 6.2;
+		this.orbitPitch = 0.62;
+		this.orbitDistance = 7.6;
+		this.zoomedIn = false;
+		this.armCameraGlide(1.65);
 		if (this.plan2d) {
 			this.plan2d = false;
 			if (this.wasm && typeof this.wasm.set_top_down_plan === 'function') {
@@ -865,6 +954,19 @@ export class ObservatoryHost {
 		}
 		this.updateProjectedCallouts();
 		this.notify();
+	}
+
+	toggleZoomInspect(): boolean {
+		if (this.zoomedIn) {
+			this.zoomOutMacro();
+			return false;
+		}
+		this.zoomInInspect();
+		return this.zoomedIn;
+	}
+
+	resetCamera(): void {
+		this.zoomOutMacro();
 	}
 
 	private clientToCanvasLocal(clientX: number, clientY: number): {
@@ -932,14 +1034,14 @@ export class ObservatoryHost {
 			const idx = this.wasm.pick_node_at_ndc(coords.ndcX, coords.ndcY);
 			if (idx >= 0) {
 				const ent = this.resolveOrSynthesizeEntityForGpuIdx(idx);
-				if (ent) return this.selectEntity(ent.key);
+				if (ent) return this.selectEntity(ent.key, true);
 			}
 			return null;
 		}
 
 		const hit2d = this.pickFallback2DEntity(coords.localX, coords.localY);
 		if (hit2d) {
-			return this.selectEntity(hit2d.key);
+			return this.selectEntity(hit2d.key, true);
 		}
 		return null;
 	}
@@ -959,7 +1061,7 @@ export class ObservatoryHost {
 		return null;
 	}
 
-	selectEntity(entityKey: string | null): CausalBusEntity | null {
+	selectEntity(entityKey: string | null, zoomCamera = true): CausalBusEntity | null {
 		if (!entityKey) {
 			this.clearSelection();
 			return null;
@@ -968,8 +1070,22 @@ export class ObservatoryHost {
 		if (!ent) return null;
 		this.selectedEntityKey = ent.key;
 		this.selectedGpuIdx = ent.gpuIdx;
+		if (zoomCamera && this.plan2d) {
+			this.plan2d = false;
+			this.wasm?.set_top_down_plan?.(false);
+		}
 		if (this.wasm && ent.gpuIdx >= 0) {
 			this.wasm.set_selected_node(ent.gpuIdx);
+			if (zoomCamera) {
+				this.zoomedIn = true;
+				this.orbitDistance = 2.55;
+				this.orbitPitch = 0.39;
+				this.armCameraGlide(1.65);
+				this.wasm.focus_on_node(ent.gpuIdx);
+			}
+		} else if (zoomCamera) {
+			this.zoomedIn = true;
+			this.armCameraGlide(1.2);
 		}
 		this.updateProjectedCallouts();
 		this.callbacks.onEntitySelected?.(ent);
@@ -977,12 +1093,12 @@ export class ObservatoryHost {
 		return ent;
 	}
 
-	selectNodeById(memoryId: string | null): CausalBusEntity | null {
+	selectNodeById(memoryId: string | null, zoomCamera = true): CausalBusEntity | null {
 		if (!memoryId) {
 			this.clearSelection();
 			return null;
 		}
-		return this.selectEntity(`mem:${memoryId}`);
+		return this.selectEntity(`mem:${memoryId}`, zoomCamera);
 	}
 
 	getEntityByKey(entityKey: string): CausalBusEntity | null {
@@ -1179,7 +1295,7 @@ export class ObservatoryHost {
 			}
 		}
 
-		// 2. Register recent real Agent Action (Column 1) & Execution Gate (Column 2) slabs from live/historical events
+		// 2. Register recent real Agent Action (Column 1) & Execution Gate (Column 2) sculptures
 		const validEdgeQuads: number[] = [];
 		this.fallback2dEdges = [];
 
@@ -1233,7 +1349,7 @@ export class ObservatoryHost {
 					agentUid.uidHi,
 					1.6,
 					0.95,
-					3, // NODE_KIND_PASSPORT -> Col 1 Agent Intent Carrier
+					3, // NODE_KIND_PASSPORT -> Col 1 Forward-Swept Chevron Execution Sled
 					0,
 					false
 				);
@@ -1246,7 +1362,7 @@ export class ObservatoryHost {
 					gateUid.uidHi,
 					isStop ? 2.6 : 1.3,
 					isStop ? 0.15 : 1.0,
-					2, // NODE_KIND_INTERCEPT -> Col 2 Execution Gate Monolith
+					2, // NODE_KIND_INTERCEPT -> Col 2 Hexagonal Gate Fortress + Crimson Guillotine Pylon
 					ev.receiptDigest ? 1 : 0,
 					false
 				);
@@ -1366,11 +1482,20 @@ export class ObservatoryHost {
 			} else if (typeof this.wasm.solve_strata_layout === 'function') {
 				this.wasm.solve_strata_layout(32);
 			}
+			if (
+				this.lastFocusFlatUids.length > 0 &&
+				typeof this.wasm.set_causal_focus_uids === 'function'
+			) {
+				this.wasm.set_causal_focus_uids(this.lastFocusFlatUids);
+			}
 			if (this.selectedEntityKey) {
 				const nextEnt = this.entitiesByKey.get(this.selectedEntityKey);
 				if (nextEnt && nextEnt.gpuIdx >= 0) {
 					this.selectedGpuIdx = nextEnt.gpuIdx;
 					this.wasm.set_selected_node(nextEnt.gpuIdx);
+					if (this.zoomedIn) {
+						this.wasm.focus_on_node(nextEnt.gpuIdx);
+					}
 				}
 			}
 		}
@@ -1492,8 +1617,9 @@ export class ObservatoryHost {
 			) {
 				continue;
 			}
+			const qTokens = this.activeFilterQuery ? this.activeFilterQuery.split(/\s+/).filter(Boolean) : [];
 			const matchesQuery =
-				!this.activeFilterQuery || ent.searchText.includes(this.activeFilterQuery);
+				qTokens.length === 0 || qTokens.every((tok) => ent.searchText.includes(tok));
 			if (this.activeFilterQuery && !matchesQuery && ent.key !== this.selectedEntityKey) {
 				continue;
 			}
@@ -1519,7 +1645,7 @@ export class ObservatoryHost {
 			const isFocused = isSelected || (hasFocusSet && this.focusUidKeys.has(uidKey));
 
 			let priority = ent.priorityBase;
-			if (isSelected) priority += 1200;
+			if (isSelected) priority += 1400;
 			else if (isFocused) priority += 950;
 			if (isHovered) priority += 800;
 			if (this.activeFilterQuery && matchesQuery) priority += 450;
@@ -1547,7 +1673,13 @@ export class ObservatoryHost {
 			});
 		}
 
-		this.callouts = cullCalloutOverlaps(candidates, cw, ch, 10);
+		this.callouts = cullCalloutOverlaps(
+			candidates,
+			cw,
+			ch,
+			this.zoomedIn ? 6 : 10,
+			this.zoomedIn
+		);
 	}
 
 	private notify(): void {
@@ -1572,6 +1704,7 @@ export class ObservatoryHost {
 			audioReady: this.audioReady,
 			audioMuted: this.audioMuted,
 			plan2d: this.plan2d,
+			zoomedIn: this.zoomedIn,
 			eventsDropped: this.eventsDropped,
 			frameCount: this.replay.length,
 			scrubIndex: this.scrubIndex,
@@ -1638,8 +1771,8 @@ export class ObservatoryHost {
 				if (!mod.mount_observatory_offscreen || !mod.step_and_render_offscreen) {
 					throw new Error('offscreen entrypoints missing');
 				}
-				const rw = Math.max(64, Math.min(960, Math.floor(w * 0.72)));
-				const rh = Math.max(64, Math.min(600, Math.floor(h * 0.72)));
+				const rw = Math.max(64, Math.min(1440, w));
+				const rh = Math.max(64, Math.min(900, h));
 				await mod.mount_observatory_offscreen(rw, rh);
 				if (typeof mod.set_active_sector === 'function') {
 					mod.set_active_sector(modeToSectorId(mode));
@@ -1807,7 +1940,6 @@ export class ObservatoryHost {
 		let needsBusRefresh = false;
 
 		if (kind === 1) {
-			// Memory Hydrated (NEVER registers a fake coding agent called 'Strata Kernel'!)
 			const candidates = view.getUint32(40, true);
 			const winners = Math.min(4, view.getUint32(44, true));
 			this.rsbCount += 1;
@@ -1980,7 +2112,6 @@ export class ObservatoryHost {
 				stdoutSlice: slice
 			};
 		} else if (kind === 4) {
-			// Memory Committed (NEVER registers a fake coding agent called 'Strata Log' or prints raw HEAD hex!)
 			this.commitCount += 1;
 			const fullTip = hexSlice(bytes, 24, 32);
 			const fullReceipt = hexSlice(bytes, 56, 32);
@@ -2180,7 +2311,6 @@ export class ObservatoryHost {
 			}
 		}
 
-		// Deterministically recompute JS counters from baseline + 0..=clamped frames
 		let pass = this.basePassCount;
 		let block = this.baseBlockCount;
 		let warn = 0;
@@ -2244,10 +2374,10 @@ export class ObservatoryHost {
 		}
 
 		const topPad = 56;
-		const botPad = 30;
+		const botPad = 34;
 		const usableH = Math.max(80, cssH - topPad - botPad);
-		const slabW = Math.max(44, Math.min(108, cssW * 0.08));
-		const slabH = this.plan2d ? 20 : 24;
+		const slabW = Math.max(46, Math.min(112, cssW * 0.084));
+		const slabH = this.plan2d ? 22 : 26;
 
 		for (let col = 0; col < 4; col++) {
 			const list = buckets[col];
@@ -2265,9 +2395,9 @@ export class ObservatoryHost {
 	}
 
 	/**
-	 * Oxide 4-Column Causal Bus 2D Canvas Renderer (used when WebGPU is unavailable).
-	 * Draws the exact same 4-column left-to-right causal bus slabs and 45-degree PCB traces
-	 * with zero circles.
+	 * Sculpted 4-Column Causal Bus 2D Canvas Renderer (used only when WebGPU is unavailable).
+	 * Draws non-rectangular 6-vertex winged memory blades, forward-swept chevron execution sleds,
+	 * and hexagonal gate fortresses with crimson guillotine arrest pylons (zero rectangles, zero circles).
 	 */
 	private renderTacticalFallback2D(pixelW: number, pixelH: number): void {
 		const ctx = this.ctx2d;
@@ -2281,7 +2411,6 @@ export class ObservatoryHost {
 		ctx.save();
 		ctx.scale(dpr, dpr);
 
-		// Void & alternating workplane column bands
 		ctx.fillStyle = '#090B0E';
 		ctx.fillRect(0, 0, cssW, cssH);
 
@@ -2301,7 +2430,6 @@ export class ObservatoryHost {
 			}
 		}
 
-		// Subtle horizontal blueprint datum gridlines
 		ctx.strokeStyle = '#121820';
 		ctx.lineWidth = 1;
 		for (let y = 56; y < cssH; y += 48) {
@@ -2319,7 +2447,6 @@ export class ObservatoryHost {
 			return '#36BFFA';
 		};
 
-		// 45-degree chamfered PCB traces between connected columns
 		for (const edge of this.fallback2dEdges) {
 			const a = this.fallback2dLayout.get(edge.fromKey);
 			const b = this.fallback2dLayout.get(edge.toKey);
@@ -2332,9 +2459,9 @@ export class ObservatoryHost {
 				(this.focusUidKeys.has(`${entA.uidHi}:${entA.uidLo}`) &&
 					this.focusUidKeys.has(`${entB.uidHi}:${entB.uidLo}`));
 
-			ctx.globalAlpha = focusedEdge ? 0.85 : 0.18;
+			ctx.globalAlpha = focusedEdge ? 0.88 : 0.18;
 			ctx.strokeStyle = colorForTone(edge.tone);
-			ctx.lineWidth = focusedEdge && hasFocus ? 1.8 : 1.1;
+			ctx.lineWidth = focusedEdge && hasFocus ? 1.85 : 1.15;
 
 			const startX = a.x + (b.x >= a.x ? a.w * 0.5 : -a.w * 0.5);
 			const startY = a.y;
@@ -2353,7 +2480,44 @@ export class ObservatoryHost {
 			ctx.stroke();
 		}
 
-		// Chamfered 2.5D / 2D hardware bus slabs (strictly zero circles)
+		const traceSculptedPath = (
+			kind: CausalBusEntity['entityKind'],
+			cx: number,
+			cy: number,
+			w: number,
+			h: number
+		) => {
+			const hw = w * 0.5;
+			const hh = h * 0.5;
+			ctx.beginPath();
+			if (kind === 'agent') {
+				// Forward-swept `>` chevron execution sled
+				ctx.moveTo(cx - hw, cy - hh);
+				ctx.lineTo(cx + hw * 0.48, cy - hh);
+				ctx.lineTo(cx + hw, cy);
+				ctx.lineTo(cx + hw * 0.48, cy + hh);
+				ctx.lineTo(cx - hw, cy + hh);
+				ctx.lineTo(cx - hw * 0.52, cy);
+			} else if (kind === 'gate') {
+				// 6-vertex hexagonal gate fortress
+				ctx.moveTo(cx - hw * 0.62, cy - hh);
+				ctx.lineTo(cx + hw * 0.62, cy - hh);
+				ctx.lineTo(cx + hw, cy);
+				ctx.lineTo(cx + hw * 0.62, cy + hh);
+				ctx.lineTo(cx - hw * 0.62, cy + hh);
+				ctx.lineTo(cx - hw, cy);
+			} else {
+				// Asymmetric swept winged memory blade
+				ctx.moveTo(cx - hw * 0.85, cy - hh);
+				ctx.lineTo(cx + hw * 0.65, cy - hh);
+				ctx.lineTo(cx + hw, cy);
+				ctx.lineTo(cx + hw * 0.65, cy + hh);
+				ctx.lineTo(cx - hw * 0.85, cy + hh);
+				ctx.lineTo(cx - hw, cy + hh * 0.2);
+			}
+			ctx.closePath();
+		};
+
 		for (const [key, box] of this.fallback2dLayout.entries()) {
 			const ent = this.entitiesByKey.get(key);
 			if (!ent) continue;
@@ -2364,42 +2528,38 @@ export class ObservatoryHost {
 
 			ctx.globalAlpha = ent.isSuppressed ? 0.25 : isFocused ? 1.0 : 0.22;
 			const stroke = isSelected ? '#36BFFA' : colorForTone(ent.tone);
-			const x0 = box.x - box.w * 0.5;
-			const y0 = box.y - box.h * 0.5;
-			const cut = 5;
 
-			// Subtle 2.5D extruded base shadow slab when not in top-down 2D plan
 			if (!this.plan2d) {
 				ctx.fillStyle = '#07090C';
 				ctx.strokeStyle = '#1D2632';
 				ctx.lineWidth = 1;
-				ctx.beginPath();
-				ctx.moveTo(x0 + 4, y0 + 5);
-				ctx.lineTo(x0 + box.w - cut + 4, y0 + 5);
-				ctx.lineTo(x0 + box.w + 4, y0 + cut + 5);
-				ctx.lineTo(x0 + box.w + 4, y0 + box.h + 5);
-				ctx.lineTo(x0 + cut + 4, y0 + box.h + 5);
-				ctx.lineTo(x0 + 4, y0 + box.h - cut + 5);
-				ctx.closePath();
+				traceSculptedPath(ent.entityKind, box.x + 4, box.y + 5, box.w, box.h);
 				ctx.fill();
 				ctx.stroke();
 			}
 
 			ctx.fillStyle = isSelected || isHovered ? '#1A2330' : '#141A21';
 			ctx.strokeStyle = stroke;
-			ctx.lineWidth = isSelected ? 1.8 : 1.15;
-			ctx.beginPath();
-			ctx.moveTo(x0, y0);
-			ctx.lineTo(x0 + box.w - cut, y0);
-			ctx.lineTo(x0 + box.w, y0 + cut);
-			ctx.lineTo(x0 + box.w, y0 + box.h);
-			ctx.lineTo(x0 + cut, y0 + box.h);
-			ctx.lineTo(x0, y0 + box.h - cut);
-			ctx.closePath();
+			ctx.lineWidth = isSelected ? 1.85 : 1.2;
+			traceSculptedPath(ent.entityKind, box.x, box.y, box.w, box.h);
 			ctx.fill();
 			ctx.stroke();
 
-			// Center rotated square diamond pin
+			if (ent.entityKind === 'gate' && ent.tone === 'crimson' && !this.plan2d) {
+				// Extruded crimson guillotine arrest pylon above STOP gate
+				ctx.fillStyle = '#3A0E12';
+				ctx.strokeStyle = '#F04438';
+				ctx.lineWidth = 1.4;
+				ctx.beginPath();
+				ctx.moveTo(box.x - 5, box.y + 2);
+				ctx.lineTo(box.x - 3, box.y - box.h * 0.95);
+				ctx.lineTo(box.x + 3, box.y - box.h * 1.1);
+				ctx.lineTo(box.x + 5, box.y + 2);
+				ctx.closePath();
+				ctx.fill();
+				ctx.stroke();
+			}
+
 			const r = 3.5;
 			ctx.fillStyle = stroke;
 			ctx.beginPath();
@@ -2436,8 +2596,15 @@ export class ObservatoryHost {
 				this.railFlash = 'none';
 			}
 		}
+		if (this.cameraGlideTimer > 0) {
+			this.cameraGlideTimer = Math.max(0, this.cameraGlideTimer - dt);
+			this.hudTickAccum = 0;
+			this.updateProjectedCallouts();
+			this.notify();
+			return;
+		}
 		this.hudTickAccum += dt;
-		if (this.hudTickAccum >= 0.08) {
+		if (this.hudTickAccum >= 0.065) {
 			this.hudTickAccum = 0;
 			this.updateProjectedCallouts();
 			this.notify();
@@ -2472,8 +2639,8 @@ export class ObservatoryHost {
 				) {
 					if (!globalOffscreenBusy) {
 						globalOffscreenBusy = true;
-						const rw = Math.max(64, Math.min(960, Math.floor(w * 0.72)));
-						const rh = Math.max(64, Math.min(600, Math.floor(h * 0.72)));
+						const rw = Math.max(64, Math.min(1440, w));
+						const rh = Math.max(64, Math.min(900, h));
 						if (sharedBlitCanvas.width !== rw || sharedBlitCanvas.height !== rh) {
 							sharedBlitCanvas.width = rw;
 							sharedBlitCanvas.height = rh;

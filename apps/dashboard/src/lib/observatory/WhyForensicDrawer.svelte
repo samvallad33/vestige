@@ -10,11 +10,13 @@
 	interface Props {
 		whyData: ObservatoryWhyResponse | null;
 		loading: boolean;
+		zoomedIn?: boolean;
 		busyMemoryId: string | null;
 		walkingMemoryId: string | null;
 		teachBusy: boolean;
 		teachSavedMessage: string;
 		onClose: () => void;
+		onToggleZoom?: () => void;
 		onFocusUpstream: (memoryId: string) => void;
 		onSuppressMemory: (memoryId: string) => void;
 		onSelectMemory: (memoryId: string) => void;
@@ -29,11 +31,13 @@
 	let {
 		whyData,
 		loading,
+		zoomedIn = false,
 		busyMemoryId,
 		walkingMemoryId,
 		teachBusy,
 		teachSavedMessage,
 		onClose,
+		onToggleZoom,
 		onFocusUpstream,
 		onSuppressMemory,
 		onSelectMemory,
@@ -92,9 +96,22 @@
 			<span class="v-drawer-diamond" data-kind={whyData?.focusKind ?? 'memory'}></span>
 			<span class="v-drawer-title">WHY &amp; REMEDIATION</span>
 		</div>
-		<button type="button" class="v-drawer-close" onclick={onClose} title="Close forensic drawer [Esc]">
-			Close [Esc]
-		</button>
+		<div class="v-drawer-head-actions">
+			{#if onToggleZoom}
+				<button
+					type="button"
+					class="v-drawer-zoom"
+					data-active={zoomedIn ? 'true' : 'false'}
+					onclick={onToggleZoom}
+					title="Toggle live 3D close-up zoom vs 4-column macro bus [Z]"
+				>
+					{zoomedIn ? 'Macro [R]' : 'Zoom 3D [Z]'}
+				</button>
+			{/if}
+			<button type="button" class="v-drawer-close" onclick={onClose} title="Close forensic drawer [Esc]">
+				Close [Esc]
+			</button>
+		</div>
 	</header>
 
 	<div class="v-drawer-body">
@@ -115,6 +132,7 @@
 				{:else}
 					<div class="v-input-list">
 						{#each whyData.inputs as inp (inp.id)}
+							{@const cleanedCopy = inp.content.split('[DECISION-WHY]')[0].trim()}
 							<div
 								class="v-input-card"
 								data-kind={inp.kind}
@@ -144,8 +162,8 @@
 								</div>
 
 								<div class="v-input-headline">{inp.headline}</div>
-								{#if inp.content && inp.content !== inp.headline}
-									<div class="v-input-copy">{inp.content}</div>
+								{#if cleanedCopy && cleanedCopy !== inp.headline}
+									<div class="v-input-copy">{cleanedCopy}</div>
 								{/if}
 
 								{#if inp.kind === 'memory'}
@@ -391,7 +409,7 @@
 		align-items: center;
 		justify-content: space-between;
 		height: 32px;
-		padding: 0 12px;
+		padding: 0 10px 0 12px;
 		background: #141A21;
 		border-bottom: 1px solid #232C38;
 		flex-shrink: 0;
@@ -401,6 +419,12 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 7px;
+	}
+
+	.v-drawer-head-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
 	}
 
 	.v-drawer-diamond {
@@ -425,11 +449,32 @@
 		color: #EDF2F7;
 	}
 
+	.v-drawer-zoom {
+		height: 22px;
+		padding: 0 8px;
+		background: #0E1217;
+		border: 1px solid #2A3646;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 5px) 0, 100% 5px, 100% 100%, 5px 100%, 0 calc(100% - 5px));
+		color: #36BFFA;
+		font-family: inherit;
+		font-size: 10px;
+		font-weight: 600;
+		cursor: pointer;
+	}
+
+	.v-drawer-zoom[data-active='true'] {
+		background: rgba(54, 191, 250, 0.14);
+		border-color: #36BFFA;
+	}
+
 	.v-drawer-close {
 		height: 22px;
 		padding: 0 8px;
 		background: #0E1217;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 5px) 0, 100% 5px, 100% 100%, 5px 100%, 0 calc(100% - 5px));
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10px;
@@ -478,9 +523,10 @@
 
 	.v-sec-count {
 		font-size: 10px;
-		padding: 1px 5px;
+		padding: 1px 6px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
 		color: #A3B1C2;
 	}
 
@@ -497,10 +543,11 @@
 	}
 
 	.v-input-card {
-		padding: 8px 9px;
+		padding: 8px 10px;
 		background: #141A21;
 		border: 1px solid #232C38;
 		border-left: 2px solid #36BFFA;
+		clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
 		display: flex;
 		flex-direction: column;
 		gap: 5px;
@@ -524,18 +571,21 @@
 	}
 
 	.v-badge-rule {
-		padding: 1px 6px;
+		padding: 1px 7px;
 		background: rgba(240, 68, 56, 0.14);
 		border: 1px solid rgba(240, 68, 56, 0.45);
+		clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
 		color: #F04438;
 		font-size: 10px;
 		font-weight: 600;
 	}
 
 	.v-file-badge {
-		padding: 1px 6px;
+		padding: 1px 7px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
 		color: #36BFFA;
 		font-family: inherit;
 		font-size: 10px;
@@ -578,9 +628,11 @@
 
 	.v-act-btn {
 		height: 22px;
-		padding: 0 8px;
+		padding: 0 9px;
 		background: #0E1217;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		color: #EDF2F7;
 		font-family: inherit;
 		font-size: 10px;
@@ -614,6 +666,8 @@
 		padding: 0 7px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10px;
@@ -669,6 +723,7 @@
 		padding: 8px 9px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%);
 		color: #EDF2F7;
 		font-family: inherit;
 		font-size: 11px;
@@ -684,17 +739,18 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 6px;
-		padding: 6px 9px;
+		padding: 6px 10px;
 		background: #141A21;
 		border: 1px solid #232C38;
-		border-left: 2px solid #28C780;
+		border-left: 3px solid #28C780;
+		clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
 		font-size: 11px;
 		color: #EDF2F7;
 	}
 
 	.v-verdict-banner[data-decision='STOPPED'] {
 		border-left-color: #F04438;
-		background: rgba(240, 68, 56, 0.09);
+		background: rgba(240, 68, 56, 0.11);
 	}
 
 	.v-verdict-banner[data-decision='STOPPED'] .v-verdict-word {
@@ -813,6 +869,7 @@
 		padding: 9px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
 		display: flex;
 		flex-direction: column;
 		gap: 7px;
@@ -827,9 +884,10 @@
 
 	.v-auto-tag {
 		font-size: 9.5px;
-		padding: 1px 5px;
+		padding: 1px 6px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
 		color: #36BFFA;
 		white-space: nowrap;
 	}
@@ -845,6 +903,7 @@
 		background: #090B0E;
 		border: 0;
 		border-right: 1px solid #232C38;
+		border-radius: 0;
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10px;
@@ -866,6 +925,7 @@
 		padding: 6px 8px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		border-radius: 0;
 		color: #EDF2F7;
 		font-family: inherit;
 		font-size: 11px;
@@ -887,9 +947,11 @@
 
 	.v-teach-submit {
 		height: 26px;
-		padding: 0 11px;
+		padding: 0 12px;
 		background: #0E1217;
 		border: 1px solid #28C780;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
 		color: #28C780;
 		font-family: inherit;
 		font-size: 10.5px;

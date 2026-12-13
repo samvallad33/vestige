@@ -108,6 +108,7 @@
 	let audioReady = $state(false);
 	let audioMuted = $state(false);
 	let plan2d = $state(false);
+	let zoomedIn = $state(false);
 	let frameCount = $state(0);
 	let scrubIndex = $state(0);
 	let scrubbing = $state(false);
@@ -159,7 +160,7 @@
 	let nowTickMs = $state(Date.now());
 	let ageTimer: ReturnType<typeof setInterval> | null = null;
 
-	// Pointer drag vs click state on 2.5D Causal Bus canvas
+	// Pointer drag vs click state on 3D Causal Bus canvas
 	let dragging = $state(false);
 	let pointerStartX = 0;
 	let pointerStartY = 0;
@@ -244,9 +245,10 @@
 				if (ev.actorKind !== 'agent' || ev.runtime !== runtimeFilter) return false;
 			}
 			if (q) {
+				const qTokens = q.split(/\s+/).filter(Boolean);
 				const hay =
 					`${ev.verdict} ${ev.source} ${ev.tool} ${ev.target} ${ev.headline} ${ev.fileAnchor ?? ''} ${ev.ruleId} ${ev.owaspAsi} ${ev.detail}`.toLowerCase();
-				if (!hay.includes(q)) return false;
+				if (!qTokens.every((tok) => hay.includes(tok))) return false;
 			}
 			return true;
 		});
@@ -275,10 +277,11 @@
 	const filteredMemoryRows = $derived.by(() => {
 		const q = omniboxQuery.trim().toLowerCase();
 		if (!q) return nodes;
+		const qTokens = q.split(/\s+/).filter(Boolean);
 		return nodes.filter((n) => {
 			const hay =
 				`${n.headline} ${n.content} ${n.fileAnchor ?? ''} ${n.nodeType} ${n.tags.join(' ')}`.toLowerCase();
-			return hay.includes(q);
+			return qTokens.every((tok) => hay.includes(tok));
 		});
 	});
 
@@ -328,7 +331,7 @@
 	async function selectMemoryForWhy(memoryId: string): Promise<void> {
 		selectedMemoryId = memoryId;
 		selectedEventUid = null;
-		host?.selectNodeById(memoryId);
+		host?.selectNodeById(memoryId, true);
 		const node = nodes.find((n) => n.id === memoryId);
 		await openWhyForQuery({
 			memory_id: memoryId,
@@ -342,9 +345,9 @@
 		const gateKey = `gate:${ev.uid}`;
 		const memKey = ev.relatedNodeId ? `mem:${ev.relatedNodeId}` : null;
 		if (host?.getEntityByKey(gateKey)) {
-			host.selectEntity(gateKey);
+			host.selectEntity(gateKey, true);
 		} else if (memKey && host?.getEntityByKey(memKey)) {
-			host.selectEntity(memKey);
+			host.selectEntity(memKey, true);
 		}
 
 		await openWhyForQuery(
@@ -398,11 +401,23 @@
 	}
 
 	function handleSelectCallout(callout: ProjectedDiegeticCallout): void {
-		const ent = host?.selectEntity(callout.entityKey);
+		const ent = host?.selectEntity(callout.entityKey, true);
 		if (ent) {
 			void selectBusEntityForWhy(ent);
 		} else if (callout.memoryId) {
 			void selectMemoryForWhy(callout.memoryId);
+		}
+	}
+
+	function handleZoomToggle(): void {
+		if (!host) return;
+		if (zoomedIn) {
+			host.zoomOutMacro();
+			return;
+		}
+		const target = host.zoomInInspect();
+		if (target && !drawerOpen) {
+			void selectBusEntityForWhy(target);
 		}
 	}
 
@@ -465,7 +480,6 @@
 				}
 			}
 
-			// Also add direct graph parents from loaded edges
 			for (const e of edges) {
 				if (e.target === memoryId || e.source === memoryId) {
 					const otherId = e.target === memoryId ? e.source : e.target;
@@ -500,7 +514,7 @@
 				focusUids: nextFocusUids
 			};
 			host?.setCausalFocusUids(nextFocusUids);
-			host?.selectNodeById(memoryId);
+			host?.selectNodeById(memoryId, true);
 		} finally {
 			walkingMemoryId = null;
 		}
@@ -573,6 +587,9 @@
 			}
 			if (focusPairs.length > 0) {
 				host?.setCausalFocusUids(focusPairs);
+			}
+			if (hits.length > 0) {
+				ledgerTab = 'memories';
 			}
 			if (hits[0]?.id) {
 				await selectMemoryForWhy(hits[0].id);
@@ -734,7 +751,12 @@
 				verifyDropdownOpen = false;
 			} else if (drawerOpen) {
 				closeWhyDrawer();
+			} else if (zoomedIn) {
+				host?.zoomOutMacro();
 			}
+		} else if (e.key === 'z' || e.key === 'Z') {
+			e.preventDefault();
+			handleZoomToggle();
 		} else if (e.key === 'q' || e.key === 'Q') {
 			e.preventDefault();
 			dockCollapsed = !dockCollapsed;
@@ -775,6 +797,7 @@
 				audioReady = s.audioReady;
 				audioMuted = s.audioMuted;
 				plan2d = s.plan2d;
+				zoomedIn = s.zoomedIn;
 				frameCount = s.frameCount;
 				scrubIndex = s.scrubIndex;
 				scrubbing = s.scrubbing;
@@ -860,7 +883,7 @@
 				minWidthPx={152}
 			/>
 
-			<!-- Active Coding-Agent Filter Blades (only real coding agents, never Strata storage) -->
+			<!-- Active Coding-Agent Filter Blades (angled parallelogram blades, only real coding agents) -->
 			<div class="v-agent-blades" role="group" aria-label="Filter by active coding agent">
 				<button
 					type="button"
@@ -913,25 +936,35 @@
 			{/if}
 		</form>
 
-		<!-- Right Viewport Controls, Gate p99 SLA & 1-Click Integrity Seal -->
+		<!-- Right Viewport Controls, Live 3D Zoom, Gate p99 SLA & 1-Click Integrity Seal -->
 		<div class="v-spine-right">
+			<button
+				type="button"
+				class="v-spine-btn"
+				data-active={zoomedIn ? 'true' : 'false'}
+				onclick={handleZoomToggle}
+				title="Zoom 3D camera into selected fault or return to 4-column macro bus [Z]"
+			>
+				{zoomedIn ? 'Zoomed 3D [Z]' : 'Zoom 3D [Z]'}
+			</button>
+
 			<button
 				type="button"
 				class="v-spine-btn"
 				data-active={plan2d ? 'true' : 'false'}
 				onclick={() => host?.toggleTopDownPlan()}
-				title="Toggle 2.5D Isometric Bus vs 2D Blueprint Plan [Tab]"
+				title="Toggle 3D Sculpted Bus vs 2D Blueprint Plan [Tab]"
 			>
-				{plan2d ? '2D Plan [Tab]' : '2.5D Bus [Tab]'}
+				{plan2d ? '2D Plan [Tab]' : '3D Bus [Tab]'}
 			</button>
 
 			<button
 				type="button"
 				class="v-spine-btn"
 				onclick={() => host?.resetCamera()}
-				title="Reset camera framing [R]"
+				title="Return to 4-column macro camera framing [R]"
 			>
-				Fit [R]
+				Macro [R]
 			</button>
 
 			<button
@@ -1093,7 +1126,7 @@
 					onpointercancel={onPointerUp}
 					onwheel={onWheel}
 					class="v-bus-canvas"
-					aria-label="Vestige 2.5D Causal Bus Canvas"
+					aria-label="Vestige 3D Sculpted Causal Bus Canvas"
 				></canvas>
 
 				<DiegeticCalloutOverlay {callouts} onSelectCallout={handleSelectCallout} />
@@ -1123,6 +1156,41 @@
 						<span>·</span>
 						<span>{activeSessions.length} Active {activeSessions.length === 1 ? 'Session' : 'Sessions'}</span>
 					{/if}
+				</div>
+
+				<!-- Live 3D Camera Zoom & Orbit Inspection Controls -->
+				<div class="v-bus-cam-hud" data-zoomed={zoomedIn ? 'true' : 'false'}>
+					<span class="v-cam-mode">
+						<span class="v-cam-diamond"></span>
+						{plan2d ? '2D PLAN' : zoomedIn ? '3D CLOSE-UP · 3.0X' : '4-COL MACRO · 1.0X'}
+					</span>
+					<button
+						type="button"
+						class="v-cam-btn"
+						data-active={zoomedIn ? 'true' : 'false'}
+						onclick={handleZoomToggle}
+						title="Zoom 3D camera into live hardware module [Z]"
+					>
+						{zoomedIn ? 'Macro [R]' : 'Zoom In [Z]'}
+					</button>
+					<button
+						type="button"
+						class="v-cam-btn"
+						onclick={() => host?.orbitBy(-0.24, 0)}
+						title="Orbit 3D camera left"
+						aria-label="Orbit 3D camera left"
+					>
+						◂ Orbit
+					</button>
+					<button
+						type="button"
+						class="v-cam-btn"
+						onclick={() => host?.orbitBy(0.24, 0)}
+						title="Orbit 3D camera right"
+						aria-label="Orbit 3D camera right"
+					>
+						Orbit ▸
+					</button>
 				</div>
 			</section>
 
@@ -1360,11 +1428,13 @@
 			<WhyForensicDrawer
 				{whyData}
 				loading={whyLoading}
+				{zoomedIn}
 				busyMemoryId={busySuppressId}
 				{walkingMemoryId}
 				{teachBusy}
 				{teachSavedMessage}
 				onClose={closeWhyDrawer}
+				onToggleZoom={handleZoomToggle}
 				onFocusUpstream={(id) => void handleFocusUpstream(id)}
 				onSuppressMemory={(id) => void handleSuppressMemory(id)}
 				onSelectMemory={(id) => void selectMemoryForWhy(id)}
@@ -1447,9 +1517,11 @@
 		align-items: center;
 		gap: 5px;
 		height: 24px;
-		padding: 0 7px;
+		padding: 0 8px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		font-size: 10px;
 		color: #6E7E91;
 		white-space: nowrap;
@@ -1458,7 +1530,7 @@
 
 	.v-conn-pill[data-online='true'] {
 		color: #28C780;
-		border-color: rgba(40, 199, 128, 0.4);
+		border-color: rgba(40, 199, 128, 0.45);
 	}
 
 	.v-conn-diamond {
@@ -1473,9 +1545,11 @@
 		align-items: center;
 		gap: 5px;
 		height: 26px;
-		padding: 0 8px;
+		padding: 0 9px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10.5px;
@@ -1507,7 +1581,7 @@
 		align-items: center;
 		gap: 3px;
 		overflow-x: auto;
-		max-width: 290px;
+		max-width: 280px;
 	}
 
 	.v-agent-blade {
@@ -1515,9 +1589,11 @@
 		align-items: center;
 		gap: 5px;
 		height: 26px;
-		padding: 0 8px;
+		padding: 0 10px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%);
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10.5px;
@@ -1549,12 +1625,13 @@
 		align-items: center;
 		gap: 6px;
 		flex: 1;
-		min-width: 190px;
-		max-width: 440px;
+		min-width: 175px;
+		max-width: 410px;
 		height: 26px;
-		padding: 0 8px;
+		padding: 0 9px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
 	}
 
 	.v-omnibox:focus-within {
@@ -1562,9 +1639,10 @@
 	}
 
 	.v-omni-slash {
-		padding: 0 4px;
+		padding: 0 5px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
 		font-size: 10px;
 		color: #6E7E91;
 		line-height: 16px;
@@ -1599,11 +1677,13 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 18px;
+		width: 20px;
 		height: 18px;
 		padding: 0;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 12px;
@@ -1629,6 +1709,8 @@
 		padding: 0 8px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10.5px;
@@ -1644,6 +1726,7 @@
 	.v-spine-btn[data-active='true'] {
 		border-color: #36BFFA;
 		color: #36BFFA;
+		background: rgba(54, 191, 250, 0.1);
 	}
 
 	.v-gate-readout {
@@ -1654,6 +1737,7 @@
 		padding: 0 8px;
 		background: #090B0E;
 		border: 1px solid #232C38;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		font-size: 10.5px;
 		color: #A3B1C2;
 		white-space: nowrap;
@@ -1674,9 +1758,11 @@
 		align-items: center;
 		gap: 6px;
 		height: 26px;
-		padding: 0 9px;
+		padding: 0 10px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		color: #EDF2F7;
 		font-family: inherit;
 		font-size: 10.5px;
@@ -1685,7 +1771,7 @@
 	}
 
 	.v-seal-btn[data-verified='true'] {
-		border-color: rgba(40, 199, 128, 0.5);
+		border-color: rgba(40, 199, 128, 0.55);
 		color: #28C780;
 	}
 
@@ -1710,6 +1796,7 @@
 		background: #0E1217;
 		border: 1px solid #232C38;
 		border-top: 2px solid #28C780;
+		clip-path: polygon(0 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%);
 		z-index: 95;
 		display: flex;
 		flex-direction: column;
@@ -1736,10 +1823,12 @@
 	}
 
 	.v-pop-close {
-		width: 20px;
+		width: 22px;
 		height: 20px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
 		color: #A3B1C2;
 		font-family: inherit;
 		cursor: pointer;
@@ -1805,6 +1894,8 @@
 		height: 24px;
 		background: #090B0E;
 		border: 1px solid #28C780;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		color: #28C780;
 		font-family: inherit;
 		font-size: 10.5px;
@@ -1912,6 +2003,7 @@
 		background: rgba(14, 18, 23, 0.94);
 		border: 1px solid #232C38;
 		border-left: 2px solid #36BFFA;
+		clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
 		pointer-events: none;
 		z-index: 16;
 	}
@@ -1936,13 +2028,77 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		padding: 2px 8px;
-		background: rgba(14, 18, 23, 0.88);
+		padding: 3px 10px;
+		background: rgba(14, 18, 23, 0.9);
 		border: 1px solid #232C38;
+		clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
 		font-size: 10px;
 		color: #6E7E91;
 		pointer-events: none;
 		z-index: 16;
+	}
+
+	.v-bus-cam-hud {
+		position: absolute;
+		right: 10px;
+		bottom: 8px;
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 3px 8px;
+		background: rgba(14, 18, 23, 0.92);
+		border: 1px solid #232C38;
+		clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+		z-index: 17;
+	}
+
+	.v-bus-cam-hud[data-zoomed='true'] {
+		border-color: #36BFFA;
+		background: rgba(16, 24, 34, 0.95);
+	}
+
+	.v-cam-mode {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding-right: 4px;
+		font-size: 10px;
+		font-weight: 600;
+		color: #A3B1C2;
+		white-space: nowrap;
+	}
+
+	.v-bus-cam-hud[data-zoomed='true'] .v-cam-mode {
+		color: #36BFFA;
+	}
+
+	.v-cam-diamond {
+		width: 6px;
+		height: 6px;
+		background: currentColor;
+		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+	}
+
+	.v-cam-btn {
+		height: 20px;
+		padding: 0 8px;
+		background: #141A21;
+		border: 1px solid #273240;
+		border-radius: 0;
+		clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
+		color: #EDF2F7;
+		font-family: inherit;
+		font-size: 9.5px;
+		font-weight: 600;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.v-cam-btn:hover,
+	.v-cam-btn[data-active='true'] {
+		border-color: #36BFFA;
+		color: #36BFFA;
+		background: rgba(54, 191, 250, 0.14);
 	}
 
 	/* =====================================================================
@@ -2133,11 +2289,12 @@
 	}
 
 	.v-row-file {
-		padding: 0 5px;
+		padding: 0 6px;
 		height: 18px;
 		line-height: 16px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
 		color: #36BFFA;
 		font-size: 9.5px;
 		white-space: nowrap;
@@ -2218,9 +2375,11 @@
 
 	.v-mini-suppress {
 		height: 22px;
-		padding: 0 7px;
+		padding: 0 8px;
 		background: #141A21;
 		border: 1px solid rgba(240, 68, 56, 0.45);
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 5px) 0, 100% 5px, 100% 100%, 5px 100%, 0 calc(100% - 5px));
 		color: #F04438;
 		font-family: inherit;
 		font-size: 10px;

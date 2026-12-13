@@ -169,7 +169,7 @@
 				title="Step backward one frame [,]"
 				aria-label="Step backward one frame"
 			>
-				,
+				‹
 			</button>
 			<button
 				type="button"
@@ -179,7 +179,7 @@
 				title="Step forward one frame [.]"
 				aria-label="Step forward one frame"
 			>
-				.
+				›
 			</button>
 
 			<div class="v-scrubber-track">
@@ -203,7 +203,7 @@
 			class="v-stop-jump-btn"
 			disabled={!hasAnyStop}
 			onclick={onJumpLatestStop}
-			title="Select most recent STOPPED command [B]"
+			title="Zoom into most recent STOPPED command [B]"
 		>
 			Latest Stop [B]
 		</button>
@@ -301,9 +301,11 @@
 		align-items: center;
 		gap: 5px;
 		height: 20px;
-		padding: 0 7px;
+		padding: 0 9px;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 5px) 0, 100% 5px, 100% 100%, 5px 100%, 0 calc(100% - 5px));
 		color: #A3B1C2;
 		font-family: inherit;
 		font-size: 10px;
@@ -312,7 +314,7 @@
 	}
 
 	.v-live-btn[data-live='true'] {
-		border-color: rgba(40, 199, 128, 0.45);
+		border-color: rgba(40, 199, 128, 0.55);
 		color: #28C780;
 	}
 
@@ -332,15 +334,17 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 20px;
+		width: 24px;
 		height: 20px;
 		padding: 0;
 		background: #141A21;
 		border: 1px solid #232C38;
+		border-radius: 0;
+		clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
 		color: #EDF2F7;
 		font-family: inherit;
-		font-size: 11px;
-		font-weight: 600;
+		font-size: 12px;
+		font-weight: 700;
 		cursor: pointer;
 		flex-shrink: 0;
 	}
@@ -383,24 +387,28 @@
 
 	.v-stop-jump-btn {
 		height: 20px;
-		padding: 0 8px;
-		background: #141A21;
-		border: 1px solid rgba(240, 68, 56, 0.45);
+		padding: 0 10px;
+		background: rgba(240, 68, 56, 0.1);
+		border: 1px solid rgba(240, 68, 56, 0.55);
+		border-radius: 0;
+		clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
 		color: #F04438;
 		font-family: inherit;
 		font-size: 10px;
+		font-weight: 600;
 		white-space: nowrap;
 		cursor: pointer;
 		flex-shrink: 0;
 	}
 
 	.v-stop-jump-btn:hover:not(:disabled) {
-		background: rgba(240, 68, 56, 0.12);
+		background: rgba(240, 68, 56, 0.2);
 		border-color: #F04438;
 	}
 
 	.v-stop-jump-btn:disabled {
 		opacity: 0.35;
+		background: #141A21;
 		border-color: #232C38;
 		color: #6E7E91;
 		cursor: default;
@@ -508,31 +516,35 @@
 		top: 50%;
 		padding: 0;
 		border: 0;
+		border-radius: 0;
 		cursor: pointer;
 		transform: translate(-50%, -50%);
+		transition: transform 120ms ease, filter 120ms ease;
 		z-index: 2;
 	}
 
-	/* STOPPED = tall #F04438 crimson block */
+	/* STOPPED = sculpted 5-vertex crimson arrest pylon spike (zero plain rectangle) */
 	.v-span-marker[data-kind='stop'] {
-		width: 7px;
-		height: 18px;
+		width: 11px;
+		height: 21px;
 		background: #F04438;
+		clip-path: polygon(50% 0%, 100% 26%, 80% 100%, 20% 100%, 0% 26%);
 		z-index: 4;
 	}
 
-	/* ALLOWED = #28C780 emerald tick */
+	/* ALLOWED = forward-swept emerald chevron wedge (zero plain rectangle) */
 	.v-span-marker[data-kind='allow'] {
-		width: 4px;
-		height: 11px;
+		width: 8px;
+		height: 13px;
 		background: #28C780;
+		clip-path: polygon(0% 0%, 68% 0%, 100% 50%, 68% 100%, 0% 100%, 30% 50%);
 		z-index: 2;
 	}
 
-	/* MEMORY RECALLED / SAVED = #36BFFA cyan rotated square diamond */
+	/* MEMORY RECALLED / SAVED = swept cyan diamond blade */
 	.v-span-marker[data-kind='memory'] {
-		width: 9px;
-		height: 9px;
+		width: 11px;
+		height: 10px;
 		background: #36BFFA;
 		clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
 		z-index: 3;
@@ -540,8 +552,9 @@
 
 	.v-span-marker:hover,
 	.v-span-marker[data-selected='true'] {
-		outline: 2px solid #36BFFA;
-		outline-offset: 2px;
+		outline: none;
+		transform: translate(-50%, -50%) scale(1.26);
+		filter: drop-shadow(0 0 3px #36BFFA);
 		z-index: 6;
 	}
 </style>

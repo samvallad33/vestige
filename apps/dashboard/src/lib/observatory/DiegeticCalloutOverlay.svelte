@@ -8,6 +8,9 @@
 
 	let { callouts, onSelectCallout }: Props = $props();
 
+	const CUT_TR = 13;
+	const CUT_BL = 9;
+
 	function accentFor(tone: SignalTone, focused: boolean): string {
 		if (focused && tone !== 'crimson') return '#36BFFA';
 		if (tone === 'crimson') return '#F04438';
@@ -25,6 +28,15 @@
 	function plateAnchorY(c: ProjectedDiegeticCallout): number {
 		return Math.round(c.boxY + c.boxH * 0.5);
 	}
+
+	function bladeOuterPoints(w: number, h: number): string {
+		return `0.6,0.6 ${w - CUT_TR},0.6 ${w - 0.6},${CUT_TR} ${w - 0.6},${h - 0.6} ${CUT_BL},${h - 0.6} 0.6,${h - CUT_BL}`;
+	}
+
+	function bladeWedgePoints(h: number): string {
+		const mid = (h * 0.5).toFixed(1);
+		return `0.6,0.6 5.4,0.6 3.2,${mid} ${CUT_BL + 2.6},${h - 0.6} ${CUT_BL},${h - 0.6} 0.6,${h - CUT_BL}`;
+	}
 </script>
 
 {#if callouts.length > 0}
@@ -34,38 +46,47 @@
 			{@const stroke = accentFor(c.tone, c.focused)}
 			{@const ax = plateAnchorX(c)}
 			{@const ay = plateAnchorY(c)}
-			<g opacity={c.suppressed ? 0.42 : 0.92}>
-				<!-- 4-vertex rotated square diamond target reticle (zero circles) -->
+			<g opacity={c.suppressed ? 0.42 : 0.95}>
+				<!-- Outer sculpted 4-vertex diamond target reticle (zero circles) -->
 				<polygon
-					points="{c.tx},{c.ty - 6} {c.tx + 6},{c.ty} {c.tx},{c.ty + 6} {c.tx - 6},{c.ty}"
+					points="{c.tx},{c.ty - 7} {c.tx + 7},{c.ty} {c.tx},{c.ty + 7} {c.tx - 7},{c.ty}"
 					fill="#090B0E"
-					fill-opacity="0.7"
+					fill-opacity="0.78"
 					stroke={stroke}
-					stroke-width={c.focused ? '1.6' : '1.2'}
+					stroke-width={c.focused ? '1.75' : '1.25'}
 					shape-rendering="geometricPrecision"
 				/>
 				{#if c.tone === 'crimson'}
 					<path
 						d="M {c.tx - 3} {c.ty - 3} L {c.tx + 3} {c.ty + 3} M {c.tx + 3} {c.ty - 3} L {c.tx - 3} {c.ty + 3}"
 						stroke={stroke}
-						stroke-width="1.1"
+						stroke-width="1.2"
+					/>
+				{:else if c.focused}
+					<polygon
+						points="{c.tx},{c.ty - 3} {c.tx + 3},{c.ty} {c.tx},{c.ty + 3} {c.tx - 3},{c.ty}"
+						fill={stroke}
 					/>
 				{/if}
 
-				<!-- 45-degree chamfered blueprint leader arm -->
+				<!-- 45-degree chamfered blueprint leader arm + elbow joint -->
 				<polyline
 					points="{c.tx},{c.ty} {c.elbowX},{c.elbowY} {ax},{ay}"
 					fill="none"
 					stroke={stroke}
-					stroke-opacity={c.focused ? '0.92' : '0.62'}
-					stroke-width={c.focused ? '1.35' : '1'}
+					stroke-opacity={c.focused ? '0.96' : '0.68'}
+					stroke-width={c.focused ? '1.5' : '1.05'}
 					shape-rendering="geometricPrecision"
+				/>
+				<polygon
+					points="{c.elbowX},{c.elbowY - 2.5} {c.elbowX + 2.5},{c.elbowY} {c.elbowX},{c.elbowY + 2.5} {c.elbowX - 2.5},{c.elbowY}"
+					fill={stroke}
 				/>
 			</g>
 		{/each}
 	</svg>
 
-	<!-- Accessible interactive HTML blueprint callout plates -->
+	<!-- Accessible interactive 6-vertex 45-degree chamfered telemetry blades -->
 	<div class="v-callout-layer">
 		{#each callouts as c (c.key)}
 			{@const accent = accentFor(c.tone, c.focused)}
@@ -79,6 +100,32 @@
 				onclick={() => onSelectCallout?.(c)}
 				title="{c.eyebrow} — {c.primary}"
 			>
+				<svg
+					class="v-plate-chassis"
+					width={c.boxW}
+					height={c.boxH}
+					viewBox="0 0 {c.boxW} {c.boxH}"
+					aria-hidden="true"
+				>
+					<polygon
+						class="v-plate-poly"
+						points={bladeOuterPoints(c.boxW, c.boxH)}
+						shape-rendering="geometricPrecision"
+					/>
+					<polygon
+						class="v-plate-wedge"
+						points={bladeWedgePoints(c.boxH)}
+						fill={accent}
+						shape-rendering="geometricPrecision"
+					/>
+					<polyline
+						points="{c.boxW - CUT_TR},0.6 {c.boxW - 0.6},{CUT_TR}"
+						fill="none"
+						stroke={accent}
+						stroke-width={c.focused ? '1.8' : '1.3'}
+						shape-rendering="geometricPrecision"
+					/>
+				</svg>
 				<span class="v-plate-eyebrow">{c.eyebrow}</span>
 				<span class="v-plate-headline">{c.primary}</span>
 			</button>
@@ -115,11 +162,18 @@
 		flex-direction: column;
 		justify-content: center;
 		gap: 2px;
-		padding: 4px 8px 4px 9px;
-		background: rgba(14, 18, 23, 0.94);
-		border: 1px solid #232C38;
-		border-left: 2px solid var(--plate-accent);
+		padding: 4px 12px 4px 12px;
+		background: transparent;
+		border: 0;
 		border-radius: 0;
+		clip-path: polygon(
+			0 0,
+			calc(100% - 13px) 0,
+			100% 13px,
+			100% 100%,
+			9px 100%,
+			0 calc(100% - 9px)
+		);
 		color: #EDF2F7;
 		font-family: inherit;
 		text-align: left;
@@ -127,10 +181,30 @@
 		cursor: pointer;
 	}
 
-	.v-callout-plate:hover,
-	.v-callout-plate[data-focused='true'] {
-		background: #141A21;
-		border-color: var(--plate-accent);
+	.v-plate-chassis {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		pointer-events: none;
+		z-index: 0;
+	}
+
+	.v-plate-poly {
+		fill: rgba(14, 18, 24, 0.94);
+		stroke: #2A3646;
+		stroke-width: 1.15;
+	}
+
+	.v-callout-plate:hover .v-plate-poly,
+	.v-callout-plate[data-focused='true'] .v-plate-poly {
+		fill: rgba(20, 27, 36, 0.97);
+		stroke: var(--plate-accent);
+		stroke-width: 1.45;
+	}
+
+	.v-callout-plate:focus-visible {
+		outline: none;
 	}
 
 	.v-callout-plate[data-suppressed='true'] {
@@ -138,6 +212,8 @@
 	}
 
 	.v-plate-eyebrow {
+		position: relative;
+		z-index: 1;
 		display: block;
 		width: 100%;
 		overflow: hidden;
@@ -154,6 +230,8 @@
 	}
 
 	.v-plate-headline {
+		position: relative;
+		z-index: 1;
 		display: block;
 		width: 100%;
 		overflow: hidden;

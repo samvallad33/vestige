@@ -866,7 +866,7 @@ impl ObservatoryGpuCore {
             if n_nodes > 0 {
                 hdr_pass.set_pipeline(&self.strata_pipeline);
                 hdr_pass.set_bind_group(0, &self.strata_bg, &[]);
-                hdr_pass.draw(0..42, 0..n_nodes);
+                hdr_pass.draw(0..96, 0..n_nodes);
             }
 
             // 1c. 18-vertex (3-segment) 45-Degree Octilinear PCB Traces (0 when empty!)

@@ -212,6 +212,20 @@ pub(crate) mod wasm_api {
     }
 
     #[wasm_bindgen]
+    pub fn orbit_camera(delta_yaw: f32, delta_pitch: f32) {
+        BRIDGE.with(|b| {
+            b.borrow_mut().orbit_camera(delta_yaw, delta_pitch);
+        });
+    }
+
+    #[wasm_bindgen]
+    pub fn zoom_camera(delta_distance: f32) {
+        BRIDGE.with(|b| {
+            b.borrow_mut().zoom_camera(delta_distance);
+        });
+    }
+
+    #[wasm_bindgen]
     pub fn reset_camera() {
         BRIDGE.with(|b| {
             b.borrow_mut().reset_camera();

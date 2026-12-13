@@ -1,1 +1,0 @@
-import"../chunks/DHU2Qvls.js";import"../chunks/FY-TyUnK.js";import{ot as e}from"../chunks/Ch67Eobo.js";import{t}from"../chunks/CVe4nV-c.js";var n=e({prerender:()=>!1,ssr:()=>!1});function r(e){t(e,{mode:`Contradictions`})}export{r as component,n as universal};

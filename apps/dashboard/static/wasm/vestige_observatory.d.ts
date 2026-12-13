@@ -63,6 +63,8 @@ export function node_uid_hi(idx: number): number;
 
 export function node_uid_lo(idx: number): number;
 
+export function orbit_camera(delta_yaw: number, delta_pitch: number): void;
+
 export function pick_node_at_ndc(ndc_x: number, ndc_y: number): number;
 
 export function project_node_to_ndc(idx: number): Float32Array;
@@ -96,6 +98,8 @@ export function step_and_render(dt_sec: number, width: number, height: number): 
 export function step_and_render_offscreen(dt_sec: number, width: number, height: number): Promise<Uint8Array>;
 
 export function upsert_strata_node(uid_lo: number, uid_hi: number, stability: number, retention: number, node_kind: number, sealed: number, is_live_birth: boolean): number;
+
+export function zoom_camera(delta_distance: number): void;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -144,6 +148,7 @@ export interface InitOutput {
     readonly observatoryrenderer_set_top_down_plan: (a: number, b: number) => void;
     readonly observatoryrenderer_solve_strata_layout: (a: number, b: number) => void;
     readonly observatoryrenderer_upsert_strata_node: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => number;
+    readonly orbit_camera: (a: number, b: number) => void;
     readonly pick_node_at_ndc: (a: number, b: number) => number;
     readonly project_node_to_ndc: (a: number, b: number) => void;
     readonly push_telemetry_frame: (a: number, b: number) => number;
@@ -161,9 +166,10 @@ export interface InitOutput {
     readonly step_and_render: (a: number, b: number, c: number) => void;
     readonly step_and_render_offscreen: (a: number, b: number, c: number) => number;
     readonly upsert_strata_node: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
-    readonly __wasm_bindgen_func_elem_1376: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_1391: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_434: (a: number, b: number, c: number) => void;
+    readonly zoom_camera: (a: number) => void;
+    readonly __wasm_bindgen_func_elem_1381: (a: number, b: number, c: number, d: number) => void;
+    readonly __wasm_bindgen_func_elem_1396: (a: number, b: number, c: number, d: number) => void;
+    readonly __wasm_bindgen_func_elem_439: (a: number, b: number, c: number) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number) => void;
