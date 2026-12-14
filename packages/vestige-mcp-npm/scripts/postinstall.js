@@ -100,8 +100,10 @@ function download(url, dest) {
       https.get(currentUrl, (response) => {
         // Handle redirects (GitHub uses 302)
         if (response.statusCode === 301 || response.statusCode === 302) {
+          response.resume();
           const redirectUrl = response.headers.location;
           if (!redirectUrl) {
+            file.close(() => fs.unlink(dest, () => {}));
             reject(new Error('Redirect without location header'));
             return;
           }
@@ -110,6 +112,8 @@ function download(url, dest) {
         }
 
         if (response.statusCode !== 200) {
+          response.resume();
+          file.close(() => fs.unlink(dest, () => {}));
           reject(new Error(`Download failed: HTTP ${response.statusCode}`));
           return;
         }
@@ -120,7 +124,7 @@ function download(url, dest) {
           resolve();
         });
       }).on('error', (err) => {
-        fs.unlink(dest, () => {}); // Delete partial file
+        file.close(() => fs.unlink(dest, () => {}));
         reject(err);
       });
     };

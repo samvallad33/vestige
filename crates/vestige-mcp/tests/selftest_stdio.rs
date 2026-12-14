@@ -29,6 +29,7 @@ struct Server {
 impl Server {
     fn spawn(data_dir: &Path) -> Self {
         let mut child = Command::new(server_binary())
+            .arg("--control-plane")
             .env("VESTIGE_DATA_DIR", data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
             .env("VESTIGE_HTTP_ENABLED", "0")

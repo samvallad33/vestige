@@ -254,7 +254,7 @@ function createHarness(t) {
           params: { name: toolName, arguments: args },
         }),
       ].join('\n') + '\n';
-    const r = spawnSync(VESTIGE_MCP, ['--data-dir', dataDir], {
+    const r = spawnSync(VESTIGE_MCP, ['--control-plane', '--data-dir', dataDir], {
       env: envVars,
       input: reqs,
       encoding: 'utf8',

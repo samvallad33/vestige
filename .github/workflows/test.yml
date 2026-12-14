@@ -61,7 +61,7 @@ jobs:
           PY=python3
           command -v python3 >/dev/null 2>&1 || PY=python
           "$PY" scripts/check-nextest-junit.py target/nextest/ci/junit.xml
-          cargo test -p vestige-mcp --lib native_
+          cargo test -p vestige-mcp --test differential_parser_corpus --test three_tool_surface_e2e
           cargo test -p vestige-mcp --test crash_consistency_and_locks -- --test-threads=1
       - name: Build release binaries and enforce offline gate, size ceilings & latency budget
         shell: bash
@@ -104,7 +104,10 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --lib
+      - run: |
+          cargo test -p vestige-core --features connectors,codebase-git --tests
+          cargo test -p vestige-hook --tests
+          cargo test -p strata --all-features --tests
 
   mcp-tests:
     name: MCP E2E Tests
@@ -327,9 +330,13 @@ jobs:
               --in-diff pr-mcp-gates.diff \
               --package vestige-mcp \
               --re 'isolate_unexpected_efference_diff|extract_inline_file_anchors|expand_ps_encoded_commands' \
-              --cargo-arg=--lib \
-              --test-tool nextest \
-              -- -E 'test(native_gate)|test(remember_unified)|test(pantheon_anokhin_von_holst)'
+              --cargo-arg=--test \
+              --cargo-arg=differential_parser_corpus \
+              --cargo-arg=--test \
+              --cargo-arg=three_tool_surface_e2e \
+              --cargo-arg=--test \
+              --cargo-arg=full_nervous_system_liveness_e2e \
+              --test-tool nextest
           else
             echo "No targeted security-predicate lines modified in pr-mcp-gates.diff."
           fi
@@ -383,7 +390,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: pnpm install --frozen-lockfile && pnpm --filter @vestige/dashboard build
+      - run: pnpm install --frozen-lockfile && pnpm --filter @vestige/dashboard check && pnpm --filter @vestige/dashboard test && pnpm --filter @vestige/dashboard build
       - name: "@vestige/init: unit, setup, mutation & contract suites (zero skips)"
         run: |
           node scripts/ci-node-test.mjs \
@@ -402,6 +409,7 @@ jobs:
             packages/vestige-init/test/precedent.test.js \
             packages/vestige-init/test/raster.test.js \
             packages/vestige-init/test/replay.test.js \
+            packages/vestige-init/test/runtime-dialect-and-lifecycle-matrix.test.js \
             packages/vestige-init/test/six-tool-memory-hooks.test.js \
             packages/vestige-init/test/stage.test.js \
             packages/vestige-init/test/story.test.js \
@@ -428,7 +436,7 @@ jobs:
   test-pass:
     name: Test Suite Gate
     if: always()
-    needs: [hook-tests, operator-lite, unit-tests, mcp-tests, journey-tests, antigravity-hooks-e2e, dashboard, mutants-hook, mutants-mcp-gates, supply-chain, clean-room-install]
+    needs: [hook-tests, native-rust-gate, unit-tests, mcp-tests, journey-tests, antigravity-hooks-e2e, dashboard, mutants-hook, mutants-mcp-gates, supply-chain, clean-room-install]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every required job passed without silent skip

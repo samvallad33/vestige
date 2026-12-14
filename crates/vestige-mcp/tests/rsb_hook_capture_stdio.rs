@@ -16,6 +16,7 @@ struct Server {
 impl Server {
     fn open(path: &Path, autofire: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
+            .arg("--control-plane")
             .args(["--no-http", "--data-dir"])
             .arg(path)
             .env("VESTIGE_BACKFILL_AUTOFIRE", autofire)

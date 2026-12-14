@@ -10,7 +10,7 @@ async function store(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vestige-edge-'));
   const dir = path.join(home, 'store');
   const env = { ...process.env, HOME: home, VESTIGE_HTTP_ENABLED: '0', VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_AUTOPILOT_ENABLED: '0' };
-  const mcp = m.rpc(BIN, ['--no-http', '--data-dir', dir], 20000, env); t.after(() => mcp.close()); await mcp.ready();
+  const mcp = m.rpc(BIN, ['--control-plane', '--no-http', '--data-dir', dir], 20000, env); t.after(() => mcp.close()); await mcp.ready();
   const add = (content, entities = []) => mcp.tool('smart_ingest', { content, entities });
   const ask = async prompt => { const p = await mcp.tool('session_start', { memory_hook: { prompt, limit: 8, trigger: {}, session: 's' + Math.random(), host: 'claude', event: 'prompt', source: '' } }); return { p, out: m.formatContext(p) }; };
   return { add, ask };

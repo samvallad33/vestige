@@ -78,21 +78,21 @@ export const api = {
 				`/memories?${new URLSearchParams({ handle, limit: String(limit) }).toString()}`
 			),
 		get: (id: string) => fetcher<Memory>(`/memories/${encodeURIComponent(id)}`),
-		delete: (id: string) => fetcher<{ deleted: boolean }>(`/memories/${id}`, { method: 'DELETE' }),
-		promote: (id: string) => fetcher<MemoryPromotion>(`/memories/${id}/promote`, { method: 'POST' }),
-		demote: (id: string) => fetcher<MemoryDemotion>(`/memories/${id}/demote`, { method: 'POST' }),
+		delete: (id: string) => fetcher<{ deleted: boolean }>(`/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+		promote: (id: string) => fetcher<MemoryPromotion>(`/memories/${encodeURIComponent(id)}/promote`, { method: 'POST' }),
+		demote: (id: string) => fetcher<MemoryDemotion>(`/memories/${encodeURIComponent(id)}/demote`, { method: 'POST' }),
 		// v2.0.7: suppress + unsuppress. Anderson 2025 top-down inhibitory
 		// control. On a 4.0 Strata log a suppression cannot be undone
 		// (`reversible: false`) and unsuppress answers unavailable_in_4_0. The
 		// backend emits MemorySuppressed / MemoryUnsuppressed so the 3D graph
 		// plays the violet implosion / rainbow reversal.
 		suppress: (id: string, reason?: string) =>
-			fetcher<SuppressResult>(`/memories/${id}/suppress`, {
+			fetcher<SuppressResult>(`/memories/${encodeURIComponent(id)}/suppress`, {
 				method: 'POST',
 				body: reason ? JSON.stringify({ reason }) : undefined
 			}),
 		unsuppress: (id: string) =>
-			fetcher<UnsuppressResult>(`/memories/${id}/unsuppress`, { method: 'POST' })
+			fetcher<UnsuppressResult>(`/memories/${encodeURIComponent(id)}/unsuppress`, { method: 'POST' })
 	},
 
 	/**

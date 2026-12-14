@@ -893,7 +893,7 @@ pub fn distinct_values(identities: &[Identity]) -> usize {
 pub fn extract_identities(content: &str, tags: &[String]) -> Vec<Identity> {
     let mut identities: BTreeSet<Identity> = BTreeSet::new();
     for tag in tags {
-        if tag.is_empty() {
+        if tag.is_empty() || tag == "has:research-why" || tag == "has:decision-why" {
             continue;
         }
         // A tag is an identity exactly as recorded, and also whatever exact

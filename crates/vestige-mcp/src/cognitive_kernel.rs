@@ -1251,8 +1251,15 @@ pub fn verify_subagent_tool_ext(
 ) -> Result<(), String> {
     let secret = store_root_secret(storage);
     let passport = if let Some(tok) = passport_token.filter(|s| !s.trim().is_empty()) {
-        SubagentPassport::decode_token(tok)
-            .map_err(|code| format!("SubagentPassport token rejected fail-closed: {code}"))?
+        let decoded = SubagentPassport::decode_token(tok)
+            .map_err(|code| format!("SubagentPassport token rejected fail-closed: {code}"))?;
+        if !child_agent.is_empty() && decoded.child_agent_id != child_agent {
+            return Err(format!(
+                "SubagentPassport child_agent mismatch: token minted for `{}` cannot authorize `{child_agent}`.",
+                decoded.child_agent_id
+            ));
+        }
+        decoded
     } else {
         if child_agent.is_empty() {
             if std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1") {
@@ -1266,24 +1273,28 @@ pub fn verify_subagent_tool_ext(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let k = reg.entry(dir.clone()).or_default();
         load_persisted_runtime_locked(&dir, k);
-        let found = (!parent_session.is_empty())
-            .then(|| {
-                k.passports
-                    .get(&format!("{parent_session}::{child_agent}"))
-                    .cloned()
-            })
-            .flatten()
-            .or_else(|| k.passports.get(child_agent).cloned());
+        let found = if parent_session.is_empty() {
+            k.passports.get(child_agent).cloned()
+        } else {
+            k.passports
+                .get(&format!("{parent_session}::{child_agent}"))
+                .cloned()
+                .or_else(|| {
+                    k.passports
+                        .get(child_agent)
+                        .filter(|p| {
+                            p.parent_session_id.is_empty() || p.parent_session_id == parent_session
+                        })
+                        .cloned()
+                })
+        };
         drop(reg);
         if let Some(p) = found {
             p
         } else {
-            if std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1") {
-                return Err(format!(
-                    "Unregistered subagent `{child_agent}` denied: no issued SubagentPassport."
-                ));
-            }
-            return Ok(());
+            return Err(format!(
+                "Unregistered subagent `{child_agent}` denied fail-closed: no active SubagentPassport."
+            ));
         }
     };
     let ctx = CapabilityContext {
@@ -1378,6 +1389,10 @@ pub fn fold_subagent_stop(storage: &Storage, child_agent: &str) -> Option<Subage
             {
                 let _ = storage.save_connection(&make_edge(dst, src, "derived_from", 0.85));
             }
+        }
+    } else {
+        for qid in &quarantined_handles {
+            let _ = storage.demote_memory(qid);
         }
     }
     Some(SubagentFoldReport {
@@ -2257,7 +2272,6 @@ pub fn build_focusing_inventory(
                     t == "reflex-witness"
                         || t.starts_with("tree-")
                         || t.starts_with("execution-receipt:")
-                        || t.starts_with("commit:")
                         || t.starts_with("fix-")
                         || t == "commit-receipt"
                         || t == "verified"
@@ -2446,7 +2460,6 @@ pub fn build_focusing_inventory(
                     t == "reflex-witness"
                         || t.starts_with("tree-")
                         || t.starts_with("execution-receipt:")
-                        || t.starts_with("commit:")
                         || t.starts_with("fix-")
                         || t == "commit-receipt"
                         || t == "verified"
@@ -3066,13 +3079,6 @@ pub fn execute_focusing_movement(
                 };
                 let sum = proc.summary();
                 let had_rej = !proc.rejected_handles.is_empty();
-                let ref_id = out.referent_handle.clone();
-                k.conflict_holds.retain(|held_id, partners| {
-                    partners.remove(&ref_id);
-                    held_id != &ref_id && !partners.is_empty()
-                });
-                k.focusing_processes.remove(&process_key);
-                persist_runtime_locked(&dir, k);
                 (out, sum, had_rej)
             };
             drop(reg);
@@ -3105,6 +3111,21 @@ pub fn execute_focusing_movement(
                     SecretPolicy::default(),
                 )
                 .map_err(|e| format!("Failed to persist carried-forward decision: {e}"))?;
+
+            {
+                let mut reg = kernel_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let k = reg.entry(dir.clone()).or_default();
+                load_persisted_runtime_locked(&dir, k);
+                let ref_id = outcome.referent_handle.clone();
+                k.conflict_holds.retain(|held_id, partners| {
+                    partners.remove(&ref_id);
+                    held_id != &ref_id && !partners.is_empty()
+                });
+                k.focusing_processes.remove(&process_key);
+                persist_runtime_locked(&dir, k);
+            }
 
             let mut closed_targets = Vec::new();
             if storage
@@ -3580,7 +3601,7 @@ pub mod autopilot {
                             "Autopilot: Anchor Watch detected drifted code memories"
                         );
                     }
-                    let _ = super::induce_standing_laws(storage.as_ref(), "user", true);
+                    let _ = super::induce_standing_laws(storage.as_ref(), "user", false);
                     if crate::tools::backfill::autofire_enabled() {
                         match storage.run_consolidation() {
                             Ok(result) => debug!(

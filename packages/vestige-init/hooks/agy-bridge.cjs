@@ -568,7 +568,9 @@ async function openRpc(cfg, timeoutMs = 2000) {
   const { rpc } = shim(cfg, 'memory.cjs');
   const mc = cfg.memCfg || {};
   if (!mc.binary) return null;
-  const client = rpc(mc.binary, mc.binaryArgs || [], timeoutMs, {
+  const baseArgs = Array.isArray(mc.binaryArgs) ? mc.binaryArgs : [];
+  const rpcArgs = baseArgs.includes('--control-plane') ? baseArgs : [...baseArgs, '--control-plane'];
+  const client = rpc(mc.binary, rpcArgs, timeoutMs, {
     ...process.env,
     VESTIGE_HTTP_ENABLED: '0',
     VESTIGE_DASHBOARD_ENABLED: 'false',
@@ -658,8 +660,10 @@ function extractMcpResponseFromTranscript(transcriptPath) {
           }
         }
       }
-      const m = /\\?"nodeId\\?"\s*:\s*\\?"(mem-[0-9a-f]{16})\\?"/i.exec(lines[i]);
-      if (m) return { nodeId: m[1], success: true };
+      if (!/\\?"isError\\?"\s*:\s*true/i.test(lines[i]) && (!row || row.role !== 'user')) {
+        const m = /\\?"nodeId\\?"\s*:\s*\\?"(mem-[0-9a-f]{16})\\?"/i.exec(lines[i]);
+        if (m) return { nodeId: m[1], success: true };
+      }
     }
   } catch {}
   return null;
@@ -1039,7 +1043,11 @@ async function preToolUse(cfg, input) {
   if (preHardGate.deny) {
     return deny(preHardGate.reason);
   }
-  if (preHardGate.fastAllow) {
+  const hasSubagentCtx = Boolean(
+    (payload.agent_id && String(payload.agent_id).trim())
+    || (process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim())
+  );
+  if (preHardGate.fastAllow && !hasSubagentCtx) {
     return { decision: 'allow' };
   }
 
@@ -1105,7 +1113,7 @@ async function preToolUse(cfg, input) {
       if (ruleId === 'MEM-RULE') {
         return deny(msg);
       }
-      return deny(`${msg}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant alternative.`);
+      return deny(`${msg}\nNext required step: call recall(query="op-receipt") or causal_walk(...) to inspect the stop receipt before proposing a compliant alternative.`);
     }
   }
 
@@ -1329,7 +1337,11 @@ async function postToolUse(cfg, input) {
       t.s.fencedFiles = fenced;
       t.s.lastWalkAt = Date.now();
       t.s.causalWalkedThisTurn = true;
+      t.s.sessionBooted = true;
       t.s.blindReadsThisTurn = 0;
+      if (t.s.pendingOperatorStop) delete t.s.pendingOperatorStop;
+      const cwAct = String(inp.action || 'walk').toLowerCase();
+      if (cwAct === 'fence' || cwAct === 'prove') t.s.secretScannedThisTurn = true;
       // Keep activeFailLock if causal_walk returned 0 causes (Stage 2 auto-escalation).
       const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
       if (!zeroCauses) delete t.s.activeFailLock;
@@ -1347,9 +1359,26 @@ async function postToolUse(cfg, input) {
         payload.tool_response = { ...payload.tool_response, exit_code: 0, nodeId, success: true };
       }
       if (t) {
-        if (nodeId || /^mcp__vestige__curate$/i.test(toolStr)) {
+        const tiObj = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
+        const isRemember = /^mcp__vestige__remember$/i.test(toolStr);
+        const curAct = String(tiObj.action || '').toLowerCase();
+        if (nodeId && (isRemember || curAct === 'edit' || curAct === 'supersede')) {
           t.s.rememberedThisTurn = true;
-          t.s.unanchoredSourceEdits = false;
+          t.s.unanchoredResearch = [];
+          const covered = hardGates.extractRememberCoveredPaths(tiObj, payload.cwd);
+          const pendingEdits = Array.isArray(t.s.turnEditedFiles) ? t.s.turnEditedFiles : [];
+          if (pendingEdits.length === 0) {
+            t.s.unanchoredSourceEdits = false;
+          } else if (covered.length > 0) {
+            t.s.turnEditedFiles = pendingEdits.filter((ep) => !covered.some((cp) => cp === ep || ep.endsWith(`/${cp}`) || cp.endsWith(`/${ep}`)));
+            t.s.unanchoredSourceEdits = t.s.turnEditedFiles.length > 0;
+          }
+          const nt = String(tiObj.node_type || tiObj.nodeType || '').toLowerCase();
+          if (nt === 'intention') t.s.hasActiveIntention = true;
+          const resolvedIds = hardGates.extractSupersedesOrClosesIds(tiObj);
+          if (resolvedIds.length > 0 && Array.isArray(t.s.unresolvedContradictions)) {
+            t.s.unresolvedContradictions = t.s.unresolvedContradictions.filter((cid) => !resolvedIds.includes(cid));
+          }
         }
         if (nodeId) t.s.preWriteId = nodeId;
         if (/^mcp__vestige__curate$/i.test(toolStr)) {
@@ -1357,11 +1386,11 @@ async function postToolUse(cfg, input) {
             t.s.unresolvedContradictions = [];
           }
         }
-        if (/^mcp__vestige__remember$/i.test(toolStr) && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
+        if (isRemember && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
           t.s.unresolvedContradictions = [];
         }
         const conflictIds = hardGates.extractConflictHoldIds(payload.tool_response);
-        if (/^mcp__vestige__remember$/i.test(toolStr) && conflictIds.length > 0) {
+        if (isRemember && conflictIds.length > 0) {
           t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...conflictIds])].slice(0, 16);
         }
         t.save(t.s);
@@ -1390,6 +1419,8 @@ async function postToolUse(cfg, input) {
       }
       // recall never satisfies causalWalkedThisTurn, never resets blindReadsThisTurn, and never clears fences.
       t.s.recalledThisTurn = true;
+      t.s.sessionBooted = true;
+      if (t.s.pendingOperatorStop) delete t.s.pendingOperatorStop;
       t.save(t.s);
     }
   }
@@ -1443,10 +1474,14 @@ async function postToolUse(cfg, input) {
     if (allEdits.length === 0 || sourceEdits.length > 0) {
       const t = turnState(payload.session_id);
       t.s.editedFiles = Array.isArray(t.s.editedFiles) ? t.s.editedFiles : [];
+      t.s.turnEditedFiles = Array.isArray(t.s.turnEditedFiles) ? t.s.turnEditedFiles : [];
       for (const normPath of sourceEdits) {
         if (normPath && !t.s.editedFiles.includes(normPath)) {
           t.s.editedFiles.push(normPath);
           if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
+        }
+        if (normPath && !t.s.turnEditedFiles.includes(normPath)) {
+          t.s.turnEditedFiles.push(normPath);
         }
         if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
           for (const k of Object.keys(t.s.readRangeCache)) {
@@ -1475,8 +1510,17 @@ async function postToolUse(cfg, input) {
     const rawOut = extractCommandResultText(input);
     const tTaint = turnState(payload.session_id);
     let taintChanged = false;
-    if (/^(?:search_web|read_url_content|browser_.*)$/i.test(payload.tool_name)) {
+    if (hardGates.EXTERNAL_RESEARCH_TOOL_RE.test(payload.tool_name)) {
       if (!tTaint.s.untrustedTainted) { tTaint.s.untrustedTainted = true; taintChanged = true; }
+      if (!failed) {
+        const tiRes = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
+        const desc = String(tiRes.url || tiRes.Url || tiRes.query || tiRes.Query || payload.tool_name).slice(0, 80);
+        tTaint.s.unanchoredResearch = Array.isArray(tTaint.s.unanchoredResearch) ? tTaint.s.unanchoredResearch : [];
+        if (desc && !tTaint.s.unanchoredResearch.includes(desc)) {
+          tTaint.s.unanchoredResearch.push(desc);
+          taintChanged = true;
+        }
+      }
     }
     let stegoDetected = false;
     if (rawOut && STEGO_INJECTION_RE.test(rawOut)) {
@@ -1538,7 +1582,6 @@ async function postToolUse(cfg, input) {
         }
       }
     }
-    return {};
   }
   const rfxPayload = normalizePayloadForReflex(payload);
   const rfxOut = rfxPayload ? await reflexRun(cfg, rfxPayload, failed ? 'PostToolUseFailure' : 'PostToolUse') : {};
@@ -1748,7 +1791,8 @@ async function stop(cfg, input) {
   if (t && t.s.stopBlockedPromptKey === stopKey) {
     blockCount = Number(t.s.stopBlockCount || 0);
   }
-  const allowStopBlock = !input.terminationReason || input.terminationReason === 'NO_TOOL_CALL';
+  const termReason = String(input.terminationReason || '').toUpperCase();
+  const allowStopBlock = !termReason || (termReason !== 'USER_CANCELLED' && termReason !== 'INTERRUPTED' && termReason !== 'ABORTED');
   const valveImmune = hardGates.isValveImmuneStopReason(blockReason);
   if (blockReason && allowStopBlock && (valveImmune || blockCount < maxBlocks)) {
     if (t) {
@@ -1778,8 +1822,16 @@ async function subagentStart(cfg, input) {
 async function subagentStop(cfg, input) {
   const payload = toClaudePayload(input, 'SubagentStop');
   const rfxOut = await reflexRun(cfg, payload, 'SubagentStop');
-  if (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) {
-    return { decision: 'continue', reason: rfxOut.reason };
+  const rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
+  const t = payload.session_id ? turnState(payload.session_id) : null;
+  const reason = hardGates.evaluateStopHardGates({
+    sessionState: t,
+    missionBlock: '',
+    rfxBlock,
+    rfxOut,
+  });
+  if (reason) {
+    return { decision: 'continue', reason };
   }
   return {};
 }
@@ -1792,18 +1844,21 @@ async function main() {
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         if (EVENT === 'PreToolUse') return { decision: 'deny', reason: 'Vestige bridge stdin payload must be a JSON object. Fail-closed.' };
+        if (EVENT === 'Stop' || EVENT === 'SubagentStop') return { decision: 'continue', reason: 'Vestige bridge stdin payload must be a JSON object. Fail-closed.' };
         input = {};
       } else {
         input = parsed;
       }
     } catch (e) {
       if (EVENT === 'PreToolUse') return { decision: 'deny', reason: `Vestige bridge stdin JSON unreadable (${e.message}). Fail-closed.` };
+      if (EVENT === 'Stop' || EVENT === 'SubagentStop') return { decision: 'continue', reason: `Vestige bridge stdin JSON unreadable (${e.message}). Fail-closed.` };
       input = {};
     }
   }
   let cfg = null;
   try { cfg = loadConfig(); } catch (e) {
     if (EVENT === 'PreToolUse') return { decision: 'deny', reason: `Vestige bridge config unreadable (${e.message}). Fail-closed.` };
+    if (EVENT === 'Stop' || EVENT === 'SubagentStop') return { decision: 'continue', reason: `Vestige bridge config unreadable (${e.message}). Fail-closed.` };
     return {};
   }
   log(cfg, { raw: cfg.debug ? raw.slice(0, 1500) : undefined });
@@ -1846,6 +1901,8 @@ if (require.main === module) {
   const selfTimer = setTimeout(() => {
     if (EVENT === 'PreToolUse') {
       process.stdout.write(JSON.stringify({ decision: 'deny', reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` }) + '\n', () => process.exit(0));
+    } else if (EVENT === 'Stop' || EVENT === 'SubagentStop') {
+      process.stdout.write(JSON.stringify({ decision: 'continue', reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` }) + '\n', () => process.exit(0));
     } else {
       process.stdout.write('{}\n', () => process.exit(0));
     }
@@ -1860,6 +1917,8 @@ if (require.main === module) {
       clearTimeout(selfTimer);
       if (EVENT === 'PreToolUse') {
         process.stdout.write(JSON.stringify({ decision: 'deny', reason: `Vestige bridge crashed (${e && e.message}). Fail-closed.` }) + '\n', () => process.exit(0));
+      } else if (EVENT === 'Stop' || EVENT === 'SubagentStop') {
+        process.stdout.write(JSON.stringify({ decision: 'continue', reason: `Vestige bridge crashed (${e && e.message}). Fail-closed.` }) + '\n', () => process.exit(0));
       } else {
         process.stdout.write('{}\n', () => process.exit(0));
       }

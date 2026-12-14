@@ -156,6 +156,28 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
                     });
                 }
             }
+            if let Some(sup_ids) = result.get("superseded_ids").and_then(Value::as_array) {
+                let new_id = id("nodeId");
+                let preview = first_sentence(
+                    result
+                        .get("contentPreview")
+                        .or_else(|| result.get("newContentPreview"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                );
+                for raw_old in sup_ids.iter().filter_map(Value::as_str) {
+                    if is_memory_id(raw_old) && !out.iter().any(|r| r.old == raw_old) {
+                        out.push(Retirement {
+                            old: raw_old.to_string(),
+                            new: new_id.clone(),
+                            how: "superseded by a newer memory".into(),
+                            receipt: receipt.clone(),
+                            first: preview.clone(),
+                            ..Retirement::default()
+                        });
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -163,20 +185,50 @@ pub(super) fn retirements_of(tool: &str, result: &Value) -> Vec<Retirement> {
 }
 
 /// Record what a successful Vestige call retired, whichever connection made it.
-pub fn record(conn: &ConnectionState, storage: &Arc<Storage>, tool: &str, result: &Value) {
+pub fn record(
+    conn: &ConnectionState,
+    storage: &Arc<Storage>,
+    tool: &str,
+    call: Option<&str>,
+    result: &Value,
+) {
     let found = retirements_of(tool, result);
     if found.is_empty() {
         return;
     }
-    let session = conn
-        .lock()
-        .ok()
-        .and_then(|c| c.session.clone())
-        .unwrap_or_default();
+    let conn_session = conn.lock().ok().and_then(|c| c.session.clone());
     let global = global_for(storage);
     let Ok(mut g) = global.lock() else {
         return;
     };
+    let (session, agent) = if let Some(call_id) = call.filter(|c| !c.is_empty()) {
+        conn_session
+            .as_deref()
+            .and_then(|sess| {
+                g.sessions
+                    .get(sess)
+                    .and_then(|s| s.snapshots.iter().rev().find(|x| x.call == call_id))
+                    .map(|x| (sess.to_string(), x.agent.clone()))
+            })
+            .or_else(|| {
+                g.sessions.iter().find_map(|(sid, s)| {
+                    s.snapshots
+                        .iter()
+                        .rev()
+                        .find(|x| x.call == call_id)
+                        .map(|x| (sid.clone(), x.agent.clone()))
+                })
+            })
+            .unwrap_or_else(|| (conn_session.unwrap_or_default(), String::new()))
+    } else {
+        (conn_session.unwrap_or_default(), String::new())
+    };
+    if !session.is_empty()
+        && let Ok(mut c) = conn.lock()
+        && c.session.as_deref() != Some(session.as_str())
+    {
+        c.session = Some(session.clone());
+    }
     let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut manifests: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
         std::collections::BTreeMap::new();
@@ -194,6 +246,7 @@ pub fn record(conn: &ConnectionState, storage: &Arc<Storage>, tool: &str, result
         r.seq = g.p.retire_seq;
         r.ts.clone_from(&ts);
         r.session.clone_from(&session);
+        r.agent.clone_from(&agent);
         let ripple = crate::cognitive_kernel::compute_correction_ripple(&r.old, &manifests);
         if !ripple.is_empty() {
             tracing::debug!(

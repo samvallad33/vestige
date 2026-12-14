@@ -245,7 +245,7 @@ fn scan_frames(
             // A 35-byte-payload frame is also 104 bytes; a frame that parses,
             // hashes and chains is a frame, as in strata's own recovery.
             if let Ok((frame, used)) = parse_frame(tail)
-                && used == rem
+                && used <= rem
                 && frame.payload_blake3 == payload_blake3(frame.kind, &frame.payload)
                 && frame.prev_frame_hash == last_frame_hash
             {

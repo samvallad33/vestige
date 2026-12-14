@@ -4045,22 +4045,31 @@ fn run_universal_import(
     if !dry_run {
         let storage = open_storage()?;
         for frame in &out.frames {
-            if frame.quarantined.is_none() {
-                let mut tags = vec![
-                    format!("import:{}", out.receipt.connector_slug),
-                    format!("source_id:{}", frame.source_id),
-                ];
-                if let Some(commit) = &frame.commit_anchor {
-                    tags.push(format!("commit:{commit}"));
-                }
-                let _ = storage.ingest(IngestInput {
-                    content: frame.text.clone(),
-                    node_type: "fact".to_string(),
-                    source: Some(frame.writer_id.clone()),
-                    tags,
-                    ..Default::default()
-                });
+            if frame.quarantined.is_some() {
+                let _ = vestige_mcp::provenance_log::quarantine(storage.as_ref(), &frame.text);
+                continue;
             }
+            let mut tags = vec![
+                format!("import:{}", out.receipt.connector_slug),
+                format!("source_id:{}", frame.source_id),
+            ];
+            if let Some(commit) = &frame.commit_anchor {
+                tags.push(format!("commit:{commit}"));
+            }
+            let mut env = SourceEnvelope::default();
+            env.source_system = Some(out.receipt.connector_slug.clone());
+            env.source_id = Some(frame.source_id.clone());
+            env.source_project = Some(collection.clone());
+            env.content_hash = Some(frame.frame_hash.clone());
+            env.synced_at = Some(Utc::now());
+            storage.ingest(IngestInput {
+                content: frame.text.clone(),
+                node_type: "fact".to_string(),
+                source: Some(frame.writer_id.clone()),
+                tags,
+                source_envelope: Some(env),
+                ..Default::default()
+            })?;
         }
     }
 
@@ -4320,17 +4329,29 @@ fn run_restore(backup_path: PathBuf) -> anyhow::Result<()> {
     let mut success_count = 0;
 
     for (i, memory) in memories.into_iter().enumerate() {
+        let restore_src = memory
+            .source
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "vestige-restore".to_string());
+        let mut restore_env = SourceEnvelope::default();
+        restore_env.source_system = Some(restore_src.clone());
+        restore_env.source_id = Some(strata::store::canonical::canonical_hash_hex(
+            &memory.content,
+        ));
+        restore_env.source_project.clone_from(&memory.scope);
+        restore_env.synced_at = Some(Utc::now());
         let input = IngestInput {
             content: memory.content.clone(),
             node_type: memory.node_type.unwrap_or_else(|| "fact".to_string()),
-            source: memory.source,
+            source: Some(restore_src),
             sentiment_score: 0.0,
             sentiment_magnitude: 0.0,
             tags: memory.tags.unwrap_or_default(),
             valid_from: None,
             valid_until: None,
             validity_inferred: false,
-            source_envelope: None,
+            source_envelope: Some(restore_env),
         };
 
         // A file from 4.1.1 or earlier has no scope and restores into the
@@ -5900,7 +5921,6 @@ fn run_hook_pre_commit(repo: Option<PathBuf>, stop_window: String) -> anyhow::Re
     for p in &problems {
         eprintln!("  - {p}");
     }
-    eprintln!("  (git commit --no-verify skips this check)");
     std::process::exit(1);
 }
 
@@ -5913,7 +5933,6 @@ fn run_hook_commit_msg(file: &Path) {
     for p in &problems {
         eprintln!("  - {p}");
     }
-    eprintln!("  (git commit --no-verify skips this check)");
     std::process::exit(1);
 }
 
@@ -6098,11 +6117,14 @@ fn run_ingest(
         vestige_mcp::cognitive::CognitiveEngine::new(),
     ));
     let value = rt
-        .block_on(vestige_mcp::tools::smart_ingest::execute(
-            &storage,
-            &cognitive,
-            Some(args),
-        ))
+        .block_on(
+            vestige_mcp::tools::remember_unified::execute_with_authority(
+                &storage,
+                &cognitive,
+                Some(args),
+                true,
+            ),
+        )
         .map_err(|err| anyhow::anyhow!(err))?;
 
     // Legacy stores still accept a creation-time rewrite after the write.

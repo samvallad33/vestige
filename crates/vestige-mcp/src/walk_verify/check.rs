@@ -67,7 +67,14 @@ fn backed(rung: &str, rep: &Value, probes: &[Value]) -> Option<bool> {
         {
             None
         }
-        "ISOLATED" => Some(last_in("without") == Some("good")),
+        "ISOLATED" => Some(
+            last_in("without") == Some("good")
+                && rep
+                    .get("why")
+                    .and_then(|w| w.get("search_complete"))
+                    .and_then(Value::as_bool)
+                    != Some(false),
+        ),
         "REVERSED" => Some(last_in("undo") == Some("good")),
         "REPEATED" => {
             let sides: Vec<(u64, u64)> = probes
@@ -437,9 +444,8 @@ pub fn check(report: &Path) -> anyhow::Result<i32> {
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    write_stdout(&format!(
-                        "undo patch {name}: not beside the report, so not checked"
-                    ));
+                    write_stdout(&format!("undo patch {name}: MISSING beside the report"));
+                    fail("the undo patch named by the report is missing beside the report.");
                 }
                 Err(err) => {
                     write_stdout(&format!("undo patch {name}: cannot be read ({err})"));

@@ -6,6 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -179,7 +180,7 @@ function createGauntletHarness(opts = {}) {
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }),
     ].join('\n') + '\n';
-    const r = spawnSync(VESTIGE_MCP, ['--data-dir', targetDataDir], {
+    const r = spawnSync(VESTIGE_MCP, ['--control-plane', '--data-dir', targetDataDir], {
       env: { ...envVars, VESTIGE_DATA_DIR: targetDataDir },
       input: reqs,
       encoding: 'utf8',
@@ -889,18 +890,13 @@ test('GAUNTLET 5: Anti-drowning across 12 turns, casual prompt hygiene, 500-rule
       schema_version: 3,
       revision: 99,
       updated_at_ms: Date.now(),
-      sha256: 'a'.repeat(64),
+      sha256: crypto.createHash('sha256').update(JSON.stringify(rules500)).digest('hex'),
       rules: rules500,
     }));
 
     // Secondary store adds rule #501
     fs.mkdirSync(path.join(h.secondaryDataDir, 'rules'), { recursive: true });
-    fs.writeFileSync(path.join(h.secondaryDataDir, 'rules', 'compiled_rules.json'), JSON.stringify({
-      schema_version: 3,
-      revision: 1,
-      updated_at_ms: Date.now(),
-      sha256: 'b'.repeat(64),
-      rules: [{
+    const secRules = [{
         rule_id: 'rule-sec001',
         source_memory_id: 'mem-ffffffffffff0501',
         surface: 'all_output',
@@ -915,7 +911,13 @@ test('GAUNTLET 5: Anti-drowning across 12 turns, casual prompt hygiene, 500-rule
         scope: 'project',
         explicit_owner: true,
         created_at_ms: 1700000009999,
-      }],
+      }];
+    fs.writeFileSync(path.join(h.secondaryDataDir, 'rules', 'compiled_rules.json'), JSON.stringify({
+      schema_version: 3,
+      revision: 1,
+      updated_at_ms: Date.now(),
+      sha256: crypto.createHash('sha256').update(JSON.stringify(secRules)).digest('hex'),
+      rules: secRules,
     }));
 
     const mergedSnap = AGY.readCompiledRulesSnapshot({ dataDir: h.dataDir, extraDataDirs: [h.secondaryDataDir] });

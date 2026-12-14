@@ -13,6 +13,7 @@ struct Server {
 impl Server {
     fn open(path: &Path, autofire: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
+            .arg("--control-plane")
             .args(["--no-http", "--data-dir"])
             .arg(path)
             .env("VESTIGE_BACKFILL_AUTOFIRE", autofire)
@@ -108,7 +109,6 @@ fn catalog_and_full_schemas_cover_hook_envelopes() {
     );
     for (tool, actions) in [
         ("session", vec!["reflex", "intention", "codebase"]),
-        ("remember", vec!["backfill"]),
         (
             "curate",
             vec!["memory", "graph", "ghostlink", "dream", "maintain"],
@@ -132,27 +132,29 @@ fn catalog_and_full_schemas_cover_hook_envelopes() {
                     && branch["then"]["properties"]["params"].is_object()
             ));
         }
-        if tool == "remember" {
-            let props = &schema["properties"];
-            assert!(
-                props["node_type"].get("enum").is_none(),
-                "native event types must not be excluded"
-            );
-            for field in [
-                "entities",
-                "attributes",
-                "intent_id",
-                "links",
-                "scope",
-                "validFrom",
-            ] {
-                assert!(props[field].is_object(), "root {field}");
-                assert!(
-                    props["items"]["items"]["properties"][field].is_object(),
-                    "batch {field}"
-                );
-            }
-        }
+    }
+    let remember_guide = s.tool(
+        "session",
+        json!({"action":"status", "view":"tools", "tool":"remember"}),
+    );
+    let props = &remember_guide["tools"][0]["inputSchema"]["properties"];
+    assert!(
+        props["node_type"].get("enum").is_none(),
+        "native event types must not be excluded"
+    );
+    for field in [
+        "entities",
+        "attributes",
+        "intent_id",
+        "links",
+        "scope",
+        "validFrom",
+    ] {
+        assert!(props[field].is_object(), "root {field}");
+        assert!(
+            props["items"]["items"]["properties"][field].is_object(),
+            "batch {field}"
+        );
     }
 }
 
@@ -375,7 +377,7 @@ fn unsupported_walk_actions_are_not_advertised_or_silently_executed() {
     );
     assert_eq!(
         guide["tools"][0]["inputSchema"]["properties"]["action"]["enum"],
-        json!(["walk", "prove", "fence", "why_not", "ablate"])
+        json!(["walk", "fence", "prove"])
     );
     for action in ["ingest_repo", "verify", "typo"] {
         let error = s.tool_error("causal_walk", json!({"action":action}));

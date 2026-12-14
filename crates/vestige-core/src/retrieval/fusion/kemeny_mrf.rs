@@ -63,7 +63,7 @@ const PLM_TURN_BOUNDARY_GAP_TOKENS: usize = 4;
 
 /// Pure integer IEEE-754 binary32 bit-pattern to `Q16.16` conversion (zero FP instructions).
 #[inline]
-pub(in crate::retrieval) fn ieee754_bits_to_q16(bits: u32) -> u64 {
+pub fn ieee754_bits_to_q16(bits: u32) -> u64 {
     let sign = bits >> IEEE754_SIGN_SHIFT;
     let exp_raw = (bits >> IEEE754_EXP_SHIFT) & IEEE754_EXP_MASK;
     let frac = bits & IEEE754_FRAC_MASK;
@@ -93,7 +93,7 @@ pub(in crate::retrieval) fn ieee754_bits_to_q16(bits: u32) -> u64 {
 
 /// Hardware `leading_zeros` + 16-segment piecewise linear `log2(x)` in `Q16.16` integers.
 #[inline]
-pub(in crate::retrieval) fn log2_u64_q16(x: u64) -> u64 {
+pub fn log2_u64_q16(x: u64) -> u64 {
     if x <= 1 {
         return 0;
     }
@@ -113,7 +113,7 @@ pub(in crate::retrieval) fn log2_u64_q16(x: u64) -> u64 {
 
 /// Smoothed corpus Shannon self-information `log2((N + 1) / (df + 1))` in `Q16.16`.
 #[inline]
-pub(in crate::retrieval) fn shannon_ic_q16(n_docs: u32, df: u32) -> u64 {
+pub fn shannon_ic_q16(n_docs: u32, df: u32) -> u64 {
     let num = (n_docs as u64).saturating_add(LAPLACE_DOC_SMOOTH_ONE);
     let den = (df as u64).saturating_add(LAPLACE_DOC_SMOOTH_ONE);
     if num <= den {
@@ -244,12 +244,19 @@ pub(in crate::retrieval) fn score_session_mrf_plm_mincover_q16(
     let mut left = 0usize;
     for right in 0..seq_groups.len() {
         let (_, g_r) = seq_groups[right];
+        if g_r >= MAX_QUERY_GROUP_BITS {
+            continue;
+        }
         if counts[g_r] == 0 {
             active_mask |= 1u64 << g_r;
         }
         counts[g_r] += 1;
         while left < right {
             let (_, g_l) = seq_groups[left];
+            if g_l >= MAX_QUERY_GROUP_BITS {
+                left += 1;
+                continue;
+            }
             if counts[g_l] > 1 {
                 counts[g_l] -= 1;
                 left += 1;
@@ -287,7 +294,7 @@ pub(in crate::retrieval) fn score_session_mrf_plm_mincover_q16(
 
 /// Shtok et al. (2012) integer squared-NQC confidence lock: returns `true` when `#1` has a crisp
 /// high-dispersion peak AND dominates `#2` by `>= 4:3` with maximal exact query-IC coverage.
-pub(in crate::retrieval) fn nqc_locks_incumbent(sight_q16: &[u64], exact_ic_q16: &[u64]) -> bool {
+pub fn nqc_locks_incumbent(sight_q16: &[u64], exact_ic_q16: &[u64]) -> bool {
     if sight_q16.len() < MIN_SESSIONS_FOR_CONSENSUS || sight_q16[0] == 0 {
         return false;
     }

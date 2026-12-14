@@ -25,7 +25,7 @@ test('fresh install previews all files; repeat changes nothing; exact uninstall 
   assert(first.changes.some(c => c.file === settings));
   const applied = setup.apply(first); assert(applied.written >= 8); assert(applied.backups.length > 0);
   assert(JSON.parse(fs.readFileSync(settings)).hooks.Stop.some(g => g.hooks[0].command === 'my-original-hook'));
-  assert(JSON.parse(fs.readFileSync(settings)).hooks.PreToolUse.every(g => g.hooks.every(h => h.type === 'mcp_tool')), 'memory only never adds a command gate');
+  assert(JSON.parse(fs.readFileSync(settings)).hooks.PreToolUse.every(g => g.hooks.every(h => h.type === 'command' && h.command.includes('reflex.cjs') && !h.command.includes('guard.cjs'))), 'memory only uses reflex.cjs shim and never adds guard.cjs');
   const again = setup.plan({ ...f, platform: 'darwin' }); assert.equal(again.changes.length, 0);
   assert.equal(setup.apply(again).written, 0);
   const result = setup.uninstall(f.home); assert.equal(result.kept.length, 0);
@@ -168,7 +168,7 @@ test('an existing guard registration stays single so it consumes a permit only o
   const existing={matcher:'*',hooks:[{type:'command',command:`vestige gate hook --source claude`}]};
   fs.writeFileSync(file,JSON.stringify({hooks:{PreToolUse:[existing]}}));
   const p=setup.plan({...f,platform:'linux',guard:true}); setup.apply(p);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file)).hooks.PreToolUse.filter(g=>g.hooks.some(h=>h.type==='command')),[existing]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).hooks.PreToolUse.filter(g=>g.hooks.some(h=>h.type==='command' && !h.command.includes('reflex.cjs'))),[existing]);
 });
 
 test('guard recognition requires native gate argv and a catch-all matcher', () => {
@@ -297,19 +297,17 @@ test('unified memory and Reflex hooks require a 6.2.0 or newer server', () => {
     assert.equal(setup.reflexReady(f.bin, f.env), true);
   }
 });
-test('claude gets mcp_tool reflex hooks plus a SessionStart shim; nothing is a gate', () => {
+test('claude gets control-plane reflex.cjs command shims across all events; zero mcp_tool session calls and nothing is guard.cjs', () => {
   const f = reflexFixture('6.2.0'); setup.apply(setup.plan({ ...f, platform: 'darwin' }));
   const hooks = JSON.parse(fs.readFileSync(path.join(f.home, '.claude', 'settings.json'))).hooks;
   for (const event of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'UserPromptSubmit', 'SubagentStart', 'SubagentStop', 'PreCompact', 'PostCompact', 'Stop']) {
-    const handlers = hooks[event].flatMap(g => g.hooks).filter(h => h.type === 'mcp_tool');
+    const mcpHandlers = hooks[event].flatMap(g => g.hooks).filter(h => h.type === 'mcp_tool');
+    assert.equal(mcpHandlers.length, 0, `${event} must not call unexposed mcp_tool session`);
+    const handlers = hooks[event].flatMap(g => g.hooks).filter(h => h.type === 'command' && h.command.includes('reflex.cjs'));
     assert.equal(handlers.length, 1, event);
-    assert.equal(handlers[0].server, 'vestige'); assert.equal(handlers[0].tool, 'session');
-    assert.equal(handlers[0].input.action, 'reflex');
-    assert.equal(handlers[0].input.params.session, '${session_id}'); assert.equal(handlers[0].input.params.call, '${tool_use_id}');
-    assert.equal(handlers[0].input.params.agent, '${agent_id}', 'each read lands in the context of the agent that made it');
-    assert.equal(handlers[0].input.params.error, '${error}', 'Failure Pairing reads the error the tool reported');
+    assert(handlers[0].command.includes(`--event ${event}`), handlers[0].command);
   }
-  assert(hooks.PreToolUse.every(g => g.hooks.every(h => h.type === 'mcp_tool')), 'memory plus reflex adds no command gate');
+  assert(hooks.PreToolUse.every(g => g.hooks.every(h => h.type === 'command' && !h.command.includes('guard.cjs'))), 'memory plus reflex adds no guard.cjs command gate');
   const shim = hooks.SessionStart.flatMap(g => g.hooks).find(h => h.command && h.command.includes('reflex.cjs'));
   assert(shim && shim.command.includes("'--client' 'claude'"));
   assert(fs.existsSync(path.join(f.home, '.vestige', 'memory', 'hooks', 'reflex.cjs')));
@@ -359,13 +357,11 @@ test('the reflex shim fails open when the server is missing', async () => {
 test('enforcement is on by default: PermissionRequest blocks on failure, Cursor stop fails closed, recall stays open', () => {
   const f = reflexFixture('6.2.0'); setup.apply(setup.plan({ ...f, platform: 'linux' }));
   const claude = JSON.parse(fs.readFileSync(path.join(f.home, '.claude', 'settings.json'))).hooks;
-  const permit = claude.PermissionRequest.flatMap(g => g.hooks).find(h => h.type === 'mcp_tool');
-  assert(permit && permit.onFailure === 'block' && permit.input.action === 'reflex', 'one-use permit fails closed');
-  for (const event of ['Stop', 'StopFailure', 'PostToolBatch']) assert(claude[event].some(g => g.hooks.some(h => h.type === 'mcp_tool')), event);
-  const stopParams = claude.Stop.flatMap(g => g.hooks).find(h => h.type === 'mcp_tool').input.params;
-  assert.equal(stopParams.last_assistant_message, '${last_assistant_message}');
-  assert.equal(stopParams.enforce, undefined);
-  assert.equal(claude.UserPromptSubmit.flatMap(g => g.hooks).find(h => h.type === 'mcp_tool').input.params.prompt, '${prompt}');
+  const permit = claude.PermissionRequest.flatMap(g => g.hooks).find(h => h.type === 'command' && h.command.includes('reflex.cjs'));
+  assert(permit && permit.onFailure === 'block' && permit.command.includes('--event PermissionRequest'), 'one-use permit fails closed');
+  for (const event of ['Stop', 'StopFailure', 'PostToolBatch']) assert(claude[event].some(g => g.hooks.some(h => h.type === 'command' && h.command.includes(`--event ${event}`))), event);
+  const stopHandler = claude.Stop.flatMap(g => g.hooks).find(h => h.type === 'command' && h.command.includes('reflex.cjs'));
+  assert(!stopHandler.command.includes('--no-enforce'));
   const cursor = JSON.parse(fs.readFileSync(path.join(f.home, '.cursor', 'hooks.json'))).hooks;
   assert(cursor.stop.some(h => h.command.includes('reflex.cjs') && h.failClosed === true), 'cursor stop fails closed');
   assert(cursor.beforeSubmitPrompt.every(h => h.failClosed === false), 'prompt recall stays fail-open');
@@ -377,7 +373,7 @@ test('--no-enforce keeps every record and drops every block', () => {
   const f = reflexFixture('6.2.0'); setup.apply(setup.plan({ ...f, platform: 'linux', enforce: false }));
   const claude = JSON.parse(fs.readFileSync(path.join(f.home, '.claude', 'settings.json'))).hooks;
   assert.equal(claude.PermissionRequest, undefined);
-  assert.equal(claude.Stop.flatMap(g => g.hooks).find(h => h.type === 'mcp_tool').input.params.enforce, 'off');
+  assert(claude.Stop.flatMap(g => g.hooks).find(h => h.type === 'command' && h.command.includes('reflex.cjs')).command.includes('--no-enforce'));
   const cursor = JSON.parse(fs.readFileSync(path.join(f.home, '.cursor', 'hooks.json'))).hooks;
   assert(cursor.stop.every(h => h.failClosed === false));
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.home, '.vestige', 'memory', 'config.json'))).enforce, false);

@@ -528,11 +528,39 @@ impl FocusingProcess {
                     .to_string(),
             });
         }
-        let normalized = candidate.phrasing.trim().to_ascii_lowercase();
+        let norm_phrasing = |s: &str| -> String {
+            s.chars()
+                .filter(|&c| {
+                    c != '\0'
+                        && !matches!(
+                            c as u32,
+                            0x00AD
+                                | 0x061C
+                                | 0x180E
+                                | 0x200B..=0x200F
+                                | 0x202A..=0x202E
+                                | 0x2060..=0x206F
+                                | 0xFEFF
+                                | 0xFFF9..=0xFFFB
+                                | 0xE0000..=0xE007F
+                        )
+                })
+                .collect::<String>()
+                .trim()
+                .to_lowercase()
+        };
+        let normalized = norm_phrasing(&candidate.phrasing);
+        if normalized.is_empty() {
+            self.state = MovementState::PrematureClosureBlocked;
+            return Err(FocusingAuditError::PrematureClosure {
+                reason: "Candidate handle phrasing cannot consist solely of invisible characters."
+                    .to_string(),
+            });
+        }
         if self
             .rejected_handles
             .iter()
-            .any(|old| old.phrasing.trim().to_ascii_lowercase() == normalized)
+            .any(|old| norm_phrasing(&old.phrasing) == normalized)
         {
             self.state = MovementState::StructureBoundLoop;
             self.stagnant_probe_count = self.stagnant_probe_count.saturating_add(1);
@@ -542,7 +570,7 @@ impl FocusingProcess {
         }
 
         if let Some(prev) = self.active_handle.as_ref()
-            && prev.phrasing.trim().to_ascii_lowercase() == normalized
+            && norm_phrasing(&prev.phrasing) == normalized
         {
             self.stagnant_probe_count = self.stagnant_probe_count.saturating_add(1);
             if self.stagnant_probe_count >= 2 {
@@ -574,7 +602,7 @@ impl FocusingProcess {
     /// `Resonating`, and any unreconciled counter-facet revokes premature `Asking` or
     /// `FeltShiftReceived` certainty immediately.
     pub fn attach_facet(&mut self, facet: EvidenceFacet) {
-        if facet.facet_id.trim().is_empty() {
+        if facet.facet_id.trim().is_empty() || facet.observation.trim().is_empty() {
             return;
         }
         let is_counter_talk_back = !facet.supports && !facet.reconciled;
@@ -700,6 +728,11 @@ impl FocusingProcess {
         carried_forward_statement: impl Into<String>,
         retroactive_affected_handles: Vec<String>,
     ) -> Result<CarryingForwardOutcome, FocusingAuditError> {
+        if self.state == MovementState::CarriedForward {
+            return Err(FocusingAuditError::PrematureClosure {
+                reason: "Focusing process has already been carried forward.".to_string(),
+            });
+        }
         let statement = carried_forward_statement.into();
         if statement.trim().is_empty() {
             self.state = MovementState::PrematureClosureBlocked;

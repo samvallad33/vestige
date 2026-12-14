@@ -693,12 +693,15 @@ fn change_record(
     now: chrono::DateTime<Utc>,
 ) -> IngestInput {
     // non_exhaustive: default-then-mutate is the only cross-crate construction
+    let content = git_records::record_content(commit);
     let mut envelope = SourceEnvelope::default();
     envelope.source_system = Some(git_records::SOURCE_SYSTEM.to_string());
     envelope.source_id = Some(commit.sha.clone());
     envelope.source_project = Some(codebase.to_string());
     envelope.source_type = Some("commit".to_string());
+    envelope.content_hash = Some(strata::store::canonical::canonical_hash_hex(&content));
     envelope.source_updated_at = Some(commit.time);
+    envelope.synced_at = Some(now);
     let mut tags = vec![
         git_records::COMMIT_TAG.to_string(),
         format!("codebase:{codebase}"),
@@ -714,7 +717,7 @@ fn change_record(
         }
     }
     IngestInput {
-        content: git_records::record_content(commit),
+        content,
         node_type: "event".to_string(),
         source: Some(git_records::SOURCE_SYSTEM.to_string()),
         sentiment_score: 0.0,

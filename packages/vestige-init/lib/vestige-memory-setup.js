@@ -70,22 +70,21 @@ const REFLEX_EVENTS = {
 // typing. `--no-enforce` keeps the records and drops every block.
 const CURSOR_FAIL_CLOSED = new Set(['preToolUse', 'stop']);
 function reflexHooks(dialect, shimCommand, { enforce = true, vestigeCommand = 'vestige' } = {}) {
-  const shimForEvent = (event) => `${shimCommand} --event ${event}`;
-  const shim = (event, matcher) => dialect === 'cursor' ? { command: shimForEvent(event), timeout: 12, failClosed: enforce && CURSOR_FAIL_CLOSED.has(event) }
-    : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: shimForEvent(event), timeout: dialect === 'gemini' ? 15000 : 12 }] };
-  const params = enforce ? REFLEX_INPUT : { ...REFLEX_INPUT, enforce: 'off' };
-  const mcp = (matcher, extra = {}) => ({ ...(matcher ? { matcher } : {}), hooks: [{ type: 'mcp_tool', server: 'vestige', tool: 'session', input: { action: 'reflex', params }, ...extra }] });
-  const rows = (REFLEX_EVENTS[dialect] || []).map(([event, matcher]) => [event, dialect === 'claude' ? mcp(matcher) : shim(event, matcher)]);
-  if (dialect === 'claude' && enforce) rows.push(['PermissionRequest', mcp('*', { onFailure: 'block' })]);
+  const enforceSuffix = enforce ? '' : ' --no-enforce';
+  const shimForEvent = (event) => `${shimCommand} --event ${event}${enforceSuffix}`;
+  const shim = (event, matcher, extra = {}) => dialect === 'cursor' ? { command: shimForEvent(event), timeout: 12, failClosed: enforce && CURSOR_FAIL_CLOSED.has(event) }
+    : { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: shimForEvent(event), timeout: dialect === 'gemini' ? 15000 : 12, ...extra }] };
+  const rows = (REFLEX_EVENTS[dialect] || []).map(([event, matcher]) => [event, shim(event, matcher)]);
+  if (dialect === 'claude' && enforce) rows.push(['PermissionRequest', shim('PermissionRequest', '*', { onFailure: 'block' })]);
   if (dialect === 'claude') {
-    rows.push(['SessionStart', { matcher: 'startup|resume|clear|compact|fork', hooks: [{ type: 'command', command: shimCommand, timeout: 12 }] }]);
+    rows.push(['SessionStart', { matcher: 'startup|resume|clear|compact|fork', hooks: [{ type: 'command', command: shimForEvent('SessionStart'), timeout: 12 }] }]);
     rows.push(['SessionStart', { matcher: 'startup|resume|clear|compact|fork', hooks: [{ type: 'command', command: `${vestigeCommand} capsule --harness claude-code --event session-start`, timeout: 8 }] }]);
   }
   return rows;
 }
 const read = file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
 function object(file) {
-  const raw = read(file); const value = raw === null || !raw.trim() ? {} : JSON.parse(raw);
+  const raw = read(file); let value = {}; if (raw !== null && raw.trim()) { try { value = JSON.parse(raw); } catch (e) { throw new Error(`${file} contains invalid JSON (${e.message}); nothing changed`); } }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${file} must contain a JSON object; nothing changed`);
   return value;
 }
@@ -295,7 +294,20 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
   const changes = new Map();
   const change = (file, description) => {
     if (!changes.has(file)) {
-      if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) throw new Error(`Review symlink before setup: ${file}`);
+      let st = null;
+      try { st = fs.lstatSync(file); } catch {}
+      if (st && st.isSymbolicLink()) throw new Error(`Review symlink before setup: ${file}`);
+      let curDir = path.dirname(path.resolve(file));
+      const rootDir = path.parse(curDir).root;
+      const stopDir = path.resolve(home);
+      while (curDir && curDir !== rootDir && curDir !== stopDir && curDir.startsWith(stopDir)) {
+        let dst = null;
+        try { dst = fs.lstatSync(curDir); } catch {}
+        if (dst && dst.isSymbolicLink()) throw new Error(`Review symlink parent directory before setup: ${curDir}`);
+        const nextDir = path.dirname(curDir);
+        if (nextDir === curDir) break;
+        curDir = nextDir;
+      }
       const before = read(file); changes.set(file, { file, before, after: before, description, patches: [] });
     }
     return changes.get(file);
@@ -316,18 +328,20 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
     } else if (cursor[key] === undefined) { cursor[key] = value; row.patches.push({ keys, value }); }
     row.after = json(value_);
   };
-  const migrateReflex = file => {
-    const row = change(file, 'upgrade Vestige Reflex to the unified session action');
+  const migrateReflex = (file, shimCommand) => {
+    const row = change(file, 'upgrade Vestige Reflex to control-plane command shim');
     const value = row.after === null || !row.after.trim() ? {} : JSON.parse(row.after);
+    const enforceSuffix = enforce ? '' : ' --no-enforce';
     for (const [event, groups] of Object.entries(value.hooks || {})) {
       if (!Array.isArray(groups)) continue;
       value.hooks[event] = groups.map(group => {
         if (!Array.isArray(group?.hooks)) return group;
         let changed = false;
         const hooks = group.hooks.map(handler => {
-          if (handler.type !== 'mcp_tool' || handler.server !== 'vestige' || handler.tool !== 'reflex') return handler;
+          if (handler.type !== 'mcp_tool' || handler.server !== 'vestige' || !['reflex', 'session'].includes(handler.tool)) return handler;
           changed = true;
-          return { ...handler, tool: 'session', input: { action: 'reflex', params: handler.input || {} } };
+          const extra = handler.onFailure ? { onFailure: handler.onFailure } : {};
+          return { type: 'command', command: `${shimCommand} --event ${event}${enforceSuffix}`, timeout: 12, ...extra };
         });
         if (!changed) return group;
         const next = { ...group, hooks };
@@ -356,7 +370,8 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
     if (client.hookFile) {
       const bridgeSpec = BRIDGE_DIALECT_EVENTS[client.dialect];
       if (EVENTS[client.dialect]) {
-        migrateReflex(client.hookFile);
+        const clientShimCommand = [node, path.join(base, 'hooks', 'reflex.cjs'), '--config', path.join(base, 'config.json'), '--client', client.dialect].map(p => quote(p, platform)).join(' ');
+        migrateReflex(client.hookFile, clientShimCommand);
         if (client.dialect === 'cursor') add(client.hookFile, ['version'], 1, 'merge memory hooks');
         for (const [eventName, event] of Object.entries(EVENTS[client.dialect])) {
           const command = [node, path.join(base, 'hooks', 'memory.cjs'), '--config', path.join(base, 'config.json'), '--client', client.dialect, '--event', event].map(p => quote(p, platform)).join(' ');
@@ -374,8 +389,9 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
       } else if (bridgeSpec) {
         const bridgeScript = path.join(base, 'hooks', 'vestige-bridge.cjs');
         const bridgeCfg = path.join(base, 'bridge.json');
-        const mkCmd = ev => [node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg].map(p => quote(p, platform)).join(' ');
-        const mkPsCmd = ev => `& ${[node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg].map(quotePowerShell).join(' ')}`;
+        const bridgeEnfArgs = enforce ? [] : ['--no-enforce'];
+        const mkCmd = ev => [node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg, ...bridgeEnfArgs].map(p => quote(p, platform)).join(' ');
+        const mkPsCmd = ev => `& ${[node, bridgeScript, '--runtime', client.id, '--event', ev, '--config', bridgeCfg, ...bridgeEnfArgs].map(quotePowerShell).join(' ')}`;
         if (bridgeSpec.schema === 'copilot' || bridgeSpec.schema === 'cursor') {
           add(client.hookFile, ['version'], 1, `configure ${client.name} Vestige hooks`);
         } else if (bridgeSpec.schema === 'crush') {
@@ -457,10 +473,10 @@ function plan({ home = os.homedir(), bin, platform = os.platform(), env = proces
   const triggers = change(path.join(base, 'triggers.json'), 'user-editable recall trigger phrases');
   triggers.after = triggers.before === null ? json(defaults) : mergeDefaultTriggers(triggers.before);
   const config = change(path.join(base, 'config.json'), 'local memory connection');
-  const configValue = config.before === null ? {} : JSON.parse(config.before);
+  let configValue = {}; if (config.before !== null && config.before.trim()) { try { configValue = JSON.parse(config.before); } catch { configValue = {}; } }
   config.after = json({ ...configValue, version: VERSION, binary: found, triggers: triggers.file, enforce, deadlineMs: Math.max(Number(configValue.deadlineMs || 0), 12000) });
   const sharedBridgeCfg = change(path.join(base, 'bridge.json'), 'shared multi-runtime hook bridge configuration');
-  const prevBridgeCfg = sharedBridgeCfg.before === null ? {} : JSON.parse(sharedBridgeCfg.before);
+  let prevBridgeCfg = {}; if (sharedBridgeCfg.before !== null && sharedBridgeCfg.before.trim()) { try { prevBridgeCfg = JSON.parse(sharedBridgeCfg.before); } catch { prevBridgeCfg = {}; } }
   const siblingVestigeBin = path.join(path.dirname(found), platform === 'win32' ? 'vestige.exe' : 'vestige');
   const resolvedVestigeBin = fs.existsSync(siblingVestigeBin)
     ? siblingVestigeBin
@@ -631,10 +647,19 @@ function apply(plan_) {
   try {
     for (const row of plan_.changes) {
       let backup = null;
-      if (row.before !== null) { backup = `${row.file}.vestige-backup-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`; fs.copyFileSync(row.file, backup, fs.constants.COPYFILE_EXCL); fs.chmodSync(backup, 0o600); backups.push(backup); }
+      let existingMode = null;
+      if (row.before !== null) {
+        try { existingMode = fs.statSync(row.file).mode & 0o777; } catch {}
+        backup = `${row.file}.vestige-backup-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+        fs.copyFileSync(row.file, backup, fs.constants.COPYFILE_EXCL);
+        fs.chmodSync(backup, 0o600);
+        backups.push(backup);
+      }
       const prior = records.get(row.file);
-      atomic(row.file, row.after, row.executable ? 0o755 : 0o600); written.push(row);
-      records.set(row.file, { file: row.file, backup: prior ? prior.backup : backup, originalHash: prior ? prior.originalHash : row.before === null ? null : hash(row.before),
+      const originalMode = prior && prior.originalMode ? prior.originalMode : existingMode;
+      const installMode = row.executable ? 0o755 : (originalMode || 0o600);
+      atomic(row.file, row.after, installMode); written.push(row);
+      records.set(row.file, { file: row.file, backup: prior ? prior.backup : backup, originalMode, originalHash: prior ? prior.originalHash : row.before === null ? null : hash(row.before),
         installedHash: hash(row.after), patches: [...(prior?.patches || []), ...row.patches], block: row.block || prior?.block });
     }
     if (fs.existsSync(plan_.manifestFile)) { const backup = `${plan_.manifestFile}.vestige-backup-${Date.now()}`; fs.copyFileSync(plan_.manifestFile, backup); backups.push(backup); }
@@ -701,7 +726,7 @@ function uninstall(home = os.homedir(), dryRun = false) {
     if (!dryRun && op.after!==op.current) {
       if (read(op.record.file)!==op.current) throw new Error(`Changed during uninstall: ${op.record.file}`);
       fs.copyFileSync(op.record.file, `${op.record.file}.vestige-uninstall-backup-${Date.now()}`);
-      if (op.after===null) fs.unlinkSync(op.record.file); else atomic(op.record.file,op.after);
+      if (op.after===null) fs.unlinkSync(op.record.file); else { let origMode = op.record.originalMode || 0; if (!origMode) { try { origMode = fs.statSync(op.record.file).mode & 0o777; } catch {} } atomic(op.record.file, op.after, origMode || 0o600); }
     }
     removed.push(op.record.file);
   }
@@ -817,7 +842,7 @@ async function inspect(home = os.homedir(), timeout = 2000) {
     if (fs.existsSync(defaultStore)) return ['--data-dir', defaultStore];
     return [];
   })();
-  try { if (!bin) throw new Error('binary missing'); transport = rpc(bin, doctorArgs, timeout); await transport.ready(); packet = await transport.tool('session', { action: 'start', memory_hook: { limit: 3 } }); }
+  try { if (!bin) throw new Error('binary missing'); const docRpcArgs = doctorArgs.includes('--control-plane') ? doctorArgs : [...doctorArgs, '--control-plane']; transport = rpc(bin, docRpcArgs, timeout); await transport.ready(); packet = await transport.tool('session', { action: 'start', memory_hook: { limit: 3 } }); }
   catch { /* doctor renders the explicit failed check */ } finally { transport?.close(); }
   add('Strata responds with memory-hook schema', Array.isArray(packet?.memories), 'Start or repair vestige-mcp; inspect ~/.vestige/memory/errors.log');
   add('Backfill autofire enabled in responding process', packet?.backfill_autofire === true, 'Unset VESTIGE_BACKFILL_AUTOFIRE=off and restart MCP clients');

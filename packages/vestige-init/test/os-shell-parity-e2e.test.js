@@ -456,8 +456,10 @@ test('4c. Real host OS shell execution of benign corpus preserves CANARY.txt wit
       if (entry.command.startsWith('powershell ') && !shells.some((s) => s.id === 'powershell')) continue;
       if (entry.command.startsWith('cmd ') && process.platform !== 'win32') continue;
 
+      const cleanShellEnv = { ...process.env, BASH_ENV: '', ENV: '', REMY_SHELL_EXPLICIT_CWD: '1' };
       const execRes = spawnSync(shell.bin, shell.makeArgs(entry.command), {
         cwd: h.repoDir,
+        env: cleanShellEnv,
         encoding: 'utf8',
         timeout: 15000,
         windowsHide: true,

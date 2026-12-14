@@ -23,6 +23,7 @@ impl Server {
     fn spawn(data_dir: &Path) -> Self {
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_vestige-mcp"));
         let mut child = Command::new(&binary)
+            .arg("--control-plane")
             .env("VESTIGE_DATA_DIR", data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
             .env("VESTIGE_HTTP_ENABLED", "0")

@@ -344,6 +344,9 @@ async fn execute_remember_decision(
     if decision.trim().is_empty() {
         return Err("Decision cannot be empty".to_string());
     }
+    if rationale.trim().is_empty() {
+        return Err("Rationale cannot be empty".to_string());
+    }
 
     // Build content with structured format (ADR-like)
     let mut content = format!(

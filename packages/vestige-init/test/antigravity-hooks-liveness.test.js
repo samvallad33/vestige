@@ -144,7 +144,7 @@ function createIsolatedBridgeEnv() {
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: toolArgs } }),
     ].join('\n') + '\n';
-    const r = spawnSync(VESTIGE_MCP_BIN, ['--data-dir', dataDir], {
+    const r = spawnSync(VESTIGE_MCP_BIN, ['--control-plane', '--data-dir', dataDir], {
       input: reqs,
       encoding: 'utf8',
       timeout: 15000,
@@ -412,7 +412,7 @@ test('6. UNDENIABLE E2E: Operator STOP forces mandatory precedent(query="stops")
     });
     assert.equal(stopOut.decision, 'deny');
     assert.match(stopOut.reason, /OP-004/);
-    assert.match(stopOut.reason, /precedent\(query="stops"\)/);
+    assert.match(stopOut.reason, /recall\(query="op-receipt"\)/);
 
     // Trying any mutation before inspecting precedent() MUST be denied
     const blockedEdit = env.callBridge('PreToolUse', {
@@ -1011,7 +1011,8 @@ test('11. UNDENIABLE E2E: 6-Tool Cognitive Autopilot (Silent Call Coach + Multi-
       cwd: REPO_ROOT,
       artifactDirectoryPath: env.artDir,
       stepIdx: 5,
-      toolCall: { id: 'mf-int', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'session', Arguments: { action: 'intention', params: { action: 'add', description: 'Build 3 modules cleanly' } } } },
+      toolCall: { id: 'mf-int', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'remember', Arguments: { node_type: 'intention', content: 'Build 3 modules cleanly', source: 'user-task', evidence: 'Touching 4 modules in turn.', implication: 'Track multi-file refactor intention.' } } },
+      toolResponse: { nodeId: 'mem-0000000000001111', success: true },
     });
 
     // 4) Sensitive config edit requires precedent(query='scan_secrets') before git commit even after remember()
@@ -1049,15 +1050,15 @@ test('11. UNDENIABLE E2E: 6-Tool Cognitive Autopilot (Silent Call Coach + Multi-
       toolCall: { id: 'sens-cm1', name: 'run_command', args: { CommandLine: 'git commit -m "chore: config"' } },
     });
     assert.equal(commitBlocked.decision, 'deny');
-    assert.match(commitBlocked.reason, /scan_secrets/);
+    assert.match(commitBlocked.reason, /causal_walk\(action="fence"/);
 
-    // Clear via precedent(query='scan_secrets') -> commit now allowed!
+    // Clear via causal_walk(action='fence') -> commit now allowed on 3-tool Agent surface!
     env.callBridge('PostToolUse', {
       conversationId: sid,
       workspacePaths: [REPO_ROOT],
       cwd: REPO_ROOT,
       stepIdx: 9,
-      toolCall: { id: 'sens-scan', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'precedent', Arguments: { query: 'scan_secrets' } } },
+      toolCall: { id: 'sens-scan', name: 'call_mcp_tool', args: { ServerName: 'vestige_vestige', ToolName: 'causal_walk', Arguments: { action: 'fence', repoPath: REPO_ROOT, targets: ['config/.env.local'] } } },
     });
     const commitCleared = env.callBridge('PreToolUse', {
       conversationId: sid,

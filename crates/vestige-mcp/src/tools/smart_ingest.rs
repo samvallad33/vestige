@@ -1658,11 +1658,22 @@ async fn execute_verbose(
     // clock, no randomness.
     let submitted_source = args.source.clone().unwrap_or_default();
     let canonical_hash = strata::store::canonical::canonical_hash_hex(&content);
+    let effective_source = args
+        .source
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "vestige-ingest".to_string());
+    let mut auto_envelope = vestige_core::SourceEnvelope::default();
+    auto_envelope.source_system = Some(effective_source.clone());
+    auto_envelope.source_id = Some(canonical_hash.clone());
+    auto_envelope.source_project = Some(scope.clone());
+    auto_envelope.content_hash = Some(canonical_hash.clone());
+    auto_envelope.synced_at = Some(Utc::now());
 
     let input = IngestInput {
         content: content.clone(),
         node_type: args.node_type.unwrap_or_else(|| "fact".to_string()),
-        source: args.source,
+        source: Some(effective_source),
         sentiment_score: 0.0,
         // Store importance composite as sentiment_magnitude for FSRS encoding boost
         sentiment_magnitude: importance_composite,
@@ -1670,7 +1681,7 @@ async fn execute_verbose(
         valid_from: validity.range.from,
         valid_until: validity.range.until,
         validity_inferred: validity.inferred_phrase.is_some(),
-        source_envelope: None,
+        source_envelope: Some(auto_envelope),
     };
 
     // ====================================================================
@@ -2218,17 +2229,28 @@ async fn execute_batch(
         // INGEST-V5: submitted source (intent digest input) captured before
         // `input` consumes it.
         let submitted_source = item.source.clone().unwrap_or_default();
+        let item_hash = strata::store::canonical::canonical_hash_hex(&item.content);
+        let effective_item_source = item
+            .source
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "vestige-ingest".to_string());
+        let mut item_envelope = vestige_core::SourceEnvelope::default();
+        item_envelope.source_system = Some(effective_item_source.clone());
+        item_envelope.source_id = Some(item_hash);
+        item_envelope.source_project = Some(scope.clone());
+        item_envelope.synced_at = Some(Utc::now());
         let input = IngestInput {
             content: item.content.clone(),
             node_type: item.node_type.unwrap_or_else(|| "fact".to_string()),
-            source: item.source,
+            source: Some(effective_item_source),
             sentiment_score: 0.0,
             sentiment_magnitude: importance_composite,
             tags,
             valid_from: validity.range.from,
             valid_until: validity.range.until,
             validity_inferred: validity.inferred_phrase.is_some(),
-            source_envelope: None,
+            source_envelope: Some(item_envelope),
         };
         // INGEST-V5: the tags as stored (post-acceptance, post-intent-tag)
         // feed the proof enrichment and the intent digest.

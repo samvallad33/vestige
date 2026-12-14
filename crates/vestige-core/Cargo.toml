@@ -69,6 +69,7 @@ aws-lc-rs = { version = "1.19", features = ["prebuilt-nasm"], optional = true }
 # Behind the `cloud-sync` feature — the default local-first build links neither.
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 # Integration tests under `tests/` sign receipts. The crate already depends
 # on ed25519-dalek 3; integration tests do not inherit normal dependencies.

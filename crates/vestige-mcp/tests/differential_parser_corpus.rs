@@ -385,23 +385,45 @@ fn deterministic_seeded_mutations_across_gate_rules_and_decision_why() {
             "mutation #{idx} produced non-deterministic gate rule_id"
         );
 
-        // 2. native_gate raw hook JSON stdin parser
-        let hook_req = request_from_hook_stdin("self-test", &mutated);
-        let _ = evaluate_gate_request(hook_req);
+        // 2. native_gate raw hook JSON stdin parser — verify deterministic replay
+        let hook_req_a = request_from_hook_stdin("self-test", &mutated);
+        let hook_req_b = request_from_hook_stdin("self-test", &mutated);
+        let v_a = evaluate_gate_request(hook_req_a);
+        let v_b = evaluate_gate_request(hook_req_b);
+        assert_eq!(
+            v_a.decision, v_b.decision,
+            "hook stdin gate decision diverged on mutation #{idx}"
+        );
+        assert_eq!(
+            v_a.rule_id, v_b.rule_id,
+            "hook stdin gate rule_id diverged on mutation #{idx}"
+        );
 
-        // 3. vestige_rules normalizer idempotence + RuleEngine + rule compiler
+        // 3. vestige_rules normalizer idempotence + RuleEngine determinism
         let norm_once = normalize_for_scan(&mutated, true);
         let norm_twice = normalize_for_scan(&norm_once, true);
         assert_eq!(
             norm_once, norm_twice,
             "normalize_for_scan must remain idempotent on mutation #{idx}"
         );
-        let _ = engine.evaluate_tool_payload(
+        let hits_a = engine.evaluate_tool_payload(
             "Bash",
             Some("docs/README.md"),
             Some(&mutated),
             Some(&mutated),
             Some(ws.path()),
+        );
+        let hits_b = engine.evaluate_tool_payload(
+            "Bash",
+            Some("docs/README.md"),
+            Some(&mutated),
+            Some(&mutated),
+            Some(ws.path()),
+        );
+        assert_eq!(
+            hits_a.len(),
+            hits_b.len(),
+            "RuleEngine non-deterministic on mutation #{idx}"
         );
         let _ = engine.evaluate_tool_order("Bash", Some(&mutated), &[]);
         let _ = engine.evaluate_stop_message(&mutated);

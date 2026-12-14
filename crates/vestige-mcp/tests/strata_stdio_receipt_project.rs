@@ -22,6 +22,7 @@ struct StdioServer {
 impl StdioServer {
     fn spawn(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
+            .arg("--control-plane")
             .arg("--no-http")
             .arg("--data-dir")
             .arg(data_dir)

@@ -142,56 +142,57 @@ fn default_boot_opens_no_outbound_socket_or_dns() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(
-        names.contains(&"session"),
-        "tools/list missing session: {names:?}"
-    );
     assert!(names.contains(&"remember"), "{names:?}");
     assert!(names.contains(&"recall"), "{names:?}");
     assert!(names.contains(&"causal_walk"), "{names:?}");
-    assert!(names.contains(&"curate"), "{names:?}");
-    assert!(names.contains(&"precedent"), "{names:?}");
-    assert_eq!(names.len(), 6, "default tools/list: {names:?}");
+    assert_eq!(
+        names.len(),
+        3,
+        "default Agent tools/list must expose strictly 3 tools: {names:?}"
+    );
 
-    let called = session.result(
+    let hidden = session.result(
         "tools/call",
         Some(json!({
             "name": "memory_status",
             "arguments": { "view": "tools" },
         })),
     );
+    assert_eq!(
+        hidden["isError"],
+        json!(true),
+        "non-agent tool memory_status must be blocked on Agent surface: {hidden}"
+    );
+
+    let called = session.result(
+        "tools/call",
+        Some(json!({
+            "name": "recall",
+            "arguments": { "query": "boot-no-network-probe", "limit": 1 },
+        })),
+    );
     assert_ne!(
         called["isError"],
         json!(true),
-        "memory_status failed: {called}"
-    );
-    let body = tool_body(&called);
-    assert_eq!(
-        body["compiledFeatures"]["cloudSync"],
-        json!(false),
-        "4.0 default features must not compile cloud-sync: {body}"
-    );
-    assert_eq!(
-        body["compiledFeatures"]["connectors"],
-        json!(false),
-        "4.0 default features must not compile connectors: {body}"
+        "recall failed on offline Agent boot: {called}"
     );
 
-    let unknown = session.exchange(
+    let unknown = session.result(
         "tools/call",
         Some(json!({
             "name": "source_sync",
             "arguments": { "source": "gitlab", "repo": "a/b" },
         })),
     );
-    assert!(
-        unknown.get("result").is_none(),
-        "source_sync must not produce a result body: {unknown}"
+    assert_eq!(
+        unknown["isError"],
+        json!(true),
+        "source_sync must be blocked on Agent surface: {unknown}"
     );
-    assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
-    let message = unknown["error"]["message"].as_str().unwrap_or("");
+    let body = tool_body(&unknown);
+    let message = body["error"].as_str().unwrap_or("");
     assert!(
-        message.contains("Unknown tool") && message.contains("source_sync"),
+        message.contains("TOOL_NOT_EXPOSED_TO_AGENT") && message.contains("source_sync"),
         "{unknown}"
     );
 

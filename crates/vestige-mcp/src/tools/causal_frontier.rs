@@ -1340,7 +1340,18 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
         let target_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &commit_ref])?
             .trim()
             .to_ascii_lowercase();
-        let parent_sha = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &format!("{target_sha}^")])?
+        let Ok(parent_raw) = git_stdout(&repo, &["rev-parse", "--verify", "--end-of-options", &format!("{target_sha}^")]) else {
+            return Ok(json!({
+                "tool": "causal_walk",
+                "action": "ablate",
+                "status": "root_commit_unsupported",
+                "code": "ROOT_COMMIT_NO_PARENT",
+                "commit": target_sha,
+                "joint_minimality_verified": false,
+                "detail": "Target commit is a root commit with no parent; differential hunk ablation requires a parent commit.",
+            }));
+        };
+        let parent_sha = parent_raw
             .trim()
             .to_ascii_lowercase();
 
@@ -1383,6 +1394,22 @@ pub async fn execute_ablate(args: Option<Value>) -> Result<Value, String> {
             &["diff", "--no-ext-diff", "--no-color", "--unified=3", &parent_sha, &target_sha],
         )?;
         let hunks = split_unified_diff_into_hunks(&diff);
+        if hunks.is_empty() {
+            return Ok(json!({
+                "tool": "causal_walk",
+                "action": "ablate",
+                "status": "no_text_hunks",
+                "code": "NO_TEXT_DIFF_HUNKS",
+                "commit": target_sha,
+                "parent": parent_sha,
+                "total_hunks": 0,
+                "necessary_hunks": [],
+                "superstitious_hunks": [],
+                "coupled_hunks": [],
+                "joint_minimality_verified": false,
+                "detail": "Diff between parent and target produced zero text hunks (binary, mode-only, or pure rename); joint minimality cannot be claimed.",
+            }));
+        }
         let truncated_hunks = hunks.len() > max_hunks;
         let tested_hunks: Vec<&AblationHunk> = hunks.iter().take(max_hunks).collect();
 

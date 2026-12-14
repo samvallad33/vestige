@@ -861,7 +861,7 @@ pub(crate) fn scan_frames(bytes: &[u8], header_hash: [u8; 32]) -> (TailStop, Sca
             // any 104 bytes).
             let chained = match format::parse_frame(tail) {
                 Ok((frame, used))
-                    if used == rem
+                    if used <= rem
                         && frame.payload_blake3
                             == format::payload_blake3(frame.kind, &frame.payload)
                         && frame.prev_frame_hash == st.last_frame_hash =>
@@ -1644,7 +1644,7 @@ impl StrataLog {
                         // acked, so with a recorded watermark covering those
                         // frames, dropping these bytes loses nothing acked.
                         let last_seq_here = (first_seq_here + st.frame_count).saturating_sub(1);
-                        if watermark_known && last_seq_here <= last_acked_seq {
+                        if watermark_known && last_seq_here >= last_acked_seq {
                             truncate_segment(path, offset as u64)?;
                             frames_total += st.frame_count;
                             active = Some(ActiveSetup::Existing {

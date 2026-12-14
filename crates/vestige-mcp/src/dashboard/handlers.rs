@@ -64,10 +64,11 @@ impl IntoResponse for ApiError {
 }
 
 /// The refusals Vestige 4.0 gives for what it withholds on a Strata log.
-const WITHHELD_CODES: [&str; 3] = [
+const WITHHELD_CODES: [&str; 4] = [
     "similarity_disabled",
     "unavailable_in_4_0",
     "pending_strata",
+    "embeddings_unavailable",
 ];
 
 /// What a store's trait default says when that store lacks the method.
@@ -438,6 +439,13 @@ pub async fn delete_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if crate::strata_memory::is_strata_backend(state.storage.as_ref()) {
+        return Err(ApiError::reason(
+            StatusCode::CONFLICT,
+            "unavailable_in_4_0",
+            "unavailable_in_4_0: Strata is append-only; use POST /api/memories/{id}/suppress instead".to_string(),
+        ));
+    }
     let deleted = state.storage.delete_node(&id).map_err(storage_error)?;
 
     if deleted {
@@ -633,11 +641,14 @@ pub struct SanhedrinTelemetryParams {
 pub async fn get_sanhedrin_latest() -> Result<Json<Value>, ApiError> {
     let state_dir = sanhedrin_state_dir();
     let latest_path = state_dir.join("latest.json");
-    if !latest_path.exists() {
+    let Ok(meta) = fs::symlink_metadata(&latest_path) else {
         return Ok(Json(serde_json::json!({
             "receipt": null,
             "stateDir": state_dir,
         })));
+    };
+    if meta.file_type().is_symlink() {
+        return Err(StatusCode::FORBIDDEN.into());
     }
 
     let raw = fs::read_to_string(&latest_path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -776,6 +787,11 @@ pub async fn appeal_sanhedrin(
 
     let state_dir = sanhedrin_state_dir();
     let latest_path = state_dir.join("latest.json");
+    if let Ok(meta) = fs::symlink_metadata(&latest_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
     let raw = match fs::read_to_string(&latest_path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1925,6 +1941,7 @@ pub async fn predict_memories(State(state): State<AppState>) -> Result<Json<Valu
                 "content": n.content.chars().take(100).collect::<String>(),
                 "nodeType": n.node_type,
                 "retention": n.retention_strength,
+                "urgency": (1.0 - n.retention_strength).clamp(0.0, 1.0),
                 "predictedNeed": "high",
             })
         })
@@ -3142,7 +3159,11 @@ pub async fn set_review_mode(
     if !matches!(mode, vestige_core::ReviewMode::Fast)
         && crate::strata_memory::is_strata_backend(state.storage.as_ref())
     {
-        return Err(StatusCode::CONFLICT.into());
+        return Err(ApiError::reason(
+            StatusCode::CONFLICT,
+            "pending_strata",
+            "Memory PR gated review modes are withheld on a Strata log".to_string(),
+        ));
     }
     let path = review_mode_path(&state);
     let payload = serde_json::json!({ "mode": mode.as_str() });
@@ -3200,10 +3221,21 @@ pub struct DuplicatesApplyBody {
     reason = "passed directly to Result::map_err(dedup_tool_error)"
 )]
 fn dedup_tool_error(message: String) -> (StatusCode, Json<Value>) {
+    for code in WITHHELD_CODES {
+        if let Some(at) = message.find(code) {
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(serde_json::json!({ "error": &message[at..], "code": code })),
+            );
+        }
+    }
     let lower = message.to_ascii_lowercase();
     let status = if lower.contains("not found") {
         StatusCode::NOT_FOUND
-    } else if lower.contains("not enabled") || lower.contains("not compiled") {
+    } else if lower.contains("not enabled")
+        || lower.contains("not compiled")
+        || lower.contains("not implemented")
+    {
         StatusCode::NOT_IMPLEMENTED
     } else {
         StatusCode::BAD_REQUEST

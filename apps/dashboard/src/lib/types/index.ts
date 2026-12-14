@@ -584,4 +584,10 @@ export const EVENT_TYPE_COLORS: Record<string, string> = {
 	ActivationSpread: '#14E8C6',
 	ImportanceScored: '#E07A3D',
 	Heartbeat: '#8B95A5',
+	BackfillFired: '#00FFD1',
+	TraceEvent: '#22C7DE',
+	MemoryPrOpened: '#FFB800',
+	MemoryPrDecided: '#29F2A9',
+	MemoryShown: '#1BD6FF',
+	EventsDropped: '#FF4757',
 };

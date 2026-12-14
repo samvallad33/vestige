@@ -104,6 +104,7 @@ impl Session {
     fn spawn(data_dir: &Path, extra: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"));
         command
+            .arg("--control-plane")
             .arg("--no-http")
             .arg("--data-dir")
             .arg(data_dir)

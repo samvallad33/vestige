@@ -174,17 +174,36 @@ pub fn mutex_path(data_dir: &Path) -> PathBuf {
     reflex_dir(data_dir).join(MUTEX_FILE)
 }
 
+fn lease_io_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn is_corrupt_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return true;
+    };
+    serde_json::from_str::<T>(&raw).is_err()
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     let body = serde_json::to_string_pretty(val).map_err(|e| format!("serialize: {e}"))?;
     fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if fs::rename(&tmp, path).is_ok() {
         return Ok(());
     }
-    // On Windows fs::rename fails when destination exists or is briefly locked; overwrite destination atomically in-place and clean tmp.
     let fallback = fs::write(path, &body);
     let _ = fs::remove_file(&tmp);
     fallback.map_err(|e| format!("write {}: {e}", path.display()))
@@ -246,6 +265,9 @@ pub fn push_steer(
     halt: bool,
     session_filter: Option<String>,
 ) -> Result<SteerDirective, String> {
+    let _guard = lease_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = Utc::now().timestamp();
     let mut q = load_steer_queue(data_dir);
     let item = SteerDirective {
@@ -349,6 +371,9 @@ pub fn load_mutex(data_dir: &Path) -> Option<CommandMutex> {
 
 /// Release the exclusive command mutex if `session` holds it (or if expired).
 pub fn release_mutex_for_session(data_dir: &Path, session: &str) {
+    let _guard = lease_io_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mp = mutex_path(data_dir);
     let Some(cur) = load_mutex(data_dir) else {
         return;
@@ -410,6 +435,16 @@ pub fn failure_key(tool: &str, file: &str, command: &str) -> String {
 
 /// Evaluate the Execution Lease before a tool call executes (`PreToolUse`).
 pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
+    if is_corrupt_json_file::<ExecutionLease>(&lease_path(ctx.data_dir))
+        || is_corrupt_json_file::<SteerQueue>(&steer_path(ctx.data_dir))
+    {
+        return LeaseVerdict {
+            deny_reason: Some(
+                "Vestige Execution Lease [CORRUPT-STATE]: lease.json or steer.json is corrupt on disk; failing closed until repaired or cleared.".to_string()
+            ),
+            halt_loop: true,
+        };
+    }
     let now = Utc::now().timestamp();
     let live_lease = load_lease(ctx.data_dir).filter(|l| l.is_live(now, ctx.session));
 
@@ -524,6 +559,18 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
         }
         for pat in &lease.mutex_command_patterns {
             if command_matches_pattern(ctx.command, pat) {
+                let _guard = lease_io_lock()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if is_corrupt_json_file::<CommandMutex>(&mutex_path(ctx.data_dir)) {
+                    return LeaseVerdict {
+                        deny_reason: Some(format!(
+                            "Vestige Execution Lease [CORRUPT-MUTEX {}]: cmd_mutex.json is corrupt on disk; failing closed.",
+                            lease.id
+                        )),
+                        halt_loop: false,
+                    };
+                }
                 if let Some(existing) = load_mutex(ctx.data_dir)
                     && now < existing.expires_at
                     && existing.session != ctx.session
@@ -558,6 +605,16 @@ pub fn check_pre_tool(ctx: &PreToolCheck<'_>) -> LeaseVerdict {
 
 /// Evaluate loop-level halt conditions after a parallel tool batch (`PostToolBatch`).
 pub fn check_post_batch(ctx: &PostBatchCheck<'_>) -> LeaseVerdict {
+    if is_corrupt_json_file::<ExecutionLease>(&lease_path(ctx.data_dir))
+        || is_corrupt_json_file::<SteerQueue>(&steer_path(ctx.data_dir))
+    {
+        return LeaseVerdict {
+            deny_reason: Some(
+                "Vestige Execution Lease [CORRUPT-STATE]: lease.json or steer.json is corrupt on disk; failing closed until repaired or cleared.".to_string()
+            ),
+            halt_loop: true,
+        };
+    }
     let now = Utc::now().timestamp();
     let live_lease = load_lease(ctx.data_dir).filter(|l| l.is_live(now, ctx.session));
 

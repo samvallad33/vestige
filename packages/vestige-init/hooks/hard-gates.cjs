@@ -21,7 +21,8 @@ const VERIFY_CMD_RE = /\b(?:cargo\s+(?:check|clippy|test|nextest)|node\s+(?:scri
 const OUTBOUND_NET_CMD_RE = /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|nc|ncat|git\s+push|gh\s+(?:issue|pr)\s+(?:create|comment|edit))\b/i;
 const STEGO_INJECTION_RE = /[\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
 const RESEARCH_WEB_INTENT_RE = /(?:https?:\/\/|\bscour the web\b|\bsearch the web\b|\barxiv\b|\bgithub\.com\b|\bdocs\.rs\b|\bnpmjs\b|\bgoogle\b|\blocalhost\b|\bbrowse\b|\bonline\b|\bfetch\b|\blatest docs\b|\bleaderboard\b|\bpricing\b)/i;
-const SEARCH_TOOL_RE = /^(?:grep|grep_search|ripgrep|search|search_files|find_in_files|glob|find_by_name|list_dir|list_files|list_resources)$/i;
+const SEARCH_TOOL_RE = /^(?:grep|grep_search|ripgrep|search|search_files|find_in_files|glob|find_by_name|list_dir|list_files|list_resources|list_code_definition_names|list)$/i;
+const EXTERNAL_RESEARCH_TOOL_RE = /^(?:WebSearch|WebFetch|webfetch|google_web_search|search_web|web_search|read_url_content|fetch_url|browser_.*)$/i;
 const SHELL_SEARCH_VERB_RE = /^(?:rg|ripgrep|grep|egrep|fgrep|select-string|findstr|fd|find)$/i;
 const MIN_RULES_SCHEMA_VERSION = 3;
 const SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
@@ -130,6 +131,8 @@ function createTurnState(stateRootDir, session) {
   const MERGE_SETS = [
     'fencedFiles',
     'editedFiles',
+    'turnEditedFiles',
+    'unanchoredResearch',
     'readFiles',
     'shownMemoryIds',
     'unresolvedContradictions',
@@ -231,6 +234,8 @@ function resetTurnStateForNewPrompt(turnStateOrObj, promptKey) {
   s.turnCompleted = false;
   s.rememberedThisTurn = false;
   s.unanchoredSourceEdits = false;
+  s.turnEditedFiles = [];
+  s.unanchoredResearch = [];
   s.causalWalkedThisTurn = false;
   s.recalledThisTurn = false;
   s.completedToolsThisTurn = [];
@@ -239,6 +244,9 @@ function resetTurnStateForNewPrompt(turnStateOrObj, promptKey) {
   s.stopBlockCount = 0;
   s.recentInjectHashes = [];
   s.stegoHalted = false;
+  s.pendingOperatorStop = null;
+  s.batchSettledStep = -1;
+  s.lastBatchAt = 0;
 }
 
 function isGitCommitCommand(cmd) {
@@ -548,7 +556,13 @@ function splitShellSegments(cmd, depth = 0) {
 
 function isShellSourceMutation(cmd) {
   const s = String(cmd || '');
-  return /\bsed\s+-i\b|\bperl\s+-[a-z]*i|\bruby\s+-[a-z]*i|\bset-content\b|\bout-file\b|\badd-content\b|\btee\s+[^|&;\s]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|json|toml|md|sh|ps1)\b|python(?:3)?\s+-c\b[^;\n]*(?:write_text|write_bytes|open\([^)]*['"][wa])|node\s+(?:-e|--eval)\b[^;\n]*(?:writeFileSync|appendFileSync|writeFile)|(?:\bcp|\bmv)\s+[^|&;\n]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml)\b|>\s*[^\s&|;]+\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml)\b/i.test(s);
+  const ext = '(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|json|toml|yaml|yml|md|sh|ps1|go|java|c|cc|cpp|h|hpp|sql|css|html)';
+  const special = '(?:Makefile|Dockerfile|Cargo\\.lock)';
+  const target = `(?:[^|&;\\s]+\\.${ext}|(?:^|[\\s/\\\\])${special})\\b`;
+  return new RegExp(
+    `\\bsed\\s+-i\\b|\\bperl\\s+-[a-z]*i|\\bruby\\s+-[a-z]*i|\\bset-content\\b|\\bout-file\\b|\\badd-content\\b|\\btee(?:\\s+-a)?\\s+${target}|python(?:3)?\\s+-c\\b[^;\\n]*(?:write_text|write_bytes|open\\([^)]*['"][wa])|node\\s+(?:-e|--eval)\\b[^;\\n]*(?:writeFileSync|appendFileSync|writeFile)|(?:\\bcp|\\bmv)\\s+[^|&;\\n]+\\.${ext}\\b|>>?\\s*${target}`,
+    'i'
+  ).test(s);
 }
 
 function isShellSearchCommand(cmd) {
@@ -572,8 +586,12 @@ function isShellBlindRead(cmd) {
     const trimmed = seg.trim();
     if (!trimmed) continue;
     if (SHELL_SEARCH_VERB_RE.test(baseExeName(trimmed.split(/\s+/)[0]))) return true;
-    if (/^(?:cat|get-content|gc|type|head|tail|sed\s+-n|awk|less|more)\b/i.test(trimmed)
-      && /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|json|go|java|cpp|c|h|md)\b/i.test(trimmed)) {
+    if (/^(?:cat|get-content|gc|type|head|tail|sed\s+-n|awk|less|more|bat|nl)\b/i.test(trimmed)
+      && !/<<|^cat\s*$/i.test(trimmed)
+      && (
+        /\.(?:rs|ts|tsx|js|jsx|cjs|mjs|py|svelte|toml|yaml|yml|json|go|java|cpp|cc|c|h|hpp|md|sh|ps1|sql|css|html)\b/i.test(trimmed)
+        || /\b(?:Makefile|Dockerfile|Cargo\.lock|README|LICENSE)\b/i.test(trimmed)
+      )) {
       return true;
     }
     if (/^(?:python|python3|py)\s+-c\b/i.test(trimmed)
@@ -806,8 +824,8 @@ function normalizeToolToken(raw) {
 function canonicalToolFamily(raw) {
   const tok = normalizeToolToken(raw);
   if (['grep', 'grep_search', 'ripgrep', 'search', 'search_files', 'find_in_files'].includes(tok)) return 'grep';
-  if (['glob', 'find_by_name', 'list_dir', 'list_files', 'list_resources'].includes(tok)) return 'glob';
-  if (['read', 'read_file', 'read_files', 'read_resource', 'view', 'view_file', 'view_file_outline', 'view_code_item', 'cat'].includes(tok)) return 'read';
+  if (['glob', 'find_by_name', 'list_dir', 'list_files', 'list_resources', 'list_code_definition_names', 'list'].includes(tok)) return 'glob';
+  if (['read', 'read_file', 'read_files', 'read_many_files', 'read_resource', 'view', 'view_file', 'view_file_outline', 'view_code_item', 'cat'].includes(tok)) return 'read';
   if ([
     'edit', 'edit_file', 'editfile', 'multiedit', 'multi_edit',
     'replace', 'replace_in_file', 'replace_file_content', 'multi_replace_file_content',
@@ -816,9 +834,9 @@ function canonicalToolFamily(raw) {
   ].includes(tok)) return 'edit';
   if (['write', 'write_file', 'writefile', 'write_to_file', 'create', 'create_file', 'notebookedit', 'notebook_edit'].includes(tok)) return 'write';
   if ([
-    'bash', 'shell', 'local_shell', 'run_command', 'run_shell_command', 'run_terminal_cmd',
-    'execute', 'execute_command', 'exec', 'exec_command', 'terminal',
-    'powershell', 'send_command_input', 'container.exec',
+    'bash', 'shell', 'shell_command', 'local_shell', 'run_command', 'run_commands',
+    'run_shell_command', 'run_terminal_cmd', 'execute', 'execute_command', 'execute_bash',
+    'exec', 'exec_command', 'terminal', 'powershell', 'send_command_input', 'container.exec',
   ].includes(tok)) return 'shell';
   if (tok === 'causal_walk' || tok === 'prove') return 'causal_walk';
   if (tok === 'session' || tok === 'session_start') return 'session';
@@ -1107,8 +1125,8 @@ const FAIL_LOCK_PROBE_EXES = new Set([
 ]);
 const FAIL_LOCK_REFUSED_RE = /doesn't want to proceed|user rejected|request interrupted|permission denied by user|hook error|operator: stopped|blocked by hook|denied by pre-tool hook/i;
 const FAIL_LOCK_MISSING_RE = /no such file|does not exist|cannot find (?:the )?path|itemnotfoundexception|pathnotfound|enoent|not found|could not find|not recognized|commandnotfoundexception/i;
-const FAIL_LOCK_READ_TOOL_RE = /^(?:read|read_file|read_files|view|view_file|list_dir|list_files)$/i;
-const FAIL_LOCK_SHELL_TOOL_RE = /^(?:bash|shell|local_shell|exec|exec_command|execute|execute_command|container\.exec|run_shell_command|run_command|send_command_input|terminal|run_terminal_cmd|powershell)$/i;
+const FAIL_LOCK_READ_TOOL_RE = /^(?:read|read_file|read_files|read_many_files|view|view_file|list_dir|list_files|list)$/i;
+const FAIL_LOCK_SHELL_TOOL_RE = /^(?:bash|shell|shell_command|local_shell|exec|exec_command|execute|execute_command|execute_bash|container\.exec|run_shell_command|run_command|run_commands|send_command_input|terminal|run_terminal_cmd|powershell)$/i;
 
 function countsAsFailLock(toolName, command, errorText) {
   const tool = String(toolName || '').trim();
@@ -1245,16 +1263,24 @@ function evaluatePreToolHardGates({
       }
       const isScratch = allReadCandidates.length > 0 && allReadCandidates.every((p) => isScratchOrArtifactEdit(p, artifactDir));
       if (sessionState && !isScratch) {
+        const nonScratchReads = (allReadCandidates.length > 0 ? allReadCandidates : [effectiveTarget])
+          .filter((p) => p && !isScratchOrArtifactEdit(p, artifactDir));
+        const readCountDelta = Math.max(1, nonScratchReads.length);
         const normRead = normalizePathForReflex(effectiveTarget, cwd);
-        if (normRead && allReadCandidates.length <= 1) {
-          const rangeKey = `${normRead}:${Number(ti.offset || 0)}:${readLimit || 0}:${Number(ti.byte_offset || 0)}`;
+        sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
+        for (const cand of nonScratchReads) {
+          const normCand = normalizePathForReflex(cand, cwd);
+          if (!normCand) continue;
+          const rangeKey = `${normCand}:${Number(ti.offset || 0)}:${readLimit || 0}:${Number(ti.byte_offset || 0)}`;
           let mtimeMs = 0;
-          try { mtimeMs = Math.floor(fs.statSync(effectiveTarget).mtimeMs); } catch (err) { logDiag('statRead', err); }
-          sessionState.s.readRangeCache = (sessionState.s.readRangeCache && typeof sessionState.s.readRangeCache === 'object') ? sessionState.s.readRangeCache : {};
+          try {
+            const absCand = path.isAbsolute(cand) ? cand : (cwd ? path.resolve(cwd, cand) : cand);
+            mtimeMs = Math.floor(fs.statSync(absCand).mtimeMs);
+          } catch (err) { logDiag('statRead', err); }
           if (mtimeMs > 0 && sessionState.s.readRangeCache[rangeKey] === mtimeMs) {
             return {
               deny: true,
-              reason: `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normRead}\` (same line range, file unmodified this turn). Act on the content already in context.`,
+              reason: `Vestige Hard Gate [OP-NO-POLL-OR-BLOAT]: Duplicate unchanged read of \`${normCand}\` (same line range, file unmodified this turn). Act on the content already in context.`,
             };
           }
           if (mtimeMs > 0) {
@@ -1264,23 +1290,23 @@ function evaluatePreToolHardGates({
         const decision = sessionState.update((latest) => {
           if (!latest.sessionBooted && !latest.everCalledVestige) {
             const sessionReads = Number(latest.sessionBlindReadsWithoutVestige || 0);
-            if (sessionReads >= 2) {
+            if (sessionReads >= 2 || (sessionReads + readCountDelta) > 2) {
               return {
                 write: false,
-                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call session(action="start") or causal_walk(...) before inspecting more files.`,
+                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call causal_walk(...) or recall(...) before inspecting more files.`,
               };
             }
-            latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
+            latest.sessionBlindReadsWithoutVestige = sessionReads + readCountDelta;
           }
           if (!latest.causalWalkedThisTurn) {
             const blindReads = Number(latest.blindReadsThisTurn || 0);
-            if (blindReads >= 1) {
+            if (blindReads >= 1 || readCountDelta > 1) {
               return {
                 write: false,
                 denyReason: 'Vestige Hard Gate [CAUSAL-FIRST]: Pre-walk read limit (1) reached without calling causal_walk. Call causal_walk(...) before reading additional files (recall alone never unlocks reads).',
               };
             }
-            latest.blindReadsThisTurn = blindReads + 1;
+            latest.blindReadsThisTurn = blindReads + readCountDelta;
           }
           return { write: true, denyReason: null };
         });
@@ -1318,12 +1344,12 @@ function evaluatePostGateBridgePolicy({
   const bashCmd = fam === 'shell' ? String(command || ti.command || '') : '';
 
   // 1. Precedent inspection required after Operator stop before mutating/executing tools.
-  if (sessionState && (fam === 'shell' || fam === 'edit' || fam === 'write')) {
+  if (sessionState && (fam === 'shell' || fam === 'edit' || fam === 'write' || fam === 'read' || fam === 'grep' || fam === 'glob')) {
     if (sessionState.s.pendingOperatorStop) {
       const st = sessionState.s.pendingOperatorStop;
       return {
         deny: true,
-        reason: `Vestige Hard Gate [PRECEDENT] (Precedent Required): Operator stopped a previous call (${st.rule}) this turn. Call precedent(query="stops") to inspect the receipt before running ${toolName}.`,
+        reason: `Vestige Hard Gate [PRECEDENT] (Precedent Required): Operator stopped a previous call (${st.rule}) this turn. Call recall(query="op-receipt") or causal_walk(...) to inspect the stop receipt before running ${toolName}.`,
       };
     }
   }
@@ -1338,7 +1364,7 @@ function evaluatePostGateBridgePolicy({
       }
       return {
         deny: true,
-        reason: `OPERATOR: STOPPED (OP-FAST-PATH ASI08): ${fastPathDeny}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant fast-path command.`,
+        reason: `OPERATOR: STOPPED (OP-FAST-PATH ASI08): ${fastPathDeny}\nNext required step: call recall(query="op-receipt") or causal_walk(...) to inspect the stop receipt before proposing a compliant fast-path command.`,
       };
     }
     if (sessionState && !hasFailLock) {
@@ -1355,7 +1381,7 @@ function evaluatePostGateBridgePolicy({
             if (sessionReads >= 2) {
               return {
                 write: false,
-                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call session(action="start") or causal_walk(...) before reading via shell.`,
+                denyReason: `Vestige Hard Gate [CAUSAL-FIRST]: ${sessionReads} blind file reads across turns without calling Vestige. Call causal_walk(...) or recall(...) before reading via shell.`,
               };
             }
             latest.sessionBlindReadsWithoutVestige = sessionReads + 1;
@@ -1386,7 +1412,7 @@ function evaluatePostGateBridgePolicy({
     if (supplyTarget) {
       return {
         deny: true,
-        reason: `Vestige Hard Gate [OP-SUPPLY-CHAIN]: Unscoped edit to lockfile or CI workflow (\`${path.basename(supplyTarget)}\`) blocked without an active intention. Call session(action="intention", params={action:"set", description:"..."}) first.`,
+        reason: `Vestige Hard Gate [OP-SUPPLY-CHAIN]: Unscoped edit to lockfile or CI workflow (\`${path.basename(supplyTarget)}\`) blocked without an active intention. Call remember(node_type="intention", content="...", ...) first.`,
       };
     }
   }
@@ -1423,7 +1449,7 @@ function evaluatePostGateBridgePolicy({
     if (pendingCurate.length > 0) {
       return {
         deny: true,
-        reason: `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${pendingCurate.slice(0, 4).join(', ')}]. Call curate(...) to resolve or supersede stale beliefs before mutating.`,
+        reason: `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${pendingCurate.slice(0, 4).join(', ')}]. Call remember(..., supersedes=[...]) to supersede or resolve stale beliefs before mutating.`,
       };
     }
   }
@@ -1444,7 +1470,7 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
   if (sessionState && isSourceEdit && !sessionState.s.sessionBooted) {
     return {
       deny: true,
-      reason: 'Vestige Hard Gate [BOOT]: Session is not booted. Call session(action="start") first to hydrate repo invariants and active intentions before editing files.',
+      reason: 'Vestige Hard Gate [BOOT]: Session is not booted. Call causal_walk(...) or recall(...) first to hydrate repo invariants and active intentions before editing files.',
     };
   }
   if (sessionState && isSourceEdit) {
@@ -1455,7 +1481,7 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
     if (added.length > 0 && (priorEdited.size + added.length) > 3 && !sessionState.s.hasActiveIntention) {
       return {
         deny: true,
-        reason: `Vestige Hard Gate [INTENTION]: ${priorEdited.size + added.length} source files touched (${priorEdited.size} prior + ${added.length} new) with no active intention. Call session(action="intention", params={action:"set", description:"..."}) before editing additional files.`,
+        reason: `Vestige Hard Gate [INTENTION]: ${priorEdited.size + added.length} source files touched (${priorEdited.size} prior + ${added.length} new) with no active intention. Call remember(node_type="intention", content="...", ...) before editing additional files.`,
       };
     }
   }
@@ -1463,7 +1489,7 @@ function evaluatePostReflexMutationGates({ sessionState, toolName, toolInput, co
     if (sessionState.s.sensitiveFileEdited && !sessionState.s.secretScannedThisTurn) {
       return {
         deny: true,
-        reason: `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call precedent(query="scan_secrets") before committing.`,
+        reason: `Vestige Hard Gate [PRECEDENT]: Sensitive file (${sessionState.s.sensitiveFileEdited}) was modified before commit. Call causal_walk(action="fence", ...) to inspect the sensitive file before committing.`,
       };
     }
   }
@@ -1479,11 +1505,20 @@ function evaluateStopHardGates({ sessionState, missionBlock, rfxBlock, rfxOut })
     ? sessionState.s.unresolvedContradictions
     : [];
   if (unresolvedCurate.length > 0) {
-    return `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${unresolvedCurate.slice(0, 4).join(', ')}]. Call curate(...) before stopping.`;
+    return `Vestige Hard Gate [CURATE]: Unresolved contradicting or retired memory node(s) [${unresolvedCurate.slice(0, 4).join(', ')}]. Call remember(..., supersedes=[...]) before stopping.`;
   }
   if (rfxBlock) return rfxBlock;
-  if (rfxOut && rfxOut._reflexFailed && sessionState && sessionState.s.unanchoredSourceEdits) {
-    return 'Vestige Stop Gate [FAIL-CLOSED]: Source files were edited this turn without a verified remember(...) receipt (and Reflex timed out). Call remember(action="save", ...) before stopping.';
+  if (sessionState && sessionState.s.unanchoredSourceEdits) {
+    const missing = Array.isArray(sessionState.s.turnEditedFiles) && sessionState.s.turnEditedFiles.length > 0
+      ? ` [${sessionState.s.turnEditedFiles.slice(0, 5).join(', ')}]`
+      : '';
+    return `Vestige Stop Gate [UNANCHORED-EDITS]: Source file(s)${missing} were edited this turn without a verified remember(...) receipt naming them. Call remember(content=..., files=[...], decision_why={...}) before stopping.`;
+  }
+  if (sessionState && Array.isArray(sessionState.s.unanchoredResearch) && sessionState.s.unanchoredResearch.length > 0) {
+    return `Vestige Stop Gate [REMEMBER-RECEIPT]: External research [${sessionState.s.unanchoredResearch.slice(0, 3).join(', ')}] has no verified remember(...) receipt this turn. Call remember(content=..., source=..., evidence=..., implication=...) before stopping.`;
+  }
+  if (rfxOut && rfxOut._reflexFailed) {
+    return `Vestige Stop Gate [FAIL-CLOSED]: Reflex verification unavailable (${rfxOut._reflexError || 'timeout'}). Retry Stop once Vestige daemon is healthy.`;
   }
   return '';
 }
@@ -1559,7 +1594,55 @@ function doesRememberCarryForwardResolveContradictions(toolResponse) {
 }
 
 function isValveImmuneStopReason(reason) {
-  return /\[(?:FOCUSING-TANGLE|COGNITIVE-KERNEL)\]/.test(String(reason || ''));
+  return /\[(?:FOCUSING-TANGLE|COGNITIVE-KERNEL|UNANCHORED-EDITS|REMEMBER-RECEIPT|CURATE|CURATE-GATE)\]/.test(String(reason || ''));
+}
+
+function extractRememberCoveredPaths(ti, cwd) {
+  const out = [];
+  const push = (raw) => {
+    if (typeof raw !== 'string') return;
+    const clean = raw.trim().replace(/^file:/i, '');
+    const norm = (cwd ? normalizePathForReflex(clean, cwd) : '') || clean.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (norm && !out.includes(norm)) out.push(norm);
+  };
+  const scanObj = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj.files)) obj.files.forEach(push);
+    if (Array.isArray(obj.tags)) {
+      for (const tag of obj.tags) {
+        if (typeof tag === 'string' && (/^file:/i.test(tag) || tag.includes('/') || tag.includes('.'))) push(tag);
+      }
+    }
+    if (typeof obj.content === 'string') {
+      const bt = obj.content.match(/`([^`\n]{1,200})`/g) || [];
+      for (const b of bt) {
+        const inner = b.slice(1, -1).trim();
+        if (!inner.includes('://') && (inner.includes('/') || inner.includes('.'))) push(inner);
+      }
+    }
+  };
+  scanObj(ti);
+  if (ti && Array.isArray(ti.items)) ti.items.forEach(scanObj);
+  return out;
+}
+
+function extractSupersedesOrClosesIds(ti) {
+  const out = [];
+  const scanObj = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const k of ['supersedes', 'closes']) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) out.push(v.trim());
+      else if (Array.isArray(v)) {
+        for (const item of v) {
+          if (typeof item === 'string' && item.trim()) out.push(item.trim());
+        }
+      }
+    }
+  };
+  scanObj(ti);
+  if (ti && Array.isArray(ti.items)) ti.items.forEach(scanObj);
+  return out;
 }
 
 function extractShellSensitiveEditPath(cmd) {
@@ -1596,6 +1679,9 @@ module.exports = {
   STEGO_INJECTION_RE,
   RESEARCH_WEB_INTENT_RE,
   SEARCH_TOOL_RE,
+  EXTERNAL_RESEARCH_TOOL_RE,
+  extractRememberCoveredPaths,
+  extractSupersedesOrClosesIds,
   SHELL_SEARCH_VERB_RE,
   MIN_RULES_SCHEMA_VERSION,
   sleepMsSync,

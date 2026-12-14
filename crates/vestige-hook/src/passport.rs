@@ -33,13 +33,13 @@ pub fn derive_store_passport_secret(data_dir: &Path) -> [u8; 32] {
 }
 
 fn tool_leaf_lower(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let leaf = if let Some(rest) = trimmed.strip_prefix("mcp__") {
+    let low = raw.trim().to_ascii_lowercase();
+    let leaf = if let Some(rest) = low.strip_prefix("mcp__") {
         rest.split_once("__").map_or(rest, |(_, t)| t)
     } else {
-        trimmed
+        low.as_str()
     };
-    leaf.to_ascii_lowercase().replace('-', "_")
+    leaf.replace('-', "_")
 }
 
 fn resolve_symlink_aware_path(raw: &str, cwd: Option<&Path>) -> Option<String> {

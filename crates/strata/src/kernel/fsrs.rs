@@ -260,6 +260,25 @@ impl FsrsFold {
 
     /// Derived-only FSRS-7 (`ALGO_V4`) two-component mixture retrievability using the card's
     /// explicit `S_short` (`short_stability_q`) from [`State::short_stability_q`].
+    /// State-aware retrievability lookup that automatically supplies [`State::short_stability_q`]
+    /// when `version == ALGO_V4`.
+    pub fn state_retrievability(
+        state: &State,
+        card_id: u64,
+        current_seq: u64,
+        version: u32,
+    ) -> Result<Option<f64>, UnknownAlgoVersion> {
+        let Some(card) = state.cards.get(&card_id) else {
+            return Ok(None);
+        };
+        if version == ALGO_V4 {
+            let s_short_q = state.short_stability_q.get(&card_id).copied();
+            return Ok(Some(Self::retrievability_v4(card, s_short_q, current_seq)));
+        }
+        Self::retrievability(card, current_seq, version).map(Some)
+    }
+
+    /// Derived-only FSRS-7 (`ALGO_V4`) two-component mixture retrievability.
     pub fn retrievability_v4(card: &CardState, s_short_q: Option<i64>, current_seq: u64) -> f64 {
         let elapsed = current_seq.saturating_sub(card.last_seq);
         let s_long = Self::dequantized_stability(card);

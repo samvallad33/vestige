@@ -117,6 +117,31 @@ fn parse_rejected_value(val: &Value) -> Vec<RejectedAlternative> {
     out
 }
 
+fn is_invisible_or_bidi_format(c: char) -> bool {
+    c == '\0'
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0xE0000..=0xE007F
+        )
+}
+
+fn strip_invisible_format_chars(s: &str) -> String {
+    if !s.chars().any(is_invisible_or_bidi_format) {
+        return s.to_string();
+    }
+    s.chars()
+        .filter(|&c| !is_invisible_or_bidi_format(c))
+        .collect()
+}
+
 fn is_ident_only(token: &str) -> bool {
     !token.is_empty()
         && token
@@ -144,7 +169,8 @@ fn extract_backticked_tokens(text: &str) -> Vec<String> {
         let Some(close) = after_open.find('`') else {
             break;
         };
-        let candidate = after_open[..close].trim();
+        let stripped = strip_invisible_format_chars(after_open[..close].trim());
+        let candidate = stripped.trim();
         if candidate.len() >= 3
             && candidate.len() <= 96
             && !candidate.chars().any(char::is_control)
@@ -181,7 +207,10 @@ impl DecisionWhy {
                 root_cause = collapse_single_line(rest);
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("Invariant:") {
+            if let Some(rest) = line
+                .strip_prefix("Invariant:")
+                .or_else(|| line.strip_prefix("invariant:"))
+            {
                 in_rejected = false;
                 invariant = collapse_single_line(rest);
                 continue;
@@ -199,7 +228,10 @@ impl DecisionWhy {
                 }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("Verification:") {
+            if let Some(rest) = line
+                .strip_prefix("Verification:")
+                .or_else(|| line.strip_prefix("verification:"))
+            {
                 in_rejected = false;
                 verification = collapse_single_line(rest);
                 continue;
@@ -297,9 +329,52 @@ impl DecisionWhy {
         })
     }
 
+    /// Structural non-placeholder check (zero open-domain wordlists): requires minimum
+    /// alphanumeric density and multi-token phrasing so 1-word stubs (`none`, `true`, `n/a`,
+    /// `todo`, `ok`, `test`) are deterministically rejected.
+    fn is_substantive_clause(s: &str, min_alnum_chars: usize, min_alnum_words: usize) -> bool {
+        let trimmed = s.trim();
+        let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum_chars < min_alnum_chars {
+            return false;
+        }
+        let alnum_words = trimmed
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .count();
+        alnum_words >= min_alnum_words
+    }
+
+    fn is_substantive_verification(s: &str) -> bool {
+        let trimmed = s.trim();
+        let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum_chars < 6 {
+            return false;
+        }
+        let alnum_words = trimmed
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .count();
+        let has_command_or_handle_punct = trimmed
+            .chars()
+            .any(|c| matches!(c, ':' | '/' | '_' | '-' | '.' | '`'));
+        alnum_words >= 2 || (alnum_chars >= 8 && has_command_or_handle_punct)
+    }
+
     /// Enforce mandatory Decision-Why completeness for engineering `decision` and `pattern` writes.
     /// Returns exact machine-checkable missing field codes on failure.
     pub fn validate_required(raw: &Value, content: &str) -> Result<Self, Vec<&'static str>> {
+        Self::validate_required_ext(raw, content, false)
+    }
+
+    /// Enforce mandatory Decision-Why completeness, additionally requiring at least one
+    /// concrete code/symbol/config identifier in `rejected_alternatives` when `require_code_alt`
+    /// is true so counterfactual token guards remain armed.
+    pub fn validate_required_ext(
+        raw: &Value,
+        content: &str,
+        require_code_alt: bool,
+    ) -> Result<Self, Vec<&'static str>> {
         let candidate = Self::from_args_or_content(raw, content).unwrap_or(Self {
             root_cause: String::new(),
             invariant: String::new(),
@@ -307,21 +382,43 @@ impl DecisionWhy {
             verification: String::new(),
         });
         let mut errors = Vec::new();
-        if candidate.root_cause.trim().len() < 4 {
+        if !Self::is_substantive_clause(&candidate.root_cause, 8, 2) {
             errors.push("MISSING_DECISION_WHY_ROOT_CAUSE");
         }
-        if candidate.invariant.trim().len() < 4 {
+        if !Self::is_substantive_clause(&candidate.invariant, 8, 2) {
             errors.push("MISSING_DECISION_WHY_INVARIANT");
         }
+        let has_code_identifier = |alt: &str| -> bool {
+            !extract_backticked_tokens(alt).is_empty()
+                || alt
+                    .chars()
+                    .any(|c| matches!(c, '`' | '_' | ':' | '/' | '.' | '(' | ')'))
+                || alt.split_whitespace().count() >= 2
+        };
         let valid_rejected = !candidate.rejected_alternatives.is_empty()
-            && candidate
-                .rejected_alternatives
-                .iter()
-                .all(|r| r.alternative.trim().len() >= 2 && r.why_rejected.trim().len() >= 4);
+            && candidate.rejected_alternatives.iter().all(|r| {
+                let alt_alnum = r
+                    .alternative
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .count();
+                alt_alnum >= 2
+                    && Self::is_substantive_clause(&r.why_rejected, 8, 2)
+                    && !r
+                        .alternative
+                        .trim()
+                        .eq_ignore_ascii_case(r.why_rejected.trim())
+            })
+            && (!require_code_alt
+                || candidate
+                    .rejected_alternatives
+                    .iter()
+                    .any(|r| has_code_identifier(&r.alternative)));
         if !valid_rejected {
             errors.push("MISSING_DECISION_WHY_REJECTED_ALTERNATIVES");
         }
-        if candidate.verification.trim().len() < 3 {
+        if !Self::is_substantive_verification(&candidate.verification) {
             errors.push("MISSING_DECISION_WHY_VERIFICATION");
         }
         if errors.is_empty() {
@@ -417,19 +514,21 @@ impl DecisionWhy {
         old_text: Option<&str>,
         new_text: &str,
     ) -> Option<(String, String)> {
-        if new_text.trim().is_empty() {
+        let clean_new = strip_invisible_format_chars(new_text);
+        if clean_new.trim().is_empty() {
             return None;
         }
+        let clean_old = old_text.map(strip_invisible_format_chars);
         for (tok, why) in self.rejected_tokens() {
             let present_in_new = if is_ident_only(&tok) {
-                contains_ident_bounded(new_text, &tok)
+                contains_ident_bounded(&clean_new, &tok)
             } else {
-                new_text.contains(&tok)
+                clean_new.contains(&tok)
             };
             if !present_in_new {
                 continue;
             }
-            let already_in_old = old_text.is_some_and(|old| {
+            let already_in_old = clean_old.as_deref().is_some_and(|old| {
                 if is_ident_only(&tok) {
                     contains_ident_bounded(old, &tok)
                 } else {

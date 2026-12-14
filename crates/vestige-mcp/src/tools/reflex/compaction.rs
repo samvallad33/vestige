@@ -128,6 +128,7 @@ pub(super) fn extract_bartlett_anomaly_pins(
 fn checkpoint_item(inp: &Input, ids: &[String]) -> Value {
     json!({
         "node_type": "event",
+        "scope": format!("session:{}", inp.session),
         "tags": ["reflex-compaction", "compaction-checkpoint"],
         "source": format!("reflex {VERSION}, PreCompact"),
         "content": format!(
@@ -153,6 +154,7 @@ fn audit_item(inp: &Input, checkpoint: &str, kept: &[String], dropped: &[String]
     }
     json!({
         "node_type": "event",
+        "scope": format!("session:{}", inp.session),
         "tags": tags,
         "source": format!("reflex {VERSION}, PostCompact"),
         "links": [{"kind": "derived_from", "to": checkpoint}],
@@ -219,14 +221,11 @@ async fn restore_lines(
     ctx: &Ctx<'_>,
     cp: &Checkpoint,
     retired: &[stale::Retirement],
-) -> (Vec<String>, usize) {
+) -> (Vec<String>, usize, Vec<String>) {
     let wanted = cp.dropped.clone().unwrap_or_else(|| cp.ids.clone());
-    let mut back: Vec<(u8, String)> = Vec::new();
+    let mut back: Vec<(u8, String, String)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    for id in wanted.iter().rev() {
-        if back.len() >= BACK_MAX {
-            break;
-        }
+    for id in wanted.iter().rev().take(64) {
         let Some(cur) = current(id, retired) else {
             continue;
         };
@@ -240,10 +239,21 @@ async fn restore_lines(
             } else {
                 format!(" (current version of {id})")
             };
-            back.push((rank(&kind), format!("- {cur} [{kind}]{note}: {opening}")));
+            back.push((
+                rank(&kind),
+                cur,
+                format!("- {} [{kind}]{note}: {opening}", seen.last().unwrap_or(id)),
+            ));
         }
     }
-    back.sort_by_key(|(r, _)| *r);
+    back.sort_by_key(|(r, _, _)| *r);
+    let remaining: Vec<String> = back
+        .iter()
+        .skip(BACK_MAX)
+        .map(|(_, id, _)| id.clone())
+        .collect();
+    back.truncate(BACK_MAX);
+    let told = back.len();
     let mut lines = Vec::new();
     if !back.is_empty() {
         lines.push(format!(
@@ -255,10 +265,9 @@ async fn restore_lines(
                 .as_deref()
                 .map_or_default(|a| format!(", audit {a}")),
         ));
-        lines.extend(back.into_iter().map(|(_, l)| l));
+        lines.extend(back.into_iter().map(|(_, _, l)| l));
     }
-    let told = seen.len();
-    (lines, told)
+    (lines, told, remaining)
 }
 
 /// Compaction survival for one firing. Returns the ledger entries and the
@@ -375,7 +384,14 @@ pub(super) async fn on_event(
                 };
                 let s = g.session(&inp.session);
                 let s_turn = s.turn;
-                let ids = s.contexts.get("").map_or_default(Context::ids);
+                let mut ids = Vec::new();
+                for c in s.contexts.values() {
+                    for cid in c.ids() {
+                        if !ids.contains(&cid) {
+                            ids.push(cid);
+                        }
+                    }
+                }
                 let prior_done = s.checkpoint.clone().map_or_default(|cp| cp.done);
                 let mut extra_signals: Vec<String> =
                     s.open_failures.iter().map(|f| f.sig.clone()).collect();
@@ -487,16 +503,21 @@ pub(super) async fn on_event(
             let Some(cp) = cp else {
                 return (wrote, tell);
             };
-            let (lines, told) = restore_lines(ctx, &cp, &retired).await;
+            let (lines, told, remaining) = restore_lines(ctx, &cp, &retired).await;
             tell.extend(lines);
             tell.extend(ledger_lines(&cp));
-            if !cp.done.is_empty()
+            if (!cp.done.is_empty() || !remaining.is_empty())
                 && let Ok(mut g) = global.lock()
             {
                 g.session(&inp.session).checkpoint = Some(Checkpoint {
+                    ids: remaining.clone(),
+                    dropped: (!remaining.is_empty()).then_some(remaining.clone()),
+                    ready: !remaining.is_empty(),
                     done: cp.done.clone(),
                     node: cp.node.clone(),
                     audit: cp.audit.clone(),
+                    anomaly_pins: cp.anomaly_pins.clone(),
+                    dropped_anomalies: cp.dropped_anomalies,
                     ..Checkpoint::default()
                 });
                 g.dirty = true;

@@ -20,7 +20,7 @@ def run(binary):
         root = Path(temp)
         env = dict(os.environ, VESTIGE_DASHBOARD_ENABLED="false", VESTIGE_HTTP_ENABLED="false", RUST_LOG="error")
         proc = subprocess.Popen(
-            [str(binary.resolve()), "--no-http", "--data-dir", str(root / "store")],
+            [str(binary.resolve()), "--control-plane", "--no-http", "--data-dir", str(root / "store")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, text=True, bufsize=1,
         )

@@ -36,6 +36,7 @@ impl Client {
 
     fn spawn_with_env(name: &'static str, data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"));
+        cmd.arg("--control-plane");
         cmd.env("VESTIGE_DATA_DIR", data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")
             .env("VESTIGE_HTTP_ENABLED", "0")

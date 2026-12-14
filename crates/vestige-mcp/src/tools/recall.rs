@@ -61,6 +61,7 @@ pub fn schema() -> Value {
 
         if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
             props.insert("id".into(), serde_json::json!({"type":"string", "description":"Exact memory id; alias for handle."}));
+            props.insert("file".into(), serde_json::json!({"type":"string", "description":"File path alias; resolves file:<path> handle."}));
             // Handle mode (handle-based recall). Presence of the key — even
             // empty — activates the handle flow at entry, before mode dispatch.
             props.insert(
@@ -647,6 +648,43 @@ fn handle_flow(storage: &Arc<Storage>, args: &Option<Value>) -> Option<Result<Va
                 explicit_scope,
             );
             return Some(Ok(handle_resolution_payload(storage, id, resolution, opts)));
+        }
+        if let Some(raw_file) = object.get("file").and_then(|v| v.as_str()).map(str::trim)
+            && !raw_file.is_empty()
+        {
+            let norm = raw_file
+                .strip_prefix("file:")
+                .unwrap_or(raw_file)
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .split('#')
+                .next()
+                .unwrap_or(raw_file)
+                .to_string();
+            let file_handle = format!("file:{norm}");
+            let mut resolved_handle = file_handle.clone();
+            let mut resolution = filter_resolution_scope(
+                storage.as_ref(),
+                storage.resolve_handle(&file_handle),
+                explicit_scope,
+            );
+            if resolution.ids.is_empty() && resolution.candidates.is_empty() {
+                let raw_res = filter_resolution_scope(
+                    storage.as_ref(),
+                    storage.resolve_handle(&norm),
+                    explicit_scope,
+                );
+                if !raw_res.ids.is_empty() || !raw_res.candidates.is_empty() {
+                    resolved_handle = norm;
+                    resolution = raw_res;
+                }
+            }
+            return Some(Ok(handle_resolution_payload(
+                storage,
+                &resolved_handle,
+                resolution,
+                opts,
+            )));
         }
         // A Strata log has no free-text search, so a `query` there can only be
         // an exact handle. Resolve it as one instead of refusing an id or a tag

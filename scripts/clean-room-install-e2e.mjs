@@ -358,7 +358,7 @@ class McpStdioClient {
   }
 
   static async open({ binPath, dataDir, env }) {
-    const child = spawn(binPath, ['--no-http', '--data-dir', dataDir], {
+    const child = spawn(binPath, ['--control-plane', '--no-http', '--data-dir', dataDir], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       env: {
@@ -517,6 +517,7 @@ function seedTempGitRepo(tempRepo, env) {
     [
       'pub struct FocusingCrux {',
       '    pub handle: String,',
+      '    pub summary: String,',
       '}',
       '',
       'pub fn clear_a_space(items: &[FocusingCrux]) -> usize {',

@@ -26,9 +26,11 @@ struct RecallResult {
 #[serde(rename_all = "camelCase")]
 struct MemoryBackup {
     content: String,
+    #[serde(alias = "node_type")]
     node_type: Option<String>,
     tags: Option<Vec<String>>,
     source: Option<String>,
+    scope: Option<String>,
 }
 
 #[allow(
@@ -101,20 +103,41 @@ fn main() -> anyhow::Result<()> {
     let mut success_count = 0;
 
     for (i, memory) in memories.into_iter().enumerate() {
+        let restore_src = memory
+            .source
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "vestige-restore".to_string());
+        let mut restore_env = vestige_core::SourceEnvelope::default();
+        restore_env.source_system = Some(restore_src.clone());
+        restore_env.source_id = Some(strata::store::canonical::canonical_hash_hex(
+            &memory.content,
+        ));
+        restore_env.source_project.clone_from(&memory.scope);
+        restore_env.synced_at = Some(chrono::Utc::now());
         let input = IngestInput {
             content: memory.content.clone(),
             node_type: memory.node_type.unwrap_or_else(|| "fact".to_string()),
-            source: memory.source,
+            source: Some(restore_src),
             sentiment_score: 0.0,
             sentiment_magnitude: 0.0,
             tags: memory.tags.unwrap_or_default(),
             valid_from: None,
             valid_until: None,
             validity_inferred: false,
-            source_envelope: None,
+            source_envelope: Some(restore_env),
         };
 
-        match storage.ingest(input) {
+        let res = match memory
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sc) => storage.ingest_in_scope(input, sc),
+            None => storage.ingest(input),
+        };
+        match res {
             Ok(_node) => {
                 success_count += 1;
                 println!(

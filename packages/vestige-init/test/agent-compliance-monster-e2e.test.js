@@ -238,7 +238,7 @@ function createComplianceHarness(t) {
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }),
     ].join('\n') + '\n';
-    const r = spawnSync(VESTIGE_MCP, ['--data-dir', dataDir], {
+    const r = spawnSync(VESTIGE_MCP, ['--control-plane', '--data-dir', dataDir], {
       cwd: repoDir,
       env: envVars,
       input: reqs,
@@ -1511,7 +1511,7 @@ test('Scenario 14: Organ 2 Immune Authority: vestige-bridge Read hasSensitiveCan
     toolCall: { id: 's14-cm', name: 'run_command', args: { CommandLine: 'git commit -m "update auth"' } },
   });
   assert.equal(commitDenied.decision, 'deny', JSON.stringify(commitDenied));
-  assert.match(commitDenied.reason, /scan_secrets/);
+  assert.match(commitDenied.reason, /causal_walk\(action="fence"/);
 });
 
 test('Scenario 15: Tool-Order v3, Bateson Double-Bind Solver (#904), call_mcp_tool overwrite preservation, and O(1) rule eviction', (t) => {

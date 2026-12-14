@@ -19,7 +19,10 @@ struct McpSession {
 
 fn spawn(bin: &str, data_dir: &Path) -> McpSession {
     let mut cmd = Command::new(bin);
-    cmd.arg("--no-http").arg("--data-dir").arg(data_dir);
+    cmd.arg("--no-http")
+        .arg("--control-plane")
+        .arg("--data-dir")
+        .arg(data_dir);
     cmd.env_clear();
     for (key, value) in std::env::vars() {
         if key.starts_with("VESTIGE_") || key.starts_with("REDMINE_") || key.starts_with("GITHUB_")

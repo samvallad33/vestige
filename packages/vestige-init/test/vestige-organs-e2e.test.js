@@ -45,7 +45,7 @@ const CANDIDATE_BINS = [
   path.join(HOME, '.cargo', 'bin', BIN_NAME),
 ].filter(Boolean);
 const REAL_BIN = CANDIDATE_BINS.find(p => fs.existsSync(p)) || null;
-const SIX_TOOLS = ['causal_walk', 'curate', 'precedent', 'recall', 'remember', 'session'];
+const THREE_AGENT_TOOLS = ['causal_walk', 'recall', 'remember'];
 
 function startIsolatedServer(storeDir, homeDir) {
   const child = spawn(REAL_BIN, ['--no-http', '--data-dir', storeDir], {
@@ -183,10 +183,10 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
     }
   });
 
-  test('Organ 1: 6-tool surface, zero-network health, and boot session', async t => {
+  test('Organ 1: 3-tool Agent surface, control-plane isolation, zero-network health, and boot session', async t => {
     const listed = await srv.listTools();
     const names = (listed.tools || []).map(x => x.name).sort();
-    assert.deepEqual(names, SIX_TOOLS);
+    assert.deepEqual(names, THREE_AGENT_TOOLS);
     const rootCombTools = [];
     for (const tool of listed.tools) {
       assert.equal(tool.inputSchema?.type, 'object', `${tool.name} inputSchema.type must be object`);
@@ -199,21 +199,32 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
     if (rootCombTools.length > 0) {
       t.diagnostic(`Note: installed vestige-mcp predates PR #847 schema fix (${rootCombTools.join(', ')})`);
     }
-    const health = await srv.tool('session', { action: 'status', view: 'health' });
+    await assert.rejects(() => srv.tool('session', { action: 'status', view: 'health' }), /TOOL_NOT_EXPOSED_TO_AGENT/);
+    const cpClient = rpc(REAL_BIN, ['--data-dir', store, '--control-plane'], 5000, hookEnv);
+    await cpClient.ready();
+    const health = await cpClient.tool('session', { action: 'status', view: 'health' });
     assert.ok(['empty', 'healthy'].includes(health.status), `Unexpected health status: ${health.status}`);
-    const boot = await srv.tool('session', { action: 'start' });
+    const boot = await cpClient.tool('session', { action: 'start' });
     assert.equal(typeof boot, 'object');
+    cpClient.close();
   });
 
-  test('Organ 2: Live .serve.endpoint loopback DirectAttach IPC without extra spawn', async () => {
+  test('Organ 2: Live .serve.endpoint & .serve.control loopback DirectAttach IPC without extra spawn', async () => {
     assert.ok(fs.existsSync(path.join(store, '.serve.endpoint')), 'Owner server must expose .serve.endpoint');
+    assert.ok(fs.existsSync(path.join(store, '.serve.control')), 'Owner server must expose .serve.control');
     const attached = await tryDirectAttach(REAL_BIN, ['--data-dir', store], 500, hookEnv);
     assert.ok(attached, 'tryDirectAttach must connect to live owner .serve.endpoint');
     attached.socket.destroy();
 
-    const client = rpc(REAL_BIN, ['--data-dir', store], 5000, hookEnv);
+    const agentClient = rpc(REAL_BIN, ['--data-dir', store], 5000, hookEnv);
+    await agentClient.ready();
+    assert.equal(agentClient.isDirectAttached(), true);
+    await assert.rejects(() => agentClient.tool('session', { action: 'status', view: 'health' }), /refused|TOOL_NOT_EXPOSED_TO_AGENT/);
+    agentClient.close();
+
+    const client = rpc(REAL_BIN, ['--data-dir', store, '--control-plane'], 5000, hookEnv);
     await client.ready();
-    assert.equal(client.isDirectAttached(), true, 'Hook RPC must direct-attach instead of spawning a duplicate server');
+    assert.equal(client.isDirectAttached(), true, 'Hook RPC must direct-attach via .serve.control instead of spawning a duplicate server');
     const directStatus = await client.tool('session', { action: 'status', view: 'health' });
     assert.ok(['empty', 'healthy'].includes(directStatus.status), `Unexpected direct health status: ${directStatus.status}`);
     client.close();
@@ -228,6 +239,9 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
     const save2 = await srv.tool('remember', {
       node_type: 'fact',
       content: 'Maya felt sick after dinner at Bangkok Garden',
+      source: 'user-conversation:organ-rsb',
+      evidence: 'User reported acute reaction immediately following dinner at Bangkok Garden.',
+      implication: 'Cross-reference prior Maya food allergy records during recall.',
       tags: ['organ-rsb', 'maya-dinner'],
       entities: ['person:Maya', 'place:Bangkok Garden'],
     });
@@ -249,6 +263,9 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
     const seedFact = await srv.tool('remember', {
       node_type: 'fact',
       content: 'Release gate seed baseline for compaction verification.',
+      source: 'release-checklist:v7.2',
+      evidence: 'Compaction audit requires an initial root lineage fact in Strata.',
+      implication: 'Downstream release decisions link derived_from to this baseline handle.',
       tags: ['compaction-seed'],
     });
     const seedId = seedFact.nodeId || seedFact.echoNodeId;
@@ -412,10 +429,21 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
       deadlineMs: 5000,
     });
     assert.ok((loadedA?.hookSpecificOutput?.additionalContext || '').includes(d1Id), `Expected Agent A to hold ${d1Id}`);
-    await srv.tool('curate', {
-      action: 'memory',
-      params: { action: 'demote', id: d1Id, reason: 'superseded in organ test' },
+    const supersededD1 = await srv.tool('remember', {
+      node_type: 'decision',
+      repo_path: REPO_ROOT,
+      content: 'Decision Alpha v2 in crates/vestige-core/src/lib.rs:1 - run cargo clippy --locked before tagging release.',
+      tags: ['compaction-test', 'decision-alpha-v2'],
+      files: ['crates/vestige-core/src/lib.rs'],
+      supersedes: [d1Id],
+      decision_why: {
+        root_cause: 'cargo check missed pedantic clippy lints in binary targets.',
+        invariant: 'Run cargo clippy --locked --workspace --lib --bins -- -D warnings before release.',
+        rejected_alternatives: [{ alternative: 'cargo_check_only()', why_rejected: 'Allows clippy::unwrap_used and pedantic lints through.' }],
+        verification: 'cargo clippy --locked --workspace --lib --bins -- -D warnings',
+      },
     });
+    assert.ok(supersededD1.nodeId, 'superseding remember must return successor nodeId');
     const agentANext = await reflexHook.run({
       client: 'claude',
       configFile,
@@ -460,7 +488,13 @@ test.describe('Vestige 9-Organ E2E Suite', { skip: !REAL_BIN, timeout: 60000 }, 
       tags: ['directive-test'],
       entities: ['person:Sam', 'file:crates/vestige-core/src/lib.rs'],
       files: ['crates/vestige-core/src/lib.rs'],
-      links: [{ kind: 'derived_from', to: d1Id }],
+      links: [{ kind: 'derived_from', to: d2Id }],
+      decision_why: {
+        root_cause: 'Owner mandated zero-warning clippy hygiene before finishing any turn.',
+        invariant: 'Verify clippy cleanly with -D warnings on every modified Rust crate.',
+        rejected_alternatives: [{ alternative: 'skip_clippy_check()', why_rejected: 'Leaves Iron Wall lints unverified at turn completion.' }],
+        verification: 'cargo clippy --locked -p vestige-core -- -D warnings',
+      },
     });
     const savedDirId = savedDir.nodeId || savedDir.echoNodeId;
     await reflexHook.run({

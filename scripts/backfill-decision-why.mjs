@@ -100,7 +100,7 @@ const CORE_SUBSYSTEMS = [
     title: 'Pantheon Seven-Organ Chassis, Bartlett Compaction Pins, and Unified MissionContract',
     extraTags: ['pantheon-organs', 'mission-contract'],
     anchors: [
-      { path: 'crates/vestige-hook/src/mission.rs', ranges: [[28, 250], [423, 522]] },
+      { path: 'crates/vestige-hook/src/rules/mission.rs', ranges: [[28, 250], [423, 522]] },
       { path: 'crates/vestige-mcp/src/tools/reflex/compaction.rs', ranges: [[24, 126], [218, 250]] },
       { path: 'crates/vestige-mcp/src/tools/reflex/enforce.rs', ranges: [[95, 205], [236, 300]] },
       { path: 'crates/vestige-mcp/src/cognitive_kernel.rs', ranges: [[79, 176], [1484, 1560]] },
@@ -428,7 +428,7 @@ class McpStdioClient {
   }
 
   static async open({ binPath, dataDir }) {
-    const child = spawn(binPath, ['--no-http', '--data-dir', dataDir], {
+    const child = spawn(binPath, ['--control-plane', '--no-http', '--data-dir', dataDir], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,

@@ -24,11 +24,7 @@ class StoreItem:
 
 
 class VestigeStore(_LCBaseStore):
-    """Drop-in LangGraph / LangChain store backed by exact-handle Strata records.
-
-    Note: Because Strata is append-only, `delete` / `mdelete` executes `suppress`
-    (hiding the record from reads while preserving its cryptographic bytes).
-    """
+    """Drop-in LangGraph / LangChain store backed by exact-handle Strata records."""
 
     def __init__(self, client: Optional[VestigeClient] = None, *, scope: str = "user") -> None:
         self.client = client or VestigeClient()
@@ -41,22 +37,38 @@ class VestigeStore(_LCBaseStore):
 
     def put(self, namespace: tuple[str, ...], key: str, value: dict[str, Any]) -> StoreItem:
         tag = self._tag_for(namespace, key)
+        existing = self.client.recall(handle=tag, limit=20, scope=self.scope)
+        prior_ids = [
+            n.get("id") or n.get("nodeId")
+            for n in (existing.get("nodes") or existing.get("results") or [])
+            if (n.get("id") or n.get("nodeId"))
+        ]
         receipt = self.client.remember(
             json.dumps(value, sort_keys=True),
             node_type="fact",
             tags=[tag, f"ns:{'/'.join(namespace)}"],
+            supersedes=prior_ids or None,
+            source=f"langgraph:{tag}",
+            evidence=f"LangGraph BaseStore put on key {key}",
+            implication=f"Canonical state value for {tag}",
             scope=self.scope,
         )
         return StoreItem(namespace=namespace, key=key, value=value, receipt_id=receipt.receipt_id)
 
     def get(self, namespace: tuple[str, ...], key: str) -> Optional[StoreItem]:
         tag = self._tag_for(namespace, key)
-        res = self.client.recall(handle=tag, limit=1, scope=self.scope)
-        items = res.get("nodes") or res.get("results") or res.get("memories") or []
+        res = self.client.recall(handle=tag, limit=10, scope=self.scope)
+        items = [
+            n
+            for n in (res.get("nodes") or res.get("results") or res.get("memories") or [])
+            if "tombstone" not in (n.get("tags") or [])
+        ]
         if not items:
             return None
         top = items[0]
         raw_text = top.get("content", "{}")
+        if "\n\n[RESEARCH-WHY]" in raw_text:
+            raw_text = raw_text.split("\n\n[RESEARCH-WHY]", 1)[0]
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError:
@@ -70,14 +82,36 @@ class VestigeStore(_LCBaseStore):
 
     def delete(self, namespace: tuple[str, ...], key: str) -> dict[str, Any]:
         tag = self._tag_for(namespace, key)
-        return self.client.curate("suppress", tag, scope=self.scope)
+        existing = self.client.recall(handle=tag, limit=20, scope=self.scope)
+        prior_ids = [
+            n.get("id") or n.get("nodeId")
+            for n in (existing.get("nodes") or existing.get("results") or [])
+            if (n.get("id") or n.get("nodeId"))
+        ]
+        receipt = self.client.remember(
+            f"Deleted LangGraph key {tag}",
+            node_type="note",
+            tags=["tombstone", tag],
+            supersedes=prior_ids or None,
+            source=f"langgraph:{tag}",
+            evidence=f"LangGraph BaseStore delete on key {key}",
+            implication=f"Retires live state for {tag} without erasing Strata bytes",
+            scope=self.scope,
+        )
+        return receipt.raw
 
-    def search(self, namespace_prefix: tuple[str, ...], *, query: Optional[str] = None, limit: int = 10) -> list[dict[str, Any]]:
+    def search(
+        self,
+        namespace_prefix: tuple[str, ...],
+        *,
+        query: Optional[str] = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
         ns_tag = f"ns:{'/'.join(namespace_prefix)}" if namespace_prefix else None
         res = self.client.recall(handle=ns_tag, query=query, limit=limit, scope=self.scope)
-        return list(res.get("nodes") or res.get("results") or res.get("memories") or [])
+        rows = list(res.get("nodes") or res.get("results") or res.get("memories") or [])
+        return [r for r in rows if "tombstone" not in (r.get("tags") or [])]
 
-    # LangChain BaseStore batch interface
     def mget(self, keys: Iterable[str]) -> list[Optional[dict[str, Any]]]:
         out: list[Optional[dict[str, Any]]] = []
         for k in keys:

@@ -722,11 +722,31 @@ fn execute_edit(
         ));
     }
 
-    // Get existing node to capture old content
+    // Get existing node to capture old content and enforce DecisionWhy on decision/pattern edits
     let old_node = storage
         .get_node(id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Memory not found: {id}"))?;
+
+    let old_nt = old_node.node_type.trim().to_ascii_lowercase();
+    let old_has_dw = old_node
+        .tags
+        .iter()
+        .any(|t| t == vestige_core::codebase::HAS_DECISION_WHY_TAG);
+    if matches!(old_nt.as_str(), "decision" | "pattern" | "rule" | "lesson") || old_has_dw {
+        let empty_obj = serde_json::json!({});
+        vestige_core::codebase::DecisionWhy::validate_required(&empty_obj, &new_content).map_err(
+            |missing| {
+                format!(
+                    "CAUSAL_COMPLETENESS_REJECTED: editing '{}' memory '{id}' requires a complete `[DECISION-WHY]` block ({})",
+                    old_node.node_type,
+                    missing.join(", ")
+                )
+            },
+        )?;
+    }
+
+    let prior_anchors = storage.code_anchors_for_node(id).unwrap_or_default();
 
     storage
         .update_node_content(id, &new_content)
@@ -758,6 +778,25 @@ fn execute_edit(
     } else {
         id.to_string()
     };
+
+    if node_id != id
+        && !prior_anchors.is_empty()
+        && storage
+            .code_anchors_for_node(&node_id)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        let migrated: Vec<vestige_core::codebase::CodeAnchor> = prior_anchors
+            .into_iter()
+            .enumerate()
+            .map(|(idx, mut a)| {
+                a.id = format!("anc-{node_id}-{idx}");
+                a.node_id.clone_from(&node_id);
+                a
+            })
+            .collect();
+        let _ = storage.record_code_anchors(&migrated);
+    }
     let _ = vestige_hook::rules::remove_memory_rules(storage.data_dir(), id);
     if let Ok(Some(updated_node)) = storage.get_node(&node_id) {
         let stored_scope = crate::strata_memory::read_store(storage.as_ref(), |store| {

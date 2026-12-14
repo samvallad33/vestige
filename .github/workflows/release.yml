@@ -810,6 +810,7 @@ jobs:
           # to cargo as --package, and "unknown package: 24" is what you get.
           cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --release -p vestige-mcp \
             --no-default-features
+          cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --release -p vestige-hook --bin vestige-hook
           cargo ndk -t arm64-v8a --platform "$ANDROID_API" build --release -p vestige-mcp --features migrate-to-strata --bin vestige-upgrade
 
       - name: Only bionic may be a runtime dependency

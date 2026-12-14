@@ -2052,6 +2052,7 @@ fn prove_inner(storage: &Arc<Storage>, data_dir: &Path, args: &ProveArgs) -> any
         "plain_bisect_runs_replayed": plain_runs,
         "found_in_runs": found_in,
         "why": why_report,
+        "why_skipped": why.is_none(),
         "result_memory": result_memory,
         "chain_head": entries.last().map(|entry| text_of(entry, "hash")),
         "reading": READING,

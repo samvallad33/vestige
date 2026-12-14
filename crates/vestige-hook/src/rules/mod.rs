@@ -827,7 +827,7 @@ fn is_vestige_control_tool(tool_name: &str) -> bool {
         return rest
             .split("__")
             .next()
-            .is_some_and(|s| s.contains("vestige"));
+            .is_some_and(|s| matches!(s, "vestige" | "vestige-mcp" | "vestige_mcp"));
     }
     if let Some(rest) = trimmed
         .strip_prefix("vestige:")
@@ -983,11 +983,35 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&Path>) -> String {
             other => parts.push(other),
         }
     }
-    if leading_slash {
+    let lex = if leading_slash {
         format!("/{}", parts.join("/"))
     } else {
         parts.join("/")
+    };
+    if cwd.is_some() || leading_slash {
+        let p = Path::new(&lex);
+        let mut probe = p;
+        let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+        while !probe.exists() {
+            let Some(name) = probe.file_name() else {
+                break;
+            };
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            suffix.push(name);
+            probe = parent;
+        }
+        if probe.exists()
+            && let Ok(mut canon) = std::fs::canonicalize(probe)
+        {
+            for comp in suffix.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon.to_string_lossy().replace('\\', "/");
+        }
     }
+    lex
 }
 
 fn find_matching_shell_verb(cmd: &str, verbs: &[String]) -> Option<String> {

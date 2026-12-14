@@ -69,6 +69,7 @@ vestige-core = { path = "../vestige-core", default-features = false, optional = 
 libc = "0.2"
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 vestige-core = { path = "../vestige-core", default-features = false, features = ["codebase-git"] }
@@ -132,6 +133,11 @@ required-features = ["sqlite-reader"]
 name = "readonly"
 path = "tests/readonly.rs"
 required-features = ["sqlite-reader"]
+
+[[test]]
+name = "mesh_chaos_e2e"
+path = "tests/mesh_chaos_e2e.rs"
+required-features = ["mesh"]
 
 [lints]
 workspace = true

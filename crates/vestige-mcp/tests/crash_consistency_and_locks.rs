@@ -484,7 +484,13 @@ fn corrupt_kernel_runtime_and_lease_files_recover_without_panic() {
         consecutive_same_fail: 0,
         current_fail_key: "",
     });
-    assert!(pre.deny_reason.is_none());
+    assert!(
+        pre.deny_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("CORRUPT-STATE")),
+        "corrupt lease.json / steer.json MUST fail closed on PreToolUse, got: {pre:?}"
+    );
+    assert!(pre.halt_loop);
 
     let post = check_post_batch(&PostBatchCheck {
         data_dir: dir.path(),
@@ -493,7 +499,16 @@ fn corrupt_kernel_runtime_and_lease_files_recover_without_panic() {
         consecutive_same_fail: 0,
         last_fail_key: "",
     });
-    assert!(post.deny_reason.is_none());
+    assert!(
+        post.deny_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("CORRUPT-STATE")),
+        "corrupt lease.json / steer.json MUST fail closed on PostToolBatch, got: {post:?}"
+    );
+    assert!(post.halt_loop);
+
+    // Repair steer.json before testing set_emergency_halt recovery, then verify corrupt cmd_mutex.json fails closed too.
+    fs::remove_file(steer_path(dir.path())).expect("remove corrupt steer.json");
 
     // Atomic rewrite recovers lease enforcement and steer queue cleanly.
     let halted = set_emergency_halt(dir.path(), "crash recovery halt", None)
@@ -530,8 +545,8 @@ fn corrupt_kernel_runtime_and_lease_files_recover_without_panic() {
         false,
     );
     assert!(
-        pre_verify.is_ok(),
-        "corrupt kernel-runtime.json must not panic or poison verify_subagent_tool"
+        pre_verify.is_err(),
+        "unregistered subagent must fail closed without panicking after corrupt kernel-runtime.json"
     );
 
     let (_passport, branch) = issue_subagent_passport(
@@ -542,6 +557,19 @@ fn corrupt_kernel_runtime_and_lease_files_recover_without_panic() {
         &json!({ "read_only": true }),
     );
     assert_eq!(branch, "branch:child-a");
+
+    let allowed_read = verify_subagent_tool(
+        storage.as_ref(),
+        "child-a",
+        "Read",
+        Some("src/lib.rs"),
+        None,
+        false,
+    );
+    assert!(
+        allowed_read.is_ok(),
+        "registered read-only passport must allow Read after recovery"
+    );
 
     // Read-only passport must now block mutations and persist valid JSON to kernel-runtime.json.
     let denied_mutation = verify_subagent_tool(

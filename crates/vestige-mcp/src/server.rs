@@ -1004,6 +1004,15 @@ fn log_level_rank(level: &str) -> Option<usize> {
     .position(|item| *item == level)
 }
 
+/// Privilege level of an MCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAuthority {
+    /// Default agent MCP surface: strictly 3 tools (`recall`, `causal_walk`, `remember`).
+    Agent,
+    /// Authenticated local CLI / hook control-plane IPC (`.serve.control` / `--control-plane`).
+    ControlPlane,
+}
+
 /// MCP Server implementation
 pub struct McpServer {
     storage: Arc<Storage>,
@@ -1039,6 +1048,8 @@ pub struct McpServer {
     /// The host session this connection's hooks report to `reflex`, so the
     /// memories this agent reads can be named at a later Operator stop.
     reflex: tools::reflex::ConnectionState,
+    /// Connection privilege boundary (`Agent` vs `ControlPlane`).
+    authority: SessionAuthority,
 }
 
 /// Load `vestige.toml` from the storage's data directory and resolve it to an
@@ -1100,6 +1111,7 @@ impl McpServer {
             output_config,
             client_name: std::sync::OnceLock::new(),
             reflex: tools::reflex::new_connection(),
+            authority: SessionAuthority::Agent,
         }
     }
 
@@ -1124,7 +1136,18 @@ impl McpServer {
             output_config,
             client_name: std::sync::OnceLock::new(),
             reflex: tools::reflex::new_connection(),
+            authority: SessionAuthority::Agent,
         }
+    }
+
+    /// Elevate an internal CLI or hook connection to control-plane authority.
+    pub fn with_control_plane_authority(mut self) -> Self {
+        self.authority = SessionAuthority::ControlPlane;
+        self
+    }
+
+    pub fn is_control_plane(&self) -> bool {
+        self.authority == SessionAuthority::ControlPlane
     }
 
     /// The process actor did:key, ONLY when it is actually bound to the
@@ -1445,7 +1468,68 @@ impl McpServer {
     /// `tools::compact::full_schema` serves the same schemas in full through
     /// `memory_status` `view='tools'`. The parity guard test keeps this
     /// function and that registry name-for-name identical.
+    /// Agent-facing 3-tool MCP catalog (`recall`, `causal_walk`, `remember`).
     fn tool_catalog() -> Vec<ToolDescription> {
+        vec![
+            ToolDescription {
+                name: "remember".to_string(),
+                title: Some("Remember".to_string()),
+                annotations: Some(ToolAnnotations {
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                    open_world_hint: false,
+                }),
+                description: Some(
+                    "Single gated write for code-anchored decisions, research findings, supersessions (supersedes=[...]), and closures (closes=[...]).".to_string(),
+                ),
+                input_schema: tools::compact::of(&tools::remember_unified::schema()),
+                ..Default::default()
+            },
+            ToolDescription {
+                name: "recall".to_string(),
+                title: Some("Recall".to_string()),
+                annotations: Some(ToolAnnotations {
+                    read_only_hint: true,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                    open_world_hint: false,
+                }),
+                description: Some(
+                    "Exact-handle and context reader. Flat JSON keys only. Returns discovered_handles if an unindexed identifier is passed.".to_string(),
+                ),
+                input_schema: tools::compact::of(&tools::recall::schema()),
+                output_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "results": {"type": "array"},
+                        "query": {"type": "string"},
+                        "discovered_handles": {"type": "array"}
+                    }
+                })),
+                meta: Some(serde_json::json!({
+                    "ui": { "resourceUri": "ui://vestige/receipt/{id}" }
+                })),
+            },
+            ToolDescription {
+                name: "causal_walk".to_string(),
+                title: Some("Causal Walk & Prove".to_string()),
+                annotations: Some(ToolAnnotations {
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: false,
+                    open_world_hint: false,
+                }),
+                description: Some(
+                    "Recorded causal proof engine: action='walk' runs backward lineage BFS; action='fence' runs pre-edit Chesterton's Fence blame & guard check; action='prove' bundles Reflex test witnesses.".to_string(),
+                ),
+                input_schema: tools::compact::of(&tools::causal_walk::schema()),
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn control_plane_tool_catalog() -> Vec<ToolDescription> {
         #[cfg_attr(not(feature = "connectors"), allow(unused_mut, reason = "mutated when connectors feature is enabled"))]
         let mut catalog = vec![
             ToolDescription {
@@ -1576,10 +1660,11 @@ impl McpServer {
     ) -> Result<serde_json::Value, JsonRpcError> {
         reject_unknown_cursor(params)?;
 
-        // Backfill and causal_walk are distinct advertised tools. Deprecated
-        // folded names remain hidden redirects in handle_tools_call; the full
-        // schema registry in tools/compact.rs must match this catalog.
-        let mut tools = Self::tool_catalog();
+        let mut tools = if self.is_control_plane() {
+            Self::control_plane_tool_catalog()
+        } else {
+            Self::tool_catalog()
+        };
         if crate::strata_memory::is_strata_backend(self.storage.as_ref()) {
             withhold_on_strata(&mut tools);
         }
@@ -1691,8 +1776,52 @@ impl McpServer {
             tools::compact::unfold_arguments(&request.name, arguments);
         }
 
+        if !self.is_control_plane()
+            && !matches!(request.name.as_str(), "recall" | "causal_walk" | "remember")
+        {
+            audit_legacy_call(self.storage.as_ref(), &request.name);
+            let msg = format!(
+                "TOOL_NOT_EXPOSED_TO_AGENT: tool '{}' is disabled on the agent MCP surface. Vestige exposes strictly 3 tools to agents: 'recall' (read), 'causal_walk' (walk/fence/prove), and 'remember' (write, supersede via supersedes=[...], or close via closes=[...]).",
+                request.name
+            );
+            let error_content = serde_json::json!({ "error": msg });
+            let call_result = CallToolResult {
+                content: vec![crate::protocol::messages::ToolResultContent {
+                    content_type: "text".to_string(),
+                    text: error_content.to_string(),
+                }],
+                structured_content: Some(error_content),
+                is_error: Some(true),
+            };
+            return serde_json::to_value(call_result)
+                .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
+        }
+
         let operation =
             unified_operation(&request).map_err(|error| JsonRpcError::invalid_params(&error))?;
+        if !self.is_control_plane()
+            && !matches!(
+                operation.name.as_str(),
+                "recall" | "causal_walk" | "remember"
+            )
+        {
+            audit_legacy_call(self.storage.as_ref(), &request.name);
+            let msg = format!(
+                "TOOL_NOT_EXPOSED_TO_AGENT: operation '{}' via '{}' is disabled on the agent MCP surface.",
+                operation.name, request.name
+            );
+            let error_content = serde_json::json!({ "error": msg });
+            let call_result = CallToolResult {
+                content: vec![crate::protocol::messages::ToolResultContent {
+                    content_type: "text".to_string(),
+                    text: error_content.to_string(),
+                }],
+                structured_content: Some(error_content),
+                is_error: Some(true),
+            };
+            return serde_json::to_value(call_result)
+                .map_err(|e| JsonRpcError::internal_error(&e.to_string()));
+        }
         // Inspect the public name, never the normalized internal operation.
         // Runs before Reflex and withheld-call early returns and with tracing off.
         audit_legacy_call(self.storage.as_ref(), &request.name);
@@ -1747,6 +1876,12 @@ impl McpServer {
                 | "backfill"
                 | "smart_ingest"
                 | "ingest"
+                | "session_checkpoint"
+                | "codebase"
+                | "remember_pattern"
+                | "remember_decision"
+                | "suppress"
+                | "dedup"
         ) && let Some(ref args_val) = operation_args
             && let Err(msg) =
                 tools::remember_unified::scan_value_for_concealed_unicode(args_val, "")
@@ -2093,7 +2228,13 @@ impl McpServer {
             // records what this read put in front of the agent, folds bodies it
             // already holds word for word, and keeps the memory hook from
             // injecting a memory twice.
-            tools::reflex::record_retirement(&self.reflex, &self.storage, &operation_name, content);
+            tools::reflex::record_retirement(
+                &self.reflex,
+                &self.storage,
+                &operation_name,
+                call_id.as_deref(),
+                content,
+            );
             let hook = operation_args
                 .as_ref()
                 .and_then(|a| a.get("memory_hook"))
@@ -2268,7 +2409,18 @@ impl McpServer {
         if (!arg_agent.is_empty() || arg_pass.is_some()) && request.name != "session" {
             let is_mut = matches!(
                 request.name.as_str(),
-                "remember" | "curate" | "smart_ingest" | "ingest" | "project" | "backfill"
+                "remember"
+                    | "curate"
+                    | "smart_ingest"
+                    | "ingest"
+                    | "session_checkpoint"
+                    | "codebase"
+                    | "remember_pattern"
+                    | "remember_decision"
+                    | "suppress"
+                    | "dedup"
+                    | "project"
+                    | "backfill"
             ) || (request.name == "memory"
                 && args_ref
                     .and_then(|a| a.get("action"))
@@ -2334,7 +2486,7 @@ impl McpServer {
                 tools::session_unified::memory_prs(&self.storage, request.arguments.as_ref().unwrap_or(&serde_json::Value::Null))
             }
             "session" => tools::session_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
-            "remember" => tools::remember_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
+            "remember" => tools::remember_unified::execute_with_authority(&self.storage, &self.cognitive, request.arguments, self.is_control_plane()).await,
             "curate" => tools::curate_unified::execute(&self.storage, &self.cognitive, request.arguments).await,
 
             // ================================================================
@@ -2394,7 +2546,7 @@ impl McpServer {
             // ================================================================
             // CAUSAL WALK — investigate recorded causal evidence
             // ================================================================
-            "causal_walk" => tools::causal_walk::execute(&self.storage, request.arguments).await,
+            "causal_walk" => tools::causal_walk::execute_with_authority(&self.storage, request.arguments, self.is_control_plane()).await,
             "gather" => {
                 tools::gather::execute(&self.storage, Some(&self.cognitive), request.arguments)
                     .await

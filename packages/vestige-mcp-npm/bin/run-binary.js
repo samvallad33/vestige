@@ -25,7 +25,7 @@ function resolveFromPlatformPackage(name) {
   for (const suffix of ['bin', '.']) {
     try {
       const base = path.dirname(require.resolve(`${pkg}/package.json`));
-      const candidate = path.join(base, 'bin', name);
+      const candidate = path.join(base, suffix, name);
       if (fs.existsSync(candidate)) return candidate;
     } catch (_) {
       // Platform package not installed (npm skips non-matching os/cpu).

@@ -188,25 +188,39 @@ pub fn fold(
     let Some(call) = call.filter(|c| !c.is_empty()) else {
         return;
     };
-    let Some(session) = conn.lock().ok().and_then(|c| c.session.clone()) else {
-        return;
-    };
     let started = Instant::now();
     let global = global_for(storage);
     let Ok(mut g) = global.lock() else {
         return;
     };
-    let seq_now = g.p.retire_seq;
-    let s = g.session(&session);
-    let Some(agent) = s
-        .snapshots
-        .iter()
-        .rev()
-        .find(|x| x.call == call)
-        .map(|x| x.agent.clone())
-    else {
+    let conn_session = conn.lock().ok().and_then(|c| c.session.clone());
+    let resolved: Option<(String, String)> = conn_session
+        .as_deref()
+        .and_then(|sess| {
+            g.sessions
+                .get(sess)
+                .and_then(|s| s.snapshots.iter().rev().find(|x| x.call == call))
+                .map(|x| (sess.to_string(), x.agent.clone()))
+        })
+        .or_else(|| {
+            g.sessions.iter().find_map(|(sid, s)| {
+                s.snapshots
+                    .iter()
+                    .rev()
+                    .find(|x| x.call == call)
+                    .map(|x| (sid.clone(), x.agent.clone()))
+            })
+        });
+    let Some((session, agent)) = resolved else {
         return;
     };
+    if let Ok(mut c) = conn.lock()
+        && c.session.as_deref() != Some(session.as_str())
+    {
+        c.session = Some(session.clone());
+    }
+    let seq_now = g.p.retire_seq;
+    let s = g.session(&session);
     // A failure's memory links to the last memory this session wrote.
     let written = result
         .get("nodeId")
@@ -472,7 +486,10 @@ pub fn admit_injection(storage: &Arc<Storage>, hook: &Value, result: &mut Value)
     let s = g.session(&session);
     let now = Utc::now().timestamp();
     if event == "UserPromptSubmit" {
-        s.start_turn(now);
+        let prompt_raw = field(hook, &["prompt"]);
+        let full_hash = sha256_hex(&prompt_raw);
+        let prompt_hash = full_hash.get(..12).unwrap_or(&full_hash);
+        s.start_turn_for_prompt(now, prompt_hash);
     }
     if event == "SessionStart" && matches!(source.as_str(), "clear" | "compact") {
         s.forget_all();
@@ -1282,6 +1299,8 @@ struct SessionState {
     turn: u32,
     turn_started: i64,
     turn_chars: usize,
+    last_prompt_hash: String,
+    turn_ended: bool,
     seen: VecDeque<(String, i64)>,
     touched: i64,
     /// The last memory this session's agents wrote through Vestige.
@@ -1316,13 +1335,37 @@ impl SessionState {
         c
     }
 
-    /// A new turn starts once, however many hooks report the same prompt.
-    fn start_turn(&mut self, now: i64) {
-        if now - self.turn_started > SAME_FIRING_SECS {
-            self.turn += 1;
+    fn is_new_prompt_turn(&self, now: i64, prompt_hash: &str) -> bool {
+        self.turn == 0
+            || self.turn_ended
+            || now - self.turn_started > SAME_FIRING_SECS
+            || (!prompt_hash.is_empty()
+                && !self.last_prompt_hash.is_empty()
+                && self.last_prompt_hash != prompt_hash)
+    }
+
+    fn effective_turn_for_prompt(&self, now: i64, prompt_hash: &str) -> u32 {
+        if self.is_new_prompt_turn(now, prompt_hash) {
+            self.turn.saturating_add(1)
+        } else {
+            self.turn
+        }
+    }
+
+    /// A new turn starts once per prompt, advancing immediately when the prompt
+    /// hash changes or after a completed Stop even within `SAME_FIRING_SECS`.
+    fn start_turn_for_prompt(&mut self, now: i64, prompt_hash: &str) {
+        if self.is_new_prompt_turn(now, prompt_hash) {
+            self.turn = self.turn.saturating_add(1);
             self.turn_chars = 0;
             self.turn_started = now;
+            self.turn_ended = false;
+            if !prompt_hash.is_empty() {
+                self.last_prompt_hash = prompt_hash.to_string();
+            }
             self.ledger.begin_turn();
+        } else if !prompt_hash.is_empty() && self.last_prompt_hash.is_empty() {
+            self.last_prompt_hash = prompt_hash.to_string();
         }
     }
 
@@ -1353,6 +1396,12 @@ impl SessionState {
 struct SavedSession {
     turn: u32,
     touched: i64,
+    #[serde(default)]
+    turn_started: i64,
+    #[serde(default)]
+    last_prompt_hash: String,
+    #[serde(default)]
+    turn_ended: bool,
     contexts: HashMap<String, Context>,
     #[serde(default)]
     checkpoint: Option<compaction::Checkpoint>,
@@ -1391,6 +1440,9 @@ impl Global {
                     SessionState {
                         contexts: s.contexts,
                         turn: s.turn,
+                        turn_started: s.turn_started,
+                        last_prompt_hash: s.last_prompt_hash,
+                        turn_ended: s.turn_ended,
                         touched: s.touched,
                         checkpoint: s.checkpoint,
                         ledger: s.ledger,
@@ -1433,6 +1485,7 @@ impl Global {
     }
 
     fn persist(&mut self, force: bool) {
+        static PERSIST_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let now = Utc::now().timestamp();
         if !(force || (self.dirty && now - self.last_persist >= PERSIST_EVERY_SECS)) {
             return;
@@ -1440,7 +1493,10 @@ impl Global {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }
-        let tmp = self.dir.join("state.json.tmp");
+        let p_nonce = PERSIST_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!("state.json.tmp.{}.{p_nonce}", std::process::id()));
         let Ok(text) = serde_json::to_string(&self.p) else {
             return;
         };
@@ -1465,6 +1521,8 @@ impl Global {
                     || s.ledger.spiral_investigated
                     || s.ledger.spiral_escalated
                     || s.ledger.stop_failure.is_some()
+                    || s.turn > 0
+                    || s.turn_ended
             })
             .map(|(id, s)| {
                 (
@@ -1472,6 +1530,9 @@ impl Global {
                     SavedSession {
                         turn: s.turn,
                         touched: s.touched,
+                        turn_started: s.turn_started,
+                        last_prompt_hash: s.last_prompt_hash.clone(),
+                        turn_ended: s.turn_ended,
                         contexts: s.contexts.clone(),
                         checkpoint: s.checkpoint.clone(),
                         ledger: s.ledger.clone(),
@@ -1479,7 +1540,10 @@ impl Global {
                 )
             })
             .collect();
-        let sessions_tmp = self.dir.join("sessions.json.tmp");
+        let sessions_tmp = self.dir.join(format!(
+            "sessions.json.tmp.{}.{p_nonce}",
+            std::process::id()
+        ));
         if let Ok(t) = serde_json::to_string(&saved)
             && std::fs::write(&sessions_tmp, t).is_ok()
         {
@@ -2862,13 +2926,12 @@ pub async fn execute_with(
                     s.ledger.stop_blocks
                 )
             } else if inp.event == "UserPromptSubmit" {
+                let full_hash = sha256_hex(&inp.prompt);
+                let prompt_hash = full_hash.get(..12).unwrap_or(&full_hash);
+                let eff_turn = s.effective_turn_for_prompt(now, prompt_hash);
                 format!(
-                    "{}|{}|{}|{}|{}",
-                    inp.event,
-                    inp.call,
-                    inp.agent,
-                    inp.source,
-                    &sha256_hex(&inp.prompt)[..12]
+                    "{}|{}|{}|{}|{}|t{}",
+                    inp.event, inp.call, inp.agent, inp.source, prompt_hash, eff_turn
                 )
             } else {
                 format!("{}|{}|{}|{}", inp.event, inp.call, inp.agent, inp.source)
@@ -2898,7 +2961,11 @@ pub async fn execute_with(
                 return Ok(json!({}));
             }
             match inp.event.as_str() {
-                "UserPromptSubmit" => s.start_turn(now),
+                "UserPromptSubmit" => {
+                    let full_hash = sha256_hex(&inp.prompt);
+                    let prompt_hash = full_hash.get(..12).unwrap_or(&full_hash);
+                    s.start_turn_for_prompt(now, prompt_hash);
+                }
                 "SessionStart" if matches!(inp.source.as_str(), "clear" | "compact") => {
                     s.forget_all();
                 }
@@ -3000,6 +3067,9 @@ pub async fn execute_with(
             json!({})
         } else {
             let s = g.session(&inp.session);
+            if inp.event == "Stop" && decision.block_reason.is_none() && !decision.halt_loop {
+                s.turn_ended = true;
+            }
             let turn = s.turn;
             let held_ctx = s.context(&inp.agent);
             let mut extra =

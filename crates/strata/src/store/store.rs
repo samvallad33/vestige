@@ -1183,12 +1183,27 @@ pub struct StrataStore {
     tag_index: HashMap<String, BTreeSet<String>>,
     /// Active FSRS kernel algorithm version (`ALGO_V4` FSRS-7 for new stores; preserves recorded `ALGO_V2`/`ALGO_V1` on existing or migrated logs).
     algo_version: u32,
+    /// When enabled, every live `UpsertNode` admission must carry non-empty `SourceKey` provenance
+    /// and pass `strata::gate::provenance::verify_or_autobind`, and record-to-record causal edges
+    /// must target existing nodes.
+    strict_provenance: bool,
 }
 
 impl StrataStore {
     /// Active FSRS kernel algorithm version (`ALGO_V4` FSRS-7 on new stores; preserved version on replayed/migrated stores).
     pub fn algo_version(&self) -> u32 {
         self.algo_version
+    }
+
+    /// Enable strict store-boundary provenance and graph-referential enforcement on live writes.
+    /// Existing frames and v3 migration imports have already replayed before this flag is armed.
+    pub fn enable_strict_provenance(&mut self) {
+        self.strict_provenance = true;
+    }
+
+    /// Whether strict store-boundary provenance enforcement is active.
+    pub fn is_strict_provenance(&self) -> bool {
+        self.strict_provenance
     }
 
     /// Open (or create) a store under `dir` with the default policy
@@ -1262,6 +1277,7 @@ impl StrataStore {
             head_clock_ms_cache: 0,
             tag_index: HashMap::new(),
             algo_version: ALGO_V4,
+            strict_provenance: false,
         };
         store.replay_frames(frames)?;
         store.recover_and_verify_checkpoint_chain()?;
@@ -1873,6 +1889,7 @@ impl StrataStore {
         // The gate frames below have no error channel: refuse up front when
         // the log has already found damage in acked history.
         self.log.ensure_writable()?;
+        self.validate_live_op(&op)?;
         let fresh_id = match &op {
             StoreOp::UpsertNode { record }
                 if self.tool_call_open && !self.nodes.contains_key(&record.id) =>
@@ -1960,6 +1977,178 @@ impl StrataStore {
         ids.iter()
             .filter_map(|id| self.origins.get(*id).copied())
             .collect()
+    }
+
+    fn validate_live_op(&self, op: &StoreOp) -> Result<(), StoreError> {
+        match op {
+            StoreOp::UpsertNode { record } => {
+                if record.content.trim().is_empty() {
+                    return Err(StoreError::InvalidInput("content must not be empty".into()));
+                }
+                if record.valid_until_ms < record.valid_from_ms {
+                    return Err(StoreError::InvalidInput(format!(
+                        "inverted validity range: valid_until_ms ({}) < valid_from_ms ({})",
+                        record.valid_until_ms, record.valid_from_ms
+                    )));
+                }
+                if self.strict_provenance && !self.nodes.contains_key(&record.id) {
+                    let Some(ref sk) = record.source else {
+                        return Err(StoreError::InvalidInput(format!(
+                            "MISSING_PROVENANCE_SOURCE_KEY: live UpsertNode '{}' rejected at StrataStore boundary because SourceKey is None",
+                            record.id
+                        )));
+                    };
+                    if sk.system.trim().is_empty() {
+                        return Err(StoreError::InvalidInput(format!(
+                            "EMPTY_PROVENANCE_SOURCE_SYSTEM: live UpsertNode '{}' has empty SourceKey.system",
+                            record.id
+                        )));
+                    }
+                    let outcome = crate::gate::verify_or_autobind(crate::gate::ProvenanceInput {
+                        writer_id: sk.system.clone(),
+                        passport_digest: None,
+                        session_id: record.scope.clone(),
+                        prev_session_ts: None,
+                        session_ts: record.created_at_ms.max(0).cast_unsigned(),
+                        explicit_links: Vec::new(),
+                        explicit_files: Vec::new(),
+                        active_tool_receipt: Some(hash32(record.id.as_bytes())),
+                    });
+                    if let crate::gate::ProvenanceOutcome::ClockSpoofRejected(spoof) = outcome {
+                        return Err(StoreError::Rejected(format!(
+                            "clock spoof rejected ({} < {})",
+                            spoof.attempted_ts, spoof.prev_ts
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            StoreOp::SaveEdge { edge } => self.validate_edge_record(edge),
+            StoreOp::SaveEdges { edges } => {
+                if edges.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "an edge batch must hold at least one edge".into(),
+                    ));
+                }
+                for edge in edges {
+                    self.validate_edge_record(edge)?;
+                }
+                Ok(())
+            }
+            StoreOp::UpsertIntentions { records } => {
+                for rec in records {
+                    if rec.id.trim().is_empty() || rec.content.trim().is_empty() {
+                        return Err(StoreError::InvalidInput(
+                            "intention id and content must not be empty".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            StoreOp::RecordAnchors { anchors } | StoreOp::ReplaceAnchors { anchors, .. } => {
+                self.validate_anchor_records(anchors, true)
+            }
+            StoreOp::RecordAnchorVerdict { status, .. } => {
+                // hardcode-scan: protocol (closed AnchorStatus wire names)
+                let allowed = ["verified", "moved", "drifted", "missing", "unverifiable"];
+                if !allowed.contains(&status.as_str()) {
+                    return Err(StoreError::InvalidInput(format!(
+                        "invalid anchor verdict status '{status}'"
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_edge_record(&self, connection: &ConnectionRecord) -> Result<(), StoreError> {
+        let Some(kind) = EdgeKind::parse(&connection.link_type) else {
+            return Err(StoreError::InvalidInput(format!(
+                "link_type '{}' is not in the typed-edge vocabulary",
+                connection.link_type
+            )));
+        };
+        if connection.target_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "edge target_id must not be empty".into(),
+            ));
+        }
+        if connection.source_id == connection.target_id {
+            return Err(StoreError::InvalidInput(format!(
+                "self-loop edge refused ({} -> {})",
+                connection.source_id, connection.target_id
+            )));
+        }
+        if connection.strength_milli < 0 || connection.strength_milli > 1000 {
+            return Err(StoreError::InvalidInput(format!(
+                "strength_milli ({}) must be in 0..=1000",
+                connection.strength_milli
+            )));
+        }
+        self.require_node(&connection.source_id)?;
+        if self.strict_provenance
+            && matches!(
+                kind,
+                EdgeKind::DerivedFrom
+                    | EdgeKind::Supersedes
+                    | EdgeKind::Corrects
+                    | EdgeKind::EvidenceOf
+                    | EdgeKind::Reopened
+            )
+        {
+            self.require_node(&connection.target_id)?;
+        }
+        Ok(())
+    }
+
+    fn validate_anchor_records(
+        &self,
+        anchors: &[AnchorRecord],
+        check_hijack: bool,
+    ) -> Result<(), StoreError> {
+        for anchor in anchors {
+            if anchor.captured_at_ms < 0 {
+                return Err(StoreError::InvalidInput(
+                    "anchor captured_at_ms must be >= 0".into(),
+                ));
+            }
+            if let (Some(s), Some(e)) = (anchor.start_line, anchor.end_line)
+                && (s == 0 || e < s)
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "invalid anchor line span {s}..={e}"
+                )));
+            }
+            if check_hijack
+                && let Some(existing) = self.anchors.get(&anchor.id)
+                && existing.node_id != anchor.node_id
+                && !self.is_supersession_successor(&existing.node_id, &anchor.node_id)
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "anchor '{}' belongs to node '{}' and cannot be reassigned to unrelated node '{}'",
+                    anchor.id, existing.node_id, anchor.node_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_supersession_successor(&self, origin_id: &str, candidate_id: &str) -> bool {
+        let mut cursor = origin_id;
+        for _ in 0..32 {
+            let Some(node) = self.nodes.get(cursor) else {
+                return false;
+            };
+            let Some(next) = node.superseded_by.as_deref() else {
+                return false;
+            };
+            if next == candidate_id {
+                return true;
+            }
+            cursor = next;
+        }
+        false
     }
 
     fn require_node(&self, id: &str) -> Result<&NodeRecord, StoreError> {
@@ -3039,6 +3228,14 @@ impl StrataStore {
                 propose_seq: self.gate_log.gate_frame_count(),
             });
         }
+        let prior_anchors = self.anchors_for(id);
+        let fallback_source = old.source.clone().or_else(|| {
+            self.strict_provenance.then(|| super::types::SourceKey {
+                system: "system:edit".to_string(),
+                project: old.scope.clone(),
+                id: id.to_string(),
+            })
+        });
         let opened = !self.tool_call_open;
         if opened {
             self.begin_tool_call();
@@ -3046,7 +3243,7 @@ impl StrataStore {
         let result = (|| {
             let input = IngestInput {
                 content: content.to_string(),
-                source: old.source.clone(),
+                source: fallback_source,
                 source_updated_at_ms: old.source_updated_at_ms,
                 node_type: old.node_type.clone(),
                 tags: old.tags.clone(),
@@ -3056,6 +3253,16 @@ impl StrataStore {
             };
             let successor = self.ingest_in_scope(input, &old.scope)?;
             let receipt = self.retire(id, &successor, ctx)?;
+            if !prior_anchors.is_empty() {
+                let moved = prior_anchors
+                    .into_iter()
+                    .map(|anchor| AnchorRecord {
+                        node_id: successor.clone(),
+                        ..anchor
+                    })
+                    .collect();
+                self.record_anchors(moved)?;
+            }
             Ok((successor, receipt))
         })();
         if opened {
@@ -3718,6 +3925,7 @@ impl StrataStore {
             head_clock_ms_cache: 0,
             tag_index: HashMap::new(),
             algo_version: self.algo_version,
+            strict_provenance: false,
         };
         scratch.replay_frames(frames)?;
         let mut retrievability = BTreeMap::new();
@@ -4209,7 +4417,7 @@ fn scan_segment(bytes: &[u8], name: &str) -> Result<ScannedSegment, StoreError> 
             // hashes and chains is a frame, as in strata's own recovery.
             let chained = match strata::parse_frame(tail) {
                 Ok((frame, used))
-                    if used == rem
+                    if used <= rem
                         && frame.payload_blake3
                             == strata::payload_blake3(frame.kind, &frame.payload)
                         && frame.prev_frame_hash == prev =>

@@ -58,6 +58,7 @@ struct Config {
     http_port: u16,
     http_enabled: bool,
     dashboard_enabled: bool,
+    control_plane: bool,
 }
 
 fn data_dir_from_env() -> Option<PathBuf> {
@@ -90,6 +91,7 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
         .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let dashboard_enabled = std::env::var("VESTIGE_DASHBOARD_ENABLED")
         .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let mut control_plane = false;
     let mut i = 1;
 
     while let Some(raw_arg) = args.get(i) {
@@ -184,6 +186,9 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
             "--no-http" => {
                 http_enabled = false;
             }
+            "--control-plane" => {
+                control_plane = true;
+            }
             "--http-port" => {
                 http_enabled = true;
                 i += 1;
@@ -225,6 +230,7 @@ fn parse_args_from(args: Vec<OsString>, env_data_dir: Option<PathBuf>) -> Config
         http_port,
         http_enabled,
         dashboard_enabled,
+        control_plane,
     }
 }
 
@@ -508,41 +514,49 @@ async fn serve() {
     // drops it with its holder, SIGKILL included); every other process
     // attaches to the owner and relays its stdio there. See `attach`.
     let wait = attach::election_wait();
-    let (serve_lock, promoted) = match attach::elect(&strata_dir, wait).await {
-        Ok(attach::Role::Owner(lock)) => (lock, None),
-        Ok(attach::Role::Attached(attachment)) => {
-            info!(
-                owner_pid = attachment.owner_pid,
-                "{} is served by another vestige-mcp; relaying this client to it",
-                strata_dir.display()
-            );
-            match attach::proxy_stdio(attachment, &strata_dir, wait).await {
-                Ok(attach::ProxyEnd::Closed) => {
-                    info!("attached client closed");
-                    return;
-                }
-                Ok(attach::ProxyEnd::Promoted { lock, client }) => {
-                    info!(
-                        "the owner went away; this process now serves {}",
-                        strata_dir.display()
-                    );
-                    (lock, Some(client))
-                }
-                Err(e) => {
-                    error!("Lost the Vestige server and could not elect another: {}", e);
-                    std::process::exit(1);
+    let (serve_lock, promoted) =
+        match attach::elect_with_mode(&strata_dir, wait, config.control_plane).await {
+            Ok(attach::Role::Owner(lock)) => (lock, None),
+            Ok(attach::Role::Attached(attachment)) => {
+                info!(
+                    owner_pid = attachment.owner_pid,
+                    "{} is served by another vestige-mcp; relaying this client to it",
+                    strata_dir.display()
+                );
+                match attach::proxy_stdio_with_mode(
+                    attachment,
+                    &strata_dir,
+                    wait,
+                    config.control_plane,
+                )
+                .await
+                {
+                    Ok(attach::ProxyEnd::Closed) => {
+                        info!("attached client closed");
+                        return;
+                    }
+                    Ok(attach::ProxyEnd::Promoted { lock, client }) => {
+                        info!(
+                            "the owner went away; this process now serves {}",
+                            strata_dir.display()
+                        );
+                        (lock, Some(client))
+                    }
+                    Err(e) => {
+                        error!("Lost the Vestige server and could not elect another: {}", e);
+                        std::process::exit(1);
+                    }
                 }
             }
-        }
-        Err(e) => {
-            error!(
-                "Could not serve or attach to {}: {}",
-                strata_dir.display(),
-                e
-            );
-            std::process::exit(1);
-        }
-    };
+            Err(e) => {
+                error!(
+                    "Could not serve or attach to {}: {}",
+                    strata_dir.display(),
+                    e
+                );
+                std::process::exit(1);
+            }
+        };
     // Held for the life of `serve`. `log/strata.lock` is an OS lock the log
     // holds while it is open, so a second opener of this directory is refused
     // for as long as this process serves it; the file is left in place.
@@ -886,7 +900,10 @@ async fn serve() {
     };
 
     // Create MCP server with shared event channel for dashboard broadcasts
-    let server = McpServer::new_with_events(storage, cognitive, event_tx);
+    let mut server = McpServer::new_with_events(storage, cognitive, event_tx);
+    if config.control_plane {
+        server = server.with_control_plane_authority();
+    }
 
     info!("Starting MCP server on stdio...");
 

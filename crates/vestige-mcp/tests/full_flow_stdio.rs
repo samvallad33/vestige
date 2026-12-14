@@ -90,6 +90,7 @@ impl Agent {
     /// `dashboard`: serve the loopback dashboard API on this port, as `vestige dashboard` does.
     fn spawn_with(data: &Path, home: &Path, dashboard: Option<u16>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"));
+        command.arg("--control-plane");
         command
             .arg("--no-http")
             .arg("--data-dir")

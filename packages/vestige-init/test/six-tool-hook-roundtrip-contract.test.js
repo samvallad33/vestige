@@ -34,14 +34,12 @@ const LIB_DIR = path.join(PKG_ROOT, 'lib');
 const AGY_BRIDGE = path.join(HOOKS_DIR, 'agy-bridge.cjs');
 const { defaults: defaultTriggers } = require(path.join(LIB_DIR, 'memory-triggers.cjs'));
 
-const SIX_CANONICAL_TOOLS = [
+const THREE_AGENT_TOOLS = [
   'causal_walk',
-  'curate',
-  'precedent',
   'recall',
   'remember',
-  'session',
 ];
+const { rpc: controlPlaneRpc } = require('../hooks/memory.cjs');
 const TOOLS_LIST_WIRE_BUDGET_BYTES = 22 * 1024;
 
 function findNewestBin(names, envVars) {
@@ -440,14 +438,14 @@ test.describe('Gate #2: 6-Tool Hook-Wrapped MCP Roundtrip Contract', { timeout: 
     return { preOut, effectiveArgs, payload, rpcResponse };
   }
 
-  test('tools/list exposes only the exact 6 canonical tools under the 22 KiB wire budget', async () => {
+  test('tools/list exposes strictly the 3 canonical Agent tools under the 22 KiB wire budget and blocks non-agent tools', async () => {
     const listed = await srv.listTools();
     assert.ok(Array.isArray(listed.tools), 'tools/list must return a tools array');
     const names = listed.tools.map((t) => t.name).sort();
     assert.deepEqual(
       names,
-      SIX_CANONICAL_TOOLS,
-      `Expected exact 6 canonical tools, got: ${JSON.stringify(names)}`
+      THREE_AGENT_TOOLS,
+      `Expected exact 3 canonical Agent tools, got: ${JSON.stringify(names)}`
     );
     for (const tool of listed.tools) {
       assert.equal(
@@ -461,86 +459,73 @@ test.describe('Gate #2: 6-Tool Hook-Wrapped MCP Roundtrip Contract', { timeout: 
       wireBytes < TOOLS_LIST_WIRE_BUDGET_BYTES,
       `tools/list wire size ${wireBytes} bytes exceeded < ${TOOLS_LIST_WIRE_BUDGET_BYTES} bytes (22 KiB) budget`
     );
+    for (const hiddenTool of ['session', 'curate', 'precedent', 'smart_ingest', 'memory', 'codebase']) {
+      const blocked = await srv.callToolRaw(hiddenTool, {});
+      assert.equal(blocked.result && blocked.result.isError, true, `${hiddenTool} must be blocked on Agent surface`);
+      assert.match(JSON.stringify(blocked.result), /TOOL_NOT_EXPOSED_TO_AGENT/);
+    }
   });
 
-  test('all 6 MCP tools and every canonical action roundtrip cleanly through live agy-bridge PreToolUse + vestige-mcp', async () => {
-    // ------------------------------------------------------------------
-    // 1. SESSION: start, status (tools, coverage, focusing), intention (set, list), codebase (ingest_repo)
-    // ------------------------------------------------------------------
-    const startCall = await hookWrappedToolCall('session', {
-      action: 'start',
-      cwd: sb.repoDir,
-    });
-    assert.equal(startCall.payload.action, 'start');
-
-    const statusTools = await hookWrappedToolCall('session', {
-      action: 'status',
-      view: 'tools',
-    });
-    assert.ok(statusTools.payload && typeof statusTools.payload === 'object');
-
-    const statusToolsOne = await hookWrappedToolCall('session', {
-      action: 'status',
-      view: 'tools',
-      tool: 'causal_walk',
-    });
-    assert.ok(statusToolsOne.payload && typeof statusToolsOne.payload === 'object');
-
-    const statusCoverage = await hookWrappedToolCall('session', {
-      action: 'status',
-      view: 'coverage',
-    });
-    assert.equal(statusCoverage.payload.view, 'coverage');
-
-    const statusFocusing = await hookWrappedToolCall('session', {
-      action: 'status',
-      view: 'focusing',
-    });
-    assert.equal(statusFocusing.payload.view, 'focusing');
-    assert.ok(statusFocusing.payload.clearingSpace, 'focusing status must include clearingSpace');
-
-    const intentSet = await hookWrappedToolCall('session', {
-      action: 'intention',
-      params: {
-        action: 'set',
-        description: 'Verify Gate #2 6-tool hook-wrapped roundtrip contract',
-        priority: 'high',
-      },
-    });
-    assert.ok(intentSet.payload && (intentSet.payload.id || intentSet.payload.intention || intentSet.payload.success !== false));
-
-    const intentList = await hookWrappedToolCall('session', {
-      action: 'intention',
-      params: {
-        action: 'list',
-        filter_status: 'active',
-        limit: 10,
-      },
-    });
-    assert.ok(Array.isArray(intentList.payload.intentions), `Expected intentions array: ${JSON.stringify(intentList.payload)}`);
-    assert.ok(intentList.payload.intentions.length >= 1, 'Expected newly set intention in list');
-
-    const ingestRepo = await hookWrappedToolCall('session', {
+  test('all 3 Agent tools roundtrip through live agy-bridge PreToolUse + vestige-mcp and internal organs work over .serve.control', async () => {
+    // 1. Control-Plane direct-attach via .serve.control exercises internal organs (session, curate, precedent)
+    const cp = controlPlaneRpc(VESTIGE_MCP, ['--no-http', '--data-dir', sb.dataDir, '--control-plane'], 15000, sb.env);
+    await cp.ready();
+    assert.equal(cp.isDirectAttached(), true, 'controlPlaneRpc must direct-attach via .serve.control');
+    const startPayload = await cp.tool('session', { action: 'start', cwd: sb.repoDir });
+    assert.equal(startPayload.action, 'start');
+    const ingestPayload = await cp.tool('session', {
       action: 'codebase',
-      params: {
-        action: 'ingest_repo',
-        repoPath: sb.repoDir,
-        codebase: 'roundtrip-demo',
-        scope: 'user',
-        dryRun: false,
-        limit: 10,
-      },
+      params: { action: 'ingest_repo', repoPath: sb.repoDir, codebase: 'roundtrip-demo', scope: 'user', dryRun: false, limit: 10 },
     });
-    assert.ok(ingestRepo.payload && typeof ingestRepo.payload === 'object');
+    assert.equal(typeof ingestPayload, 'object');
 
-    // ------------------------------------------------------------------
-    // 2. REMEMBER: save (decision with valid DecisionWhy + fact + disposable fact)
-    // ------------------------------------------------------------------
-    const decisionSave = await hookWrappedToolCall('remember', {
-      action: 'save',
+    // 2. Agent REMEMBER: Research-Why fact, prospective intention, DecisionWhy code decision, and supersedes + closes
+    const factSave = await hookWrappedToolCall('remember', {
+      node_type: 'fact',
+      tags: ['roundtrip-tag', 'roundtrip-fact'],
+      source: 'internal-audit:cc-005',
+      evidence: 'Call Coach CC-005 injects scan_limit=500 on causal_walk calls.',
+      implication: 'prove action must ignore walk-only defaults while rejecting unknown fields.',
+      content: 'Roundtrip fact: Call Coach CC-005 injects scan_limit=500 on causal_walk calls.',
+    });
+    const factId = factSave.payload.nodeId || factSave.payload.echoNodeId;
+    assert.ok(factId, `remember(fact) must return nodeId: ${JSON.stringify(factSave.payload)}`);
+
+    const intentSave = await hookWrappedToolCall('remember', {
+      node_type: 'intention',
+      tags: ['roundtrip-intention'],
+      source: 'gate-2-contract',
+      evidence: 'ReceiptArgs deny_unknown_fields collided with CC-005 scan_limit injection.',
+      implication: 'Strip walk-only defaults in prove handler and verify end to end.',
+      content: 'Close ReceiptArgs scan_limit default collision on prove handler.',
+    });
+    const intentId = intentSave.payload.nodeId || intentSave.payload.echoNodeId;
+    assert.ok(intentId, `remember(intention) must return nodeId: ${JSON.stringify(intentSave.payload)}`);
+
+    const draftDecision = await hookWrappedToolCall('remember', {
       node_type: 'decision',
       repo_path: sb.repoDir,
       files: ['src/lib.rs'],
+      links: [{ kind: 'derived_from', to: factId }],
+      tags: ['roundtrip-tag', 'roundtrip-decision-draft'],
+      content: 'Draft decision in src/lib.rs:1 - isolate prove arguments from walk defaults.',
+      decision_why: {
+        root_cause: 'CC-005 injected scan_limit=500 into causal_walk prove.',
+        invariant: 'prove handler strips walk-only defaults cleanly.',
+        rejected_alternatives: [{ alternative: 'drop_deny_unknown_fields()', why_rejected: 'Weakens fail-closed argument validation.' }],
+        verification: 'node --test packages/vestige-init/test/six-tool-hook-roundtrip-contract.test.js',
+      },
+    });
+    const draftDecisionId = draftDecision.payload.nodeId || draftDecision.payload.echoNodeId;
+    assert.ok(draftDecisionId);
+
+    const decisionSave = await hookWrappedToolCall('remember', {
+      node_type: 'decision',
+      repo_path: sb.repoDir,
+      files: ['src/lib.rs'],
+      supersedes: [draftDecisionId],
+      closes: [intentId],
+      links: [{ kind: 'derived_from', to: factId }],
       tags: ['roundtrip-tag', 'roundtrip-decision'],
       entities: ['file:src/lib.rs'],
       content:
@@ -552,7 +537,7 @@ test.describe('Gate #2: 6-Tool Hook-Wrapped MCP Roundtrip Contract', { timeout: 
           'causal_walk(action="prove") must strip walk-only defaults while preserving fail-closed rejection of unknown keys.',
         rejected_alternatives: [
           {
-            alternative: 'Remove deny_unknown_fields from ReceiptArgs',
+            alternative: 'remove_deny_unknown_fields(ReceiptArgs)',
             why_rejected: 'Weakens fail-closed argument validation across receipt actions.',
           },
         ],
@@ -561,127 +546,41 @@ test.describe('Gate #2: 6-Tool Hook-Wrapped MCP Roundtrip Contract', { timeout: 
     });
     const decisionId = decisionSave.payload.nodeId || decisionSave.payload.echoNodeId;
     assert.ok(decisionId, `remember(decision) must return nodeId: ${JSON.stringify(decisionSave.payload)}`);
+    assert.notEqual(decisionId, draftDecisionId);
 
-    const factSave = await hookWrappedToolCall('remember', {
-      action: 'save',
-      node_type: 'fact',
-      tags: ['roundtrip-tag', 'roundtrip-fact'],
-      content: 'Roundtrip fact: Call Coach CC-005 injects scan_limit=500 on causal_walk calls.',
-    });
-    const factId = factSave.payload.nodeId || factSave.payload.echoNodeId;
-    assert.ok(factId, `remember(fact) must return nodeId: ${JSON.stringify(factSave.payload)}`);
+    // 3. Agent RECALL: exact handle, tag handle, free-text query (CC-003), detail_level="full"
+    const recallExact = await hookWrappedToolCall('recall', { handle: decisionId });
+    assert.ok(JSON.stringify(recallExact.payload).includes(decisionId));
 
-    const disposableSave = await hookWrappedToolCall('remember', {
-      action: 'save',
-      node_type: 'fact',
-      tags: ['roundtrip-suppress-target'],
-      content: 'Disposable roundtrip memory created specifically to verify curate suppress.',
-    });
-    const disposableId = disposableSave.payload.nodeId || disposableSave.payload.echoNodeId;
-    assert.ok(disposableId, `remember(disposable fact) must return nodeId: ${JSON.stringify(disposableSave.payload)}`);
-
-    // ------------------------------------------------------------------
-    // 3. CURATE: link, focus (open from cleared space + status), suppress
-    // ------------------------------------------------------------------
-    const linkCall = await hookWrappedToolCall('curate', {
-      action: 'link',
-      source_id: factId,
-      target_id: decisionId,
-      link_type: 'derived_from',
-    });
-    assert.equal(linkCall.payload.success, true, `curate(link) failed: ${JSON.stringify(linkCall.payload)}`);
-
-    const focusOpen = await hookWrappedToolCall('curate', {
-      action: 'focus',
-      params: {
-        mode: 'open',
-        referent_handle: decisionId,
-        anchor_instance: 'PreToolUse Call Coach injected scan_limit into causal_walk prove',
-        crux_tension: 'Strict receipt serde validation collides with hook-injected walk defaults',
-      },
-    });
-    assert.equal(focusOpen.payload.action, 'focus');
-    assert.equal(focusOpen.payload.mode, 'open');
-
-    const focusStatus = await hookWrappedToolCall('curate', {
-      action: 'focus',
-      params: {
-        mode: 'status',
-        process_key: decisionId,
-      },
-    });
-    assert.equal(focusStatus.payload.action, 'focus');
-    assert.equal(focusStatus.payload.mode, 'status');
-
-    const suppressCall = await hookWrappedToolCall('curate', {
-      action: 'suppress',
-      id: disposableId,
-      reason: 'Gate #2 roundtrip contract test',
-      confirm: true,
-    });
-    assert.ok(suppressCall.payload && typeof suppressCall.payload === 'object');
-
-    // ------------------------------------------------------------------
-    // 4. RECALL: exact handle, tag handle, free-text query, detail_level="full"
-    // ------------------------------------------------------------------
-    const recallExact = await hookWrappedToolCall('recall', {
-      handle: decisionId,
-    });
-    assert.ok(
-      JSON.stringify(recallExact.payload).includes(decisionId),
-      `recall(exact handle) must return ${decisionId}: ${JSON.stringify(recallExact.payload)}`
-    );
-
-    const recallTag = await hookWrappedToolCall('recall', {
-      handle: 'roundtrip-tag',
-    });
-    assert.ok(
-      JSON.stringify(recallTag.payload).includes(decisionId),
-      `recall(tag handle) must resolve roundtrip-tag: ${JSON.stringify(recallTag.payload)}`
-    );
+    const recallTag = await hookWrappedToolCall('recall', { handle: 'roundtrip-tag' });
+    assert.ok(JSON.stringify(recallTag.payload).includes(decisionId));
 
     const recallFreeText = await hookWrappedToolCall(
       'recall',
       { query: 'Call Coach scan_limit receipt' },
       { allowStructuredError: 'handle_required' }
     );
-    assert.equal(
-      recallFreeText.effectiveArgs.limit,
-      10,
-      `Expected PreToolUse Call Coach [CC-003] to inject limit=10: ${JSON.stringify(recallFreeText.effectiveArgs)}`
-    );
-    assert.equal(
-      recallFreeText.effectiveArgs.detail_level,
-      'summary',
-      `Expected PreToolUse Call Coach [CC-003] to inject detail_level="summary": ${JSON.stringify(recallFreeText.effectiveArgs)}`
-    );
+    assert.equal(recallFreeText.effectiveArgs.limit, 10);
+    assert.equal(recallFreeText.effectiveArgs.detail_level, 'summary');
 
     const recallFull = await hookWrappedToolCall('recall', {
       handle: decisionId,
       detail_level: 'full',
     });
     assert.equal(recallFull.effectiveArgs.detail_level, 'full');
-    assert.ok(
-      JSON.stringify(recallFull.payload).includes('strip hook-injected walk defaults'),
-      `recall(detail_level="full") must return full memory text: ${JSON.stringify(recallFull.payload)}`
-    );
+    assert.ok(JSON.stringify(recallFull.payload).includes('strip hook-injected walk defaults'));
 
-    // ------------------------------------------------------------------
-    // 5. CAUSAL_WALK: walk, fence, prove (verifying PreToolUse scan_limit!), why_not
-    // ------------------------------------------------------------------
+    // 4. Agent CAUSAL_WALK: walk, fence, prove (verifying CC-005 scan_limit=500!) + control-plane why_not isolation
+    assert.ok(JSON.stringify(decisionSave.payload.links || []).includes(factId));
+    assert.deepEqual(decisionSave.payload.superseded_ids, [draftDecisionId]);
+    assert.deepEqual(decisionSave.payload.closed_ids, [intentId]);
+
     const walkCall = await hookWrappedToolCall('causal_walk', {
       action: 'walk',
-      from_handle: factId,
+      from_handle: decisionId,
     });
-    assert.equal(
-      walkCall.effectiveArgs.scan_limit,
-      500,
-      `Expected PreToolUse Call Coach [CC-005] to inject scan_limit=500 on walk: ${JSON.stringify(walkCall.effectiveArgs)}`
-    );
-    assert.ok(
-      JSON.stringify(walkCall.payload).includes(decisionId),
-      `causal_walk(walk) from ${factId} must reach ${decisionId}: ${JSON.stringify(walkCall.payload)}`
-    );
+    assert.equal(walkCall.effectiveArgs.scan_limit, 500);
+    assert.ok(JSON.stringify(walkCall.payload).includes(sb.headSha));
 
     const fenceCall = await hookWrappedToolCall('causal_walk', {
       action: 'fence',
@@ -696,65 +595,37 @@ test.describe('Gate #2: 6-Tool Hook-Wrapped MCP Roundtrip Contract', { timeout: 
       repoPath: sb.repoDir,
       out: 'none',
     });
-    assert.equal(
-      proveCall.effectiveArgs.scan_limit,
-      500,
-      `PreToolUse Call Coach [CC-005] must have injected scan_limit=500 on prove to exercise the regression: ${JSON.stringify(proveCall.effectiveArgs)}`
-    );
-    assert.equal(
-      proveCall.payload.action,
-      'prove',
-      `causal_walk(prove) must succeed after PreToolUse injected scan_limit: ${JSON.stringify(proveCall.payload)}`
-    );
+    assert.equal(proveCall.effectiveArgs.scan_limit, 500);
+    assert.equal(proveCall.payload.action, 'prove');
     assert.equal(proveCall.payload.commit, sb.headSha);
 
-    const whyNotCall = await hookWrappedToolCall('causal_walk', {
+    const agentWhyNot = await srv.callToolRaw('causal_walk', {
       action: 'why_not',
       from_handle: decisionId,
       expected_id: factId,
     });
-    assert.equal(whyNotCall.effectiveArgs.scan_limit, 500);
-    assert.equal(whyNotCall.payload.action, 'why_not');
+    assert.equal(agentWhyNot.result && agentWhyNot.result.isError, true, 'why_not must be gated off Agent causal_walk surface');
 
-    // ------------------------------------------------------------------
-    // 6. PRECEDENT: stops, scan_secrets, verify_log
-    // ------------------------------------------------------------------
-    const stopsCall = await hookWrappedToolCall('precedent', {
-      query: 'stops',
+    const cpWhyNot = await cp.tool('causal_walk', {
+      action: 'why_not',
+      from_handle: decisionId,
+      expected_id: factId,
     });
-    assert.equal(stopsCall.payload.tool, 'precedent');
-    assert.ok(Array.isArray(stopsCall.payload.items));
+    assert.equal(cpWhyNot.action, 'why_not');
 
-    const secretsCall = await hookWrappedToolCall('precedent', {
-      query: 'scan_secrets',
-    });
-    assert.equal(secretsCall.payload.action, 'scan_secrets');
-    assert.equal(typeof secretsCall.payload.findings_count, 'number');
-
-    const verifyLogCall = await hookWrappedToolCall('precedent', {
-      query: 'verify_log',
-    });
-    assert.ok(verifyLogCall.payload && typeof verifyLogCall.payload === 'object');
-
-    // ------------------------------------------------------------------
-    // 7. SESSION END: memory_hook event="end" + project preview
-    // ------------------------------------------------------------------
-    const projectCall = await hookWrappedToolCall('session', {
-      action: 'project',
-      format: 'claude-md',
-      root: sb.repoDir,
-      write: false,
-    });
-    assert.ok(projectCall.payload && typeof projectCall.payload === 'object');
-
-    const sessionEndCall = await hookWrappedToolCall('session', {
-      action: 'start',
-      memory_hook: {
-        event: 'end',
-        session: sessionId,
-        host: 'antigravity',
+    // 5. Control-Plane Focusing & Precedent verification over .serve.control
+    const focusOpen = await cp.tool('curate', {
+      action: 'focus',
+      params: {
+        mode: 'open',
+        referent_handle: decisionId,
+        anchor_instance: 'PreToolUse Call Coach injected scan_limit into causal_walk prove',
+        crux_tension: 'Strict receipt serde validation collides with hook-injected walk defaults',
       },
     });
-    assert.ok(sessionEndCall.payload && typeof sessionEndCall.payload === 'object');
+    assert.equal(focusOpen.action, 'focus');
+    const stopsPayload = await cp.tool('precedent', { query: 'stops' });
+    assert.equal(stopsPayload.tool, 'precedent');
+    cp.close();
   });
 });

@@ -362,7 +362,15 @@ impl AccessGuard {
         let fetch_site = headers
             .get("sec-fetch-site")
             .and_then(|value| value.to_str().ok());
-        if matches!(fetch_site, Some("cross-site" | "same-site")) && origin.is_none() {
+        if !safe && matches!(fetch_site, Some(fs) if fs != "same-origin" && fs != "none") {
+            return Err(Refusal::forbidden(
+                "forbidden_cross_site",
+                "mutating requests with Sec-Fetch-Site must be same-origin".to_string(),
+            ));
+        }
+        if (matches!(fetch_site, Some("cross-site"))
+            || (matches!(fetch_site, Some("same-site")) && origin.is_none()))
+        {
             let navigation = safe
                 && headers
                     .get("sec-fetch-mode")

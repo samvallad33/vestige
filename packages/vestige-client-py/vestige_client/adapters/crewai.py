@@ -34,12 +34,36 @@ class VestigeMemory:
             for k, v in metadata.items():
                 if isinstance(v, str) and v:
                     tags.append(f"{k}:{v}")
-        return self.client.remember(value, node_type="note", tags=tags, scope=self.scope)
+        return self.client.remember(
+            value,
+            node_type="note",
+            tags=tags,
+            source=f"crewai:{agent or self.crew_tag}",
+            evidence="CrewAI agent task execution output",
+            implication="Retained for downstream CrewAI task coordination",
+            scope=self.scope,
+        )
 
     def search(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         res = self.client.recall(query=query, limit=limit, scope=self.scope)
-        return list(res.get("nodes") or res.get("results") or res.get("memories") or [])
+        rows = list(res.get("nodes") or res.get("results") or res.get("memories") or [])
+        return [r for r in rows if "tombstone" not in (r.get("tags") or [])]
 
     def reset(self) -> dict[str, Any]:
-        # Append-only safety invariant: never erases bytes; suppresses crew tag view.
-        return self.client.curate("suppress", self.crew_tag, scope=self.scope)
+        found = self.client.recall(handle=self.crew_tag, limit=100, scope=self.scope)
+        ids = [
+            n.get("id") or n.get("nodeId")
+            for n in (found.get("nodes") or found.get("results") or [])
+            if (n.get("id") or n.get("nodeId"))
+        ]
+        receipt = self.client.remember(
+            f"Reset CrewAI tag view {self.crew_tag}",
+            node_type="note",
+            tags=["tombstone", self.crew_tag],
+            supersedes=ids,
+            source=f"crewai:{self.crew_tag}",
+            evidence=f"Explicit CrewAI reset called on {self.crew_tag}",
+            implication="Supersedes prior crew records without erasing Strata bytes",
+            scope=self.scope,
+        )
+        return receipt.raw

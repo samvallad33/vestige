@@ -74,6 +74,20 @@ class PacketCache:
             "evidenceIncomplete": not complete,
             "results": copy.deepcopy(cards),
         }
+        # Preserve live handle-mode recall fields alongside packetized results.
+        for passthrough in (
+            "nodes",
+            "neighbors",
+            "totalNodes",
+            "next",
+            "error",
+            "candidates",
+            "discovered_handles",
+            "handle",
+            "kind",
+        ):
+            if passthrough in response:
+                update[passthrough] = copy.deepcopy(response[passthrough])
         # Dissent metadata belongs with the evidence, not in an optional log.
         if "contradictionProtected" in response:
             update["contradictionProtected"] = copy.deepcopy(

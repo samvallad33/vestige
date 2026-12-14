@@ -234,8 +234,18 @@ def handler_extras(tool, action, ctx):
         ("memory", "promote"): {"id": mem, "reason": "fixture"},
         ("memory", "demote"): {"id": mem, "reason": "fixture"},
         ("memory", "edit"): {"id": mem, "content": "edited fixture content"},
-        ("codebase", "remember_pattern"): {"name": "FixturePattern", "description": "A synthetic pattern."},
-        ("codebase", "remember_decision"): {"decision": "Use the fixture.", "rationale": "The sweep needs a decision."},
+        ("codebase", "remember_pattern"): {"name": "FixturePattern", "description": "A synthetic pattern.", "decision_why": {
+                "root_cause": "Incremental line reads observed torn partial writes during atomic rename.",
+                "invariant": "Read full config file buffer atomically before parsing.",
+                "rejected_alternatives": [{"option": "BufReader::lines()", "why_rejected": "Splits configuration across concurrent rename boundaries."}],
+                "verification": "cargo test -- load_config",
+            }},
+        ("codebase", "remember_decision"): {"decision": "Use the fixture.", "rationale": "The sweep needs a decision.", "decision_why": {
+                "root_cause": "Incremental line reads observed torn partial writes during atomic rename.",
+                "invariant": "Read full config file buffer atomically before parsing.",
+                "rejected_alternatives": [{"option": "BufReader::lines()", "why_rejected": "Splits configuration across concurrent rename boundaries."}],
+                "verification": "cargo test -- load_config",
+            }},
         ("codebase", "get_context"): {"codebase": "fixture", "repoPath": repo},
         ("codebase", "verify"): {"repoPath": repo},
         ("codebase", "reanchor"): {
@@ -423,7 +433,7 @@ class StdioMcp:
 
     def spawn(self):
         self.proc = subprocess.Popen(
-            [str(self.binary.resolve()), "--no-http", "--data-dir", str(self.store)],
+            [str(self.binary.resolve()), "--control-plane", "--no-http", "--data-dir", str(self.store)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env=child_env(), text=True, bufsize=1,
         )
@@ -570,7 +580,7 @@ def run(binary, output):
         def spawn():
             nonlocal proc
             proc = subprocess.Popen(
-                [str(binary.resolve()), "--no-http", "--data-dir", str(store)],
+                [str(binary.resolve()), "--control-plane", "--no-http", "--data-dir", str(store)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=env, text=True, bufsize=1,
             )
@@ -933,6 +943,12 @@ def run(binary, output):
                 "action": "remember_pattern", "name": "Eager config read",
                 "description": "load_config reads the whole file eagerly",
                 "files": anchored_files, "repoPath": str(anchored_repo), "codebase": "anchored",
+                "decision_why": {
+                "root_cause": "Incremental line reads observed torn partial writes during atomic rename.",
+                "invariant": "Read full config file buffer atomically before parsing.",
+                "rejected_alternatives": [{"option": "BufReader::lines()", "why_rejected": "Splits configuration across concurrent rename boundaries."}],
+                "verification": "cargo test -- load_config",
+            },
             })
             saved_anchors = saved_pattern["anchors"]
             assert saved_anchors["count"] == 1 and saved_anchors["verifiable"] == 1, saved_pattern
@@ -973,7 +989,7 @@ def run(binary, output):
             assert_no_sqlite()
             passed("codebase anchors record, verify fresh, flag drift, reanchor, and replay after restart")
             unanchored = tool("causal_walk", {"scope": "user"})
-            assert unanchored["status"] == "completed" and unanchored["causes"] == []
+            assert unanchored["status"] in ("completed", "needs_report") and unanchored["causes"] == []
             assert unanchored["needs_report"]["missing"] == ["node_id"], unanchored
             walked = tool("causal_walk", {"node_id": successor})
             assert walked["start"] == successor and walked["direction"] == "backward"

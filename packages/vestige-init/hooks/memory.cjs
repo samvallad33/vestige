@@ -96,7 +96,7 @@ function shouldDirectAttach(binary, env = process.env) {
   return /^vestige-mcp(?:\.exe)?$/i.test(path.basename(String(binary || '')));
 }
 
-function tryDirectAttachOnce(target, token, pid, timeoutMs) {
+function tryDirectAttachOnce(target, token, pid, timeoutMs, controlToken = '') {
   return new Promise(resolve => {
     let settled = false;
     let buf = '';
@@ -116,7 +116,10 @@ function tryDirectAttachOnce(target, token, pid, timeoutMs) {
     const hsTimer = setTimeout(() => finish(null, 'ETIMEDOUT'), Math.max(40, timeoutMs));
     const onError = err => finish(null, (err && err.code) || 'ERR');
     const onClose = () => finish(null, 'ECLOSE');
-    const onConnect = () => sock.write(`vestige-attach/1 ${token}\n`);
+    const helloLine = controlToken
+      ? `vestige-attach/1 ${token} control ${controlToken}\n`
+      : `vestige-attach/1 ${token}\n`;
+    const onConnect = () => sock.write(helloLine);
     const onData = chunk => {
       buf += chunk.toString('utf8');
       const nl = buf.indexOf('\n');
@@ -173,6 +176,14 @@ async function tryDirectAttach(binary, args = [], timeoutMs = 80, env = process.
     if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
     target = { host: '127.0.0.1', port };
   }
+  let controlToken = '';
+  if (Array.isArray(args) && args.includes('--control-plane')) {
+    try {
+      controlToken = fs.readFileSync(path.join(dir, '.serve.control'), 'utf8').trim();
+    } catch {
+      controlToken = '';
+    }
+  }
   // Retry transient Windows ERROR_PIPE_BUSY (EBUSY/ENOENT/EPIPE) under concurrent hooks,
   // mirroring Rust's attach.rs retry loop so parallel PreToolUse/PostToolUse never fall back to spawn.
   const budgetMs = Math.max(80, Math.min(2500, timeoutMs));
@@ -180,7 +191,7 @@ async function tryDirectAttach(binary, args = [], timeoutMs = 80, env = process.
   for (let attempt = 0; attempt < 10; attempt++) {
     const rem = Math.floor(deadline - performance.now());
     if (rem <= 25) break;
-    const { result, errCode } = await tryDirectAttachOnce(target, token, pid, Math.min(450, rem));
+    const { result, errCode } = await tryDirectAttachOnce(target, token, pid, Math.min(450, rem), controlToken);
     if (result) return result;
     const retryable = target.path && (errCode === 'EBUSY' || errCode === 'ENOENT' || errCode === 'EPIPE' || errCode === 'ECONNRESET' || errCode === 'ETIMEDOUT');
     if (!retryable) break;
@@ -837,12 +848,26 @@ async function run({ event, client, configFile, input, deadlineMs }) {
         if (!fs.existsSync(file)) atomic(file, { ...fact, intent_id, queued_at: Date.now() });
       }
     }
-    transport = rpc(config.binary, config.binaryArgs || [], Math.max(1, effectiveDeadline - (performance.now() - started)), { ...process.env, VESTIGE_HTTP_ENABLED: '0', VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_AUTOPILOT_ENABLED: '0' });
+    const baseMemArgs = Array.isArray(config.binaryArgs) ? config.binaryArgs : [];
+    const memRpcArgs = baseMemArgs.includes('--control-plane') ? baseMemArgs : [...baseMemArgs, '--control-plane'];
+    transport = rpc(config.binary, memRpcArgs, Math.max(1, effectiveDeadline - (performance.now() - started)), { ...process.env, VESTIGE_HTTP_ENABLED: '0', VESTIGE_DASHBOARD_ENABLED: 'false', VESTIGE_AUTOPILOT_ENABLED: '0' });
     await transport.ready();
     let saved = [];
     if (['turn', 'compact', 'end'].includes(event)) {
       let facts = [];
-      try { facts = fs.readdirSync(queue).filter(f => f.endsWith('.json')).map(file => ({ file:path.join(queue,file), fact:JSON.parse(fs.readFileSync(path.join(queue,file),'utf8')) })).sort((a,b) => a.fact.queued_at-b.fact.queued_at || a.file.localeCompare(b.file)); } catch {}
+      try {
+        for (const f of fs.readdirSync(queue).filter(x => x.endsWith('.json'))) {
+          const full = path.join(queue, f);
+          try {
+            const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+            if (parsed && typeof parsed === 'object') facts.push({ file: full, fact: parsed });
+            else try { fs.unlinkSync(full); } catch {}
+          } catch {
+            try { fs.unlinkSync(full); } catch {}
+          }
+        }
+        facts.sort((a, b) => (Number(a.fact.queued_at) || 0) - (Number(b.fact.queued_at) || 0) || a.file.localeCompare(b.file));
+      } catch {}
       // Rich facts are saved by the agent via the MCP tool, not mined from assistant prose.
       for (const { file, fact } of facts.slice(0, 20)) {
         const { queued_at, ...item } = fact;
@@ -868,8 +893,11 @@ async function run({ event, client, configFile, input, deadlineMs }) {
         const status = await transport.tool('session', { action: 'start', memory_hook: { limit: 1 } });
         if (status.backfill_autofire === true) {
           for (const file of pending) {
-            const pass = await transport.tool('remember', { action: 'backfill', params: JSON.parse(fs.readFileSync(path.join(backfillQueue, file), 'utf8')) });
-            if (!pass.change_budget_reached) try { fs.unlinkSync(path.join(backfillQueue, file)); } catch {}
+            const fullBf = path.join(backfillQueue, file);
+            let bfParams;
+            try { bfParams = JSON.parse(fs.readFileSync(fullBf, 'utf8')); } catch { try { fs.unlinkSync(fullBf); } catch {} continue; }
+            const pass = await transport.tool('remember', { action: 'backfill', params: bfParams });
+            if (!pass.change_budget_reached) try { fs.unlinkSync(fullBf); } catch {}
           }
         }
       }

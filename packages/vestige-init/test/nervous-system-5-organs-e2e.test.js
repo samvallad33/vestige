@@ -165,7 +165,7 @@ function createRealHarness() {
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: args } }),
     ].join('\n') + '\n';
-    const r = spawnSync(VESTIGE_MCP, ['--data-dir', dataDir], {
+    const r = spawnSync(VESTIGE_MCP, ['--control-plane', '--data-dir', dataDir], {
       cwd: repoDir,
       env: envVars,
       input: reqs,

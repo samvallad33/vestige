@@ -867,14 +867,17 @@ fn is_shell_tool(tool: &str) -> bool {
         t.as_str(),
         "bash"
             | "shell"
+            | "shell_command"
             | "local_shell"
             | "exec"
             | "exec_command"
             | "execute"
             | "execute_command"
+            | "execute_bash"
             | "container.exec"
             | "run_shell_command"
             | "run_command"
+            | "run_commands"
             | "send_command_input"
             | "terminal"
             | "run_terminal_cmd"
@@ -3168,6 +3171,16 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                 );
             }
         }
+    } else if req.runtime != "self-test"
+        && std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1")
+    {
+        return GuardEvalVerdict::deny(
+            "vestige-passport-gate",
+            "OP-PASSPORT",
+            Some("ASI03".to_string()),
+            "Subagent execution denied fail-closed: VESTIGE_REQUIRE_PASSPORT=1 requires a valid SubagentPassport.".to_string(),
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        );
     }
     let det_hit = evaluate_deterministic_rules(&req);
     if let Some((rule_id, owasp_asi, reason)) = det_hit {
@@ -3296,6 +3309,9 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                         "Replacement",
                         "CodeContent",
                         "ReplacementContent",
+                        "patch",
+                        "diff",
+                        "input",
                     ] {
                         if let Some(s) = obj.get(k).and_then(Value::as_str)
                             && !s.is_empty()
@@ -3318,6 +3334,8 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                                     "ReplacementContent",
                                     "new_string",
                                     "new_text",
+                                    "content",
+                                    "Content",
                                 ] {
                                     if let Some(s) = item.get(k).and_then(Value::as_str)
                                         && !s.is_empty()
@@ -3346,7 +3364,11 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                         .map(|c| c.replace('\\', "/").trim_end_matches('/').to_string());
                     let mut all_ftags: Vec<(String, String)> = Vec::new();
                     for cp in &candidate_paths {
-                        let clean = cp.trim().replace('\\', "/");
+                        let clean = cp
+                            .trim()
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .to_string();
                         all_ftags.push((clean.clone(), format!("file:{clean}")));
                         if let Some(ref root) = cwd_norm
                             && clean.len() > root.len()
@@ -3390,9 +3412,12 @@ pub fn evaluate_gate_request(mut req: GuardEvalRequest) -> GuardEvalVerdict {
                     } else if let Ok(store) = strata::store::StrataStore::open(&dir) {
                         for (clean, ftag) in &all_ftags {
                             for id in store.live_node_ids_with_tag(ftag) {
+                                let now_ms = Utc::now().timestamp_millis();
                                 if let Some(node) = store.get_node(&id)
                                     && node.is_live()
                                     && node.superseded_by.is_none()
+                                    && node.valid_from_ms <= now_ms
+                                    && now_ms <= node.valid_until_ms
                                     && let Some(dw) =
                                         vestige_core::codebase::DecisionWhy::parse_from_content(
                                             &node.content,

@@ -14,16 +14,27 @@
 pub(in crate::retrieval) const Q16_ONE: i64 = 65_536;
 
 #[inline]
-const fn mul_q16(a: i64, b: i64) -> i64 {
-    ((a as i128 * b as i128) >> 16) as i64
+const fn clamp_i128_to_i64(v: i128) -> i64 {
+    if v > i64::MAX as i128 {
+        i64::MAX
+    } else if v < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        v as i64
+    }
 }
 
 #[inline]
-const fn div_q16(num: i64, den: i64) -> i64 {
+pub const fn mul_q16(a: i64, b: i64) -> i64 {
+    clamp_i128_to_i64((a as i128 * b as i128) >> 16)
+}
+
+#[inline]
+pub const fn div_q16(num: i64, den: i64) -> i64 {
     if den == 0 {
         0
     } else {
-        (((num as i128) << 16) / (den as i128)) as i64
+        clamp_i128_to_i64(((num as i128) << 16) / (den as i128))
     }
 }
 

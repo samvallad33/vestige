@@ -28,6 +28,7 @@ const flag = (name, dflt = '') => {
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : dflt;
 };
 const HAS_EXIT_CODE_FLAG = argv.includes('--exit-code');
+const NO_ENFORCE_FLAG = argv.includes('--no-enforce');
 const RUNTIME_RAW = flag('--runtime', process.env.VESTIGE_RUNTIME || 'claude-code');
 const EVENT_FLAG = flag('--event', '');
 const CONFIG_FLAG = flag('--config', '');
@@ -188,7 +189,7 @@ const DIALECT = {
   windsurf: { style: 'exit2', exit2BlocksPre: true },
   kiro: { style: 'exit2', exit2BlocksPre: true },
   'amazon-q': { style: 'exit2', exit2BlocksPre: true },
-  goose: { style: 'exit2', exit2BlocksPre: true },
+  goose: { style: 'claude', exit2BlocksPre: false },
   crush: { style: 'exit2', exit2BlocksPre: true },
   cline: { style: 'cline', exit2BlocksPre: false },
   'roo-code': { style: 'cursor', exit2BlocksPre: HAS_EXIT_CODE_FLAG },
@@ -329,6 +330,7 @@ function loadConfig(runtime, explicitConfig) {
     memoryDeadlineMs: cfg.memoryDeadlineMs || 12000,
     reflexDeadlineMs: cfg.reflexDeadlineMs || 10000,
     capsuleTimeoutMs: cfg.capsuleTimeoutMs || 6000,
+    enforce: !NO_ENFORCE_FLAG && cfg.enforce !== false && effectiveMemCfg.enforce !== false,
     debug: Boolean(cfg.debug || process.env.VESTIGE_HOOK_DEBUG === '1'),
     configPath: cfgPath,
   };
@@ -492,7 +494,7 @@ function normalizeToolCall(runtime, nativeEvent, input) {
   }
 
   // Canonical shell tools across hosts (Bash, bash, Execute, run_shell_command, shell, run_command, execute_command, exec_command, run_terminal_cmd)
-  if (/^(?:bash|execute|execute_command|exec|exec_command|shell|run_shell_command|run_command|run_terminal_cmd|local_shell|terminal|powershell)$/i.test(lname) ||
+  if (/^(?:bash|execute|execute_command|execute_bash|exec|exec_command|shell|shell_command|run_shell_command|run_command|run_commands|run_terminal_cmd|local_shell|terminal|powershell)$/i.test(lname) ||
       (lname === 'apply_patch' && typeof ti.command === 'string')) {
     return { tool_name: 'Bash', tool_input: { ...ti, command: String(ti.command || ti.cmd || ti.command_line || input.command || '') } };
   }
@@ -538,12 +540,12 @@ function normalizeToolCall(runtime, nativeEvent, input) {
   if (/^(?:grep|grep_search|ripgrep|search_files|find_in_files)$/i.test(lname)) {
     return { tool_name: 'Grep', tool_input: { ...ti, file_path: String(ti.file_path || ti.path || ti.SearchPath || ti.search_path || ti.SearchDirectory || ti.search_directory || ti.glob || ti.pattern || '') } };
   }
-  if (/^(?:glob|find_by_name|list_dir|list_files)$/i.test(lname)) {
+  if (/^(?:glob|find_by_name|list_dir|list_files|list_code_definition_names|list)$/i.test(lname)) {
     return { tool_name: 'Glob', tool_input: { ...ti, file_path: String(ti.file_path || ti.path || ti.SearchDirectory || ti.search_directory || ti.DirectoryPath || ti.directory_path || ti.root || ti.pattern || '') } };
   }
 
   // File read tools
-  if (/^(?:read|read_file|read_files|view|view_file|cat)$/i.test(lname)) {
+  if (/^(?:read|read_file|read_files|read_many_files|view|view_file|cat)$/i.test(lname)) {
     const readPaths = hardGates.extractCandidatePaths(ti, '');
     const fp = ti.file_path || ti.path || ti.TargetFile || ti.target_file || readPaths[0] || '';
     return { tool_name: 'Read', tool_input: { ...ti, file_path: String(fp) } };
@@ -661,6 +663,7 @@ async function reflexRun(cfg, payload, event) {
       eventFlag: event,
       input: { ...payload, hook_event_name: event },
       deadlineMs: cfg.reflexDeadlineMs,
+      enforceFlag: cfg.enforce !== false,
     }) || {};
     if (out && out._reflexError) {
       logError(cfg, `reflex-${event}`, out._reflexError);
@@ -784,7 +787,9 @@ async function openRpc(cfg, timeoutMs = 2000) {
   const { rpc } = shim(cfg, 'memory.cjs');
   const mc = cfg.memCfg || {};
   if (!mc.binary) return null;
-  const client = rpc(mc.binary, mc.binaryArgs || [], timeoutMs, {
+  const baseArgs = Array.isArray(mc.binaryArgs) ? mc.binaryArgs : [];
+  const rpcArgs = baseArgs.includes('--control-plane') ? baseArgs : [...baseArgs, '--control-plane'];
+  const client = rpc(mc.binary, rpcArgs, timeoutMs, {
     ...process.env,
     VESTIGE_HTTP_ENABLED: '0',
     VESTIGE_DASHBOARD_ENABLED: 'false',
@@ -968,13 +973,21 @@ function nativeMissionHookRun(cfg, event, payload) {
   }
 }
 
-async function handlePrompt(cfg, payload) {
+async function handlePrompt(cfg, payload, rawInput = {}) {
   const sid = payload.session_id;
   const t = turnState(cfg.runtime, sid);
   const prompt = payload.prompt || '';
-  const promptKey = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16);
+  const promptKey = prompt
+    ? crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 16)
+    : (t.s.promptKey || '');
+  const isNewTurn = (prompt.length > 0 && t.s.promptKey !== promptKey)
+    || Number(rawInput && rawInput.invocationNum) === 1
+    || t.s.turnCompleted === true
+    || cfg.runtime !== 'antigravity';
+  const isMidTurn = !isNewTurn;
   const parts = [];
-  if (t.s.promptKey !== promptKey || t.s.turnCompleted === true || cfg.runtime !== 'antigravity') {
+  if (isNewTurn) {
+    t.s.sessionBooted = true;
     // Capture automatic imperative mission contracts silently in native Rust (<5ms, zero Python).
     nativeMissionHookRun(cfg, 'UserPromptSubmit', payload);
     // Run reflex BEFORE reading compiled rules so owner rules captured on this prompt appear on Turn 1.
@@ -994,12 +1007,30 @@ async function handlePrompt(cfg, payload) {
     if (mem) parts.push(mem);
     hardGates.resetTurnStateForNewPrompt(t.s, promptKey);
   } else {
-    const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
-    const rfx = packLines(extractContext(rfxOut), 550);
-    if (rfx) parts.push(rfx);
+    const stepKey = (rawInput && rawInput.initialNumSteps !== undefined) ? rawInput.initialNumSteps : null;
+    const recentlySettled = typeof t.s.lastBatchAt === 'number' && (Date.now() - t.s.lastBatchAt) < 3000;
+    if ((stepKey !== null && t.s.batchSettledStep === stepKey) || recentlySettled) {
+      t.s.batchSettledStep = -1;
+    } else {
+      const rfxOut = await reflexRun(cfg, payload, 'PostToolBatch');
+      const rfx = packLines(extractContext(rfxOut), 550);
+      if (rfx) parts.push(rfx);
+    }
+  }
+  const finalCtx = packLines(parts.filter(Boolean).join('\n\n'), 1800);
+  if (finalCtx && isMidTurn) {
+    const normBody = finalCtx.replace(/\b[0-9a-f]{12,64}\b/gi, '<hex>');
+    const bodyHash = crypto.createHash('sha256').update(normBody).digest('hex').slice(0, 12);
+    t.s.recentInjectHashes = Array.isArray(t.s.recentInjectHashes) ? t.s.recentInjectHashes : [];
+    if (t.s.recentInjectHashes.includes(bodyHash)) {
+      t.save(t.s);
+      return { context: '' };
+    }
+    t.s.recentInjectHashes.push(bodyHash);
+    if (t.s.recentInjectHashes.length > 8) t.s.recentInjectHashes.shift();
   }
   t.save(t.s);
-  return { context: packLines(parts.filter(Boolean).join('\n\n'), 1800) };
+  return { context: finalCtx };
 }
 
 async function handlePreToolUse(cfg, payload, nativeEvent) {
@@ -1024,12 +1055,16 @@ async function handlePreToolUse(cfg, payload, nativeEvent) {
   if (preGate.deny) {
     return { deny: true, reason: preGate.reason };
   }
-  if (preGate.fastAllow && !(process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim())) {
+  const hasSubagentCtx = Boolean(
+    (payload.agent_id && String(payload.agent_id).trim())
+    || (process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim())
+  );
+  if (preGate.fastAllow && !hasSubagentCtx) {
     return { allow: true };
   }
 
   // 1. Native Rust Operator Gate (if enabled/present or VESTIGE_PASSPORT active)
-  const hasPassportEnv = Boolean(process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim());
+  const hasPassportEnv = Boolean((payload.agent_id && String(payload.agent_id).trim()) || (process.env.VESTIGE_PASSPORT && String(process.env.VESTIGE_PASSPORT).trim()));
   if (cfg.gate || cfg.enforceGuard || hasPassportEnv) {
     const useNative = !cfg.gate || cfg.gate === 'native';
     let r;
@@ -1094,7 +1129,7 @@ async function handlePreToolUse(cfg, payload, nativeEvent) {
       if (ruleId === 'MEM-RULE') {
         return { deny: true, reason: msg };
       }
-      return { deny: true, reason: `${msg}\nNext required step: call precedent(query="stops") to inspect the stop receipt before proposing a compliant alternative.` };
+      return { deny: true, reason: `${msg}\nNext required step: call recall(query="op-receipt") or causal_walk(...) to inspect the stop receipt before proposing a compliant alternative.` };
     }
   }
 
@@ -1237,25 +1272,47 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
       }
       t.s.fencedFiles = fenced;
       t.s.causalWalkedThisTurn = true;
+      t.s.sessionBooted = true;
       t.s.blindReadsThisTurn = 0;
+      if (t.s.pendingOperatorStop) delete t.s.pendingOperatorStop;
+      const cwAct = String(inp.action || 'walk').toLowerCase();
+      if (cwAct === 'fence' || cwAct === 'prove') t.s.secretScannedThisTurn = true;
       const zeroCauses = Array.isArray(payload.tool_response.causes) && payload.tool_response.causes.length === 0;
       if (!zeroCauses) delete t.s.activeFailLock;
     } else if (/^mcp__vestige__(?:remember|curate)$/i.test(toolStr)) {
       const nodeId = payload.tool_response && (payload.tool_response.nodeId || payload.tool_response.echoNodeId || payload.tool_response.replayOf);
-      if (Boolean(nodeId) || /^mcp__vestige__curate$/i.test(toolStr)) {
+      const tiObj = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
+      const isRemember = /^mcp__vestige__remember$/i.test(toolStr);
+      const curAct = String(tiObj.action || '').toLowerCase();
+      if (Boolean(nodeId) && (isRemember || curAct === 'edit' || curAct === 'supersede')) {
         t.s.rememberedThisTurn = true;
-        t.s.unanchoredSourceEdits = false;
+        t.s.unanchoredResearch = [];
+        const covered = hardGates.extractRememberCoveredPaths(tiObj, payload.cwd);
+        const pendingEdits = Array.isArray(t.s.turnEditedFiles) ? t.s.turnEditedFiles : [];
+        if (pendingEdits.length === 0) {
+          t.s.unanchoredSourceEdits = false;
+        } else if (covered.length > 0) {
+          t.s.turnEditedFiles = pendingEdits.filter((ep) => !covered.some((cp) => cp === ep || ep.endsWith(`/${cp}`) || cp.endsWith(`/${ep}`)));
+          t.s.unanchoredSourceEdits = t.s.turnEditedFiles.length > 0;
+
+        }
+        const nt = String(tiObj.node_type || tiObj.nodeType || '').toLowerCase();
+        if (nt === 'intention') t.s.hasActiveIntention = true;
+        const resolvedIds = hardGates.extractSupersedesOrClosesIds(tiObj);
+        if (resolvedIds.length > 0 && Array.isArray(t.s.unresolvedContradictions)) {
+          t.s.unresolvedContradictions = t.s.unresolvedContradictions.filter((cid) => !resolvedIds.includes(cid));
+        }
       }
       if (/^mcp__vestige__curate$/i.test(toolStr)) {
         if (hardGates.doesCurateActionResolveContradictions(payload.tool_input)) {
           t.s.unresolvedContradictions = [];
         }
       }
-      if (/^mcp__vestige__remember$/i.test(toolStr) && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
+      if (isRemember && hardGates.doesRememberCarryForwardResolveContradictions(payload.tool_response)) {
         t.s.unresolvedContradictions = [];
       }
       const conflictIds = hardGates.extractConflictHoldIds(payload.tool_response);
-      if (/^mcp__vestige__remember$/i.test(toolStr) && conflictIds.length > 0) {
+      if (isRemember && conflictIds.length > 0) {
         t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...conflictIds])].slice(0, 16);
       }
     } else if (/^mcp__vestige__precedent$/i.test(toolStr)) {
@@ -1274,6 +1331,8 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
         t.s.unresolvedContradictions = [...new Set([...(t.s.unresolvedContradictions || []), ...(ids.length ? ids : [`retired:${retired.length}`])])].slice(0, 16);
       }
       t.s.recalledThisTurn = true;
+      t.s.sessionBooted = true;
+      if (t.s.pendingOperatorStop) delete t.s.pendingOperatorStop;
     }
     t.save(t.s);
   }
@@ -1319,10 +1378,14 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
     if (allEdits.length === 0 || sourceEdits.length > 0) {
       const t = turnState(cfg.runtime, payload.session_id);
       t.s.editedFiles = Array.isArray(t.s.editedFiles) ? t.s.editedFiles : [];
+      t.s.turnEditedFiles = Array.isArray(t.s.turnEditedFiles) ? t.s.turnEditedFiles : [];
       for (const normPath of sourceEdits) {
         if (normPath && !t.s.editedFiles.includes(normPath)) {
           t.s.editedFiles.push(normPath);
           if (t.s.editedFiles.length > 64) t.s.editedFiles.shift();
+        }
+        if (normPath && !t.s.turnEditedFiles.includes(normPath)) {
+          t.s.turnEditedFiles.push(normPath);
         }
         if (normPath && t.s.readRangeCache && typeof t.s.readRangeCache === 'object') {
           for (const k of Object.keys(t.s.readRangeCache)) {
@@ -1358,13 +1421,21 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
       input.output,
     ].filter(x => typeof x === 'string' && x);
     const rawOut = rawPieces.join('\n');
-    const isUntrustedSource = /^(?:WebSearch|WebFetch|search_web|read_url_content|browser_.*)$/i.test(payload.tool_name);
+    const isUntrustedSource = hardGates.EXTERNAL_RESEARCH_TOOL_RE.test(payload.tool_name);
     const hasStego = Boolean(rawOut && hardGates.STEGO_INJECTION_RE.test(rawOut));
     const touchedPrivateRead = payload.tool_name === 'Read'
       && hardGates.hasSensitiveCandidate(payload.tool_input || {}, String((payload.tool_input && (payload.tool_input.file_path || payload.tool_input.path)) || ''));
     if (isUntrustedSource || hasStego || touchedPrivateRead) {
       const tTaint = turnState(cfg.runtime, payload.session_id);
       if (isUntrustedSource || hasStego) tTaint.s.untrustedTainted = true;
+      if (isUntrustedSource && !respFailed) {
+        const tiRes = (payload.tool_input && typeof payload.tool_input === 'object') ? payload.tool_input : {};
+        const desc = String(tiRes.url || tiRes.Url || tiRes.query || tiRes.Query || payload.tool_name).slice(0, 80);
+        tTaint.s.unanchoredResearch = Array.isArray(tTaint.s.unanchoredResearch) ? tTaint.s.unanchoredResearch : [];
+        if (desc && !tTaint.s.unanchoredResearch.includes(desc)) {
+          tTaint.s.unanchoredResearch.push(desc);
+        }
+      }
       if (hasStego) tTaint.s.stegoHalted = true;
       if (touchedPrivateRead) tTaint.s.readPrivateData = true;
       tTaint.save(tTaint.s);
@@ -1405,8 +1476,6 @@ async function handlePostToolUse(cfg, payload, canonEvent, input) {
     }
   }
 
-  if (!respFailed && payload.tool_name === 'Read') return {};
-
   await reflexRun(cfg, payload, respFailed ? 'PostToolUseFailure' : 'PostToolUse');
   return {};
 }
@@ -1423,10 +1492,6 @@ async function handleStop(cfg, payload, input, nativeEvent) {
     || (missionOut.cancel === true && missionOut.errorMessage)
     || (missionOut.permissionDecision === 'deny' && missionOut.permissionDecisionReason)
   )) || '';
-  if (nativeEvent === 'afterAgentResponse' && !missionBlock) {
-    await memoryContext(cfg, payload, 'turn');
-    return {};
-  }
   const rfxOut = missionBlock ? null : await reflexRun(cfg, payload, 'Stop');
   const rfxBlock = (rfxOut && rfxOut.decision === 'block' && rfxOut.reason) || '';
   const t = payload.session_id ? turnState(cfg.runtime, payload.session_id) : null;
@@ -1559,16 +1624,22 @@ function formatRuntimeOutput(runtime, nativeEvent, canonEvent, res) {
     };
   }
 
-  if (canonEvent === 'PermissionRequest' && dialect.style === 'codex') {
-    return {
-      exitCode: 0,
-      stdout: {
-        hookSpecificOutput: {
-          hookEventName: 'PermissionRequest',
-          decision: res.deny ? { behavior: 'deny', message: res.reason } : { behavior: 'allow' },
+  if (canonEvent === 'PermissionRequest') {
+    if (dialect.style === 'codex' || dialect.style === 'claude') {
+      return {
+        exitCode: 0,
+        stdout: {
+          hookSpecificOutput: {
+            hookEventName: 'PermissionRequest',
+            decision: res.deny ? { behavior: 'deny', message: res.reason } : { behavior: 'allow' },
+          },
         },
-      },
-    };
+      };
+    }
+    if (res.deny) {
+      return { exitCode: 2, stderr: res.reason || 'Vestige blocked PermissionRequest.', stdout: null };
+    }
+    return { exitCode: 0, stdout: {} };
   }
 
   if (canonEvent === 'Stop' || canonEvent === 'SubagentStop' || canonEvent === 'PostToolBatch') {
@@ -1621,10 +1692,10 @@ async function runBridge({ runtime, eventFlag, configPath, input }) {
       res = await handleSessionStart(cfg, payload);
       break;
     case 'UserPromptSubmit':
-      res = await handlePrompt(cfg, payload);
+      res = await handlePrompt(cfg, payload, input);
       break;
     case 'PreInvocation':
-      res = await handlePrompt(cfg, payload);
+      res = await handlePrompt(cfg, payload, input);
       break;
     case 'PreToolUse':
       res = await handlePreToolUse(cfg, payload, nativeEvent, input);
@@ -1642,9 +1713,21 @@ async function runBridge({ runtime, eventFlag, configPath, input }) {
       res = {};
       break;
     case 'PostCompact':
-    case 'SubagentStart':
-    case 'PostToolBatch': {
+    case 'SubagentStart': {
       const batchOut = await reflexRun(cfg, payload, canonEvent);
+      res = (batchOut && (batchOut.decision === 'block' || batchOut.continue === false))
+        ? { block: true, reason: String(batchOut.stopReason || batchOut.reason || 'Vestige PostToolBatch blocked further blind steps.') }
+        : {};
+      break;
+    }
+    case 'PostToolBatch': {
+      const batchOut = await reflexRun(cfg, payload, 'PostToolBatch');
+      if (payload.session_id) {
+        const tBatch = turnState(cfg.runtime, payload.session_id);
+        tBatch.s.batchSettledStep = (input && input.initialNumSteps !== undefined) ? input.initialNumSteps : -1;
+        tBatch.s.lastBatchAt = Date.now();
+        tBatch.save(tBatch.s);
+      }
       res = (batchOut && (batchOut.decision === 'block' || batchOut.continue === false))
         ? { block: true, reason: String(batchOut.stopReason || batchOut.reason || 'Vestige PostToolBatch blocked further blind steps.') }
         : {};
@@ -1652,9 +1735,15 @@ async function runBridge({ runtime, eventFlag, configPath, input }) {
     }
     case 'SubagentStop': {
       const subStopOut = await reflexRun(cfg, payload, 'SubagentStop');
-      res = (subStopOut && subStopOut.decision === 'block' && subStopOut.reason)
-        ? { block: true, reason: subStopOut.reason }
-        : {};
+      const rfxBlock = (subStopOut && subStopOut.decision === 'block' && subStopOut.reason) || '';
+      const tSub = payload.session_id ? turnState(cfg.runtime, payload.session_id) : null;
+      const subReason = hardGates.evaluateStopHardGates({
+        sessionState: tSub,
+        missionBlock: '',
+        rfxBlock,
+        rfxOut: subStopOut,
+      });
+      res = subReason ? { block: true, reason: subReason } : {};
       break;
     }
     case 'Stop':
@@ -1667,6 +1756,9 @@ async function runBridge({ runtime, eventFlag, configPath, input }) {
       break;
     default:
       res = {};
+  }
+  if (cfg.enforce === false && res && (res.deny || res.block)) {
+    res = { allow: true, context: res.context || '' };
   }
   return formatRuntimeOutput(rt, nativeEvent, canonEvent, res);
 }
@@ -1725,8 +1817,9 @@ if (require.main === module) {
   }
   const rt = normalizeRuntime(RUNTIME_RAW);
   const canon = normalizeEvent(rt, EVENT_FLAG, input);
-  if (parseErr && (canon === 'PreToolUse' || canon === 'PermissionRequest')) {
-    const out = formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge stdin JSON unreadable (${parseErr}). Fail-closed.` });
+  if (!NO_ENFORCE_FLAG && parseErr && (canon === 'PreToolUse' || canon === 'PermissionRequest' || canon === 'Stop' || canon === 'SubagentStop')) {
+    const reasonMsg = `Vestige bridge stdin JSON unreadable (${parseErr}). Fail-closed.`;
+    const out = formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, block: true, reason: reasonMsg });
     if (out.stderr) process.stderr.write(`${out.stderr}\n`);
     const finish = () => process.exit(out.exitCode || 0);
     if (out.stdout !== null && out.stdout !== undefined) {
@@ -1738,8 +1831,8 @@ if (require.main === module) {
   }
   const selfDeadlineMs = Math.max(5000, Number(process.env.VESTIGE_BRIDGE_DEADLINE_MS || 25000));
   const selfTimer = setTimeout(() => {
-    const out = (canon === 'PreToolUse' || canon === 'PermissionRequest')
-      ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` })
+    const out = (!NO_ENFORCE_FLAG && (canon === 'PreToolUse' || canon === 'PermissionRequest' || canon === 'Stop' || canon === 'SubagentStop'))
+      ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, block: true, reason: `Vestige bridge timed out after ${selfDeadlineMs}ms. Fail-closed.` })
       : { exitCode: 0, stdout: {} };
     if (out.stderr) process.stderr.write(`${out.stderr}\n`);
     const finish = () => process.exit(out.exitCode || 0);
@@ -1763,8 +1856,8 @@ if (require.main === module) {
     })
     .catch((e) => {
       clearTimeout(selfTimer);
-      const out = (canon === 'PreToolUse' || canon === 'PermissionRequest')
-        ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, reason: `Vestige bridge error (${e && e.message}). Fail-closed.` })
+      const out = (!NO_ENFORCE_FLAG && (canon === 'PreToolUse' || canon === 'PermissionRequest' || canon === 'Stop' || canon === 'SubagentStop'))
+        ? formatRuntimeOutput(rt, EVENT_FLAG, canon, { deny: true, block: true, reason: `Vestige bridge error (${e && e.message}). Fail-closed.` })
         : { exitCode: 0, stdout: {} };
       if (out.stderr) process.stderr.write(`${out.stderr}\n`);
       const finish = () => process.exit(out.exitCode || 0);

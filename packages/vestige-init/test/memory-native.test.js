@@ -38,7 +38,7 @@ test('native hooks: first-chat Maya, real Backfill receipt, all lifecycle timing
   const p = setup.plan({ home, platform: process.platform, env }); setup.apply(p);
   const config = path.join(p.base, 'config.json');
   const c = JSON.parse(fs.readFileSync(config)); c.binaryArgs = ['--no-http','--data-dir',store]; fs.writeFileSync(config, JSON.stringify(c));
-  const mcp = rpc(wire.binary, ['--no-http','--data-dir',store], 20000, env); t.after(() => mcp.close()); await mcp.ready();
+  const mcp = rpc(wire.binary, ['--control-plane','--no-http','--data-dir',store], 20000, env); t.after(() => mcp.close()); await mcp.ready();
   await mcp.tool('session',{action:'start',memory_hook:{limit:3}});
   t.diagnostic(`owner endpoint available: ${fs.existsSync(path.join(store,'.serve.endpoint'))}; diagnostics: ${mcp.diagnostics()}`);
   const budgetMs = Number(process.env.VESTIGE_NATIVE_HOOK_BUDGET_MS || 300);
@@ -109,7 +109,7 @@ test('native Rust gate: guarded STOP writes SHA-256 day-file receipt verified by
   fs.writeFileSync(path.join(operatorHome,'mode'),'enforce\n');
   const store = path.join(home,'store'); const env = {...process.env,HOME:home,USERPROFILE:home,OPERATOR_HOME:operatorHome,VESTIGE_DATA_DIR:store,VESTIGE_MCP_PATH:wire.binary,VESTIGE_HTTP_ENABLED:'0',VESTIGE_DASHBOARD_ENABLED:'false',VESTIGE_AUTOPILOT_ENABLED:'0'};
   const p = setup.plan({home,platform:process.platform,env,guard:true}); setup.apply(p);
-  const mcp=rpc(wire.binary,['--no-http','--data-dir',store],20000,env); t.after(()=>mcp.close()); await mcp.ready(); await mcp.tool('session',{action:'start',memory_hook:{limit:3}});
+  const mcp=rpc(wire.binary,['--control-plane','--no-http','--data-dir',store],20000,env); t.after(()=>mcp.close()); await mcp.ready(); await mcp.tool('session',{action:'start',memory_hook:{limit:3}});
   const guardBase=path.join(operatorHome,'state','vestige-memory');
   const cfgPath = path.join(guardBase, 'config.json');
   fs.writeFileSync(cfgPath, JSON.stringify({ vestigeBin, gate: 'native' }));

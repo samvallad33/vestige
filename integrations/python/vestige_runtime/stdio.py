@@ -32,7 +32,7 @@ class StdioMcp:
         environment = {
             key: value
             for key, value in os.environ.items()
-            if key in ("PATH", "HOME", "SYSTEMROOT", "WINDIR", "TMPDIR")
+            if key in ("PATH", "VESTIGE_DATA_DIR", "XDG_DATA_HOME", "VESTIGE_PASSPORT", "HOME", "SYSTEMROOT", "WINDIR", "TMPDIR")
         }
         environment.update(self.env or {})
         self.process = subprocess.Popen(
@@ -139,7 +139,12 @@ class StdioMcp:
             message = json.loads(line)
             if message.get("id") == self.sequence:
                 if "error" in message:
-                    raise RuntimeError("MCP JSON-RPC error")
+                    err_obj = message["error"]
+                    if isinstance(err_obj, dict):
+                        code = err_obj.get("code", "unknown")
+                        emsg = err_obj.get("message", "MCP JSON-RPC error")
+                        raise RuntimeError(f"MCP JSON-RPC error ({code}): {emsg}")
+                    raise RuntimeError(f"MCP JSON-RPC error: {err_obj}")
                 return message["result"]
             if time.monotonic() >= deadline:
                 raise TimeoutError("MCP response timeout")

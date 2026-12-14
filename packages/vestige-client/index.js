@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
+const ALLOWED_AGENT_TOOLS = new Set(["recall", "causal_walk", "remember"]);
+
 export class VestigeError extends Error {
   constructor(message, code = null) {
     super(message);
@@ -243,6 +245,19 @@ export class VestigeClient {
         stdio: ["pipe", "pipe", "ignore"],
         env,
       });
+      const procRef = this._proc;
+      const failPending = (reason) => {
+        for (const [, entry] of this._pending) {
+          entry.reject(new VestigeError(reason));
+        }
+        this._pending.clear();
+      };
+      procRef.on("error", (err) => failPending(`vestige-mcp spawn error: ${err.message}`));
+      procRef.on("exit", (code, sig) => {
+        if (this._pending.size > 0) {
+          failPending(`vestige-mcp exited unexpectedly (code=${code}, signal=${sig})`);
+        }
+      });
       this._rl = readline.createInterface({ input: this._proc.stdout });
       this._rl.on("line", (line) => {
         try {
@@ -282,6 +297,12 @@ export class VestigeClient {
   }
 
   async callTool(tool, args = {}) {
+    if (!ALLOWED_AGENT_TOOLS.has(tool)) {
+      throw new VestigeError(
+        `TOOL_NOT_EXPOSED_TO_AGENT: '${tool}' is disabled; Vestige exposes strictly 'recall', 'causal_walk', and 'remember'.`,
+        "TOOL_NOT_EXPOSED_TO_AGENT"
+      );
+    }
     if (this.transport) {
       return await this.transport(tool, args);
     }
@@ -289,6 +310,9 @@ export class VestigeClient {
       return await this._tryAttachCall(tool, args);
     } catch (err) {
       if (err instanceof VestigeError) throw err;
+      if (tool === "remember" && err && err.message === "attach-timeout") {
+        throw new VestigeError("attach-timeout during mutating remember call; refusing duplicate retry", "ATTACH_TIMEOUT");
+      }
     }
     try {
       return await this._tryLegacySocket(tool, args);
@@ -300,20 +324,31 @@ export class VestigeClient {
     return unwrapMcpToolResult(res);
   }
 
-  async session(action = "start", params = {}) {
-    return this.callTool("session", { action, ...params });
-  }
-
   async remember(content, options = {}) {
     const args = {
       action: "save",
       content,
-      node_type: options.nodeType || "note",
+      node_type: options.nodeType || options.node_type || "note",
       scope: options.scope || "user",
     };
     if (options.tags) args.tags = options.tags;
+    if (options.repoPath || options.repo_path) args.repo_path = options.repoPath || options.repo_path;
     if (options.files) args.files = options.files;
+    if (options.symbols) args.symbols = options.symbols;
     if (options.links) args.links = options.links;
+    if (options.supersedes) args.supersedes = options.supersedes;
+    if (options.closes) args.closes = options.closes;
+    if (options.source) args.source = options.source;
+    if (options.sourceUrl || options.source_url) args.source_url = options.sourceUrl || options.source_url;
+    if (options.evidence) args.evidence = options.evidence;
+    if (options.implication) args.implication = options.implication;
+    if (options.decisionWhy || options.decision_why) args.decision_why = options.decisionWhy || options.decision_why;
+    if (options.rootCause || options.root_cause) args.root_cause = options.rootCause || options.root_cause;
+    if (options.invariant) args.invariant = options.invariant;
+    if (options.rejectedAlternatives || options.rejected_alternatives) {
+      args.rejected_alternatives = options.rejectedAlternatives || options.rejected_alternatives;
+    }
+    if (options.verification) args.verification = options.verification;
     const raw = await this.callTool("remember", args);
     return {
       nodeId: raw.nodeId || raw.id || null,
@@ -323,23 +358,43 @@ export class VestigeClient {
     };
   }
 
-  async recall({ handle, query, limit = 10, scope = "user" } = {}) {
+  async recall({ handle, id, query, file, limit = 10, scope = "user", detailLevel } = {}) {
     const args = { limit, scope };
     if (handle !== undefined) args.handle = handle;
+    else if (file !== undefined && id === undefined && query === undefined) {
+      const clean = String(file).replace(/^file:/, "").replace(/\\/g, "/").replace(/^\.\//, "");
+      args.handle = `file:${clean}`;
+      args.file = file;
+    }
+    if (id !== undefined) args.id = id;
     if (query !== undefined) args.query = query;
+    if (file !== undefined && args.file === undefined) args.file = file;
+    if (detailLevel !== undefined) args.detail_level = detailLevel;
     return this.callTool("recall", args);
   }
 
-  async causalWalk(fromHandle, { direction = "backward", depth = 5 } = {}) {
-    return this.callTool("causal_walk", { from_handle: fromHandle, direction, depth });
-  }
-
-  async curate(action, handle, params = {}) {
-    return this.callTool("curate", { action, handle, ...params });
-  }
-
-  async precedent(action = "list", params = {}) {
-    return this.callTool("precedent", { action, ...params });
+  async causalWalk(fromHandle, { action = "walk", targets, repoPath, commit, receiptId, out, direction = "backward", depth = 5 } = {}) {
+    const args = { action };
+    if (action === "prove") {
+      if (repoPath !== undefined) args.repo_path = repoPath;
+      if (commit !== undefined) args.commit = commit;
+      if (receiptId !== undefined) args.receipt_id = receiptId;
+      if (out !== undefined) args.out = out;
+      if (fromHandle !== undefined && commit === undefined && receiptId === undefined) {
+        if (/^(?:eff|rcpt)-/.test(String(fromHandle))) args.receipt_id = fromHandle;
+        else args.commit = fromHandle;
+      }
+      return this.callTool("causal_walk", args);
+    }
+    if (action === "walk") {
+      args.direction = direction;
+      args.depth = depth;
+    }
+    if (fromHandle !== undefined) args.from_handle = fromHandle;
+    if (targets !== undefined) args.targets = targets;
+    if (repoPath !== undefined) args.repoPath = repoPath;
+    if (commit !== undefined) args.commit = commit;
+    return this.callTool("causal_walk", args);
   }
 
   async close() {
@@ -347,9 +402,24 @@ export class VestigeClient {
       this._rl.close();
       this._rl = null;
     }
-    if (this._proc && this._proc.exitCode === null) {
-      this._proc.kill();
-      this._proc = null;
+    const proc = this._proc;
+    this._proc = null;
+    if (proc) {
+      try { proc.stdin?.end(); } catch {}
+      if (proc.exitCode === null) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            try { proc.kill("SIGKILL"); } catch {}
+            resolve();
+          }, 1500);
+          if (typeof timer.unref === "function") timer.unref();
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          try { proc.kill("SIGTERM"); } catch { clearTimeout(timer); resolve(); }
+        });
+      }
     }
   }
 }

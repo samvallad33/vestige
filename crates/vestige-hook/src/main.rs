@@ -660,28 +660,46 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
     }
     // Unwrap nested shell wrapper payloads (`bash -c "..."`, `env bash -c`, `eval`, `$(...)`, `<(...)`, backticks, subshells)
     let mut expanded = Vec::new();
-    for seg in out {
+    let mut limit_exceeded = false;
+    let push_sub = |expanded: &mut Vec<String>, limit_exceeded: &mut bool, item: String| {
         if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+            *limit_exceeded = true;
+        } else {
+            expanded.push(item);
+        }
+    };
+    for seg in out {
+        push_sub(&mut expanded, &mut limit_exceeded, seg.clone());
+        if limit_exceeded {
             break;
         }
-        expanded.push(seg.clone());
+        let frags = extract_embedded_shell_fragments(&seg);
+        let has_nested_frag = frags.iter().any(|f| f != &seg);
+        let raw_toks = tokenize_shell_segment(&seg);
+        let toks = strip_shell_wrappers(&raw_toks);
+        let has_nested_exec = toks.first().is_some_and(|tok0| {
+            let b = base_exe_name(tok0);
+            (b == "eval" && toks.len() >= 2)
+                || (toks.len() >= 2
+                    && matches!(
+                        b.as_str(),
+                        "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
+                    ))
+        });
         if depth >= 4 {
-            continue;
-        }
-        for frag in extract_embedded_shell_fragments(&seg) {
-            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
+            if has_nested_frag || has_nested_exec {
+                limit_exceeded = true;
                 break;
             }
+            continue;
+        }
+        for frag in frags {
             if frag != seg {
                 for sub in split_shell_segments_depth(&frag, depth + 1) {
-                    if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                        break;
-                    }
-                    expanded.push(sub);
+                    push_sub(&mut expanded, &mut limit_exceeded, sub);
                 }
             }
         }
-        let raw_toks = tokenize_shell_segment(&seg);
         // Unwrap `env -S "..."` / `env --split-string "..."` before stripping wrappers.
         if let Some(first) = raw_toks.first()
             && base_exe_name(first) == "env"
@@ -693,25 +711,18 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                 if arg == "-S" || arg == "--split-string" {
                     let inner = raw_toks.get(idx + 1..).unwrap_or(&[]).join(" ");
                     for sub in split_shell_segments_depth(&inner, depth + 1) {
-                        if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                            break;
-                        }
-                        expanded.push(sub);
+                        push_sub(&mut expanded, &mut limit_exceeded, sub);
                     }
                     break;
                 }
             }
         }
-        let toks = strip_shell_wrappers(&raw_toks);
         if let Some(tok0) = toks.first() {
             let bin = base_exe_name(tok0);
             if bin == "eval" && toks.len() >= 2 {
                 let inner = toks.get(1..).unwrap_or(&[]).join(" ");
                 for sub in split_shell_segments_depth(&inner, depth + 1) {
-                    if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                        break;
-                    }
-                    expanded.push(sub);
+                    push_sub(&mut expanded, &mut limit_exceeded, sub);
                 }
             } else if toks.len() >= 2
                 && matches!(
@@ -723,39 +734,48 @@ fn split_shell_segments_depth(cmd: &str, depth: u8) -> Vec<String> {
                     let Some(tok_i) = toks.get(idx) else {
                         break;
                     };
-                    let flag = tok_i.to_ascii_lowercase();
+                    let flag_raw = tok_i.as_str();
+                    let (flag_head, attached_val) = flag_raw
+                        .split_once([':', '='])
+                        .map_or((flag_raw, None), |(h, v)| (h, Some(v)));
+                    let flag = flag_head.to_ascii_lowercase();
                     if matches!(bin.as_str(), "pwsh" | "powershell") && is_ps_encoded_flag(&flag) {
-                        let payload = toks.get(idx + 1).map_or("", String::as_str);
+                        let payload = attached_val
+                            .unwrap_or_else(|| toks.get(idx + 1).map_or("", String::as_str));
                         if let Some(decoded) = decode_ps_encoded_command(payload) {
                             for sub in split_shell_segments_depth(&decoded, depth + 1) {
-                                if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                                    break;
-                                }
-                                expanded.push(sub);
+                                push_sub(&mut expanded, &mut limit_exceeded, sub);
                             }
-                        } else if expanded.len() < MAX_EXPANDED_SEGMENTS {
-                            expanded.push("__vestige_unparseable_encoded_command__".to_string());
+                        } else {
+                            push_sub(
+                                &mut expanded,
+                                &mut limit_exceeded,
+                                "__vestige_unparseable_encoded_command__".to_string(),
+                            );
                         }
                         break;
                     }
                     if idx + 1 < toks.len()
                         && matches!(
                             flag.as_str(),
-                            "-c" | "/c" | "-command" | "-lc" | "-ic" | "-xc"
+                            "-c" | "/c" | "/k" | "/r" | "-command" | "-lc" | "-ic" | "-xc"
                         )
                     {
                         let inner = toks.get(idx + 1..).unwrap_or(&[]).join(" ");
                         for sub in split_shell_segments_depth(&inner, depth + 1) {
-                            if expanded.len() >= MAX_EXPANDED_SEGMENTS {
-                                break;
-                            }
-                            expanded.push(sub);
+                            push_sub(&mut expanded, &mut limit_exceeded, sub);
                         }
                         break;
                     }
                 }
             }
         }
+        if limit_exceeded {
+            break;
+        }
+    }
+    if limit_exceeded {
+        expanded.push("__vestige_segment_limit_exceeded__".to_string());
     }
     expanded
 }
@@ -768,8 +788,15 @@ fn tokenize_shell_segment(seg: &str) -> Vec<String> {
     let chars: Vec<char> = seg.chars().collect();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
+        let looks_like_win_path = !in_double
+            && !in_single
+            && ((cur.len() >= 2
+                && cur.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && cur.as_bytes().get(1) == Some(&b':'))
+                || (cur.is_empty() && chars.get(i + 1) == Some(&'\\')));
         if c == '\\'
             && !in_single
+            && !looks_like_win_path
             && let Some(&next_ch) = chars.get(i + 1)
             && (!in_double || matches!(next_ch, '"' | '\\' | '$' | '`'))
         {
@@ -1112,7 +1139,16 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
             && flag_tok.starts_with('-')
         {
             let fl = flag_tok.to_ascii_lowercase();
-            if matches!(fl.as_str(), "-c" | "--git-dir" | "--work-tree") || flag_tok == "-C" {
+            if matches!(
+                fl.as_str(),
+                "-c" | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--exec-path"
+                    | "--super-prefix"
+                    | "--config-env"
+            ) || flag_tok == "-C"
+            {
                 g += 2;
             } else {
                 g += 1;
@@ -1156,6 +1192,7 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
         if sub == "push" {
             let force = has_flag("--force")
                 || has_flag("-f")
+                || has_short_cluster('f')
                 || rest.iter().any(|r| {
                     r.starts_with("--force-with-lease") || r.starts_with("--force-if-includes")
                 })
@@ -1197,6 +1234,7 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
         if sub == "checkout" {
             let discards = has_flag("--force")
                 || has_flag("-f")
+                || has_short_cluster('f')
                 || rest.iter().any(|r| r == ".")
                 || (rest.iter().any(|r| r == "--")
                     && rest.iter().any(|r| r == "." || r == "*" || r == "./"));
@@ -1228,21 +1266,21 @@ fn check_git_hygiene(cmd: &str) -> Option<String> {
         }
         if sub == "worktree"
             && rest.first().is_some_and(|a| a == "remove")
-            && (has_flag("--force") || has_flag("-f"))
+            && (has_flag("--force") || has_flag("-f") || has_short_cluster('f'))
         {
             return Some(
                 "Worktree wipe blocked (OP-004): `git worktree remove --force` permanently destroys worktree changes.".into(),
             );
         }
         if sub == "branch"
-            && (has_flag("-d") || has_flag("--delete"))
+            && (has_flag("-d") || has_short_cluster('d') || has_flag("--delete"))
             && rest.iter().any(|r| matches!(r.as_str(), "main" | "master"))
         {
             return Some(
                 "Protected branch delete blocked (OP-004): deleting `main`/`master` requires owner approval.".into(),
             );
         }
-        if (sub == "update-ref" && has_flag("-d"))
+        if (sub == "update-ref" && (has_flag("-d") || has_short_cluster('d')))
             || (sub == "reflog"
                 && rest
                     .first()
@@ -1652,7 +1690,7 @@ fn check_write_ironclad_for_path(
     req: &EvalReq,
     fp: &str,
 ) -> Option<(&'static str, &'static str, String)> {
-    let norm = lexical_normalize_path(fp, None).to_ascii_lowercase();
+    let norm = lexical_normalize_path(fp, req.cwd.as_deref()).to_ascii_lowercase();
     let new_text = req.new_text.as_deref().unwrap_or("");
     let old_text = req.old_text.as_deref().unwrap_or("");
     if new_text.is_empty() {
@@ -2465,19 +2503,37 @@ fn append_receipt(
     Some(receipt)
 }
 
+fn strip_mcp_prefix(tool: &str) -> &str {
+    let trimmed = tool.trim();
+    if trimmed.len() >= 5
+        && trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mcp__"))
+        && let Some(rest) = trimmed.get(5..)
+        && let Some((_, leaf)) = rest.split_once("__")
+    {
+        return leaf;
+    }
+    trimmed
+}
+
 fn is_shell_tool(tool: &str) -> bool {
     matches!(
-        tool.to_ascii_lowercase().as_str(),
+        strip_mcp_prefix(tool).to_ascii_lowercase().as_str(),
         "bash"
             | "shell"
+            | "shell_command"
             | "local_shell"
             | "exec"
             | "exec_command"
             | "execute"
             | "execute_command"
+            | "execute_bash"
             | "container.exec"
             | "run_shell_command"
             | "run_command"
+            | "run_commands"
             | "send_command_input"
             | "terminal"
             | "run_terminal_cmd"
@@ -2486,13 +2542,20 @@ fn is_shell_tool(tool: &str) -> bool {
 }
 
 fn is_read_tool(tool: &str) -> bool {
+    let low = strip_mcp_prefix(tool).to_ascii_lowercase();
+    if low.starts_with("browser_") {
+        return true;
+    }
     matches!(
-        tool.to_ascii_lowercase().as_str(),
+        low.as_str(),
         "read"
             | "read_file"
             | "read_files"
+            | "read_many_files"
             | "read_resource"
             | "list_resources"
+            | "list_code_definition_names"
+            | "list"
             | "view"
             | "view_file"
             | "view_file_outline"
@@ -2508,11 +2571,29 @@ fn is_read_tool(tool: &str) -> bool {
             | "find_by_name"
             | "list_dir"
             | "list_files"
+            | "websearch"
+            | "webfetch"
+            | "search_web"
+            | "web_search"
+            | "read_url_content"
+            | "fetch_url"
+            | "google_web_search"
     )
 }
 
 fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
+    let mut trimmed = raw.trim().replace('\\', "/");
+    if (trimmed == "~" || trimmed.starts_with("~/"))
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        && !home.trim().is_empty()
+    {
+        let h = home.trim().replace('\\', "/");
+        trimmed = if trimmed == "~" {
+            h
+        } else {
+            format!("{}/{}", h.trim_end_matches('/'), &trimmed[2..])
+        };
+    }
     let combined = if trimmed.starts_with('/')
         || trimmed.starts_with('~')
         || (trimmed
@@ -2548,11 +2629,35 @@ fn lexical_normalize_path(raw: &str, cwd: Option<&str>) -> String {
             other => parts.push(other),
         }
     }
-    if leading_slash {
+    let lex = if leading_slash {
         format!("/{}", parts.join("/"))
     } else {
         parts.join("/")
+    };
+    if cwd.is_some() && (leading_slash || lex.as_bytes().get(1) == Some(&b':')) {
+        let p = Path::new(&lex);
+        let mut probe = p;
+        let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+        while !probe.exists() {
+            let Some(name) = probe.file_name() else {
+                break;
+            };
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            suffix.push(name);
+            probe = parent;
+        }
+        if probe.exists()
+            && let Ok(mut canon) = fs::canonicalize(probe)
+        {
+            for comp in suffix.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon.to_string_lossy().replace('\\', "/");
+        }
     }
+    lex
 }
 
 fn strip_ntfs_ads_and_trailing_dots(norm: &str) -> String {
@@ -2653,6 +2758,35 @@ fn has_file_redirect_target(lower: &str) -> bool {
     false
 }
 
+fn looks_like_secret_dotfile_glob(raw_tok: &str) -> bool {
+    let low = raw_tok.trim().replace('\\', "/").to_ascii_lowercase();
+    let leaf = low.rsplit('/').next().unwrap_or(low.as_str());
+    let has_glob_or_brace = leaf.contains('*')
+        || leaf.contains('?')
+        || leaf.contains('[')
+        || (leaf.contains('{') && leaf.contains('}'));
+    if !has_glob_or_brace {
+        return false;
+    }
+    if leaf.contains(".env")
+        || leaf.contains("id_rsa")
+        || leaf.contains("id_ed25519")
+        || leaf.contains(".ssh")
+    {
+        return true;
+    }
+    // Catch wildcard/bracket dotfile patterns targeting `.env*` such as `.[e]nv`, `.e*`, `.??v`, `.*env*`, `.*nv*`.
+    let collapsed: String = leaf
+        .chars()
+        .filter(|&c| !matches!(c, '[' | ']' | '{' | '}'))
+        .collect();
+    leaf.starts_with('.')
+        && (collapsed.starts_with(".env")
+            || collapsed.starts_with(".e*")
+            || collapsed.starts_with(".?")
+            || collapsed.contains("env"))
+}
+
 fn is_sensitive_secret_path(path: &str) -> bool {
     let p =
         strip_ntfs_ads_and_trailing_dots(&lexical_normalize_path(path, None).to_ascii_lowercase());
@@ -2710,7 +2844,7 @@ fn is_sensitive_secret_path(path: &str) -> bool {
 
 fn is_write_tool(tool: &str) -> bool {
     matches!(
-        tool.to_ascii_lowercase().as_str(),
+        strip_mcp_prefix(tool).to_ascii_lowercase().as_str(),
         "write"
             | "edit"
             | "multiedit"
@@ -2867,6 +3001,19 @@ fn is_strictly_readonly_shell_in_cwd(cmd: &str, cwd: Option<&str>) -> bool {
     let toks: Vec<&str> = lower.split_whitespace().collect();
     let first = toks.first().copied().unwrap_or("");
     if first == "tail" && toks.iter().any(|t| *t == "-f" || *t == "--follow") {
+        return false;
+    }
+    if (first == "rg" || first == "ripgrep")
+        && toks.iter().any(|t| {
+            *t == "--pre"
+                || t.starts_with("--pre=")
+                || *t == "--pre-glob"
+                || t.starts_with("--pre-glob=")
+        })
+    {
+        return false;
+    }
+    if toks.iter().any(|t| looks_like_secret_dotfile_glob(t)) {
         return false;
     }
     if lower.starts_with("git ")
@@ -3122,7 +3269,9 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
     let candidate_paths = req.all_paths();
     if is_read_tool(&req.tool_name) {
         let is_search_tool = matches!(
-            req.tool_name.to_ascii_lowercase().as_str(),
+            strip_mcp_prefix(&req.tool_name)
+                .to_ascii_lowercase()
+                .as_str(),
             "grep"
                 | "grep_search"
                 | "ripgrep"
@@ -3231,11 +3380,33 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                     "Unparseable PowerShell -EncodedCommand payload blocked fail-closed.".into(),
                 );
             }
+            if seg == "__vestige_segment_limit_exceeded__" {
+                return deny(
+                    "OP-002",
+                    "ASI02",
+                    "Shell command exceeded maximum segment/wrapper expansion depth (256 segments / 4 wrapper layers); blocked fail-closed.".into(),
+                );
+            }
             let sl = seg.to_ascii_lowercase();
             let raw_toks = tokenize_shell_segment(seg);
             let toks = strip_shell_wrappers(&raw_toks);
             let exe = toks.first().map_or_default(|t| base_exe_name(t));
             let args_tail = toks.get(1..).unwrap_or(&[]);
+            if matches!(exe.as_str(), "rg" | "ripgrep")
+                && args_tail.iter().any(|a| {
+                    let al = a.to_ascii_lowercase();
+                    al == "--pre"
+                        || al.starts_with("--pre=")
+                        || al == "--pre-glob"
+                        || al.starts_with("--pre-glob=")
+                })
+            {
+                return deny(
+                    "OP-002",
+                    "ASI02",
+                    "Ripgrep `--pre` / `--pre-glob` arbitrary preprocessor execution is blocked fail-closed.".into(),
+                );
+            }
             if matches!(
                 exe.as_str(),
                 "curl" | "wget" | "irm" | "iwr" | "invoke-webrequest" | "invoke-restmethod"
@@ -3367,6 +3538,9 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
                 };
                 if candidate.is_empty() {
                     return None;
+                }
+                if looks_like_secret_dotfile_glob(candidate) {
+                    return Some(candidate.to_string());
                 }
                 let resolved = lexical_normalize_path(candidate, req.cwd.as_deref());
                 is_sensitive_secret_path(&resolved).then_some(candidate.to_string())
@@ -3633,47 +3807,28 @@ fn evaluate_gate(req: &EvalReq) -> EvalVerdict {
 }
 
 fn is_mutating_hook_tool(tool_name: &str, cmd: Option<&str>, cwd: Option<&str>) -> bool {
-    let low = tool_name.trim().to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "edit"
-            | "write"
-            | "multiedit"
-            | "multi_edit"
-            | "write_file"
-            | "write_to_file"
-            | "edit_file"
-            | "replace_in_file"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "apply_patch"
-            | "notebook_edit"
-            | "notebookedit"
-            | "remember"
-            | "curate"
-            | "smart_ingest"
-            | "ingest"
-            | "project"
-    ) || low.ends_with("__remember")
-        || low.ends_with("__curate")
-        || low.ends_with("__smart_ingest")
-        || low.ends_with("__project")
+    let low = strip_mcp_prefix(tool_name).to_ascii_lowercase();
+    let leaf = low.as_str();
+    if is_write_tool(leaf)
+        || matches!(
+            leaf,
+            "remember"
+                | "curate"
+                | "smart_ingest"
+                | "ingest"
+                | "project"
+                | "memory"
+                | "codebase"
+                | "session_checkpoint"
+                | "suppress"
+                | "dedup"
+                | "remember_pattern"
+                | "remember_decision"
+        )
     {
         return true;
     }
-    if matches!(
-        low.as_str(),
-        "bash"
-            | "shell"
-            | "run_command"
-            | "run_shell_command"
-            | "run_terminal_cmd"
-            | "execute_command"
-            | "execute_bash"
-            | "powershell"
-            | "terminal"
-            | "exec"
-    ) {
+    if is_shell_tool(leaf) {
         return !cmd.is_some_and(|c| is_strictly_readonly_shell_in_cwd(c, cwd));
     }
     false
@@ -3721,12 +3876,10 @@ fn verify_hook_subagent_passport(req: &EvalReq, data_dir: &Path) -> Option<Strin
         let agent_id = req.agent_id.as_deref().filter(|s| !s.trim().is_empty())?;
         if let Some(p) = load_persisted_passport_for_agent(data_dir, &req.session_id, agent_id) {
             p
-        } else if std::env::var("VESTIGE_REQUIRE_PASSPORT").ok().as_deref() == Some("1") {
-            return Some(format!(
-                "Unregistered subagent `{agent_id}` has no issued SubagentPassport."
-            ));
         } else {
-            return None;
+            return Some(format!(
+                "Unregistered subagent `{agent_id}` has no issued SubagentPassport (fail-closed)."
+            ));
         }
     };
 
@@ -4155,12 +4308,15 @@ fn exchange_rpc<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
     token: &str,
+    control_token: Option<&str>,
     expected_welcome: &str,
     call: &Value,
 ) -> Option<Value> {
-    writer
-        .write_all(format!("vestige-attach/1 {token}\n").as_bytes())
-        .ok()?;
+    let hello = match control_token.filter(|s| !s.is_empty()) {
+        Some(ct) => format!("vestige-attach/1 {token} control {ct}\n"),
+        None => format!("vestige-attach/1 {token}\n"),
+    };
+    writer.write_all(hello.as_bytes()).ok()?;
     writer.flush().ok()?;
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -4188,6 +4344,10 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
     let [addr_part, token, pid_part] = parts.as_slice() else {
         return None;
     };
+    let control_token = fs::read_to_string(data_dir.join(".serve.control"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let expected_welcome = format!("vestige-attached/1 {pid_part}");
     let call = json!({
         "jsonrpc": "2.0",
@@ -4211,7 +4371,14 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let mut reader = BufReader::new(stream.try_clone().ok()?);
-        return exchange_rpc(&mut reader, &mut stream, token, &expected_welcome, &call);
+        return exchange_rpc(
+            &mut reader,
+            &mut stream,
+            token,
+            control_token.as_deref(),
+            &expected_welcome,
+            &call,
+        );
     }
 
     if let Some(pipe_path) = addr_part.strip_prefix("pipe:") {
@@ -4221,7 +4388,14 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
                 Ok(pipe) => {
                     let mut reader = BufReader::new(pipe.try_clone().ok()?);
                     let mut writer = pipe;
-                    return exchange_rpc(&mut reader, &mut writer, token, &expected_welcome, &call);
+                    return exchange_rpc(
+                        &mut reader,
+                        &mut writer,
+                        token,
+                        control_token.as_deref(),
+                        &expected_welcome,
+                        &call,
+                    );
                 }
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis((15 + attempt * 10).min(60)));
@@ -4240,7 +4414,14 @@ fn try_daemon_reflex(data_dir: &Path, params: &Value, timeout_ms: u64) -> Option
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let mut reader = BufReader::new(stream.try_clone().ok()?);
-    exchange_rpc(&mut reader, &mut stream, token, &expected_welcome, &call)
+    exchange_rpc(
+        &mut reader,
+        &mut stream,
+        token,
+        control_token.as_deref(),
+        &expected_welcome,
+        &call,
+    )
 }
 
 fn default_store_data_dir() -> PathBuf {

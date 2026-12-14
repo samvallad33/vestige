@@ -211,6 +211,30 @@ pub fn commit_worker_step(worker: usize, step: usize) -> usize {\n\
 }\n\
 ";
     std::fs::write(&anchor_file, body).map_err(|e| format!("write anchor file: {e}"))?;
+    let git_init = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["init", "--quiet"])
+        .status()
+        .map_err(|e| format!("git init: {e}"))?;
+    if !git_init.success() {
+        return Err("git init failed".to_string());
+    }
+    let _ = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.name", "Sim"])
+        .status();
+    let _ = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.email", "sim@example.invalid"])
+        .status();
+    let _ = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "src/worker_anchor.rs"])
+        .status();
+    let _ = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["commit", "--quiet", "-m", "init"])
+        .status();
     Ok(root.to_string_lossy().into_owned())
 }
 
@@ -262,6 +286,9 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
                 "content": format!("Simulation lineage seed for iter {iter} seed {iter_seed}"),
                 "node_type": "fact",
                 "tags": [format!("sim:seed:{iter}")],
+                "source": "sim:seed",
+                "evidence": format!("Deterministic simulation seed initialized for iter {iter}."),
+                "implication": "Provides a parent lineage anchor for parallel worker writes.",
                 "scope": "user"
             })),
         )
@@ -303,6 +330,12 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
                             "files": ["src/worker_anchor.rs"],
                             "tags": [tag, "sim:parallel-write"],
                             "links": [{ "kind": "derived_from", "to": parent_id }],
+                            "decision_why": {
+                                "root_cause": format!("Parallel worker {worker_id} step {step} observed contention on src/worker_anchor.rs."),
+                                "invariant": "Preserve unique node IDs across concurrent Strata writes.",
+                                "rejected_alternatives": [{ "alternative": "`unsynchronized_append`", "why_rejected": "Drops concurrent frames under interleaved scheduling." }],
+                                "verification": format!("deterministic_concurrency_sim iter {iter} worker {worker_id} step {step}")
+                            },
                             "scope": "user"
                         })),
                     )
@@ -372,13 +405,15 @@ async fn parallel_subagent_strata_writes_preserve_unique_ids_and_zero_loss() {
                 1,
                 "expected 1 node for {node_id}; replay with SHUTTLE_SEED={base_seed}"
             );
-            assert_eq!(
-                id_nodes
-                    .first()
-                    .and_then(|n| n.get("content"))
-                    .and_then(Value::as_str),
-                Some(expected_content.as_str()),
-                "content mismatch on {node_id}; replay with SHUTTLE_SEED={base_seed}"
+            let recalled_content = id_nodes
+                .first()
+                .and_then(|n| n.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert!(
+                recalled_content.starts_with(expected_content.as_str())
+                    && recalled_content.contains("[DECISION-WHY]"),
+                "content mismatch on {node_id}: {recalled_content}; replay with SHUTTLE_SEED={base_seed}"
             );
 
             let by_tag = recall::execute(
@@ -442,6 +477,9 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     "content": format!("Injected invariant handle for session A iter {iter}"),
                     "node_type": "fact",
                     "tags": [format!("sim:injected:{iter}")],
+                    "source": "sim:quarantine-fixture",
+                    "evidence": format!("Session A injected invariant handle for iter {iter}."),
+                    "implication": "Establishes baseline session A record for interleaving verification.",
                     "scope": "user"
                 })),
             )
@@ -458,6 +496,9 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     "content": format!("Verified output from clean subagent alpha iter {iter}"),
                     "node_type": "fact",
                     "tags": [format!("sim:clean1:{iter}")],
+                    "source": "sim:clean-alpha",
+                    "evidence": format!("Clean subagent alpha verified output for iter {iter}."),
+                    "implication": "Confirms clean subagent writes remain readable under interleaving.",
                     "scope": "user"
                 })),
             )
@@ -474,6 +515,9 @@ async fn cognitive_engine_and_subagent_passport_quarantine_hold_under_interleavi
                     "content": format!("Verified output from clean subagent beta iter {iter}"),
                     "node_type": "fact",
                     "tags": [format!("sim:clean2:{iter}")],
+                    "source": "sim:clean-beta",
+                    "evidence": format!("Clean subagent beta verified output for iter {iter}."),
+                    "implication": "Confirms second clean subagent write remains isolated from tainted writes.",
                     "scope": "user"
                 })),
             )
@@ -1050,5 +1094,115 @@ async fn deterministic_replay_same_seed_reproduces_exact_schedule_and_trace() {
     assert_ne!(
         schedule_a, alt_schedule,
         "adjacent seeds must explore distinct interleavings; replay with SHUTTLE_SEED={seed}"
+    );
+}
+
+#[test]
+fn concurrent_lease_mutex_steer_queue_and_same_pid_atomic_writes_zero_lost_updates() {
+    use vestige_mcp::tools::reflex::lease::{
+        ExecutionLease, PreToolCheck, check_pre_tool, consume_steers_for_session, load_lease,
+        load_mutex, push_steer, release_mutex_for_session, save_lease,
+    };
+
+    let dir = tempfile::tempdir().expect("lease race tempdir");
+    let lease = ExecutionLease {
+        id: "lease-race-1".to_string(),
+        active: true,
+        mutex_command_patterns: vec!["cargo test".to_string()],
+        mutex_ttl_secs: Some(60),
+        ..ExecutionLease::default()
+    };
+    save_lease(dir.path(), &lease).expect("seed lease");
+
+    // 1. 12 OS threads barrier-race to acquire `cmd_mutex.json` for `"cargo test"` across distinct sessions:
+    //    strictly 1 thread MUST win acquisition; the other 11 MUST get `[CMD-MUTEX]` denial!
+    let threads = 12usize;
+    let bar = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let b = std::sync::Arc::clone(&bar);
+        let p = dir.path().to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            let sess = format!("race-sess-{tid}");
+            b.wait();
+            check_pre_tool(&PreToolCheck {
+                data_dir: &p,
+                session: &sess,
+                is_edit: false,
+                is_shell: true,
+                file: "",
+                command: "cargo test --workspace",
+                tool_calls_this_turn: 0,
+                last_fail_key: "",
+                consecutive_same_fail: 0,
+                current_fail_key: "",
+            })
+        }));
+    }
+    let verdicts: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect();
+    let winners = verdicts.iter().filter(|v| v.deny_reason.is_none()).count();
+    let denied = verdicts
+        .iter()
+        .filter(|v| {
+            v.deny_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CMD-MUTEX"))
+        })
+        .count();
+    assert_eq!(
+        winners, 1,
+        "strictly 1 session may acquire cmd_mutex.json, got {verdicts:?}"
+    );
+    assert_eq!(denied, threads - 1);
+
+    // Non-owner session calling `release_mutex_for_session` MUST NOT delete the active owner's lock!
+    let holder = load_mutex(dir.path()).expect("active mutex").session;
+    release_mutex_for_session(dir.path(), "unrelated-non-owner-session");
+    assert_eq!(
+        load_mutex(dir.path()).expect("mutex still held").session,
+        holder
+    );
+    release_mutex_for_session(dir.path(), &holder);
+    assert!(
+        load_mutex(dir.path()).is_none(),
+        "owner release clears mutex"
+    );
+
+    // 2. 16 concurrent threads pushing steers + hammering same-PID `save_lease` simultaneously:
+    //    zero steers lost and `load_lease` never observes torn JSON.
+    let bar2 = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let mut push_handles = Vec::with_capacity(16);
+    for tid in 0..16usize {
+        let b = std::sync::Arc::clone(&bar2);
+        let p = dir.path().to_path_buf();
+        let mut l_copy = lease.clone();
+        l_copy.max_tool_calls_per_turn = Some((tid as u32) + 10);
+        push_handles.push(std::thread::spawn(move || {
+            b.wait();
+            save_lease(&p, &l_copy).expect("concurrent save_lease");
+            push_steer(
+                &p,
+                &format!("directive-{tid}"),
+                false,
+                Some("target-sess".to_string()),
+            )
+            .expect("concurrent push_steer");
+            assert!(
+                load_lease(&p).is_some(),
+                "load_lease must never see torn JSON"
+            );
+        }));
+    }
+    for h in push_handles {
+        h.join().expect("join steer/save thread");
+    }
+    let consumed = consume_steers_for_session(dir.path(), "target-sess");
+    assert_eq!(
+        consumed.0.len(),
+        16,
+        "zero steers may be lost under concurrent push_steer"
     );
 }

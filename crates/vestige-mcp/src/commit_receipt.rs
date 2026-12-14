@@ -93,7 +93,7 @@ pub fn parse_unified_zero(diff: &str) -> Vec<FileRanges> {
             None => (spec.parse::<u32>().ok(), Some(1)),
         };
         if let (Some(start), Some(count), Some(file)) = (start, count, files.last_mut()) {
-            let end = (start + count).saturating_sub(1);
+            let end = start.saturating_add(count).saturating_sub(1);
             file.ranges.push((start, end.max(start.saturating_sub(1))));
         }
     }
@@ -359,7 +359,19 @@ impl CommitFacts {
 pub fn staged_added_lines(repo: &Path) -> Vec<(String, String)> {
     let diff = git(
         repo,
-        &["diff", "--cached", "-U0", "--no-ext-diff", "--no-color"],
+        &[
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--cached",
+            "-U0",
+            "--no-ext-diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ],
     )
     .unwrap_or_default();
     let mut out: Vec<(String, String)> = Vec::new();
@@ -424,10 +436,11 @@ impl ReceiptStore {
                 let cognitive = std::sync::Arc::new(tokio::sync::Mutex::new(
                     crate::cognitive::CognitiveEngine::new(),
                 ));
-                rt.block_on(crate::tools::smart_ingest::execute(
+                rt.block_on(crate::tools::remember_unified::execute_with_authority(
                     storage,
                     &cognitive,
                     Some(args),
+                    true,
                 ))
             }
         }
@@ -521,11 +534,16 @@ pub fn post_commit(
 /// later ALLOW in the receipts window.
 pub fn open_stops(repo: &Path, window: &str) -> Vec<String> {
     let cwd = repo.display().to_string();
-    let Ok(out) = crate::tools::precedent::execute_wide(
+    let out = match crate::tools::precedent::execute_wide(
         Some(serde_json::json!({"since": window, "cwd": cwd, "decision": "all", "limit": 500})),
         500,
-    ) else {
-        return Vec::new();
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return vec![format!(
+                "operator stop ledger unreadable (fail-closed): {err}"
+            )];
+        }
     };
     let items = out
         .get("items")
@@ -596,8 +614,21 @@ pub fn pre_commit(
     for stop in open_stops(repo, window) {
         problems.push(format!("open Operator stop: {stop}"));
     }
-    if let Some(staged_diff) = git(repo, &["diff", "--cached", "--no-ext-diff", "--no-color"])
-        && !staged_diff.trim().is_empty()
+    if let Some(staged_diff) = git(
+        repo,
+        &[
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ],
+    ) && !staged_diff.trim().is_empty()
     {
         let (_, zombies) =
             crate::tools::causal_frontier::git_native_zombie_matches(repo, &staged_diff);
@@ -637,6 +668,16 @@ pub fn pre_commit(
 
 const HOOK_MARK: &str = "# vestige-git-hook v1";
 
+fn is_rfc822_git_trailer(line: &str) -> bool {
+    let Some((key, val)) = line.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && !val.trim().is_empty()
+        && key.contains('-')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Validate that every commit message explains what changed and why.
 pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
     let Ok(raw) = std::fs::read_to_string(msg_file) else {
@@ -645,48 +686,65 @@ pub fn commit_msg_problems(msg_file: &Path) -> Vec<String> {
             msg_file.display()
         )];
     };
-    let meaningful_lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            !(lower.starts_with("signed-off-by:")
-                || lower.starts_with("co-authored-by:")
-                || lower.starts_with("change-id:"))
-        })
+    let mut trimmed_lines: Vec<&str> = Vec::new();
+    for raw_line in raw.lines() {
+        let t = raw_line.trim();
+        if t.starts_with("# ------------------------ >8 ------------------------") {
+            break;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        trimmed_lines.push(t);
+    }
+    while trimmed_lines.len() > 1
+        && trimmed_lines
+            .last()
+            .is_some_and(|l| is_rfc822_git_trailer(l))
+    {
+        trimmed_lines.pop();
+    }
+    let meaningful_lines: Vec<&str> = trimmed_lines
+        .into_iter()
+        .filter(|line| !is_rfc822_git_trailer(line))
         .collect();
     let Some(&subject) = meaningful_lines.first() else {
-        return vec!["empty commit message — explain what changed and why".to_string()];
+        return vec!["empty commit message: explain what changed and why".to_string()];
     };
-    if subject.starts_with("Merge ")
-        || subject.starts_with("Revert ")
-        || subject.starts_with("fixup! ")
-        || subject.starts_with("squash! ")
-    {
+    let git_dir = msg_file.parent();
+    let real_merge = subject.starts_with("Merge ")
+        && (git_dir.is_some_and(|d| d.join("MERGE_HEAD").is_file())
+            || subject.starts_with("Merge branch ")
+            || subject.starts_with("Merge pull request #")
+            || subject.starts_with("Merge remote-tracking branch "));
+    let real_revert = subject.starts_with("Revert ")
+        && (git_dir.is_some_and(|d| d.join("REVERT_HEAD").is_file())
+            || (subject.starts_with("Revert \"") && subject.ends_with('\"')));
+    if real_merge || real_revert {
         return Vec::new();
     }
-    let body_text = meaningful_lines.join(" ");
-
-    let lower_subject = subject.to_ascii_lowercase();
-    let trivial = matches!(
-        lower_subject.trim_matches(|c: char| !c.is_alphanumeric()),
-        "wip"
-            | "fix"
-            | "update"
-            | "test"
-            | "changes"
-            | "misc"
-            | "tmp"
-            | "asdf"
-            | "commit"
-            | "cleanup"
-            | "done"
-            | "save"
-    );
-    if trivial || body_text.len() < 12 || body_text.split_whitespace().count() < 3 {
+    if subject.starts_with("Merge ") {
         return vec![format!(
-            "commit message `{subject}` does not explain what changed and why (minimum 3 words and 12 characters)"
+            "spoofed Merge commit subject `{subject}` without MERGE_HEAD or canonical branch/PR merge header"
+        )];
+    }
+    let effective_subject = subject
+        .strip_prefix("fixup! ")
+        .or_else(|| subject.strip_prefix("squash! "))
+        .unwrap_or(subject)
+        .trim();
+    let body_text = meaningful_lines.join(" ");
+    let alnum_words = body_text
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    let alnum_chars = effective_subject
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count();
+    if alnum_chars < 8 || body_text.len() < 12 || alnum_words < 3 {
+        return vec![format!(
+            "commit message `{subject}` does not explain what changed and why (minimum 3 alphanumeric words and 12 characters)"
         )];
     }
     Vec::new()
@@ -697,19 +755,19 @@ fn hook_script(kind: &str, exe: &Path) -> String {
     let tail = match kind {
         // Fail closed: a commit cannot land without Vestige checking it.
         "pre-commit" => {
-            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused (git commit --no-verify skips it)\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
+            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige pre-commit: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook pre-commit --repo \"$(git rev-parse --show-toplevel)\"\n"
         }
-        // Fail closed: every commit must carry an explanatory message.
-        "commit-msg" => {
-            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused (git commit --no-verify skips it)\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
+        // Fail closed: every commit or patch must carry an explanatory message.
+        "commit-msg" | "applypatch-msg" => {
+            "if [ ! -x \"$VESTIGE_BIN\" ]; then\n  echo \"vestige commit-msg: $VESTIGE_BIN not found; commit refused\" >&2\n  exit 1\nfi\nexec \"$VESTIGE_BIN\" hook commit-msg --file \"$1\" --repo \"$(git rev-parse --show-toplevel)\"\n"
         }
-        // A post-commit hook cannot undo a commit; it records and never fails.
+        // Post-commit and post-rewrite record receipts for the new HEAD without undoing git history.
         _ => {
             "[ -x \"$VESTIGE_BIN\" ] || exit 0\n\"$VESTIGE_BIN\" hook post-commit --repo \"$(git rev-parse --show-toplevel)\" || true\n"
         }
     };
     format!(
-        "#!/bin/sh\n{HOOK_MARK} ({kind}), installed by `vestige init --git-hooks`.\nVESTIGE_DEFAULT='{exe}'\nVESTIGE_BIN=\"${{VESTIGE_BIN:-$VESTIGE_DEFAULT}}\"\n{tail}"
+        "#!/bin/sh\n{HOOK_MARK} ({kind}), installed by `vestige init --git-hooks`.\nVESTIGE_BIN='{exe}'\n{tail}"
     )
 }
 
@@ -729,7 +787,13 @@ pub fn install_git_hooks(repo: &Path, exe: &Path, force: bool) -> Result<Vec<Str
     };
     std::fs::create_dir_all(&hooks).map_err(|e| e.to_string())?;
     let mut done = Vec::new();
-    for kind in ["pre-commit", "commit-msg", "post-commit"] {
+    for kind in [
+        "pre-commit",
+        "commit-msg",
+        "applypatch-msg",
+        "post-commit",
+        "post-rewrite",
+    ] {
         let path = hooks.join(kind);
         let body = hook_script(kind, exe);
         if let Ok(existing) = std::fs::read_to_string(&path) {

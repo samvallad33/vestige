@@ -311,7 +311,7 @@ test('3. Fail-closed Operator Gate + mandatory precedent(query="stops") verified
       tool_input: { command: 'git status' },
     });
     assert.equal(codexFollowup.json.hookSpecificOutput.permissionDecision, 'deny');
-    assert.match(codexFollowup.json.hookSpecificOutput.permissionDecisionReason, /precedent\(query="stops"\)/);
+    assert.match(codexFollowup.json.hookSpecificOutput.permissionDecisionReason, /recall\(query="op-receipt"\)/);
 
     // Cursor beforeShellExecution -> exit 0 + { permission: "deny", agent_message, user_message }
     const cursorBlock = env.callBridge('cursor', 'beforeShellExecution', {
@@ -404,7 +404,7 @@ test('5. Live vestige-mcp Zero-Prompt Recall & Prompt Memory Injection across Co
     const reqs = [
       JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'multi-e2e', version: '7.0.0' } } }),
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
-      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'remember', arguments: { action: 'save', node_type: 'fact', content: 'Standalone deployment target uses baremetal Kubernetes workers with WireGuard mesh.', tags: ['deploy', 'pinned'] } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'remember', arguments: { node_type: 'fact', content: 'Standalone deployment target uses baremetal Kubernetes workers with WireGuard mesh.', source: 'infra-spec:v7', evidence: 'Cluster manifest configures WireGuard mesh across baremetal worker nodes.', implication: 'All multi-runtime session and prompt recalls must surface WireGuard topology.', tags: ['deploy', 'pinned'] } } }),
     ].join('\n') + '\n';
     const seed = spawnSync(VESTIGE_MCP_BIN, ['--data-dir', env.dataDir], { input: reqs, encoding: 'utf8', timeout: 15000, windowsHide: true });
     assert.equal(seed.status, 0, seed.stderr);

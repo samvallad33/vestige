@@ -257,6 +257,7 @@ fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
             "export archive entry count {count} exceeds wire bounds"
         )));
     }
+    let mut seen = std::collections::BTreeSet::new();
     let mut off = 4usize;
     for _ in 0..count {
         let nlen = read_u32_le(bytes, off, "entry filename length")?;
@@ -275,6 +276,11 @@ fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
                 "disallowed export archive entry {name}"
             )));
         }
+        if !seen.insert(name.to_string()) {
+            return Err(MeshError::Export(format!(
+                "duplicate export archive entry {name}"
+            )));
+        }
         let clen = read_u32_le(bytes, off, "entry payload length")?;
         off += 4;
         if clen > bytes.len().saturating_sub(off) {
@@ -291,6 +297,7 @@ fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), MeshError> {
     if off != bytes.len() {
         return Err(MeshError::Export("trailing bytes in export archive".into()));
     }
+    crate::sync::sync_dir(dir)?;
     Ok(())
 }
 

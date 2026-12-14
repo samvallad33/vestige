@@ -21,7 +21,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|run_shell_command|send_command_input|command|Bash|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch|apply_diff|multi_edit|notebook_edit|create_file|Edit|Write|call_mcp_tool|mcp_vestige.*|search_web|web_search|read_url_content|fetch_url|invoke_subagent|Task|Agent|manage_task|swarm|run_workflow|browser_.*",
+        "matcher": "run_command|run_commands|shell_command|execute_bash|run_shell_command|send_command_input|command|Bash|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|apply_patch|apply_diff|multi_edit|notebook_edit|create_file|Edit|Write|call_mcp_tool|mcp_vestige.*|WebSearch|WebFetch|webfetch|google_web_search|search_web|web_search|read_url_content|fetch_url|invoke_subagent|Task|Agent|manage_task|swarm|run_workflow|browser_.*",
         "hooks": [
           {
             "type": "command",

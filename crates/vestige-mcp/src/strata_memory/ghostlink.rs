@@ -26,7 +26,9 @@ use vestige_core::composition::{
 };
 use vestige_core::storage::NeverComposedCandidate;
 
-use super::{StrataMemory, blocking_secrets, live_memory, map_store, receipt_id_for, retrievable};
+use super::{
+    StrataMemory, blocking_secrets_in, live_memory, map_store, receipt_id_for, retrievable,
+};
 
 /// What no lens ever uses to admit, rank, pair or explain.
 pub const NEVER_USES: &[&str] = &[
@@ -2060,7 +2062,6 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
         if let Some(key) = &record.source
             && key.system.starts_with(HARDEN_SOURCE_PREFIX)
             && key.project.is_empty()
-            && key.id.is_empty()
         {
             present
                 .entry(key.system.clone())
@@ -2080,7 +2081,26 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
             }));
             continue;
         }
-        let secrets = blocking_secrets(&seed.content);
+        let mut all_texts = vec![
+            seed.law_id.as_str(),
+            seed.name.as_str(),
+            seed.content.as_str(),
+        ];
+        all_texts.extend(seed.tags.iter().map(String::as_str));
+        if let Some(bad_u) = all_texts.iter().find_map(|t| {
+            crate::tools::bot_fleet::scan_concealed_unicode(t)
+                .into_iter()
+                .next()
+        }) {
+            out.push(json!({
+                "lawId": seed.law_id,
+                "name": seed.name,
+                "decision": "failed",
+                "error": format!("UNICODE_CONCEALMENT_REJECTED: {} ({})", bad_u.kind, bad_u.codepoint),
+            }));
+            continue;
+        }
+        let secrets = blocking_secrets_in(all_texts);
         if !secrets.is_empty() {
             out.push(json!({
                 "lawId": seed.law_id,
@@ -2096,7 +2116,7 @@ pub fn harden_with(memory: &StrataMemory, seeds: &[HardenSeed]) -> Vec<Value> {
                 source: Some(strata::store::SourceKey {
                     system: source,
                     project: String::new(),
-                    id: String::new(),
+                    id: seed.law_id.clone(),
                 }),
                 source_updated_at_ms: None,
                 node_type: "pattern".to_string(),

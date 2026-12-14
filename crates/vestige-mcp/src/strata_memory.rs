@@ -523,8 +523,9 @@ impl StrataMemory {
     ) -> Result<Self, StorageError> {
         let data_dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)?;
-        let store =
+        let mut store =
             strata::store::StrataStore::open_with_policy(&data_dir, policy).map_err(map_store)?;
+        store.enable_strict_provenance();
         Ok(Self {
             log_dir: data_dir.join("log"),
             data_dir,
@@ -906,7 +907,11 @@ fn retire_live(
         .ingest_in_scope(
             strata::store::IngestInput {
                 content: ".".into(),
-                source: None,
+                source: Some(strata::store::SourceKey {
+                    system: "system:retire-anchor".into(),
+                    project: scope.clone(),
+                    id: id.to_string(),
+                }),
                 source_updated_at_ms: None,
                 node_type: "fact".into(),
                 tags: Vec::new(),
@@ -1633,17 +1638,30 @@ fn store_provenance(input: &IngestInput) -> (Option<strata::store::SourceKey>, O
             updated,
         );
     }
+    let content_digest = strata::store::canonical::canonical_hash_hex(&input.content);
     if let Some(label) = nonempty(input.source.as_deref()) {
         return (
             Some(strata::store::SourceKey {
                 system: label.to_string(),
                 project: String::new(),
-                id: String::new(),
+                id: content_digest,
             }),
             updated,
         );
     }
-    (None, updated)
+    let fallback_kind = if input.node_type.trim().is_empty() {
+        "fact"
+    } else {
+        input.node_type.trim()
+    };
+    (
+        Some(strata::store::SourceKey {
+            system: format!("vestige:{fallback_kind}"),
+            project: String::new(),
+            id: content_digest,
+        }),
+        updated,
+    )
 }
 
 fn to_store_input(input: &IngestInput) -> strata::store::IngestInput {
@@ -1772,6 +1790,12 @@ fn apply_store_provenance(node: &mut KnowledgeNode, record: &strata::store::Node
             node.source_envelope = Some(envelope_with(None, None, None, updated));
         }
         return;
+    }
+    if key.project.is_empty()
+        && !key.system.starts_with("vestige:")
+        && key.id == strata::store::canonical::canonical_hash_hex(&record.content)
+    {
+        node.source = Some(key.system.clone());
     }
     node.source_envelope = Some(envelope_with(
         Some(key.system.clone()),
@@ -2573,6 +2597,16 @@ impl MemoryStoreSend for StrataMemory {
         target: &str,
         region: &[u8],
     ) -> Result<(String, String), StorageError> {
+        let secret_hits = blocking_secrets(target);
+        if !secret_hits.is_empty() {
+            return Err(StorageError::SecretDetected { kinds: secret_hits });
+        }
+        if let Some(first) = crate::tools::bot_fleet::scan_concealed_unicode(target).first() {
+            return Err(StorageError::Init(format!(
+                "UNICODE_CONCEALMENT_REJECTED in projection target: {} ({})",
+                first.kind, first.codepoint
+            )));
+        }
         let hash = blake3::hash(region).to_hex().to_string();
         let mut store = self.lock();
         for id in memory_ids {
@@ -2582,14 +2616,15 @@ impl MemoryStoreSend for StrataMemory {
         }
         let mut sources: Vec<String> = memory_ids.to_vec();
         if sources.is_empty() {
-            // No memory to point from. A projection record is the source of
-            // the one projected_to edge. It is not a decision, pattern, or
-            // durable tag, so a later preview does not select it.
             let id = store
                 .ingest_in_scope(
                     strata::store::IngestInput {
                         content: target.to_string(),
-                        source: None,
+                        source: Some(strata::store::SourceKey {
+                            system: "system:projection".into(),
+                            project: "projection".into(),
+                            id: hash.clone(),
+                        }),
                         source_updated_at_ms: None,
                         node_type: "projection".into(),
                         tags: Vec::new(),
@@ -4143,6 +4178,12 @@ impl MemoryStoreSend for StrataMemory {
         if new_content.trim().is_empty() {
             return Err(StorageError::Init("content must not be empty".into()));
         }
+        if let Some(first) = crate::tools::bot_fleet::scan_concealed_unicode(new_content).first() {
+            return Err(StorageError::Init(format!(
+                "UNICODE_CONCEALMENT_REJECTED: refused invisible {} ({}) at char offset {}",
+                first.kind, first.codepoint, first.char_offset
+            )));
+        }
         let kinds = blocking_secrets(new_content);
         if !kinds.is_empty() {
             return Err(StorageError::SecretDetected { kinds });
@@ -4151,11 +4192,8 @@ impl MemoryStoreSend for StrataMemory {
         if store.get_node(id).is_none() {
             return Err(StorageError::NotFound(id.to_string()));
         }
-        // An edit admits a successor and retires this node, and a retired
-        // node has no anchors. Read them first so the code evidence moves
-        // with the memory (SQLite edits in place and keeps them).
-        let anchors = store.anchors_for(id);
-        let (successor, _) = store
+        // StrataStore::edit now migrates prior code anchors inside the same tool_call transaction.
+        store
             .edit(
                 id,
                 new_content,
@@ -4166,20 +4204,6 @@ impl MemoryStoreSend for StrataMemory {
                 },
             )
             .map_err(map_store)?;
-        if !anchors.is_empty() {
-            let moved = anchors
-                .into_iter()
-                .map(|anchor| strata::store::AnchorRecord {
-                    node_id: successor.clone(),
-                    ..anchor
-                })
-                .collect();
-            // Same anchor ids, so they move rather than duplicate. The edit
-            // already stands; a failure here is reported, not rolled back.
-            if let Err(err) = store.record_anchors(moved) {
-                tracing::warn!(memory_id = %successor, error = %err, "edit kept the memory but not its code anchors");
-            }
-        }
         Ok(())
     }
 }

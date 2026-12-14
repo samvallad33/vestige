@@ -55,10 +55,10 @@ jobs:
           done
           INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"boot","version":"1"}}}'
           READY='{"jsonrpc":"2.0","method":"notifications/initialized"}'
-          CALL='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_status","arguments":{"view":"health"}}}'
+          CALL='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session","arguments":{"action":"status"}}}'
           for i in 1 2; do
             printf '%s\n' "$INIT" "$READY" "$CALL" \
-              | timeout 20 target/debug/vestige-mcp --no-http --data-dir "$DIR" > "/tmp/boot-$i.json"
+              | timeout 20 target/debug/vestige-mcp --control-plane --no-http --data-dir "$DIR" > "/tmp/boot-$i.json"
             grep -q '"id":1' "/tmp/boot-$i.json"
             grep -q '"id":2' "/tmp/boot-$i.json"
             if grep -q 'SQLite store creation is disabled' "/tmp/boot-$i.json"; then

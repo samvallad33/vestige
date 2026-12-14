@@ -76,14 +76,17 @@ pub(in crate::retrieval) fn is_contradiction_or_audit_query(q_text: &str) -> boo
 
 /// Closed-class negative-polarity query detector (`#853`).
 /// hardcode-scan: closed-class (English negation auxiliaries and adverbs only).
-fn query_is_negated(q_text: &str) -> bool {
+pub fn query_is_negated(q_text: &str) -> bool {
     let low = q_text.to_ascii_lowercase();
-    low.contains("didn't")
+    if low.contains("didn't")
         || low.contains("doesn't")
         || low.contains("don't")
-        || low.contains(" not ")
-        || low.contains(" never ")
         || low.contains("no longer")
+    {
+        return true;
+    }
+    low.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|tok| tok == "not" || tok == "never")
 }
 
 #[inline]

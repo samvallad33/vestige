@@ -27,15 +27,24 @@ class VestigeCausalMemory:
         *,
         sender: Optional[str] = None,
         links: Optional[list[str]] = None,
+        node_type: str = "fact",
+        source: Optional[str] = None,
+        evidence: Optional[str] = None,
+        implication: Optional[str] = None,
+        decision_why: Optional[dict[str, Any]] = None,
     ) -> ProofReceipt:
         tags = [f"swarm:{self.swarm_name}"]
         if sender:
             tags.append(f"sender:{sender}")
         return self.client.remember(
             content,
-            node_type="decision",
+            node_type=node_type,
             tags=tags,
             links=links,
+            source=source or f"autogen:{sender or self.swarm_name}",
+            evidence=evidence or f"AutoGen swarm message recorded by {sender or self.swarm_name}",
+            implication=implication or "Retained for causal coordination across AutoGen agents",
+            decision_why=decision_why,
             scope=self.scope,
         )
 

@@ -81,9 +81,9 @@ pub fn schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["walk", "prove", "fence", "why_not", "ablate"],
+                "enum": ["walk", "fence", "prove"],
                 "default": "walk",
-                "description": "'walk' follows recorded causal edges backward (enriched with diverse_causes, interaction_pairs, zombie_oscillations, trust_audit, env_drift). 'prove' bundles Reflex test witnesses. 'fence' runs forward Chesterton's Fence pre-edit blame+Strata walk and zombie patch-id tombstone check. 'why_not' proves the minimal graph obstruction explaining why expected_id was not reached. 'ablate' runs isolated-worktree Halpern-Pearl counterfactual hunk ablation + tautological test rejection."
+                "description": "'walk' follows recorded causal edges backward. 'fence' runs forward Chesterton's Fence pre-edit blame+Strata guard check. 'prove' bundles signed Reflex test witnesses."
             },
             "from_handle": {
                 "type": "string",
@@ -290,12 +290,38 @@ fn strip_hook_injected_walk_defaults(args: Option<Value>) -> Option<Value> {
 }
 
 pub async fn execute(storage: &Arc<Storage>, args: Option<Value>) -> Result<Value, String> {
+    execute_with_authority(storage, args, false).await
+}
+
+pub async fn execute_with_authority(
+    storage: &Arc<Storage>,
+    args: Option<Value>,
+    is_control_plane: bool,
+) -> Result<Value, String> {
     // Check action
     let action = args
         .as_ref()
         .and_then(|a| a.get("action"))
         .and_then(|v| v.as_str())
         .unwrap_or("walk");
+
+    if !is_control_plane && !matches!(action, "walk" | "fence" | "prove") {
+        return Err(format!(
+            "unsupported causal_walk action '{action}' on agent surface; use 'walk', 'fence', or 'prove'."
+        ));
+    }
+    if !is_control_plane
+        && args
+            .as_ref()
+            .and_then(|a| a.get("promote"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Err(
+            "causal_walk promote=true is disabled because heuristic co-occurrence is not verified causality; record verified edges via remember(links=[{'kind':'evidence_of','to':'<id>'}], ...)."
+                .to_string(),
+        );
+    }
 
     if !matches!(action, "walk" | "prove" | "fence" | "why_not" | "ablate") {
         return Err(format!(
@@ -1642,9 +1668,16 @@ fn walk_payload(storage: &Arc<Storage>, scope: &str, walk: &WalkOut) -> Value {
         text
     });
     let ingest_hints = build_ingest_hints(walk, scope);
+    let walk_status = if walk.needs_report.is_some() {
+        "needs_report"
+    } else if walk.causes.is_empty() {
+        "no_causes"
+    } else {
+        "completed"
+    };
     json!({
         "tool": "causal_walk",
-        "status": "completed",
+        "status": walk_status,
         "scope": scope,
         "direction": "backward",
         "emptyBecause": empty_because,

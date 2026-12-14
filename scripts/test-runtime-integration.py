@@ -20,7 +20,7 @@ def run(binary, output):
     calls = []
     with tempfile.TemporaryDirectory(prefix="vestige-runtime-proof-") as temp:
         with StdioMcp(
-            [str(binary.resolve()), "--no-http", "--data-dir", temp],
+            [str(binary.resolve()), "--control-plane", "--no-http", "--data-dir", temp],
             env={"VESTIGE_DASHBOARD_ENABLED": "false", "RUST_LOG": "error"},
             timeout=60,
         ) as mcp:

@@ -13,24 +13,23 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyncPurpose {
-    /// Segment data sync — the only kind counted by the test failpoint.
+    /// Segment data sync — counted by the `failpoints` segment sync hook.
     Segment,
     /// Watermark / lock / metadata sync.
     Metadata,
 }
 
-// Failpoint hooks (test-only): SYNC_COUNT counts segment syncs since the last
-// reset; setting FAIL_ON_SYNC_N to n makes the n-th segment sync return an
-// injected error so tests can drive the deliberate-panic path.
-
-// Full-disk simulation. `FRAME_WRITE_BUDGET` is the number of frame writes
-// that still succeed (-1 = unlimited); once it reaches 0 every frame write
-// fails with a storage-full error. `FULL_SITES` is a bitmask of the other
-// write sites (`Site`) that fail with the same error.
 #[cfg(feature = "failpoints")]
 static FRAME_WRITE_BUDGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 #[cfg(feature = "failpoints")]
 static FULL_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "failpoints")]
+static SYNC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "failpoints")]
+static FAIL_ON_SYNC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "failpoints")]
+static SYNC_TRACE: std::sync::Mutex<Vec<failpoints::SyncBarrier>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// A write site that can hit a full disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,12 +105,51 @@ pub(crate) fn set_frame_write_budget(n: Option<u32>) {
 /// Public fault-injection hooks for downstream integration tests.
 #[cfg(feature = "failpoints")]
 pub mod failpoints {
-    use super::{Site, set_frame_write_budget, set_site_full};
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        FAIL_ON_SYNC_N, SYNC_COUNT, SYNC_TRACE, Site, set_frame_write_budget, set_site_full,
+    };
+
+    /// Recorded durability barrier emitted during commit, seal, or metadata publish.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SyncBarrier {
+        SegmentData,
+        MetadataFile,
+        Directory,
+    }
+
+    /// Non-frame write sites controllable individually in DST tests.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WriteSite {
+        HeadState,
+        Lock,
+        Key,
+        SegmentHeader,
+        Trailer,
+    }
+
+    impl WriteSite {
+        fn to_site(self) -> Site {
+            match self {
+                Self::HeadState => Site::HeadState,
+                Self::Lock => Site::Lock,
+                Self::Key => Site::Key,
+                Self::SegmentHeader => Site::SegmentHeader,
+                Self::Trailer => Site::Trailer,
+            }
+        }
+    }
 
     /// Let `n` more frame writes succeed, then fail every one with a
     /// storage-full error. `None` disarms the failpoint.
     pub fn frame_writes_succeed(n: Option<u32>) {
         set_frame_write_budget(n);
+    }
+
+    /// Arm or disarm a specific non-frame write site.
+    pub fn set_write_site_full(site: WriteSite, full: bool) {
+        set_site_full(site.to_site(), full);
     }
 
     /// Fail the lock, key, segment-header, head-state and trailer writes.
@@ -126,10 +164,53 @@ pub mod failpoints {
             set_site_full(site, full);
         }
     }
+
+    /// Reset segment sync counter and optionally inject an I/O error on the `n`-th
+    /// (1-indexed) segment sync (`None` or `Some(0)` disarms).
+    pub fn fail_on_segment_sync(nth: Option<u64>) {
+        SYNC_COUNT.store(0, Ordering::SeqCst);
+        FAIL_ON_SYNC_N.store(nth.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Clear recorded durability barriers.
+    pub fn clear_sync_trace() {
+        if let Ok(mut guard) = SYNC_TRACE.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Snapshot recorded durability barriers since last clear.
+    pub fn take_sync_trace() -> Vec<SyncBarrier> {
+        SYNC_TRACE
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
 }
 
 pub(crate) fn sync_file(file: &File, purpose: SyncPurpose) -> io::Result<()> {
-    let _ = purpose; // only read by the test hook above
+    #[cfg(feature = "failpoints")]
+    {
+        use std::sync::atomic::Ordering;
+        let barrier = match purpose {
+            SyncPurpose::Segment => {
+                let n = SYNC_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+                let target = FAIL_ON_SYNC_N.load(Ordering::SeqCst);
+                if target != 0 && n == target {
+                    return Err(io::Error::other(format!(
+                        "failpoint: injected segment sync failure on sync #{n}"
+                    )));
+                }
+                failpoints::SyncBarrier::SegmentData
+            }
+            SyncPurpose::Metadata => failpoints::SyncBarrier::MetadataFile,
+        };
+        if let Ok(mut guard) = SYNC_TRACE.lock() {
+            guard.push(barrier);
+        }
+    }
+    #[cfg(not(feature = "failpoints"))]
+    let _ = purpose;
     platform_sync(file)
 }
 
@@ -149,17 +230,15 @@ fn platform_sync(file: &File) -> io::Result<()> {
 }
 
 /// Durability barrier for directory entries (segment creation, watermark rename).
-///
-/// Unix: fsync the directory. Windows has no equivalent: `File::open` on a
-/// directory fails with ERROR_ACCESS_DENIED (os error 5), which made every
-/// `StrataLog::open` fail there. NTFS records the entry change in its
-/// metadata journal; there is no per-directory barrier to call, so on
-/// Windows this is a no-op and a new entry is as durable as NTFS makes it.
 #[allow(
     clippy::unnecessary_wraps,
     reason = "unix implementation returns io::Result<()> from directory sync"
 )]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(feature = "failpoints")]
+    if let Ok(mut guard) = SYNC_TRACE.lock() {
+        guard.push(failpoints::SyncBarrier::Directory);
+    }
     #[cfg(unix)]
     {
         std::fs::File::open(dir)?.sync_all()

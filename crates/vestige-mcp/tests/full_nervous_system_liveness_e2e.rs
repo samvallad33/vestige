@@ -415,25 +415,32 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools/list array");
-    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    for required in [
-        "session",
-        "remember",
-        "recall",
-        "curate",
-        "causal_walk",
-        "precedent",
-    ] {
-        assert!(
-            tool_names.contains(&required),
-            "missing required MCP tool {required} in {tool_names:?}"
-        );
-    }
+    let mut tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    tool_names.sort_unstable();
+    assert_eq!(
+        tool_names,
+        vec!["causal_walk", "recall", "remember"],
+        "Agent MCP surface must expose strictly 3 tools"
+    );
 
-    let session_resp = mcp.call_tool("session", &json!({ "action": "status" }));
+    let blocked_session = mcp.call_tool("session", &json!({ "action": "status" }));
+    assert_eq!(
+        blocked_session["result"]["isError"],
+        Value::Bool(true),
+        "session(status) must be blocked on Agent surface: {blocked_session}"
+    );
+
+    let mut cp_mcp = StdioMcpClient::spawn(
+        Path::new(env!("CARGO_BIN_EXE_vestige-mcp")),
+        &["--control-plane"],
+        &data_dir,
+        &home,
+    );
+    assert!(cp_mcp.initialize().get("result").is_some());
+    let session_resp = cp_mcp.call_tool("session", &json!({ "action": "status" }));
     assert!(
         session_resp["result"]["isError"] != Value::Bool(true),
-        "session(status) failed: {session_resp}"
+        "control-plane session(status) failed: {session_resp}"
     );
 
     // Authority-tag gate: public MCP `remember` must reject reserved `owner-directive` tag.
@@ -486,7 +493,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     );
 
     // `session(action='codebase')` `remember_decision` and `remember_pattern` must reject missing `decision_why`.
-    let bad_codebase_decision = mcp.call_tool(
+    let bad_codebase_decision = cp_mcp.call_tool(
         "session",
         &json!({
             "action": "codebase",
@@ -503,7 +510,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         "codebase remember_decision without decision_why must be rejected: {bad_codebase_decision}"
     );
 
-    let bad_codebase_pattern = mcp.call_tool(
+    let bad_codebase_pattern = cp_mcp.call_tool(
         "session",
         &json!({
             "action": "codebase",
@@ -521,7 +528,7 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
     );
 
     // Rewriting with full `decision_why` succeeds and arms `[DECISION-WHY]` + `has:decision-why`.
-    let good_codebase_decision = mcp.call_tool(
+    let good_codebase_decision = cp_mcp.call_tool(
         "session",
         &json!({
             "action": "codebase",
@@ -588,11 +595,14 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         "vestige hook commit-msg must accept explained commit message: {cm_good_err}"
     );
 
-    // Valid fact memory writes cleanly through the Strata signed log + FSRS-7 gate.
+    // Valid fact memory with Research-Why writes cleanly through the Agent 3-tool Strata signed log + FSRS-7 gate.
     let rem_resp = mcp.call_tool(
         "remember",
         &json!({
             "content": "All release artifacts for v7.2.1 use the 4-crate Strata workspace.",
+            "source": "Cargo.toml#workspace",
+            "evidence": "Workspace members list strictly strata, vestige-core, vestige-hook, and vestige-mcp.",
+            "implication": "Release scripts build and verify only the 4 workspace crates.",
             "tags": ["architecture", "v7.2.1"]
         }),
     );
@@ -613,13 +623,18 @@ fn full_nervous_system_end_to_end_wiring_and_liveness() {
         "recall(handle) failed: {recall_resp}"
     );
 
-    let curate_resp = mcp.call_tool("curate", &json!({ "action": "promote", "id": mem_id }));
+    let curate_resp = cp_mcp.call_tool("curate", &json!({ "action": "promote", "id": mem_id }));
     assert!(
         curate_resp["result"]["isError"] != Value::Bool(true),
         "curate(promote) failed: {curate_resp}"
     );
 
-    let prec_resp = mcp.call_tool("precedent", &json!({ "rule": "OP-001" }));
+    let prec_resp = cp_mcp.call_tool("precedent", &json!({ "rule": "OP-001" }));
+    drop(cp_mcp);
+    assert!(
+        data_dir.join(".serve.control").exists(),
+        "live vestige-mcp must create .serve.control token"
+    );
     assert!(
         prec_resp["result"]["isError"] != Value::Bool(true),
         "precedent(OP-001) failed: {prec_resp}"

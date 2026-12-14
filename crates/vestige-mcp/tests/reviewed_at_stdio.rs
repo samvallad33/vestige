@@ -53,6 +53,7 @@ struct StdioServer {
 impl StdioServer {
     fn spawn(data_dir: &Path) -> Self {
         let mut child = Command::new(mcp_bin())
+            .arg("--control-plane")
             .args(["--no-http", "--data-dir"])
             .arg(data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")

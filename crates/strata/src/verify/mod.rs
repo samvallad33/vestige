@@ -811,7 +811,7 @@ fn embedded_receipt_key(frames: &[readonly::ScannedFrame]) -> Option<[u8; 32]> {
     use strata::migrate::records::{KIND_MIGRATION_RECEIPT, decode_receipt};
     let frame = frames
         .iter()
-        .find(|frame| frame.kind == KIND_MIGRATION_RECEIPT)?;
+        .rfind(|frame| frame.kind == KIND_MIGRATION_RECEIPT)?;
     decode_receipt(&frame.payload)
         .ok()
         .map(|receipt| receipt.verifying_key)

@@ -54,6 +54,9 @@ pub fn load_snapshot(data_dir: &Path) -> CompiledRuleSet {
     if parsed.schema_version < RULES_SCHEMA_VERSION {
         return CompiledRuleSet::default();
     }
+    if parsed.sha256 != canonical_rules_sha256(&parsed.rules) {
+        return CompiledRuleSet::default();
+    }
     parsed
 }
 

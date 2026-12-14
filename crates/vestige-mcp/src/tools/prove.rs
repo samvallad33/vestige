@@ -214,6 +214,23 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
         .merge(repo_cfg)
         .commands;
     let claims = claims::derive(&tree, &records, &allowlist);
+    let open_stops_count = stops.values().filter(|s| s.closed_by.is_none()).count();
+    let non_green_claims = claims
+        .iter()
+        .filter(|c| c.status != claims::Status::Green)
+        .count();
+    let all_proven = !entries.is_empty()
+        && unverified.is_empty()
+        && open_stops_count == 0
+        && !claims.is_empty()
+        && non_green_claims == 0;
+    if matches!(out, Out::File | Out::Notes | Out::Both) && !all_proven {
+        return Err(format!(
+            "PROVE_SEAL_REFUSED: refusing to seal proof bundle for commit {commit} (tree {tree}) — witnesses={}, unverified={}, open_stops={open_stops_count}, non_green_claims={non_green_claims}. Run allowlisted witness tests green and close open Operator stops via remember(closes=[...]) before sealing.",
+            entries.len(),
+            unverified.len()
+        ));
+    }
     let statement = Statement::new(Predicate {
         commit: commit.clone(),
         tree: tree.clone(),
@@ -257,6 +274,7 @@ pub fn prove(storage: &Arc<Storage>, repo: &Path, rev: &str, out: Out) -> Result
     let count = |s: claims::Status| claims.iter().filter(|c| c.status == s).count();
     Ok(json!({
         "action": "prove",
+        "status": if all_proven { "proven" } else { "unproven" },
         "commit": commit,
         "tree": tree,
         "signer": actor.did(),

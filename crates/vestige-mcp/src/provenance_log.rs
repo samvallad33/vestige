@@ -134,6 +134,12 @@ fn ingest_if_absent(
     content: &str,
     tags: &[String],
 ) -> Result<bool, String> {
+    if let Some(first) = crate::tools::bot_fleet::scan_concealed_unicode(content).first() {
+        return Err(format!(
+            "UNICODE_CONCEALMENT_REJECTED in provenance_log: {} ({})",
+            first.kind, first.codepoint
+        ));
+    }
     if store
         .nodes()
         .iter()
@@ -141,10 +147,16 @@ fn ingest_if_absent(
     {
         return Ok(false);
     }
+    let digest = blake3::hash(content.as_bytes()).to_hex().to_string();
     store
         .ingest_in_scope(
             IngestInput {
                 content: content.to_string(),
+                source: Some(strata::store::SourceKey {
+                    system: "system:provenance".to_string(),
+                    project: String::new(),
+                    id: digest,
+                }),
                 node_type: "provenance".to_string(),
                 tags: tags.to_vec(),
                 created_at_ms: Some(0),

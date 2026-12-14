@@ -41,7 +41,16 @@ mod seating;
 
 // Flatten core pipeline modules into `retrieval::` while preserving exact crate visibility
 // for all 8 stage submodules and their children (`seating::c2`, `rank::stage*`, `index::rsb`, etc.).
+pub use self::fusion::hogbom_clean_vcg_q16::{div_q16, mul_q16};
+pub use self::fusion::kemeny_mrf::{
+    ieee754_bits_to_q16, log2_u64_q16, nqc_locks_incumbent, shannon_ic_q16,
+};
+pub use self::fusion::pit_commensuration_q16::{
+    channel_nqc_weight_q16, empirical_pit_surprisal_q16, fuse_channels_pit_nqc_q16,
+};
 use self::fusion::*;
+pub use self::graph::ghostcurrent_mdl_q16::query_is_negated;
+pub use self::graph::ghostlink_dgs::{integer_sqrt, ochiai_divergence_q16};
 use self::graph::*;
 pub use self::index::*;
 use self::lexical::*;

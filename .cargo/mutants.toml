@@ -5,24 +5,12 @@ timeout_multiplier = 3.0
 minimum_test_timeout = 15
 examine_globs = [
   "crates/vestige-hook/src/**/*.rs",
-  "crates/vestige-rules/src/**/*.rs",
   "crates/vestige-mcp/src/native_gate.rs",
   "crates/vestige-mcp/src/seed_provider.rs",
   "crates/vestige-mcp/src/tools/reflex/enforce.rs",
   "crates/vestige-mcp/src/tools/remember_unified.rs",
 ]
-exclude_globs = [
-  "crates/vestige-hook/src/proptest_frontier.rs",
-]
-# Exclude CLI entrypoint, stdout printer, and low-level manual byte/index scanner loops
-# whose cursor increments (`i += 1`) mutate into infinite-loop timeouts and are already
-# fuzz-tested by proptest_frontier and Rust-vs-JS differential E2E suites.
 exclude_re = [
   "in main$",
   "emit_dispatch_output",
-  "extract_embedded_shell_fragments",
-  "tokenize_shell_segment",
-  "split_shell_segments_depth",
-  "strip_shell_wrappers",
-  "strip_inline_code_and_links_line",
 ]

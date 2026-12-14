@@ -22,7 +22,7 @@ const NQC_MAX_W_Q16: u64 = Q16_ONE * 2;
 
 /// Transform raw non-negative `Q16.16` channel scores into Empirical-CDF upper-tail
 /// survival surprisal $-\log_2(1 - U_m(d))$ in `Q16.16`. Zero entries remain `0`.
-pub(in crate::retrieval) fn empirical_pit_surprisal_q16(raw_q16: &[u64]) -> Vec<u64> {
+pub fn empirical_pit_surprisal_q16(raw_q16: &[u64]) -> Vec<u64> {
     let total = raw_q16.len();
     let mut out = vec![0u64; total];
     let mut active: Vec<(u64, usize)> = raw_q16
@@ -61,7 +61,7 @@ pub(in crate::retrieval) fn empirical_pit_surprisal_q16(raw_q16: &[u64]) -> Vec<
 
 /// Compute Shtok et al. (2012) Normalized Query Commitment ($\text{NQC}_m$) weight in `Q16.16`:
 /// `sigma(top_k) / max(1, mean_all_positive)`, clamped to `[0.25, 2.0]` in `Q16.16`.
-pub(in crate::retrieval) fn channel_nqc_weight_q16(raw_q16: &[u64], top_k: usize) -> u64 {
+pub fn channel_nqc_weight_q16(raw_q16: &[u64], top_k: usize) -> u64 {
     let mut active: Vec<u64> = raw_q16.iter().copied().filter(|&v| v > 0).collect();
     if active.len() < 2 {
         return if active.is_empty() { 0 } else { Q16_ONE };
@@ -91,7 +91,7 @@ pub(in crate::retrieval) fn channel_nqc_weight_q16(raw_q16: &[u64], top_k: usize
 /// Commensurate and fuse multiple scoring channels (`(channel_scores_q16, prior_weight_q16)`)
 /// using PIT upper-tail survival surprisal weighted by each channel's live NQC commitment,
 /// scaled cleanly into `[0, cap_q16]`.
-pub(in crate::retrieval) fn fuse_channels_pit_nqc_q16(
+pub fn fuse_channels_pit_nqc_q16(
     len: usize,
     channels: &[(&[u64], u64)],
     nqc_top_k: usize,

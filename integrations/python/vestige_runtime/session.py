@@ -24,6 +24,8 @@ class DeveloperSession:
             self.selected = {"memory_status"}
         elif "session" in names:
             self.selected = {"session"}
+        elif names and names <= {"recall", "causal_walk", "remember"}:
+            self.selected = set(names)
         else:
             raise ValueError("catalog has no discovery tool")
         select_tool_definitions(self.catalog, self.selected)
@@ -90,9 +92,25 @@ class DeveloperSession:
                 for block in result["content"]
                 if block.get("type") == "text"
             ]
-            if len(texts) != 1:
+            if not texts:
                 raise ValueError("expected one structured JSON tool result")
-            result = json.loads(texts[0])
+            if len(texts) == 1:
+                result = json.loads(texts[0])
+            else:
+                parsed_obj = None
+                for t_block in texts:
+                    if not isinstance(t_block, str):
+                        continue
+                    try:
+                        cand = json.loads(t_block)
+                        if isinstance(cand, dict):
+                            parsed_obj = cand
+                            break
+                    except json.JSONDecodeError:
+                        continue
+                if parsed_obj is None:
+                    raise ValueError("expected one structured JSON tool result")
+                result = parsed_obj
         if not isinstance(result, dict):
             raise ValueError("tool result must be an object")
         result = self.cache.accept(request, result) if packet else copy.deepcopy(result)

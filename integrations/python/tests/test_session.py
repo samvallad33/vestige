@@ -133,3 +133,36 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 session.execute_tool(call_id, "recall", args)
         self.assertEqual(calls, [])
+
+    def test_live_wire_handle_recall_preserves_nodes_and_neighbors(self):
+        import os
+        import tempfile
+        from vestige_runtime.stdio import StdioMcp
+
+        repo_root = Path(__file__).resolve().parents[3]
+        exe_name = "vestige-mcp.exe" if sys.platform == "win32" else "vestige-mcp"
+        mcp_bin = repo_root / "target" / "debug" / exe_name
+        if not mcp_bin.is_file() or os.name != "posix":
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with StdioMcp([str(mcp_bin), "--no-http", "--data-dir", tmp]) as transport:
+                cat = transport.catalog()
+                session = DeveloperSession(cat, transport.call)
+                saved = session.execute_tool(
+                    "save-1",
+                    "remember",
+                    {
+                        "content": "Preserve handle-mode nodes and neighbors in PacketCache.",
+                        "node_type": "fact",
+                        "tags": ["packet-cache-live"],
+                        "source": "integrations/python/vestige_runtime/packets.py",
+                        "evidence": "PacketCache.accept previously stripped nodes and neighbors.",
+                        "implication": "Keep handle-mode fields intact on live Strata recall.",
+                    },
+                )
+                nid = saved.get("nodeId") or saved.get("id")
+                self.assertTrue(nid)
+                recalled = session.execute_tool("rec-1", "recall", {"handle": "packet-cache-live"})
+                self.assertIn("nodes", recalled)
+                self.assertTrue(any(n.get("id") == nid for n in recalled["nodes"]))

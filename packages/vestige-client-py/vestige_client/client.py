@@ -1,4 +1,4 @@
-"""Zero-config sync & async IPC / MCP stdio client for Vestige."""
+"""Zero-config sync & async IPC / MCP stdio client for Vestige (3-tool agent surface)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+ALLOWED_AGENT_TOOLS = frozenset({"recall", "causal_walk", "remember"})
 
 
 class VestigeError(RuntimeError):
@@ -77,12 +79,7 @@ def _unwrap_mcp_result(res: dict[str, Any]) -> dict[str, Any]:
 
 
 class VestigeClient:
-    """Zero-config synchronous client for Vestige.
-
-    Attaches directly to a live `<data_dir>/.serve.endpoint` (`vestige-attach/1`
-    handshake over `.serve.sock` or loopback TCP) or spawns `vestige-mcp` over
-    stdio MCP JSON-RPC on demand. Zero cloud accounts, zero API keys.
-    """
+    """Zero-config synchronous client for Vestige's 3-tool agent surface (`recall`, `causal_walk`, `remember`)."""
 
     def __init__(
         self,
@@ -196,6 +193,10 @@ class VestigeClient:
                         return _unwrap_mcp_result(msg.get("result", {}))
         except VestigeError:
             raise
+        except socket.timeout as exc:
+            if tool == "remember":
+                raise VestigeError("attach-timeout during mutating remember call; refusing duplicate retry") from exc
+            return None
         except (OSError, ValueError):
             return None
 
@@ -250,6 +251,10 @@ class VestigeClient:
                 return msg.get("result", {})
 
     def call_tool(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool not in ALLOWED_AGENT_TOOLS:
+            raise VestigeError(
+                f"TOOL_NOT_EXPOSED_TO_AGENT: '{tool}' is disabled; Vestige exposes strictly 'recall', 'causal_walk', and 'remember'."
+            )
         if self._transport is not None:
             return self._transport(tool, arguments)
 
@@ -273,17 +278,27 @@ class VestigeClient:
         res = self._rpc_stdio("tools/call", self._decorate_params(tool, arguments))
         return _unwrap_mcp_result(res)
 
-    def session(self, action: str = "start", **kwargs: Any) -> dict[str, Any]:
-        return self.call_tool("session", {"action": action, **kwargs})
-
     def remember(
         self,
         content: str,
         *,
         node_type: str = "note",
         tags: Optional[list[str]] = None,
+        repo_path: Optional[str] = None,
         files: Optional[list[str]] = None,
-        links: Optional[list[str]] = None,
+        symbols: Optional[list[str]] = None,
+        links: Optional[list[Any]] = None,
+        supersedes: Optional[list[str]] = None,
+        closes: Optional[list[str]] = None,
+        source: Optional[str] = None,
+        source_url: Optional[str] = None,
+        evidence: Optional[str] = None,
+        implication: Optional[str] = None,
+        decision_why: Optional[dict[str, Any]] = None,
+        root_cause: Optional[str] = None,
+        invariant: Optional[str] = None,
+        rejected_alternatives: Optional[list[dict[str, str]]] = None,
+        verification: Optional[str] = None,
         scope: str = "user",
     ) -> ProofReceipt:
         args: dict[str, Any] = {
@@ -294,10 +309,36 @@ class VestigeClient:
         }
         if tags:
             args["tags"] = tags
+        if repo_path:
+            args["repo_path"] = repo_path
         if files:
             args["files"] = files
+        if symbols:
+            args["symbols"] = symbols
         if links:
             args["links"] = links
+        if supersedes:
+            args["supersedes"] = supersedes
+        if closes:
+            args["closes"] = closes
+        if source:
+            args["source"] = source
+        if source_url:
+            args["source_url"] = source_url
+        if evidence:
+            args["evidence"] = evidence
+        if implication:
+            args["implication"] = implication
+        if decision_why:
+            args["decision_why"] = decision_why
+        if root_cause:
+            args["root_cause"] = root_cause
+        if invariant:
+            args["invariant"] = invariant
+        if rejected_alternatives:
+            args["rejected_alternatives"] = rejected_alternatives
+        if verification:
+            args["verification"] = verification
         res = self.call_tool("remember", args)
         return ProofReceipt(
             node_id=res.get("nodeId") or res.get("id"),
@@ -310,36 +351,89 @@ class VestigeClient:
         self,
         handle: Optional[str] = None,
         *,
+        id: Optional[str] = None,
         query: Optional[str] = None,
+        file: Optional[str] = None,
         limit: int = 10,
         scope: str = "user",
+        detail_level: Optional[str] = None,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {"limit": limit, "scope": scope}
         if handle is not None:
             args["handle"] = handle
+        elif file is not None and id is None and query is None:
+            clean = str(file).removeprefix("file:").replace("\\", "/").removeprefix("./")
+            args["handle"] = f"file:{clean}"
+            args["file"] = file
+        if id is not None:
+            args["id"] = id
         if query is not None:
             args["query"] = query
+        if file is not None and "file" not in args:
+            args["file"] = file
+        if detail_level is not None:
+            args["detail_level"] = detail_level
         return self.call_tool("recall", args)
 
     def causal_walk(
-        self, from_handle: str, *, direction: str = "backward", depth: int = 5
+        self,
+        from_handle: Optional[str] = None,
+        *,
+        action: str = "walk",
+        targets: Optional[list[str]] = None,
+        repo_path: Optional[str] = None,
+        commit: Optional[str] = None,
+        receipt_id: Optional[str] = None,
+        out: Optional[str] = None,
+        direction: str = "backward",
+        depth: int = 5,
     ) -> dict[str, Any]:
-        return self.call_tool(
-            "causal_walk",
-            {"from_handle": from_handle, "direction": direction, "depth": depth},
-        )
-
-    def curate(self, action: str, handle: str, **kwargs: Any) -> dict[str, Any]:
-        return self.call_tool("curate", {"action": action, "handle": handle, **kwargs})
-
-    def precedent(self, action: str = "list", **kwargs: Any) -> dict[str, Any]:
-        return self.call_tool("precedent", {"action": action, **kwargs})
+        args: dict[str, Any] = {"action": action}
+        if action == "prove":
+            if repo_path is not None:
+                args["repo_path"] = repo_path
+            if commit is not None:
+                args["commit"] = commit
+            if receipt_id is not None:
+                args["receipt_id"] = receipt_id
+            if out is not None:
+                args["out"] = out
+            if from_handle is not None and commit is None and receipt_id is None:
+                if str(from_handle).startswith(("eff-", "rcpt-")):
+                    args["receipt_id"] = from_handle
+                else:
+                    args["commit"] = from_handle
+            return self.call_tool("causal_walk", args)
+        if action == "walk":
+            args["direction"] = direction
+            args["depth"] = depth
+        if from_handle is not None:
+            args["from_handle"] = from_handle
+        if targets is not None:
+            args["targets"] = targets
+        if repo_path is not None:
+            args["repoPath"] = repo_path
+        if commit is not None:
+            args["commit"] = commit
+        return self.call_tool("causal_walk", args)
 
     def close(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            self._proc.wait(timeout=2)
-            self._proc = None
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
 
     def __enter__(self) -> "VestigeClient":
         return self
@@ -360,8 +454,14 @@ class AsyncVestigeClient:
     async def recall(self, handle: Optional[str] = None, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync.recall, handle, **kwargs)
 
-    async def causal_walk(self, from_handle: str, **kwargs: Any) -> dict[str, Any]:
+    async def causal_walk(self, from_handle: Optional[str] = None, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self._sync.causal_walk, from_handle, **kwargs)
 
     async def close(self) -> None:
         await asyncio.to_thread(self._sync.close)
+
+    async def __aenter__(self) -> "AsyncVestigeClient":
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.close()

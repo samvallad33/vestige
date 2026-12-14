@@ -110,8 +110,7 @@ test('doctor checks the packet through session(action=start)', async t => {
 test('setup upgrades legacy Reflex registrations once and preserves unrelated hooks and rollback', t => {
   const f = fixture(t); fs.mkdirSync(path.join(f.home, '.claude'));
   const file = path.join(f.home, '.claude', 'settings.json');
-  const legacy = setup.reflexHooks('claude', 'unused').find(([event]) => event === 'PreToolUse')[1];
-  legacy.hooks[0] = { ...legacy.hooks[0], tool: 'reflex', input: legacy.hooks[0].input.params };
+  const legacy = { matcher: '*', hooks: [{ type: 'mcp_tool', server: 'vestige', tool: 'session', input: { action: 'reflex', params: { session: '${session_id}' } } }] };
   const other = { type: 'mcp_tool', server: 'other', tool: 'reflex', input: { preserve: true } };
   const mixed = { hooks: [{ type: 'command', command: 'user-hook' }, other, { type: 'mcp_tool', server: 'vestige', tool: 'reflex', input: { event: 'Stop', session: 'custom-session' } }] };
   const original = { hooks: { PreToolUse: [legacy], Stop: [mixed] }, theme: 'keep' };
@@ -120,9 +119,11 @@ test('setup upgrades legacy Reflex registrations once and preserves unrelated ho
   setup.apply(setup.plan(opts));
   const installed = JSON.parse(fs.readFileSync(file));
   assert.equal(installed.hooks.PreToolUse.length, 1, 'the migrated default is not appended twice');
-  assert.equal(installed.hooks.PreToolUse[0].hooks[0].tool, 'session');
+  assert.equal(installed.hooks.PreToolUse[0].hooks[0].type, 'command');
+  assert(installed.hooks.PreToolUse[0].hooks[0].command.includes('reflex.cjs') && installed.hooks.PreToolUse[0].hooks[0].command.includes('--event PreToolUse'));
   assert.deepEqual(installed.hooks.Stop[0].hooks[1], other);
-  assert.deepEqual(installed.hooks.Stop[0].hooks[2].input, { action: 'reflex', params: { event: 'Stop', session: 'custom-session' } });
+  assert.equal(installed.hooks.Stop[0].hooks[2].type, 'command');
+  assert(installed.hooks.Stop[0].hooks[2].command.includes('reflex.cjs') && installed.hooks.Stop[0].hooks[2].command.includes('--event Stop'));
   assert.equal(setup.plan(opts).changes.length, 0);
   installed.userAdded = true; fs.writeFileSync(file, JSON.stringify(installed));
   setup.uninstall(f.home);

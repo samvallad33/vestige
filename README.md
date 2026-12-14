@@ -1,6 +1,6 @@
 # Vestige
 
-Vestige stops AI coding agents from breaking your repository, leaking secrets, or forgetting yesterday's architecture decisions. It runs locally in Rust as a command guardrail, signed audit log, and cross-session memory layer for Claude Code, Cursor, Windsurf, Codex CLI, and Antigravity without needing embeddings or paid cloud APIs.
+Stateful control plane for Claude Code, Cursor, and MCP agents in Rust. Pre-execution authority, causal memory, and signed commit provenance that stop agents from breaking your repo or forgetting decisions.
 
 [![Rust](https://img.shields.io/badge/Rust-000000)](https://github.com/samvallad33/vestige)
 [![License: AGPL-3.0](https://img.shields.io/github/license/samvallad33/vestige)](LICENSE)
@@ -63,20 +63,19 @@ You can read the full breakdown in [How Hooks and Strata Work](docs/HOW-HOOKS-AN
 ## What Vestige fixes
 
 - **Stops destructive commands before they execute:** Vestige enforces 102 deterministic local rules that stop commands like `git reset --hard`, `git clean -fdx`, `terraform destroy`, `npm install` without `--ignore-scripts`, hidden `|| true` test masking, `.env` secret leaks, and concealed Unicode smuggling before the shell runs them. Every check happens locally in Rust in milliseconds without calling an LLM judge or sending code to the cloud.
-- **Saves rules and commits automatically:** When you state a standing rule in chat, Vestige detects and saves it to Strata as a pinned directive before your agent even finishes replying, and git hooks record commit receipts automatically so nothing gets forgotten after a context reset.
+- **Saves rules, research, and commits automatically:** When you state a standing rule in chat, Vestige detects and saves it to Strata as a pinned directive before your agent finishes replying, requires structured causal or research provenance on every save, and records git commit receipts automatically so nothing gets forgotten after a context reset.
 - **Stops agents from breaking guarded fixes and guessing in loops:** Chesterton's Fence blocks edits to code protected by a past fix until the agent inspects the original cause, while Anti-Spiral halts repeated failed commands and forces root-cause tracing with `causal_walk`.
 - **Creates a tamper-evident coding agent audit log and proof-carrying PRs:** Every decision, commit, and blocked command is appended to Strata and verified before a turn ends. Vestige also signs local test runs as standard in-toto Statement v1 DSSE envelopes using Ed25519 keys, allowing CI to verify AI-authored pull requests offline with [`proof-carrying-pr-action`](https://github.com/samvallad33/proof-carrying-pr-action) for SOC 2 and EU AI Act audit trails.
 
-## Tools
+## Agent Tools
+
+Vestige exposes strictly 3 MCP tools to agents while session boot, pre-execution policy, compaction recovery, and commit receipts run automatically in the control plane:
 
 | Tool | Purpose |
 | :--- | :--- |
-| `session` | Loads session context, active plans, and live reflex state |
-| `remember` | Saves code-anchored decisions, facts, and verified fixes |
-| `recall` | Looks up records by exact handle or exact-token BM25 |
-| `causal_walk` | Traces root cause across failures, edits, and commits |
-| `curate` | Edits, supersedes, links, or hides outdated memories |
-| `precedent` | Inspects safety stops, scans secrets, and verifies receipts |
+| `recall` | Reads exact handle, tag, or file context with proof receipts |
+| `causal_walk` | Traces backward lineage, checks Chesterton's Fence before edits, and bundles test proofs |
+| `remember` | Single gated write for anchored code decisions, research findings, supersessions, and stop closures |
 
 ## Benchmarks
 

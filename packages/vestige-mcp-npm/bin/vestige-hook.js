@@ -2,4 +2,4 @@
 
 const { runBinary } = require('./run-binary');
 
-runBinary('vestige-hook', 'vestige CLI', process.argv.slice(2));
+runBinary('vestige-hook', 'vestige-hook', process.argv.slice(2));

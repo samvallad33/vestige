@@ -22,6 +22,7 @@ struct Session {
 impl Session {
     fn spawn(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
+            .arg("--control-plane")
             .args(["--no-http", "--data-dir"])
             .arg(data_dir)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")

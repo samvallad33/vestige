@@ -37,6 +37,7 @@ impl Server {
 
     fn spawn_with_trace(data_dir: &Path, home: &Path, tracing: bool) -> Self {
         let mut child = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_vestige-mcp")))
+            .arg("--control-plane")
             .env("VESTIGE_DATA_DIR", data_dir)
             .env("HOME", home)
             .env("VESTIGE_DASHBOARD_ENABLED", "false")

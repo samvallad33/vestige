@@ -24,6 +24,7 @@ struct McpServer {
 impl McpServer {
     fn open(data_dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vestige-mcp"))
+            .arg("--control-plane")
             .args(["--no-http", "--data-dir"])
             .arg(data_dir)
             .env("OPERATOR_HOME", data_dir.join("operator"))
@@ -110,6 +111,28 @@ fn focusing_view_preserves_six_tool_envelope_clears_space_and_tracks_carrying_fo
         "pub fn run() { println!(\"--help\"); }\n",
     )
     .expect("write src/cli.rs");
+    let git_status = Command::new("git")
+        .current_dir(repo_dir.path())
+        .args(["init", "--quiet"])
+        .status()
+        .expect("git init");
+    assert!(git_status.success(), "git init failed");
+    let _ = Command::new("git")
+        .current_dir(repo_dir.path())
+        .args(["config", "user.name", "Test"])
+        .status();
+    let _ = Command::new("git")
+        .current_dir(repo_dir.path())
+        .args(["config", "user.email", "test@example.invalid"])
+        .status();
+    let _ = Command::new("git")
+        .current_dir(repo_dir.path())
+        .args(["add", "src/cli.rs"])
+        .status();
+    let _ = Command::new("git")
+        .current_dir(repo_dir.path())
+        .args(["commit", "--quiet", "-m", "init"])
+        .status();
     let repo_str = repo_dir.path().to_string_lossy().to_string();
 
     let mut s = McpServer::open(dir.path());

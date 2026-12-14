@@ -8,22 +8,22 @@
 pub(in crate::retrieval) const Q16: u64 = 1 << 16;
 
 #[inline]
-pub(in crate::retrieval) fn integer_sqrt(n: u64) -> u64 {
+pub fn integer_sqrt(n: u64) -> u64 {
     if n < 2 {
         return n;
     }
     let mut x = n;
-    let mut y = (x + 1) >> 1;
+    let mut y = (x >> 1) + (x & 1);
     while y < x {
         x = y;
-        y = (x + n / x) >> 1;
+        y = ((u128::from(x) + u128::from(n / x)) >> 1) as u64;
     }
     x
 }
 
 /// Integer Ochiai graph divergence `1 - inter / sqrt(|a| * |b|)` in Q16.16 `[0, 65536]`.
 /// Maximal (`Q16`) when `(phi_i, phi_j)` has never co-occurred (edge in complement graph G_bar).
-pub(in crate::retrieval) fn ochiai_divergence_q16(a: &[u32], b: &[u32]) -> u64 {
+pub fn ochiai_divergence_q16(a: &[u32], b: &[u32]) -> u64 {
     if a.is_empty() || b.is_empty() {
         return Q16;
     }

@@ -61,6 +61,8 @@ use crate::server::McpServer;
 pub const LOCK_FILE: &str = ".serve.lock";
 /// `unix|<port> token pid` of the owner's attach listener.
 pub const ENDPOINT_FILE: &str = ".serve.endpoint";
+/// Owner-only 0600 secret token authenticating internal control-plane CLI and hook IPC.
+pub const CONTROL_FILE: &str = ".serve.control";
 /// The owner's Unix socket, in the data directory.
 pub const SOCKET_FILE: &str = ".serve.sock";
 /// The canonical reflex IPC socket for hooks and CLI commands.
@@ -176,13 +178,26 @@ pub fn election_wait() -> Duration {
 /// The lock is tried first, every round: when the holder is gone the kernel
 /// has already released it, whatever its endpoint file still says.
 pub async fn elect(data_dir: &Path, wait: Duration) -> io::Result<Role> {
+    elect_with_mode(data_dir, wait, false).await
+}
+
+pub async fn elect_with_mode(
+    data_dir: &Path,
+    wait: Duration,
+    control_plane: bool,
+) -> io::Result<Role> {
     let deadline = Instant::now() + wait;
     let mut announced = false;
     loop {
         if let Some(lock) = try_serve_lock(data_dir)? {
             return Ok(Role::Owner(lock));
         }
-        if let Some(attachment) = attach(data_dir).await {
+        let attached = if control_plane {
+            attach_control(data_dir).await
+        } else {
+            attach(data_dir).await
+        };
+        if let Some(attachment) = attached {
             return Ok(Role::Attached(attachment));
         }
         if Instant::now() >= deadline {
@@ -515,7 +530,9 @@ fn publish_endpoint(data_dir: &Path, endpoint: &Endpoint) -> io::Result<()> {
         let reflex_path = data_dir.join(REFLEX_SOCKET_FILE);
         let _ = fs::remove_file(&reflex_path);
         let _ = std::os::unix::fs::symlink(SOCKET_FILE, &reflex_path);
-        if let Some(base) = directories::BaseDirs::new() {
+        let is_default_dir =
+            vestige_core::data_dir::default_data_dir().is_some_and(|def| def == data_dir);
+        if is_default_dir && let Some(base) = directories::BaseDirs::new() {
             let user_vestige = base.home_dir().join(".vestige");
             if user_vestige.is_dir() && user_vestige != data_dir {
                 let user_reflex = user_vestige.join(REFLEX_SOCKET_FILE);
@@ -527,17 +544,50 @@ fn publish_endpoint(data_dir: &Path, endpoint: &Endpoint) -> io::Result<()> {
     written
 }
 
+pub fn read_control_token(data_dir: &Path) -> Option<String> {
+    fs::read_to_string(data_dir.join(CONTROL_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 32)
+}
+
+fn publish_control_token(data_dir: &Path, control_token: &str) -> io::Result<()> {
+    let staged = data_dir.join(format!("{CONTROL_FILE}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&staged);
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = (|| {
+        let mut file = options.open(&staged)?;
+        file.write_all(format!("{control_token}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staged, data_dir.join(CONTROL_FILE))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    written
+}
+
 /// Remove the endpoint file while it still names `endpoint`, and this
 /// owner's socket. The caller holds the lock, so no other owner can have
 /// published in between.
 fn retire_endpoint(data_dir: &Path, endpoint: &Endpoint) {
     if read_endpoint(data_dir).as_ref() == Some(endpoint) {
         let _ = fs::remove_file(data_dir.join(ENDPOINT_FILE));
+        let _ = fs::remove_file(data_dir.join(CONTROL_FILE));
     }
     if endpoint.addr == Addr::Unix {
         let _ = fs::remove_file(data_dir.join(SOCKET_FILE));
         let _ = fs::remove_file(data_dir.join(REFLEX_SOCKET_FILE));
-        if let Some(base) = directories::BaseDirs::new() {
+        let is_default_dir =
+            vestige_core::data_dir::default_data_dir().is_some_and(|def| def == data_dir);
+        if is_default_dir && let Some(base) = directories::BaseDirs::new() {
             let user_vestige = base.home_dir().join(".vestige");
             if user_vestige.is_dir() && user_vestige != data_dir {
                 let _ = fs::remove_file(user_vestige.join(REFLEX_SOCKET_FILE));
@@ -677,11 +727,14 @@ impl AttachPoint {
             token: new_token()?,
             pid: std::process::id(),
         };
+        let control_token = new_token()?;
+        publish_control_token(data_dir, &control_token)?;
         publish_endpoint(data_dir, &endpoint)?;
         let gate = Arc::new(Gate::default());
         let accept = tokio::spawn(accept_loop(
             listener,
             Arc::from(endpoint.token.as_str()),
+            Arc::from(control_token.as_str()),
             Arc::clone(&gate),
             Arc::new(Services {
                 make_server: Box::new(make_server),
@@ -735,6 +788,7 @@ type PendingHandshakes = Arc<Mutex<VecDeque<(u64, Arc<Notify>)>>>;
 async fn accept_loop(
     mut listener: Listener,
     token: Arc<str>,
+    control_token: Arc<str>,
     gate: Arc<Gate>,
     services: Arc<Services>,
 ) {
@@ -767,11 +821,12 @@ async fn accept_loop(
         }
         let pending = Arc::clone(&pending);
         let token = Arc::clone(&token);
+        let control_token = Arc::clone(&control_token);
         let gate = Arc::clone(&gate);
         let services = Arc::clone(&services);
         tokio::spawn(async move {
             let admitted = tokio::select! {
-                admitted = admit(read, write, &token, &gate) => admitted,
+                admitted = admit(read, write, &token, &control_token, &gate) => admitted,
                 () = evict.notified() => None,
             };
             pending
@@ -798,6 +853,18 @@ async fn accept_loop(
                     }
                     if let Err(err) = run_io((services.make_server)(), None, reader, writer).await {
                         debug!("attached session ended with an I/O error: {err}");
+                    }
+                }
+                Request::ControlSession => {
+                    let welcome = format!("{WELCOME} {pid}\n");
+                    if writer.write_all(welcome.as_bytes()).await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        return;
+                    }
+                    let srv = (services.make_server)().with_control_plane_authority();
+                    if let Err(err) = run_io(srv, None, reader, writer).await {
+                        debug!("attached control-plane session ended with an I/O error: {err}");
                     }
                 }
                 Request::Dashboard { port } => {
@@ -832,8 +899,10 @@ async fn accept_loop(
 
 /// What an attaching connection asked for.
 enum Request {
-    /// An MCP session over this connection.
+    /// An agent MCP session over this connection (strict 3-tool surface).
     Session,
+    /// Internal control-plane CLI / hook IPC session authenticated via `.serve.control`.
+    ControlSession,
     /// Start (or find) the dashboard, then hold the connection as a lease.
     Dashboard { port: u16 },
 }
@@ -850,6 +919,7 @@ async fn admit(
     read: ReadHalf,
     writer: WriteHalf,
     token: &str,
+    control_token: &str,
     gate: &Arc<Gate>,
 ) -> Option<Admitted> {
     let mut reader = BufReader::new(read);
@@ -868,6 +938,13 @@ async fn admit(
     }
     let request = match (words.next(), words.next(), words.next()) {
         (None, _, _) => Request::Session,
+        (Some("control"), Some(presented_ctrl), None) => {
+            if !bool::from(presented_ctrl.as_bytes().ct_eq(control_token.as_bytes())) {
+                debug!("attach refused: invalid control-plane token");
+                return None;
+            }
+            Request::ControlSession
+        }
         (Some("dashboard"), Some(port), None) => Request::Dashboard {
             port: port.parse().ok()?,
         },
@@ -945,6 +1022,18 @@ async fn greet(
 
 async fn attach(data_dir: &Path) -> Option<Attachment> {
     let (reader, writer, welcome, endpoint) = greet(data_dir, "", HANDSHAKE_TIMEOUT).await?;
+    let owner_pid = authenticated_owner_pid(&endpoint, &welcome)?;
+    Some(Attachment {
+        lines: reader.lines(),
+        writer,
+        owner_pid,
+    })
+}
+
+async fn attach_control(data_dir: &Path) -> Option<Attachment> {
+    let ctrl = read_control_token(data_dir)?;
+    let req = format!(" control {ctrl}");
+    let (reader, writer, welcome, endpoint) = greet(data_dir, &req, HANDSHAKE_TIMEOUT).await?;
     let owner_pid = authenticated_owner_pid(&endpoint, &welcome)?;
     Some(Attachment {
         lines: reader.lines(),
@@ -1157,6 +1246,15 @@ pub async fn proxy_stdio(
     data_dir: &Path,
     wait: Duration,
 ) -> io::Result<ProxyEnd> {
+    proxy_stdio_with_mode(first, data_dir, wait, false).await
+}
+
+pub async fn proxy_stdio_with_mode(
+    first: Attachment,
+    data_dir: &Path,
+    wait: Duration,
+    control_plane: bool,
+) -> io::Result<ProxyEnd> {
     let (stdout, stdout_rx) = mpsc::channel::<String>(STDOUT_QUEUE);
     let stdout_writer = tokio::spawn(write_lines(tokio::io::stdout(), stdout_rx));
     let mut stdin = StdinLines::new();
@@ -1181,7 +1279,7 @@ pub async fn proxy_stdio(
                         return Ok(ProxyEnd::Closed);
                     }
                 }
-                match elect(data_dir, wait).await? {
+                match elect_with_mode(data_dir, wait, control_plane).await? {
                     Role::Attached(next) => {
                         info!(owner_pid = next.owner_pid, "reattached to the new owner");
                         attachment = next;
@@ -1484,7 +1582,11 @@ pub fn probe_owner_blocking(data_dir: &Path) -> Option<u32> {
 /// Call one MCP tool through the process serving `data_dir`, as a
 /// short-lived client. Returns the tool's structured result.
 pub async fn call_tool(data_dir: &Path, name: &str, arguments: Value) -> io::Result<Value> {
-    let Some(attachment) = attach(data_dir).await else {
+    let attachment = match attach_control(data_dir).await {
+        Some(att) => Some(att),
+        None => attach(data_dir).await,
+    };
+    let Some(attachment) = attachment else {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
             format!(
